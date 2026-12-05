@@ -24,6 +24,7 @@ labels:
   blocked: agent-blocked
   digest: digest
   state: agent-state
+  lead: agent-lead
 limits:
   max_parallel_work: 2
   max_new_work_per_tick: 4
@@ -40,6 +41,8 @@ review:
   model_families:
     big-model: gpt
     spare-model: gpt
+agent_model: ""
+schedule_model: ""
 merge_method: squash
 timezone: America/Los_Angeles
 
