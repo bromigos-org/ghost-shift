@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Stand-in meeting</title>
+<style>
+/* A stand-in for Google Meet's call page, for VECTOR's tests (tests/test_meet.py): the same
+   buttons, by the same accessible names, in the same order of screens. Not Google's page. */
+body { font: 15px system-ui, sans-serif; background: #202124; color: #e8eaed; margin: 0; padding: 24px; }
+button { font: inherit; margin: 4px; padding: 8px 14px; border-radius: 20px; border: 0; background: #3c4043; color: #e8eaed; }
+.screen { display: none; } .screen.on { display: block; }
+#captions { position: fixed; left: 24px; right: 24px; bottom: 90px; background: #0008; padding: 8px; min-height: 40px; }
+#chat { position: fixed; right: 24px; top: 24px; width: 300px; background: #2d2e30; padding: 8px; }
+.banner { background: #8ab4f8; color: #202124; padding: 6px 10px; border-radius: 6px; display: inline-block; }
+</style></head>
+<body>
+<h1>Stand-in meeting</h1>
+<div class="screen" id="signed-out"><p>You're not signed in.</p><button>Sign in</button></div>
+<div class="screen" id="green">
+  <p id="who">Signed in as VECTOR</p>
+  <button aria-label="Turn off microphone (ctrl + d)">Mic</button>
+  <button aria-label="Turn off camera (ctrl + e)">Cam</button>
+  <button id="join"></button>
+</div>
+<div class="screen" id="lobby"><p>Asking to be let in…</p></div>
+<div class="screen" id="denied"><p>Someone in the call denied your request to join</p></div>
+<div class="screen" id="call">
+  <p>In the call</p>
+  <button aria-label="Turn on captions (c)" id="cc">CC</button>
+  <button aria-label="Present now" id="present">Present</button>
+  <button aria-label="Chat with everyone" id="openchat">Chat</button>
+  <button aria-label="Leave call" id="leave">Leave</button>
+  <p id="presenting" hidden><span class="banner">You are presenting</span> <button aria-label="Stop presenting" id="stop">Stop</button></p>
+  <div id="people"><div data-participant-id="p1"><span data-self-name>You</span></div><div data-participant-id="p2"><span data-self-name>Nick</span></div></div>
+  <button aria-label="Show everyone" id="count" data-participant-count="2">People</button>
+  <div id="captions" role="region" aria-label="Captions"></div>
+  <div id="chat" hidden><div aria-label="Chat messages" aria-live="polite" id="msgs"></div>
+    <textarea aria-label="Send a message" id="box"></textarea></div>
+</div>
+<div class="screen" id="removed"><p>You've been removed from the meeting</p></div>
+<div class="screen" id="ended"><p>You left the meeting</p></div>
+<script>
+const q = new URLSearchParams(location.search);
+const show = (id) => { for (const s of document.querySelectorAll('.screen')) s.classList.toggle('on', s.id === id); };
+const after = (key, fn) => { if (q.has(key)) setTimeout(fn, 1000 * Number(q.get(key))); };
+if (q.get('signedin') === '0') show('signed-out');
+else if (q.has('nojoin')) { show('green'); document.getElementById('join').remove(); }
+else {
+  show('green');
+  const join = document.getElementById('join');
+  join.textContent = q.has('knock') ? 'Ask to join' : 'Join now';
+  join.onclick = () => {
+    if (!q.has('knock')) return inCall();
+    show('lobby');
+    if (q.get('knock') === 'deny') setTimeout(() => show('denied'), 1500);
+    else if (q.get('knock') !== 'never') setTimeout(inCall, 1500);
+  };
+}
+function caption(who, text) {
+  const line = document.createElement('div'); line.className = 'caption-line';
+  line.innerHTML = '<span class="caption-speaker"></span>: <span class="caption-text"></span>';
+  line.querySelector('.caption-speaker').textContent = who; line.querySelector('.caption-text').textContent = text;
+  document.getElementById('captions').appendChild(line);
+}
+function inCall() {
+  show('call');
+  document.getElementById('cc').onclick = () => {
+    document.getElementById('cc').setAttribute('aria-label', 'Turn off captions (c)');
+    setTimeout(() => caption('Nick', 'VECTOR, what were last week\'s signups?'), 600);
+    setTimeout(() => caption('Louie', 'And the plan clicks.'), 1400);
+  };
+  document.getElementById('present').onclick = async () => {
+    try { await navigator.mediaDevices.getDisplayMedia({video: true}); } catch (e) {}
+    document.getElementById('present').hidden = true; document.getElementById('presenting').hidden = false;
+  };
+  document.getElementById('stop').onclick = () => { document.getElementById('presenting').hidden = true; document.getElementById('present').hidden = false; };
+  document.getElementById('openchat').onclick = () => { document.getElementById('chat').hidden = false; };
+  document.getElementById('box').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return; e.preventDefault();
+    const m = document.createElement('div'); m.className = 'chat-message'; m.dataset.messageId = String(Date.now());
+    m.innerHTML = '<span class="chat-sender">VECTOR</span> <span class="chat-text"></span>';
+    m.querySelector('.chat-text').textContent = e.target.value; document.getElementById('msgs').appendChild(m); e.target.value = '';
+  });
+  document.getElementById('leave').onclick = () => show('ended');
+  after('remove', () => show('removed'));
+  after('end', () => show('ended'));
+  after('vanish', () => { document.body.innerHTML = '<p>Something else</p>'; });
+  // Someone joins, and later leaves (?guest=<seconds>&guestleaves=<seconds>).
+  const count = (n) => document.getElementById('count').setAttribute('data-participant-count', String(n));
+  after('guest', () => { const t = document.createElement('div'); t.dataset.participantId = 'p9'; t.id = 'guest';
+    t.innerHTML = '<span data-self-name></span>'; t.querySelector('span').textContent = 'Pat Visitor'; document.getElementById('people').appendChild(t); count(3); });
+  after('guestleaves', () => { const g = document.getElementById('guest'); if (g) g.remove(); count(2); });
+  // A guest Meet counts but whose tile is not drawn (?hiddenguest=<seconds>): the list is short of the count.
+  after('hiddenguest', () => count(3));
+}
+</script></body></html>

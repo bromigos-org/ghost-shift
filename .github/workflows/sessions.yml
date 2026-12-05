@@ -1,0 +1,317 @@
+name: Sessions
+
+# The session store (sessions/): the service in the lab that keeps one index
+# and one append-only event log of every kind of work (docs/sessions.md). The
+# broker relays the tick's events to it and the lead appends its intake
+# events; people read it from their own computers. No decision reads it.
+#
+#   test     On pull requests and on pushes to main that touch sessions/, the
+#            ids it shares with its writers (scripts/agentlib/sessionids.py)
+#            or this file: the store's tests against a Postgres service
+#            container, an image build, and the image started the way the lab
+#            runs it (read-only, not root, no capabilities).
+#   publish  On pushes to main only, after `test`: builds the image again from
+#            the same commit and pushes it to this organisation's package
+#            registry as agent-sessions:sha-<commit>. The job summary has the
+#            digest; the lab pins that digest, never a tag.
+#
+# Like ci.yml and broker.yml this runs on the repository's own Docker runners, never a model lane, and gets nothing of
+# the agents': no environment, no secret, no variable but CI_RUNNER_DOCKER (the repository Docker runner label). `publish` holds this
+# run's own job token with `packages: write`, the one permission a push to the
+# registry needs. The database here is a throwaway service container with a
+# password made up for this run.
+#
+# No third-party actions: docker's own command line builds and pushes.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "sessions/**"
+      - "scripts/agentlib/sessionids.py"
+      - "scripts/agentlib/coordination.py"
+      - "scripts/agentlib/scrub.py"
+      - "scripts/agentlib/transcript.py"
+      - "scripts/agentlib/claude_cli.py"
+      - "scripts/agentlib/wheel.py"
+      - "scripts/agentlib/orders.py"
+      - "scripts/ghosts_hold_hook.py"
+      - "broker/broker.py"
+      - ".github/workflows/sessions.yml"
+  pull_request:
+    paths:
+      - "sessions/**"
+      - "scripts/agentlib/sessionids.py"
+      - "scripts/agentlib/coordination.py"
+      - "scripts/agentlib/scrub.py"
+      - "scripts/agentlib/transcript.py"
+      - "scripts/agentlib/claude_cli.py"
+      - "scripts/agentlib/wheel.py"
+      - "scripts/agentlib/orders.py"
+      - "scripts/ghosts_hold_hook.py"
+      - "broker/broker.py"
+      - ".github/workflows/sessions.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sessions-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests and image build
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    services:
+      # The lab's Postgres (the lab repository's helm/session-store), pinned by digest.
+      postgres:
+        image: postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+        env:
+          POSTGRES_PASSWORD: ci-only-superuser
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+      # A real Vault, the lab's version, pinned by digest (the lab repository's
+      # helm/vault), in dev mode: the connections receiver's tests apply the
+      # lab's own policy to it and prove what the receiver may and may not do.
+      vault:
+        image: hashicorp/vault:1.18.1@sha256:3580fa352195aa7e76449cb8fadeef6d2f90a454c38982d30cf094e9013be786
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: ci-only-vault-root
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports:
+          - 127.0.0.1:8200:8200
+        options: >-
+          --cap-add=IPC_LOCK
+          --health-cmd "VAULT_ADDR=http://127.0.0.1:8200 vault status"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The dependencies, exact versions, every file checked against its
+      # hash, wheels only. The database tests must run: a skipped one fails.
+      - name: Fetch the diagram engines
+        run: python3 -I sessions/engines.py "$RUNNER_TEMP/engines"
+
+      - name: Run the tests
+        env:
+          SESSIONS_D2: ${{ runner.temp }}/engines/d2
+          SESSIONS_MMDFLUX: ${{ runner.temp }}/engines/mmdflux
+          SESSIONS_REQUIRE_DIAGRAM: "1"
+          SESSIONS_TEST_DSN: host=127.0.0.1 port=5432 user=postgres password=ci-only-superuser dbname=postgres
+          SESSIONS_REQUIRE_DB: "1"
+          SESSIONS_TEST_VAULT_ADDR: http://127.0.0.1:8200
+          SESSIONS_TEST_VAULT_TOKEN: ci-only-vault-root
+          SESSIONS_REQUIRE_VAULT: "1"
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r sessions/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s sessions/tests -v
+
+      - name: Build the image
+        run: docker build --pull -f sessions/Dockerfile -t agent-sessions:test .
+
+      - name: The image's diagram engines run
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /app/bin/d2 agent-sessions:test --version
+          docker run --rm --entrypoint /app/bin/mmdflux agent-sessions:test --version
+
+      # As the lab runs it: a read-only root filesystem, the image's own
+      # non-root user, no capabilities, its configuration, writer tokens and
+      # database password mounted read-only, and a database whose roles are
+      # made the way the chart's first-start script makes them. It must
+      # migrate and say so on its health port, refuse a writer without a
+      # token, take a batch from one with a token, refuse a reader without a
+      # signed access token, serve each port's routes only there, and have no
+      # shell to offer.
+      - name: Start it the way the lab does, and ask it
+        env:
+          SUPER_DSN: host=127.0.0.1 port=5432 user=postgres password=ci-only-superuser dbname=postgres
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/store"
+          mkdir -p "$base/config" "$base/writers" "$base/readers" "$base/keys" "$base/db"
+          cp sessions/config.example.json "$base/config/config.json"
+          for name in writer_broker writer_broker_ghosts writer_lead_example-co writer_bridge writer_publisher; do
+            printf 'w%s\n' "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$base/writers/$name"
+          done
+          for name in reader_board reader_bridge; do
+            printf 'r%s\n' "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$base/readers/$name"
+          done
+          # The resolution signing key, made here the way the lab makes it
+          # (and pipes into Vault, never printed).
+          openssl genpkey -algorithm ed25519 -out "$base/keys/resolution_key"
+          head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$base/db/password"
+          chmod -R a+rX "$base"
+          "$RUNNER_TEMP/venv/bin/python" - "$base/db/password" <<'PY'
+          import os, sys, psycopg
+          from psycopg import sql
+          password = open(sys.argv[1]).read().strip()
+          with psycopg.connect(os.environ["SUPER_DSN"], autocommit=True) as c:
+              if not c.execute("SELECT 1 FROM pg_roles WHERE rolname = 'sessions_app'").fetchone():
+                  c.execute("CREATE ROLE sessions_app NOLOGIN")
+              if not c.execute("SELECT 1 FROM pg_roles WHERE rolname = 'sessions'").fetchone():
+                  c.execute("CREATE ROLE sessions LOGIN")
+              c.execute(sql.SQL("ALTER ROLE sessions PASSWORD {}").format(sql.Literal(password)))
+              c.execute("GRANT sessions_app TO sessions")
+              c.execute("DROP DATABASE IF EXISTS sessions")
+              c.execute("CREATE DATABASE sessions OWNER sessions")
+          PY
+          docker run -d --name store --network host --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e SESSIONS_DB_HOST=127.0.0.1 -e SESSIONS_WRITER_PORT=18091 -e SESSIONS_READER_PORT=18092 -e SESSIONS_HEALTH_PORT=18093 \
+            -e SESSIONS_SERVICE_PORT=18094 -v "$base/config:/config:ro" -v "$base/writers:/writers:ro" -v "$base/readers:/readers:ro" \
+            -v "$base/keys:/keys:ro" -v "$base/db:/db:ro" agent-sessions:test
+          trap 'docker logs store || true; docker rm -f store >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS -m 2 http://127.0.0.1:18093/readyz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(curl -sS -m 5 http://127.0.0.1:18093/healthz)" = '{"status":"ok","database":"ok","schema":79}'
+          test "$(curl -sS -m 5 http://127.0.0.1:18093/readyz)" = '{"status":"ok","schema":79}'
+          # Writers: a token, and only on their port.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1,"events":[]}' http://127.0.0.1:18091/v1/append)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' -d '{"schema":1,"events":[]}' http://127.0.0.1:18091/v1/append)" = 403
+          lead="$(cat "$base/writers/writer_lead_example-co")"
+          answer="$(curl -sS -m 10 -H "Authorization: Bearer $lead" -X POST -d '{"schema":1,"events":[{"type":"intake.received","session":{"anchor":"assistant:vector","kind":"assistant"},"occurred_at":"2026-11-28T10:00:00Z","actor":{"kind":"lead","id":"lead"},"source":{"adapter":"lead","key":"intake/ci-1"},"class":"sensitive","payload":{"quote":"hello"}}]}' http://127.0.0.1:18091/v1/append)"
+          echo "$answer" | grep -q '"status":"appended"'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/v1/me)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/healthz)" = 404
+          # Readers: a signed access token, and only on their port.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18092/v1/me)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer a.b.c' http://127.0.0.1:18092/v1/t/example-co/sessions)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18092/v1/append)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18092/healthz)" = 404
+          # The resolution key's public half, for anyone.
+          curl -sS -m 5 http://127.0.0.1:18092/v1/keys | grep -q '"resolution":\["ed25519:'
+          # Service readers: their own token, their own port, read only.
+          board="$(cat "$base/readers/reader_board")"
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18094/v1/t/example-co/sessions)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $board" http://127.0.0.1:18094/v1/t/example-co/sessions)" = 200
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $board" http://127.0.0.1:18092/v1/t/example-co/sessions)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $board" -X POST http://127.0.0.1:18094/v1/t/example-co/requests/Q-1/answer)" = 405
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $board" http://127.0.0.1:18091/v1/append)" = 405
+          # The overview across companies: a person's token on 8092, the
+          # reader's on 8094 (its companies only, no person).
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18092/v1/command)" = 401
+          curl -sS -m 10 -H "Authorization: Bearer $board" http://127.0.0.1:18094/v1/svc/command | grep -q '"companies":\[{"slug":"example-co"'
+          curl -sS -m 10 -H "Authorization: Bearer $board" http://127.0.0.1:18094/v1/svc/tracker | grep -q '"modules":\[\]'
+          # The Schedules screen's reads: the image carries schedboard.py and agentlib/whenwords.py.
+          curl -sS -m 10 -H "Authorization: Bearer $board" "http://127.0.0.1:18094/v1/svc/schedules/board?tz=America/Los_Angeles" | grep -q '"jobs":\[\]'
+          curl -sS -m 10 -H "Authorization: Bearer $board" "http://127.0.0.1:18094/v1/svc/calendar?from=2026-11-30T08:00:00Z&to=2026-12-07T08:00:00Z" | grep -q '"items":\[\]'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $board" http://127.0.0.1:18094/v1/svc/notices)" = 404
+          # Slice 2b: a device's own sessions need a person's token; the
+          # publisher's routes need its writer token; no PATs without the
+          # introspection key (this example configures none).
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18092/v1/t/example-co/own/append)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer bmg_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' http://127.0.0.1:18092/v1/me)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/v1/publish/queue)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $lead" http://127.0.0.1:18091/v1/publish/queue)" = 403
+          publisher="$(cat "$base/writers/writer_publisher")"
+          curl -sS -m 5 -H "Authorization: Bearer $publisher" http://127.0.0.1:18091/v1/publish/queue | grep -q '"publish":\[\]'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $publisher" -X POST -d '{"schema":1,"events":[]}' http://127.0.0.1:18091/v1/append)" = 403
+          # The edition publisher runs from the same image, and says so when it is not set up.
+          set +e
+          docker run --rm --read-only --cap-drop ALL --entrypoint /usr/bin/python3 agent-sessions:test /app/publisher.py
+          code=$?
+          docker run --rm --read-only --cap-drop ALL --entrypoint /usr/bin/python3 agent-sessions:test /app/cfkeys.py mint
+          keys=$?
+          set -e
+          test "$code" = 2
+          test "$keys" = 2
+          # People's quiet hours are read in their own time zone: the image carries the zone data.
+          docker run --rm --entrypoint /usr/bin/python3 agent-sessions:test -c "import zoneinfo; zoneinfo.ZoneInfo('America/Los_Angeles')"
+          # Health: two routes, nothing else.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18093/v1/append)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18093/v1/me)" = 404
+          test "$(docker inspect --format '{{.Config.User}}' agent-sessions:test)" = "65532:65532"
+          if docker exec store /bin/sh -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+
+      # End to end, no fixtures (sessions/tests/board_e2e.sh): this image on a
+      # fresh database, seeded through its writers' port with a tracker pass
+      # and a scheduled job, read by the real Lab board image (the public
+      # image the script names, its edge tag) with the settings and the plain root-owned
+      # token file the lab's chart gives it. The board must say in its own
+      # /api/health and /api/metrics that it read the store, and what it
+      # wrote must carry the seeded due date, cycle end and job. Twice the
+      # board in the lab read nothing in ways the unit tests could not see.
+      - name: The Lab board reads it
+        env:
+          SUPER_DSN: host=127.0.0.1 port=5432 user=postgres password=ci-only-superuser dbname=postgres
+          PYTHON: ${{ runner.temp }}/venv/bin/python
+        # The script's last line says every check ran: a check that ends early and quietly fails here.
+        run: |
+          bash sessions/tests/board_e2e.sh | tee "$RUNNER_TEMP/board-e2e.log"
+          grep -qx "board_e2e: every check ran" "$RUNNER_TEMP/board-e2e.log"
+
+  publish:
+    name: Publish the image
+    needs: test
+    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/agent-sessions"
+          docker build --pull -f sessions/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" .
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## agent-sessions"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice (the job's annotation) for the digest
+          # to pin with the commit, instead of the push line in this log.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

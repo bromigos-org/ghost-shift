@@ -1,0 +1,22 @@
+{
+  "audience": "http://agent-broker.agent-broker.svc.cluster.local:8080",
+  "businesses": {
+    "example": {
+      "repository_owner_id": "1000001",
+      "repository_id": "2000002",
+      "repository": "example-org/agents",
+      "default_branch": "main",
+      "workflows": {
+        ".github/workflows/work.yml": ["author", "second-review"],
+        ".github/workflows/review.yml": ["review"],
+        ".github/workflows/schedule.yml": ["schedule"]
+      }
+    }
+  },
+  "sessions": {
+    "url": "http://agent-broker.agent-broker.svc.cluster.local:8084",
+    "ghost_token_file": "/sessions/writer_broker_ghosts",
+    "grant_seconds": 21600,
+    "purposes": {"example": ["author"]}
+  }
+}

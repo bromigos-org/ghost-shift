@@ -1,0 +1,16 @@
+{
+  "businesses": {
+    "example": {
+      "own_domains": ["example.com"],
+      "time_zone": "America/Los_Angeles",
+      "calendars": {"main": "primary", "founders": "c_0123456789abcdef@group.calendar.google.com"},
+      "shareable": ["founders"],
+      "customer_data": {"folders": ["0BcustomersFolderId00"], "calendars": []},
+      "meet": {"meeting_codes": ["abc-mnop-xyz"], "notes_folder": "0BmeetRecordingsFolder0"},
+      "files": {"max_bytes": 10485760},
+      "outside": false,
+      "spending": false,
+      "documents": {"index": true, "accounts": []}
+    }
+  }
+}

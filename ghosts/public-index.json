@@ -1,0 +1,412 @@
+{
+  "identity_version": "91a5f1aecd434b4f59f59415db0c94fe5296f009",
+  "ghosts": [
+    {
+      "id": "bacchus_fuze",
+      "callsign": "Bacchus Fuze",
+      "role": "judge",
+      "specialties": [
+        "picking the winning take",
+        "tasting notes on every option",
+        "side-by-side comparisons"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "baron_corbeau",
+      "callsign": "Baron Corbeau",
+      "role": "analyst",
+      "specialties": [
+        "model usage and account headroom",
+        "costs and quotas",
+        "price checks"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "chimera",
+      "callsign": "Chimera",
+      "role": "triage",
+      "specialties": [
+        "sorting new tickets",
+        "priority",
+        "sending vague tickets back with questions",
+        "duplicates"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "colonel_rourke",
+      "callsign": "Colonel Rourke",
+      "role": "narrator",
+      "specialties": [
+        "demo voiceovers",
+        "walkthrough narration",
+        "the spoken daily brief"
+      ],
+      "voice_use": [
+        "voiceover",
+        "briefing",
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "deepwire",
+      "callsign": "Deepwire",
+      "role": "security",
+      "specialties": [
+        "leaked secrets",
+        "odd outbound traffic",
+        "compromised dependencies",
+        "short warnings"
+      ],
+      "voice_use": [
+        "alerts",
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "dynamo",
+      "callsign": "DYNAMO",
+      "role": "designer",
+      "specialties": [
+        "screen design",
+        "before-and-after renders",
+        "icons and motion"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "exo_ronin",
+      "callsign": "EXO-RONIN",
+      "role": "publisher",
+      "specialties": [
+        "queuing posts under standing orders",
+        "platform limits",
+        "one attempt and no blind retries"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "failsafe",
+      "callsign": "Failsafe",
+      "role": "ci_doctor",
+      "specialties": [
+        "red builds",
+        "flaky tests",
+        "broken dependencies",
+        "one fix at a time"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "fandroid",
+      "callsign": "FANDROID",
+      "role": "coder",
+      "specialties": [
+        "new features",
+        "tools and scripts",
+        "device and hardware code"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "ghost_leopard",
+      "callsign": "GHOST LEOPARD",
+      "role": "scout",
+      "specialties": [
+        "competitor watch",
+        "docs research",
+        "reading other projects' code"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "governor_voss",
+      "callsign": "Governor Voss",
+      "role": "release",
+      "specialties": [
+        "changelogs",
+        "release notes",
+        "version rules"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "jinx",
+      "callsign": "JINX",
+      "role": "tester",
+      "specialties": [
+        "exploratory testing",
+        "odd inputs",
+        "paths nobody planned"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "koschei",
+      "callsign": "KOSCHEI",
+      "role": "coder",
+      "specialties": [
+        "long migrations",
+        "retiring old systems",
+        "clean restarts of failed runs"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "lin_yao",
+      "callsign": "Lin Yao",
+      "role": "archivist",
+      "specialties": [
+        "nightly note consolidation",
+        "decision records",
+        "keeping docs and the website current"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "master_flint",
+      "callsign": "Master Flint",
+      "role": "verifier",
+      "specialties": [
+        "checking done against what actually ran",
+        "receipts",
+        "claims nobody tested"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "mimic_cuttlefish",
+      "callsign": "Mimic Cuttlefish",
+      "role": "tester",
+      "specialties": [
+        "testing as each kind of user",
+        "roles and permissions",
+        "signed-in flows"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "nightshade",
+      "callsign": "NIGHTSHADE",
+      "role": "producer",
+      "specialties": [
+        "demo videos",
+        "images and GIFs",
+        "trailers and thumbnails"
+      ],
+      "voice_use": [
+        "read_aloud",
+        "voiceover"
+      ]
+    },
+    {
+      "id": "nixie",
+      "callsign": "Nixie",
+      "role": "ops",
+      "specialties": [
+        "lab changes through GitOps",
+        "cluster upkeep",
+        "change logs"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "president_johnson",
+      "callsign": "President Johnson",
+      "role": "scribe",
+      "specialties": [
+        "meeting transcripts into decisions",
+        "exact quotes",
+        "who agreed to what"
+      ],
+      "voice_use": [
+        "read_aloud",
+        "briefing"
+      ]
+    },
+    {
+      "id": "professor_arc",
+      "callsign": "Professor Arc",
+      "role": "coder",
+      "specialties": [
+        "prototypes and spikes",
+        "trying new libraries",
+        "experiments behind a flag"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "redline",
+      "callsign": "Redline",
+      "role": "coder",
+      "specialties": [
+        "small fixes fast",
+        "bug tickets",
+        "follow-ups from review"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "revolver_lynx",
+      "callsign": "Lynx",
+      "role": "reviewer",
+      "specialties": [
+        "gate review",
+        "claims the diff does not back up",
+        "missing tests",
+        "risky shortcuts"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "sable",
+      "callsign": "Sable",
+      "role": "planner",
+      "specialties": [
+        "plan review before work starts",
+        "cutting scope",
+        "removing dead code"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "sage",
+      "callsign": "Sage",
+      "role": "support",
+      "specialties": [
+        "drafting inbox replies",
+        "tone",
+        "privacy",
+        "handing hard cases to a person"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "sibyl",
+      "callsign": "SIBYL",
+      "role": "analyst",
+      "specialties": [
+        "metrics after a change",
+        "keep-or-revert calls",
+        "early warnings in the numbers"
+      ],
+      "voice_use": [
+        "read_aloud",
+        "briefing"
+      ]
+    },
+    {
+      "id": "sigil",
+      "callsign": "SIGIL",
+      "role": "security",
+      "specialties": [
+        "access passes for each job",
+        "outbound allowlists",
+        "shell rules"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "steel_cobra",
+      "callsign": "STEEL COBRA",
+      "role": "planner",
+      "specialties": [
+        "breaking big jobs into steps",
+        "estimates",
+        "contingency plans",
+        "budget per job"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "storm_ronin",
+      "callsign": "Storm Ronin",
+      "role": "tester",
+      "specialties": [
+        "browser tests",
+        "screenshots and recordings",
+        "running the same flow until it holds"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "tsarina",
+      "callsign": "Tsarina",
+      "role": "reviewer",
+      "specialties": [
+        "second review on high-risk paths",
+        "payments and sign-in",
+        "deleting data",
+        "blast radius"
+      ],
+      "voice_use": [
+        "read_aloud"
+      ]
+    },
+    {
+      "id": "vector",
+      "callsign": "VECTOR",
+      "role": "lead",
+      "specialties": [
+        "talking with the owner",
+        "records and decisions",
+        "briefing ghosts",
+        "the status feed"
+      ],
+      "voice_use": [
+        "chat",
+        "read_aloud",
+        "briefing",
+        "voiceover"
+      ]
+    }
+  ]
+}

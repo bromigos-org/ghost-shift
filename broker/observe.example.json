@@ -1,0 +1,33 @@
+{
+  "prometheus": "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090",
+  "businesses": [
+    "example"
+  ],
+  "queries": {
+    "node_cpu_busy_avg_24h": "max by (nodename) ((1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[24h]))) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info))",
+    "node_cpu_busy_p95_24h": "max by (nodename) (quantile_over_time(0.95, (1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))[24h:5m]) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info))",
+    "node_mem_available_min_24h": "min by (nodename) (min_over_time(node_memory_MemAvailable_bytes[24h]) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info))",
+    "node_mem_available_min_7d": "min by (nodename) (min_over_time(node_memory_MemAvailable_bytes[7d]) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info))",
+    "runner_nodes_24h": "count by (namespace, node) (max_over_time(kube_pod_info{namespace=~\"arc-runners.*\", node!=\"\"}[24h]))",
+    "runner_pod_peak_working_set_7d": "max by (namespace) (max_over_time(sum by (namespace, pod) (container_memory_working_set_bytes{namespace=~\"arc-runners.*\", container!=\"\", container!=\"POD\"})[7d:5m]))",
+    "runner_pods_running_peak_24h": "max_over_time(count by (namespace) (kube_pod_status_phase{namespace=~\"arc-runners.*\", phase=\"Running\"} == 1)[24h:1m])",
+    "runner_unschedulable_minutes_24h": "sum_over_time((count by (namespace) (kube_pod_status_unschedulable{namespace=~\"arc-runners.*\"} == 1) > bool 0)[24h:1m])",
+    "runner_pods_unschedulable_now": "count by (namespace) (kube_pod_status_unschedulable{namespace=~\"arc-runners.*\"} == 1)",
+    "argocd_apps": "max by (name, sync_status, health_status) (argocd_app_info{name!~\".*other-business.*\"})",
+    "argocd_app_status_samples_45m": "sum by (name, sync_status, health_status) (count_over_time(argocd_app_info{name!~\".*other-business.*\"}[45m]))",
+    "node_arch": "max by (nodename, machine) (node_uname_info) * on (nodename) group_left () max by (nodename) (label_replace(kube_node_info, \"nodename\", \"$1\", \"node\", \"(.*)\"))",
+    "deploy_unavailable_minutes_15m": "sum_over_time((max by (namespace, deployment) ((kube_deployment_status_replicas_available{namespace!~\".*other-business.*\"} == bool 0) * on (namespace, deployment) (kube_deployment_spec_replicas > bool 0)))[15m:1m]) > 0",
+    "pods_waiting_bad_minutes_15m": "sum_over_time((max by (namespace, pod, reason) (kube_pod_container_status_waiting_reason{reason=~\"ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError|CreateContainerError|InvalidImageName\", namespace!~\".*other-business.*\"}))[15m:1m]) > 0",
+    "egress_refusals_1h": "sum by (lane, decision, reason, host, who) (increase(egress_refusals_total{who!=\"check\", preview=\"false\", expected=\"false\", lane!~\".*other-business.*\"}[1h])) > 0",
+    "failed_pods_1h": "max by (namespace, pod, owner_kind, owner_name) (((time() - kube_pod_created) > 3600) * on (namespace, pod) group_left () (max by (namespace, pod) (kube_pod_status_phase{phase=\"Failed\", namespace!~\".*other-business.*\"}) == 1) * on (namespace, pod) group_left (owner_kind, owner_name) max by (namespace, pod, owner_kind, owner_name) (kube_pod_owner))",
+    "failed_pod_reasons": "max by (namespace, pod, reason) (kube_pod_status_reason{namespace!~\".*other-business.*\"} == 1) * on (namespace, pod) group_left () (max by (namespace, pod) (kube_pod_status_phase{phase=\"Failed\"}) == 1)",
+    "cronjob_jobs_created": "max by (namespace, owner_name, job_name) (kube_job_created{namespace!~\".*other-business.*\"} * on (namespace, job_name) group_left (owner_name) max by (namespace, job_name, owner_name) (kube_job_owner{owner_kind=\"CronJob\"}))",
+    "jobs_failed": "max by (namespace, job_name) (kube_job_failed{condition=\"true\", namespace!~\".*other-business.*\"}) == 1",
+    "cronjob_last_success": "max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace!~\".*other-business.*\"})",
+    "lane_unschedulable_minutes_24h": "sum_over_time((max by (namespace, pool) (label_replace(kube_pod_status_unschedulable{namespace=~\"business-.*\"} == 1, \"pool\", \"$1\", \"pod\", \"(.+)-[a-z0-9]{5}-runner-.+\"))) > bool 0)[24h:1m])",
+    "lane_pods_unschedulable_now": "count by (namespace, pool) (label_replace(kube_pod_status_unschedulable{namespace=~\"business-.*\"} == 1, \"pool\", \"$1\", \"pod\", \"(.+)-[a-z0-9]{5}-runner-.+\"))",
+    "lane_pod_peak_working_set_7d": "max by (namespace, pool) (label_replace(max_over_time(container_memory_working_set_bytes{namespace=~\"business-.*\", container=\"\"}[7d]), \"pool\", \"$1\", \"pod\", \"(.+)-[a-z0-9]{5}-runner-.+\"))",
+    "lane_pods_running_peak_24h": "max_over_time(count by (namespace, pool) (label_replace(kube_pod_status_phase{namespace=~\"business-.*\", phase=\"Running\"} == 1, \"pool\", \"$1\", \"pod\", \"(.+)-[a-z0-9]{5}-runner-.+\"))[24h:1m])",
+    "node_memory_requested_ratio": "(sum by (node) (kube_pod_container_resource_requests{resource=\"memory\"} * on (namespace, pod) group_left () max by (namespace, pod) (kube_pod_status_phase{phase=\"Running\"} == 1)) + (sum by (node) (kube_pod_overhead_memory_bytes * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{node!=\"\"}) * on (namespace, pod) group_left () max by (namespace, pod) (kube_pod_status_phase{phase=\"Running\"} == 1)) or sum by (node) (kube_node_status_allocatable{resource=\"memory\"}) * 0)) / sum by (node) (kube_node_status_allocatable{resource=\"memory\"})"
+  }
+}

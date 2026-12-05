@@ -1,0 +1,121 @@
+name: Session store
+
+# The session store's run (docs/sessions.md, "The session store's run"):
+# what the fleet did, told to the lab's session store, OUT of the tick. It
+# used to be a step of tick.yml's job ("Tell the session store what the
+# fleet did"), and the next tick queued behind it: three minutes and more
+# of a cycle, for a display no decision reads.
+#
+# What it does (scripts/session_tick.py): it reads the store's cursor, the
+# newest tick whose marker the store holds (`wakes/tick/<run id>`), through
+# the account broker. Then, for each of tick.yml's runs after it, oldest
+# first, it takes the file that tick kept (the artifact `sessions-input`: a
+# slice of the plan, the feed, the word `by`), turns it and the ledgers here
+# into the store's events, sends them through the broker, and only then
+# sends that tick's marker. A run that dies, or a tick it cannot send, leaves
+# the cursor where it was, and the next run starts there again; every event
+# has a key the store keeps once.
+#
+# The triggers:
+#   workflow_dispatch  how each run is started: by the tick's last step
+#                      (`session_tick.py --ring`, with the tick's own token),
+#                      with the tick's run id as `tick`. A person may start
+#                      one too: it covers what the cursor has not.
+#   schedule           the backstop, every half hour off the hour: a ring
+#                      that was lost, or ticks that were left for later.
+# Not `workflow_run`: like every workflow here that holds credentials, it is
+# started by the schedule or a dispatch only (tests/test_workflows.py), and
+# the broker takes an identity token from no other event.
+#
+# What the job holds: this workflow's own token, reading only (this
+# repository's ledgers and tick.yml's runs and their artifacts), and an
+# identity token for the account broker, which takes it for the session
+# step's routes and nothing else (broker.py `authorise_sessions`). No
+# environment, so no App key and no secret; no model; nothing of a target
+# repository; the one file it reads is the tick's own, from a tick run it
+# checked (this workflow file's sibling tick.yml, on the default branch).
+#
+# Never add caching to this workflow: a cache written by one job would be
+# read by another, across the line between models and credentials.
+
+run-name: sessions
+
+on:
+  schedule:
+    - cron: "23,53 * * * *"
+  workflow_dispatch:
+    inputs:
+      tick:
+        # Set by the tick's last step to its own run id. A run the cursor
+        # already passed, or one that is not tick.yml's on the default branch,
+        # is not covered for it: the run covers what the store does not hold.
+        description: "The tick whose end started this run (the tick sets it; leave it empty)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+# One run at a time, and at most one waiting (GitHub cancels a third, which
+# loses nothing: the waiting run covers every tick after the cursor).
+concurrency:
+  group: agents-sessions
+  cancel-in-progress: false
+
+jobs:
+  sessions:
+    name: Tell the session store what the fleet did
+    # The kill switch, and the broker: without either no runner is asked for.
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_BROKER_URL != ''
+    # On the lab lane, where the broker is.
+    runs-on: ${{ vars.AGENT_LANE }}
+    timeout-minutes: 15
+    permissions:
+      # Checking out this repository's scripts and files.
+      contents: read
+      # The ledgers here (the Runs, Reviews, Lead, Plane, Linear and Ghost
+      # tickets issues), read as the tick's Status step reads them.
+      issues: read
+      # tick.yml's runs, the runs the ledger lines name, and the tick's
+      # `sessions-input` artifact.
+      actions: read
+      # accounts.source: broker. For the one step, "Tell the session store
+      # what the fleet did": it asks GitHub for identity tokens (OIDC) made
+      # out to the account broker, which checks that each is this job's
+      # (sessions-tick.yml, the default branch, no environment) and relays
+      # its events, its held question and its comments that steer to the
+      # session store, and answers the trackers' index and the calendar: the
+      # session step's routes, and nothing else. No ticket, no feed, no
+      # lead's request, no tracker item, no account's token. This job may
+      # have the permission because it runs no model, holds no App key or
+      # secret, and has nothing of a target repository on its machine.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only: Python, and time zone data. Nothing is installed in a job
+      # that can ask GitHub for an identity token.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --no-install
+
+      # A display no decision reads: whatever goes wrong is a warning on the
+      # run, never a failed job; the next run starts from the store's cursor.
+      # With the repository variable SESSIONS_BACKFILL set to `true`, the
+      # whole two months of the Runs and Reviews ledgers (docs/sessions.md,
+      # "Backfill").
+      - name: Tell the session store what the fleet did
+        timeout-minutes: 12
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          CONTROL_TOKEN: ${{ github.token }}
+          SESSIONS_BACKFILL: ${{ vars.SESSIONS_BACKFILL }}
+          SESSIONS_TICK: ${{ inputs.tick }}
+        run: python3 scripts/session_tick.py

@@ -1,0 +1,47 @@
+
+business: Example Company
+org: example-org
+control_repo: control
+bot_login: "example-agent[bot]"
+allowed_actors:
+  - example-owner
+runners:
+  lane: example-agents
+  public: example-agents
+exclude_repos:
+  - paused
+  - "*-archive"
+skip_archived: true
+skip_forks: true
+scope:
+  include_public: false
+labels:
+  ready: agent-ready
+  filed: agent-filed
+  pr: agent
+  working: agent-working
+  stuck: agent-stuck
+  blocked: agent-blocked
+  digest: digest
+  state: agent-state
+limits:
+  max_parallel_work: 2
+  max_new_work_per_tick: 4
+  max_fix_attempts: 2
+  no_checks_grace_minutes: 10
+  timeout_minutes: 90
+review:
+  gateway_url: http://gateway.example:4000
+  prefilter_model: hive
+  gate_model: big-model
+  second_reviewer: claude
+  # The fixtures' gate names say no family: named here, as a business names
+  # its gateway's (a gate of unknown family never gates anything).
+  model_families:
+    big-model: gpt
+    spare-model: gpt
+merge_method: squash
+timezone: America/Los_Angeles
+
+accounts:
+  source: broker

@@ -1,0 +1,18 @@
+{
+  "tenants": {
+    "example-co": {"members": [{"sub": "example-account-id", "role": "owner"}]}
+  },
+  "writers": {
+    "broker": {"profile": "relay", "token_file": "/writers/writer_broker", "tenants": ["example-co"]},
+    "broker-ghosts": {"profile": "ghost", "token_file": "/writers/writer_broker_ghosts", "tenants": ["example-co"]},
+    "lead-example-co": {"profile": "lead", "token_file": "/writers/writer_lead_example-co", "tenants": ["example-co"]},
+    "bridge": {"profile": "bridge", "token_file": "/writers/writer_bridge", "tenants": ["example-co"], "subs": ["example-account-id"]},
+    "publisher": {"profile": "publisher", "token_file": "/writers/writer_publisher", "tenants": ["example-co"]}
+  },
+  "readers": {
+    "board": {"profile": "board", "token_file": "/readers/reader_board", "tenants": ["example-co"]},
+    "bridge": {"profile": "bridge", "token_file": "/readers/reader_bridge", "tenants": ["example-co"], "subs": ["example-account-id"]}
+  },
+  "ghost_ids": ["deepwire", "fandroid", "vector"],
+  "resolution_key_file": "/keys/resolution_key"
+}

@@ -1,0 +1,27 @@
+%% Render: npx -y @mermaid-js/mermaid-cli@12.2.0 -c docs/diagrams/mermaid.config.json -p docs/diagrams/puppeteer.json -b '#0b100d' --no-font-embed -i docs/diagrams/work-run.mmd -o docs/diagrams/work-run.svg (or docs/diagrams/render.sh)
+%% work.yml: six jobs on separate machines, and what each one holds. docs/how-it-works.md, docs/security.md
+flowchart TB
+  ledger[(Runs ledger<br/>the run's line, written first)]
+  prep[1 prepare<br/>read-only token, one repo<br/>no model]
+  tkt[ticket<br/>identity token only] -->|one-time ticket| broker[Account broker<br/>in the lab]
+  agent[2 agent<br/>one Claude token, no GitHub credential<br/>shell pool behind the egress proxy]:::model
+  ver[3 verify<br/>read-only token, no model]
+  rev[4 review<br/>gateway key, text only<br/>pre-filter notes, then the gate]:::model
+  sec[5 claude<br/>second reviewer, high-risk paths]:::model
+  fin[6 finish<br/>write token, one repo, no model]:::write
+  pr[Pull request<br/>with its receipt]:::write
+  verdicts[(Reviews ledger<br/>verdict per commit)]
+
+  ledger -->|checked first| prep
+  prep -->|artifact and its hash| agent
+  broker -->|Claude token| agent
+  agent -->|bundle, by artifact id| ver
+  ver -->|the diff, byte for byte| rev
+  rev -->|verdict| verdicts
+  rev -->|approved, high risk| sec
+  rev -->|approved, low risk| fin
+  sec -->|both approve| fin
+  fin -->|pushes agent/issue-N| pr
+
+  classDef model fill:#121a15,stroke:#e8b64a,color:#e4ece5
+  classDef write fill:#163522,stroke:#5fd97a,color:#e4ece5

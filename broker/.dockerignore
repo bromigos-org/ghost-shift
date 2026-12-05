@@ -1,0 +1,6 @@
+tests/
+__pycache__/
+*.pyc
+config.example.json
+plane.example.json
+linear.example.json

@@ -1,0 +1,22 @@
+
+lead:
+  enabled: false
+  owner: example-owner
+  review_by: "2027-02-27"
+  public_repos: never
+start_alone:
+  kinds: [fix, test, docs, chore, ci-fix, research]
+  provenance: [owner_verified, request_answer_owner]
+  exclude_repos: []
+  max_changed_lines: 400
+  need_checks: true
+limits:
+  starts_per_day: 6
+  open_at_once: 3
+  per_repo_at_once: 1
+  per_intake: 3
+  proposals_per_day: 20
+always_ask:
+  kinds: [feature-large, deps-major, release, migration, delete, ops, goal-change, message-out, new-repo, follow-up]
+never:
+  kinds: [money, secret, sign-in, live-arm, other-company, kill-switch, policy-change, budget-change, outward-switch]

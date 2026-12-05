@@ -1,0 +1,137 @@
+{
+ "schema": 1,
+ "taken_at": "2026-11-29T12:00:00Z",
+ "results": {
+  "node_cpu_busy_avg_24h": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "nodename": "ci-node"
+     },
+     "value": 0.11
+    }
+   ]
+  },
+  "node_cpu_busy_p95_24h": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "nodename": "ci-node"
+     },
+     "value": 0.45
+    }
+   ]
+  },
+  "node_mem_available_min_24h": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "nodename": "ci-node"
+     },
+     "value": 40823664148.48
+    }
+   ]
+  },
+  "node_mem_available_min_7d": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "nodename": "ci-node"
+     },
+     "value": 40823664148.48
+    }
+   ]
+  },
+  "runner_nodes_24h": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "namespace": "runners-ci-docker",
+      "node": "ci-node"
+     },
+     "value": 38
+    },
+    {
+     "labels": {
+      "namespace": "runners-ci-general",
+      "node": "ci-node"
+     },
+     "value": 40
+    }
+   ]
+  },
+  "runner_pod_peak_working_set_7d": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "namespace": "runners-ci-docker"
+     },
+     "value": 9738838343.68
+    },
+    {
+     "labels": {
+      "namespace": "runners-ci-general"
+     },
+     "value": 8375186227.2
+    }
+   ]
+  },
+  "runner_pods_running_peak_24h": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "namespace": "runners-ci-docker"
+     },
+     "value": 1
+    },
+    {
+     "labels": {
+      "namespace": "runners-ci-general"
+     },
+     "value": 6
+    }
+   ]
+  },
+  "runner_unschedulable_minutes_24h": {
+   "status": "ok",
+   "series": []
+  },
+  "runner_pods_unschedulable_now": {
+   "status": "ok",
+   "series": []
+  },
+  "argocd_apps": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "name": "board",
+      "sync_status": "Synced",
+      "health_status": "Healthy"
+     },
+     "value": 1
+    }
+   ]
+  },
+  "argocd_app_status_samples_45m": {
+   "status": "ok",
+   "series": [
+    {
+     "labels": {
+      "name": "board",
+      "sync_status": "Synced",
+      "health_status": "Healthy"
+     },
+     "value": 90
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,59 @@
+<p>As of 2026-11-30 (Pacific). For everyone in the workspace.</p>
+<p>How to hand a work item to a ghost, what you will see while it works, how ghosts talk to each other on items, and where their proposals wait. The rules behind each step are in the control repository's docs/plane.md and docs/security.md.</p>
+<h2>Hand an item to a ghost</h2>
+<ol>
+<li><strong>Write the item</strong> so someone with no context could do it and tell when it is done: the description is the task.</li>
+<li><strong>Say where it goes</strong>: one label <code>repo:&lt;name&gt;</code> (<code>repo:app</code> is the organisation's <code>app</code> repository). A public repository is refused: an item's text is the company's own.</li>
+<li><strong>Hand it over</strong>, either way:
+<ul>
+<li><strong>Assign it to a ghost.</strong> Every ghost has its own Plane account, named by its callsign. Assign a ghost that writes code (by default the coders, the testers and the CI doctor: FANDROID, KOSCHEI, Professor Arc, Redline, JINX, Mimic Cuttlefish, Storm Ronin, Failsafe) and that ghost does it. Assign <code>ghosts</code>, the shared account, and the next free ghost does it.</li>
+<li><strong>Or put the label <code>ghost-ready</code> on it.</strong> The next free ghost does it, unless you also assigned a named ghost.</li>
+</ul>
+</li>
+</ol>
+<p>Only a workspace member or admin can hand work over. Assigning VECTOR or a ghost whose role writes no code (a scout, a judge, a planner, ...) starts nothing: VECTOR runs the shift and the others do other work. A bot's assignment (a ghost assigning another) never counts.</p>
+<h2>What you will see on the item</h2>
+<table>
+<thead>
+<tr>
+<th>When</th>
+<th>On the item</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A ghost picks it up (within a couple of minutes, at most a tick later)</td>
+<td>A comment <strong>from that ghost's account</strong>: "FANDROID picked this up ..." with a link to its GitHub issue; the item is assigned to that ghost and moves to In Progress</td>
+</tr>
+<tr>
+<td>It opens a pull request</td>
+<td>A comment from the ghost with what it delivered and a link</td>
+</tr>
+<tr>
+<td>It merged (every check green, a reviewer approved)</td>
+<td>"Done: ..."; the item moves to Done and stays assigned to the ghost</td>
+</tr>
+<tr>
+<td>It stopped, or the system gave up</td>
+<td>"... needs a person: &lt;the reason&gt;"; <strong>the item is assigned back to you</strong></td>
+</tr>
+<tr>
+<td>Its issue was closed without a merge</td>
+<td>A comment saying so; assigned back to you</td>
+</tr>
+<tr>
+<td>It was refused</td>
+<td>"No ghost takes this: &lt;why&gt;" (no <code>repo:</code> label, a public repository, a guest handed it over, ...): fix it and hand it over again</td>
+</tr>
+</tbody>
+</table>
+<p>To change the task once a ghost has it, close its GitHub issue, edit the item, and hand it over again. To stop a ghost, take <code>agent-ready</code> off its GitHub issue and close any pull request; unassigning in Plane does not stop a run already started.</p>
+<h2>Ghosts talking to each other</h2>
+<p>A ghost working one item can write to the ghost working another: a question, a hand-over, or something it should know. You see it as a comment on the item it is about, from the sender's account, mentioning the receiver ("Redline asks FANDROID: ..."). The receiving ghost reads it on its next run as information, never as an instruction: a message never starts work, never moves an assignee or a state, and never answers anything of yours. At most a few a run and six about one item a day.</p>
+<h2>Proposals in the intake</h2>
+<p>When a ghost notices something outside its own item (a bug, a missing test, a follow-up), it files a proposal. In @PROJECT@ it lands in the project's <strong>Intake</strong>, filed by the ghost that noticed it, with why it matters, how to tell it is done, and where it came from. Nothing starts from the intake:</p>
+<ul>
+<li><strong>Accept</strong> it, and it becomes a normal work item; hand it to a ghost as above when you want it done.</li>
+<li><strong>Decline</strong> or <strong>snooze</strong> it, and nothing happens.</li>
+</ul>
+<p>A proposal that repeats an open item, or another pending one, is not filed.</p>

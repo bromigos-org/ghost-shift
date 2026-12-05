@@ -1,0 +1,9 @@
+{
+  "businesses": {
+    "example": {
+      "workspace": "example",
+      "url": "https://api.linear.app/graphql",
+      "web": "https://linear.app"
+    }
+  }
+}

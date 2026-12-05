@@ -1,0 +1,44 @@
+%% Render: npx -y @mermaid-js/mermaid-cli@12.2.0 -c docs/diagrams/mermaid.config.json -p docs/diagrams/puppeteer.json -b '#0b100d' --no-font-embed -i docs/diagrams/system-map.mmd -o docs/diagrams/system-map.svg (or docs/diagrams/render.sh)
+%% Who talks to whom: the owner talks to VECTOR; code, not a model, decides what starts. docs/how-it-works.md
+flowchart TB
+  you([You]):::you
+  subgraph ask [Asking for work]
+    direction LR
+    vec[VECTOR<br/>chat or voice]
+    trk[(Plane or Linear<br/>ghost-ready)]
+    gh[(GitHub issue<br/>agent-ready)]
+  end
+  subgraph labside [The lab]
+    direction LR
+    lead[The lead<br/>reads it twice] --> brk[Account broker<br/>holds the keys]
+  end
+  subgraph control [This repository on GitHub]
+    direction LR
+    beat[Heartbeat<br/>every 10 min] --> tick[Tick<br/>decides by policy.yml]
+    sched[schedules/] --> tick
+    tick --- ledg[(Ledger issues<br/>Runs, Reviews, Lead)]:::store
+  end
+  subgraph run [One work run]
+    direction LR
+    ghost[Ghost author<br/>sandboxed shell,<br/>no GitHub key] --> checks[Checks<br/>build, tests,<br/>scope, secrets] --> gate[Gate reviewer<br/>another model family]
+    gate -->|changes, two rounds| ghost
+  end
+  pr[Pull request<br/>merges on green]:::done
+  store[(Session store)]:::store
+  shift[SHIFT<br/>phone, watch, desktop, board]:::you
+
+  you -->|chat| vec --> lead
+  you -->|label| trk --> brk
+  you -->|label| gh --> tick
+  brk -->|start requests,<br/>ready items| tick
+  tick -->|start| ghost
+  gate -->|approved| pr
+  ghost -.->|a question| store
+  pr --> store
+  store --> shift
+  shift -.->|your signed answer| store
+  store -.->|answers| lead
+
+  classDef you fill:#163522,stroke:#5fd97a,color:#e4ece5
+  classDef store fill:#0e1511,stroke:#3fae5c,color:#e4ece5
+  classDef done fill:#163522,stroke:#5fd97a,color:#e4ece5

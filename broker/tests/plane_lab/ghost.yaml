@@ -1,0 +1,49 @@
+# A business's "Ghost work" project (values.yaml `workspaces`, docs/plane.md
+# "A workspace per business"): where its ghosts are assigned, talk to each
+# other and file proposals, beside the company's own tracker. Made by
+# templates/workspaces.yaml with content/setup.py, like content/project.yaml
+# for the Bromigos roadmap; no weekly cycles. Its pages are shared with the
+# roadmap's (content/pages/<slug>.html), @PROJECT@ in them naming this one.
+
+settings:
+  lead: workspace-owner
+  defaultAssignee: none         # never one: assigning a ghost hands it the item (agents docs/plane.md, "Ghosts in Plane")
+  emoji: "128123"
+  intake: true                  # ghosts' proposals land in intake first
+  archiveInMonths: 1
+  closeInMonths: 0
+
+estimate:
+  name: Size
+  description: "S: under a day. M: one or two days. L: up to a week. XL: more than a week, split it."
+  points: [S, M, L, XL]
+
+# ghost-ready hands an item to the ghosts; agent-filed is on what the system
+# filed; proposal on a ghost's proposal; mirror on an item linked to the
+# company's own tracker; link-only on a mirror that copies no text (the
+# business may hold customer details in its tracker).
+labels:
+  ghost-ready: "#7c3aed"
+  agent-filed: "#7c3aed"
+  proposal: "#0ea5e9"
+  mirror: "#64748b"
+  link-only: "#94a3b8"
+
+views:
+  - name: "By ghost"
+    description: "What each ghost holds, a column per ghost."
+    layout: kanban
+    group_by: assignees
+    order_by: -updated_at
+    filters: { assignees: ghosts, state_group: [backlog, unstarted, started] }
+  - name: "Proposals"
+    description: "What ghosts proposed (label proposal) and nobody started yet."
+    layout: list
+    group_by: state
+    order_by: -created_at
+    filters: { labels: [proposal], state_group: [backlog, unstarted] }
+
+# Pages, from content/pages/<slug>.html, locked: the same text as the
+# Bromigos roadmap's page, with this project's identifier for @PROJECT@.
+pages:
+  - { slug: working-with-ghosts, name: "Working with ghosts in Plane", emoji: "129302" }

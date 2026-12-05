@@ -1,0 +1,62 @@
+/* The Ghost UI (bromigos-org/brodec docs/GHOST_UI.md), the Wick world's tokens as the Lab board
+   generates them (bromigOS board/web/styles/tokens.css, GHOST UI block). Geist for reading, Geist
+   Mono for data only (SIL OFL 1.1, served beside this file from the image). Shared by the live
+   view and VECTOR's own page on the desk (desk/board.css is a copy). */
+@font-face { font-family: "Geist"; font-weight: 100 900; font-display: swap; src: url("fonts/Geist.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url("fonts/GeistMono.woff2") format("woff2"); }
+:root {
+  --canvas: #060b06; --side: #090f09; --s1: #0c1f0b; --s2: #152814; --s3: #233622; --ink: #e8ffe0; --ink2: #c4f5bb; --ink3: #7e927e;
+  --accent: #39ff14; --accent-text: #9cff8a; --on-accent: #000500; --accent-tint: #0c2808; --done: #58ce44; --amber: #d4af37;
+  --amber-text: #dbcb72; --amber-tint: #1b1b0b; --red: #ff766f; --red-text: #ffd9d6; --red-tint: #241813; --info: #3fe0c5;
+  --ring: rgba(156,255,138,0.09); --line-soft: rgba(232,255,224,0.2); --tip-bg: #e8ffe0; --tip-fg: #000500; --stage: #000300;
+  --sans: "Geist", "Inter", system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  --r-sm: 12px; --r-md: 14px; --r-row: 16px; --r-card: 20px; --r-card-large: 22px; --r-composer: 24px; --r-sheet: 26px; --r-pill: 999px;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font: 400 14px/1.5 var(--sans); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.callsign { font: 600 12px/1.2 var(--sans); letter-spacing: .07em; text-transform: uppercase; color: var(--ink2); }
+.caption { font: 600 12px/1.3 var(--sans); letter-spacing: .04em; text-transform: uppercase; color: var(--ink2); }
+
+/* VECTOR's emitter: the screen's one FLARE (a phosphor bloom and an accent ring), his hologram on the stage */
+.emitter { position: relative; flex: none; width: 44px; height: 44px; border-radius: 50%; background: radial-gradient(#0f2a12, var(--stage));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent), 0 0 24px color-mix(in srgb, var(--accent) 18%, transparent); overflow: hidden; }
+.emitter img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.emitter::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(to bottom, rgba(0,0,0,.16) 0 1px, transparent 1px 3px); }
+.emitter.working::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--accent) 28%, transparent) 50%, transparent 100%);
+  background-size: 100% 60%; background-repeat: no-repeat; animation: sweep 2.8s linear infinite; }
+@keyframes sweep { from { background-position: 0 -120%; } to { background-position: 0 220%; } }
+.emitter .dot { position: absolute; right: 0; bottom: 0; z-index: 2; width: 13px; height: 13px; border-radius: 50%; background: var(--ink3); box-shadow: 0 0 0 2px var(--side); }
+.emitter.listening .dot, .emitter.ready .dot { background: var(--accent-text); }
+.emitter.working .dot { background: transparent; border: 2px dotted var(--accent-text); }
+.emitter.trouble .dot { background: var(--amber); }
+@media (prefers-reduced-motion: reduce) { .emitter.working::before { animation: none; background-position: 0 40%; } }
+
+/* chips and round icon buttons, with the inverted hint every control carries */
+.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 4px 11px; border-radius: var(--r-pill); background: var(--s2); color: var(--ink2);
+  font: 600 12.5px/1.3 var(--sans); }
+.chip.ok { background: var(--accent-tint); color: var(--accent-text); }
+.chip.amber { background: var(--amber-tint); color: var(--amber-text); }
+.chip.red { background: var(--red-tint); color: var(--red-text); }
+.chip svg { width: 14px; height: 14px; }
+.ib { position: relative; display: inline-grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: var(--s2); color: var(--ink2); cursor: pointer; }
+.ib svg { width: 20px; height: 20px; }
+.ib:hover, .ib:focus-visible { background: var(--s3); color: var(--ink); outline: none; }
+.ib:focus-visible { box-shadow: 0 0 0 2px var(--accent-text); }
+.ib.on { background: var(--amber-tint); color: var(--amber-text); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--amber) 60%, transparent); }
+.ib.big { background: var(--accent); color: var(--on-accent); }
+.ib.big:hover, .ib.big:focus-visible { background: var(--accent-text); color: var(--on-accent); }
+[data-hint] { position: relative; }
+[data-hint]:hover::after, [data-hint]:focus-visible::after { content: attr(data-hint); position: absolute; z-index: 20; top: calc(100% + 8px); right: 0; width: max-content; max-width: 280px;
+  padding: 8px 10px; border-radius: var(--r-sm); background: var(--tip-bg); color: var(--tip-fg); font: 500 12.5px/1.35 var(--sans); text-align: left; white-space: normal;
+  box-shadow: 0 10px 20px rgba(0,0,0,.35); animation: hint .12s ease-out; pointer-events: none; }
+[data-hint].up:hover::after, [data-hint].up:focus-visible::after { top: auto; bottom: calc(100% + 8px); }
+@keyframes hint { from { opacity: 0; } to { opacity: 1; } }
+.pill { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 0; border-radius: var(--r-pill); font: 600 13.5px/1.2 var(--sans);
+  background: var(--accent); color: var(--on-accent); cursor: pointer; }
+.pill:hover, .pill:focus-visible { background: var(--accent-text); outline: none; }
+.card { background: var(--s1); border-radius: var(--r-card); box-shadow: inset 0 0 0 1px var(--ring); padding: 14px; }
+.card.glow-ok { background: var(--accent-tint); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent); }
+.card.glow-amber { background: var(--amber-tint); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 25%, transparent); }

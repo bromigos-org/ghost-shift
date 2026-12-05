@@ -1,0 +1,25 @@
+# The lead's image is built from the repository's root (lead/Dockerfile);
+# only these reach the build.
+*
+!lead/lead.py
+!lead/resolutions.py
+!lead/storewake.py
+!lead/scheduling.py
+!lead/ghostcoord.py
+!lead/goaling.py
+!lead/triaging.py
+!lead/sizing.py
+!lead/wording.py
+!lead/splitting.py
+!lead/purposing.py
+!lead/stewarding.py
+!lead/learner.py
+!lead/keeping.py
+!lead/unsticking.py
+!lead/answering.py
+!lead/mailing.py
+!lead/prompts/
+!scripts/agentlib/responses.py
+!scripts/agentlib/decisions.py
+!scripts/agentlib/pipeline.py
+!scripts/agentlib/coordination.py

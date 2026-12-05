@@ -1,0 +1,25 @@
+{
+  "business": "example-co",
+  "broker_url": "http://agent-broker.agent-broker.svc.cluster.local:8083",
+  "gateway_url": "http://model-gateway.example:4000",
+  "local_model": "hive",
+  "frontier_models": ["gpt-6.2-sol", "gpt-5.6-sol"],
+  "kinds": {
+    "start": ["fix", "test", "docs", "chore", "ci-fix", "research"],
+    "ask": ["feature-large", "deps-major", "release", "migration", "delete", "ops", "goal-change", "message-out", "new-repo"],
+    "never": ["money", "secret", "sign-in", "live-arm", "other-company", "kill-switch", "policy-change", "budget-change", "outward-switch"],
+    "other": ["feature", "deps", "refactor"]
+  },
+  "max_changed_lines": 400,
+  "intake_token_file": "/tokens/intake/token",
+  "broker_token_file": "/tokens/broker/token",
+  "gateway_key_file": "/tokens/gateway/key",
+  "log_path": "/data/lead.log",
+  "max_log_bytes": 52428800,
+  "answer_seconds": 6,
+  "model_seconds": 90,
+  "queue_size": 20,
+  "repeat_window_seconds": 86400,
+  "sessions_url": "http://session-store.session-store.svc.cluster.local:8091",
+  "sessions_token_file": "/tokens/sessions/token"
+}

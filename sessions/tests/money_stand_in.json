@@ -1,0 +1,270 @@
+{
+ "money_counts": {
+  "as_of": "2026-12-02T19:40:00.000Z",
+  "age_minutes": 38,
+  "currency": "USD",
+  "mrr": 412300,
+  "mrr_bridge": {
+   "start": 380000,
+   "new": 51200,
+   "churned": 23000,
+   "other": 4100,
+   "end": 412300
+  },
+  "paying_by_tier": [
+   {
+    "tier": "starter",
+    "count": 61
+   },
+   {
+    "tier": "pro",
+    "count": 22
+   },
+   {
+    "tier": "studio",
+    "count": "<3"
+   }
+  ],
+  "paying_total": 87,
+  "paying_total_prev_30d": 71,
+  "arpu": 4739,
+  "visitors_30d": 5120,
+  "visitors_prev_30d": 4610,
+  "new_paying_30d": 41,
+  "new_paying_prev_30d": 33,
+  "visitor_to_paid_30d": 0.8,
+  "visitor_to_paid_prev_30d": 0.72,
+  "net_revenue_7d": 98100,
+  "net_revenue_30d": 401200,
+  "net_revenue_prev_30d": 356800,
+  "ai_cost_7d": 31000,
+  "ai_cost_30d": 121400,
+  "ai_cost_prev_30d": 118300,
+  "gross_margin_pct_30d": 69.7,
+  "gross_margin_pct_prev_30d": 66.8,
+  "burn_30d": -241000,
+  "per_day": [
+   {
+    "date": "2026-11-30",
+    "revenue": 13400,
+    "cost": 4100
+   },
+   {
+    "date": "2026-12-01",
+    "revenue": null,
+    "cost": 4600
+   }
+  ],
+  "cost_by_model": [
+   {
+    "model": "video-large",
+    "cost_30d": 71200
+   },
+   {
+    "model": "image-fast",
+    "cost_30d": 31000
+   }
+  ],
+  "cogs_by_owner_class": [
+   {
+    "class": "customers",
+    "cost_30d": 101000
+   },
+   {
+    "class": "staff",
+    "cost_30d": 9400
+   }
+  ],
+  "cloud_cost_by_service": [
+   {
+    "service": "Cloud Run",
+    "cost_30d": 21000
+   }
+  ],
+  "agent_spend": null,
+  "expenses_30d": [
+   {
+    "category": "ai_providers",
+    "amount": 121400
+   },
+   {
+    "category": "cloud",
+    "amount": 38100
+   },
+   {
+    "category": "payment_fees",
+    "amount": 12900
+   },
+   {
+    "category": "agents",
+    "amount": null
+   },
+   {
+    "category": "fixed_tools",
+    "amount": 9600
+   }
+  ],
+  "fixed_expenses": [
+   {
+    "name": "Linear",
+    "category": "fixed_tools",
+    "monthly": 4900
+   }
+  ],
+  "margin_by_tier": [
+   {
+    "tier": "starter",
+    "revenue_30d": 183000,
+    "cost_30d": 42000,
+    "margin_pct": 77.0
+   },
+   {
+    "tier": "free",
+    "revenue_30d": 0,
+    "cost_30d": 9100,
+    "margin_pct": null
+   }
+  ],
+  "margin_by_model": [
+   {
+    "model": "video-large",
+    "price_per_credit": 1.4523,
+    "cost_per_credit": 1.6011,
+    "losing_money": true
+   },
+   {
+    "model": "image-fast",
+    "price_per_credit": 1.4523,
+    "cost_per_credit": 0.4102,
+    "losing_money": false
+   }
+  ],
+  "packs_vs_plans": null,
+  "by_signup_month": [],
+  "monthly_pnl": [
+   {
+    "month": "2026-07",
+    "revenue": 290000,
+    "ai_cost": null,
+    "cloud_cost": 20000,
+    "fees": 9000,
+    "fixed": 4900,
+    "net": null
+   },
+   {
+    "month": "2026-11",
+    "revenue": 389000,
+    "ai_cost": 142000,
+    "cloud_cost": 21000,
+    "fees": 12000,
+    "fixed": 4900,
+    "net": 209100
+   }
+  ],
+  "break_even_projection": null,
+  "unit_economics": {
+   "arpu": 1240,
+   "arppu": 4612,
+   "margin_per_credit": 0.8123,
+   "contribution_margin_pct": 54.1,
+   "ltv_estimate": 58200,
+   "cac": null,
+   "payback_months": null,
+   "ltv_to_cac": null
+  },
+  "estimates": [
+   {
+    "key": "ai_cost_prev_30d",
+    "basis": "The 90-day AI cost shared out by the daily shape of the actual-billed providers."
+   },
+   {
+    "key": "unit_economics.ltv_estimate",
+    "basis": "arpu × gross_margin_pct_30d ÷ the 30-day churn: an estimate."
+   },
+   {
+    "key": "monthly_pnl",
+    "basis": "UTC months, the last one to date."
+   }
+  ],
+  "unavailable": [
+   {
+    "section": "break_even_projection",
+    "reason": "needs the net of at least 2 full months; 1 known."
+   },
+   {
+    "section": "unit_economics.cac",
+    "reason": "No acquisition spend is counted in this read, so CAC, payback_months and ltv_to_cac are left out rather than guessed."
+   },
+   {
+    "section": "monthly_pnl.ai_cost",
+    "reason": "AI cost is stored for the last 90 days only."
+   },
+   {
+    "section": "agent_spend",
+    "reason": "The agents' budgets live in the lab's broker."
+   }
+  ],
+  "url": "https://admin.exampleco.ai/reports?window=30#money"
+ },
+ "stale": {
+  "as_of": null,
+  "age_minutes": null,
+  "mrr": null,
+  "mrr_bridge": null,
+  "paying_by_tier": [],
+  "paying_total": null,
+  "paying_total_prev_30d": null,
+  "arpu": null,
+  "visitors_30d": null,
+  "visitors_prev_30d": null,
+  "new_paying_30d": null,
+  "new_paying_prev_30d": null,
+  "visitor_to_paid_30d": null,
+  "visitor_to_paid_prev_30d": null,
+  "net_revenue_7d": null,
+  "net_revenue_30d": null,
+  "net_revenue_prev_30d": null,
+  "ai_cost_7d": null,
+  "ai_cost_30d": null,
+  "ai_cost_prev_30d": null,
+  "gross_margin_pct_30d": null,
+  "gross_margin_pct_prev_30d": null,
+  "burn_30d": null,
+  "per_day": [],
+  "cost_by_model": [],
+  "cogs_by_owner_class": [],
+  "cloud_cost_by_service": [],
+  "agent_spend": null,
+  "expenses_30d": [],
+  "fixed_expenses": [],
+  "margin_by_tier": [],
+  "margin_by_model": [],
+  "packs_vs_plans": null,
+  "by_signup_month": [],
+  "monthly_pnl": [],
+  "break_even_projection": null,
+  "unit_economics": {
+   "arpu": null,
+   "arppu": null,
+   "margin_per_credit": null,
+   "contribution_margin_pct": null,
+   "ltv_estimate": null,
+   "cac": null,
+   "payback_months": null,
+   "ltv_to_cac": null
+  },
+  "currency": "USD",
+  "estimates": [],
+  "url": "https://admin.exampleco.ai/reports?window=30#money",
+  "unavailable": [
+   {
+    "section": "money_30d",
+    "reason": "stale: the console's stored 30-day Money view is 52 hours old; open the Reports page, which refreshes it."
+   },
+   {
+    "section": "extras",
+    "reason": "stale: the console's stored money extras are 52 hours old; open the Reports page, which refreshes it."
+   }
+  ]
+ }
+}

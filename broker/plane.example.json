@@ -1,0 +1,9 @@
+{
+  "businesses": {
+    "example": {
+      "url": "http://plane-api.plane:8000",
+      "workspace": "example",
+      "web": "https://plane.example.org"
+    }
+  }
+}

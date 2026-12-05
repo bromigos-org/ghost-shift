@@ -1,0 +1,20 @@
+{"businesses": {"example": {
+  "note": "docs/gcp.md: the company's own Google Cloud identity. The owner's `bromigos connect gcloud --company example --project example-prod` fills project_number, service_account and jwks_kids and sets held to false.",
+  "project": "example-prod",
+  "project_number": "123456789012",
+  "pool": "bromigos-lab",
+  "provider": "example-broker",
+  "service_account": "bromigos-lab-operator@example-prod.iam.gserviceaccount.com",
+  "token_file": "/var/run/secrets/gcp/example/token",
+  "managed": "lab",
+  "held": false,
+  "jwks_kids": ["lab-key-1"],
+  "gcloud": {"tokens": true, "groups": ["run", "monitoring", "error-reporting", "scheduler", "pubsub", "builds"]},
+  "logs": false,
+  "billing": {"table": "example-prod.billing_export.gcp_billing_export_v1_000000_000000_000000"},
+  "reads": ["billing_costs", "edge_reads"],
+  "acts": {"switch": "on", "per_day": 20,
+           "verbs": ["rollback_revision", "shift_traffic", "scale_service", "restart_service", "run_job", "set_error_group_status",
+                     "set_alert_policy_enabled", "pause_scheduler_job", "resume_scheduler_job", "run_scheduler_job", "publish_event"],
+           "regions": ["us-central1"], "topics": ["bromigos-lab-events"], "max_instances": 10, "max_min_instances": 1}
+}}}

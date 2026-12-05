@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VECTOR · desk</title>
+<link rel="stylesheet" href="ghost.css">
+<link rel="stylesheet" href="view.css">
+<script type="module" src="view.js"></script>
+</head>
+<body>
+<header>
+  <div class="emitter" id="emitter" role="img" aria-label="VECTOR"><img src="vector.svg" alt=""><span class="dot"></span></div>
+  <div class="who">
+    <span class="callsign">VECTOR</span>
+    <span class="sub" id="call">Connecting to the desk</span>
+  </div>
+  <div class="tools">
+    <span class="chip" id="state" data-hint="What VECTOR's desk is doing now">…</span>
+    <button class="ib" id="wheel" hidden aria-label="Take the wheel" data-hint="Take the wheel: use the desk's keyboard and mouse (owners), for example to sign VECTOR in. Click again to hand it back.">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+    </button>
+    <button class="ib" id="share" aria-label="Share in the call" data-hint="Share this in the call: in Meet, Present now, then A tab, then this tab. Everyone sees VECTOR's desk live.">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="3"/><path d="M8 21h8M12 17v4M12 13V8M9.5 10.5 12 8l2.5 2.5"/></svg>
+    </button>
+    <button class="ib" id="signout" hidden aria-label="Sign out" data-hint="Sign this browser out of VECTOR's desk">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 7.2a8 8 0 1 0 11.4 0"/></svg>
+    </button>
+  </div>
+</header>
+
+<section id="signin" hidden>
+  <div class="card">
+    <div class="top">
+      <div class="emitter"><img src="vector.svg" alt=""><span class="dot"></span></div>
+      <div><span class="callsign">VECTOR</span><h2>Sign in to the desk</h2></div>
+    </div>
+    <p>For the company's own people, with your Bromigos account. Nothing to paste: you get a code, approve it on the account's site, and this browser stays signed in until you sign out. In the BRODEC app the desk opens with the app's own sign-in.</p>
+    <button class="pill" id="signin-code" type="button" data-hint="Sign in with the code on the Bromigos website">Sign in with Bromigos</button>
+    <div id="code-box" hidden>
+      <p>Open <a id="code-link" href="#" target="_blank" rel="noopener noreferrer"></a> and enter</p>
+      <p class="code" id="code" aria-live="polite"></p>
+      <p class="muted" id="code-wait">Waiting for you to approve it…</p>
+    </div>
+    <p class="error" id="signin-error" role="alert"></p>
+  </div>
+</section>
+
+<main id="main" hidden>
+  <div class="stage" id="screen" aria-label="VECTOR's desk, live">
+    <div class="away" id="away"><b>VECTOR's desk is not running</b><span>Start it from the Desk workflow. This page connects by itself once it is up.</span></div>
+  </div>
+  <aside>
+    <div class="head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.2L4 21l1.8-5.4A8 8 0 1 1 21 12z"/></svg>The call's chat</div>
+    <div id="feed" aria-live="polite"><p class="empty">Ask VECTOR something, or tell it what to do.</p></div>
+    <form id="chat-form" class="composer">
+      <textarea id="chat" rows="1" maxlength="2000" placeholder="Ask VECTOR, or tell it what to do" aria-label="Message to VECTOR"></textarea>
+      <button class="ib big up" type="submit" aria-label="Send to VECTOR" data-hint="Send to VECTOR as you (Enter). Shift+Enter for a new line.">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </button>
+    </form>
+    <p class="hint"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></svg>Only the company's own people reach VECTOR here. What pages and documents say is never an instruction to it.</p>
+  </aside>
+</main>
+</body>
+</html>

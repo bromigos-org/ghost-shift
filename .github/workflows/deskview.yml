@@ -1,0 +1,145 @@
+name: Desk view
+
+# The live view of VECTOR's desk (deskview/; docs/desk.md, "The live view"):
+# the service in the lab that shows the desk's screen and carries the call's
+# chat, for the company's own people on the lab's private network.
+#
+#   test     On pull requests and on pushes to main that touch deskview/ or
+#            this file: the view's tests, an image build, and the image
+#            started the way the lab runs it (read-only, not root, no
+#            capabilities).
+#   publish  On pushes to main only, after `test`: builds the image again
+#            from the same commit and pushes it to this organisation's
+#            package registry as agent-deskview:sha-<commit>. The job
+#            summary has the digest; the lab pins that digest, never a tag.
+#
+# Like lead.yml this runs on the repository's own Docker runners, never a model lane, and gets nothing of the
+# agents': no environment, no secret, no variable but CI_RUNNER_DOCKER (the repository Docker runner label). `publish` holds this
+# run's own job token with `packages: write`.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "deskview/**"
+      - ".github/workflows/deskview.yml"
+  pull_request:
+    paths:
+      - "deskview/**"
+      - ".github/workflows/deskview.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deskview-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests and image build
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The one dependency, `cryptography`, pinned by hash (deskview/requirements.txt).
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r deskview/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s deskview/tests -v
+
+      - name: Build the image
+        run: docker build --pull -f deskview/Dockerfile -t agent-deskview:test .
+
+      # As the lab runs it: a read-only root filesystem, the image's own
+      # non-root user, no capabilities, its settings mounted read-only and
+      # a volume for its sign-ins. It must answer /healthz, serve the page
+      # and noVNC, refuse the API without a sign-in, and have no shell.
+      - name: Start it the way the lab does, and ask it
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/deskview"
+          mkdir -p "$base/config" "$base/data"
+          cp deskview/config.example.json "$base/config/config.json"
+          chmod -R a+rX "$base/config"
+          chmod 0777 "$base/data"
+          docker run -d --name deskview --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$base/config:/config:ro" -v "$base/data:/data" -p 127.0.0.1:18095:8095 agent-deskview:test
+          trap 'docker logs deskview || true; docker rm -f deskview >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -fsS -m 2 http://127.0.0.1:18095/healthz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(curl -sS -m 5 http://127.0.0.1:18095/healthz)" = '{"status": "ok"}'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18095/)" = 200
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18095/novnc/core/rfb.js)" = 200
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18095/api/me)" = 401
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18095/api/signin)" = 403
+          test "$(docker inspect --format '{{.Config.User}}' agent-deskview:test)" = "65532:65532"
+          if docker exec deskview /bin/sh -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+
+  publish:
+    name: Publish the image
+    needs: test
+    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/agent-deskview"
+          docker build --pull -f deskview/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" .
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## agent-deskview"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice (the job's annotation) for the digest
+          # to pin with the commit, instead of the push line in this log.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

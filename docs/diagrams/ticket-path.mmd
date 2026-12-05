@@ -1,0 +1,36 @@
+%% Render: npx -y @mermaid-js/mermaid-cli@12.2.0 -c docs/diagrams/mermaid.config.json -p docs/diagrams/puppeteer.json -b '#0b100d' --no-font-embed -i docs/diagrams/ticket-path.mmd -o docs/diagrams/ticket-path.svg (or docs/diagrams/render.sh)
+%% One ticket, end to end: from your words to SHIFT. docs/how-it-works.md, docs/sessions.md
+sequenceDiagram
+  autonumber
+  actor You
+  participant T as Plane, Linear or VECTOR
+  participant L as Lead and broker
+  participant K as Tick (planner)
+  participant G as Ghost shell
+  participant V as Verify and review
+  participant H as GitHub PR
+  participant S as Session store
+  participant P as SHIFT (phone, desktop, board)
+  You->>T: "Fix the parser" or ghost-ready
+  T->>L: the request
+  L->>L: two readings must agree
+  L->>K: a start request
+  K->>K: policy.yml: start, propose or never
+  K->>H: files the issue, agent-ready, Runs ledger line
+  K->>G: starts work.yml (prepare, then agent)
+  G->>G: acceptance.md, then the change
+  G-->>S: asks a question (optional)
+  S-->>P: a card, a notice, a watch tap
+  P-->>S: your answer, signed
+  G->>V: the bundle, by artifact id
+  V->>V: every check again, pre-filter notes
+  V->>V: gate verdict (second reviewer on high-risk paths)
+  alt changes requested
+    V-->>K: reasons, at most two fix rounds and one restart
+    K->>G: a fix run
+  else approved, low risk
+    V->>H: finish pushes agent/issue-N, opens the PR with its receipt
+  end
+  K->>H: merges when every check is green
+  K->>S: the session's events and receipt
+  S->>P: Done since you last looked

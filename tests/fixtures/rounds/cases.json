@@ -1,0 +1,314 @@
+{
+  "about": "The three first real tickets that burned whole attempts on one small reviewer note each. The reviewer's findings are quoted from the Reviews ledgers as the gate wrote them; the repositories' code is replaced by small stand-ins with the same shape. tests/test_rounds.py replays each through every step of a work run, with fix rounds, and a scripted gate that answers as the real one did. `rounds` lists what the author does in each round and what the gate answers; `outcome` is what the run must end in.",
+  "cases": [
+    {
+      "id": "acme-admin-475",
+      "source": "acme-admin#475, Reviews ledger of the other company's engine (issue 14), 2026-11-30 05:30 and 05:43 UTC, engine gate",
+      "issue": {
+        "title": "Comment DMs: show when a comment was posted, keep the newest-seen order",
+        "body": "The comment DM list shows when we saw a comment (Seen) but not when it was posted.\n\nDone when:\n- A Posted column shows the comment's time, formatted like Seen, and a hyphen when it is unknown.\n- The list keeps its order: newest Seen first.\n- The database test covers the ordering and unknown Posted times.\n- No change to storage or retention."
+      },
+      "base": {
+        "src/comments/query.ts": "export const ORDER_BY = 'seen_at DESC';\nexport const COLUMNS = ['seen_at'];\n",
+        "src/comments/page.tsx": "export const columns = [\n  { key: 'seen', label: 'Seen', format: formatSeen },\n];\n"
+      },
+      "rounds": [
+        {
+          "author": {
+            "files": {
+              "src/comments/query.ts": "export const ORDER_BY = 'seen_at DESC';\nexport const COLUMNS = ['seen_at', 'commented_at'];\n",
+              "src/comments/page.tsx": "export const columns = [\n  { key: 'seen', label: 'Seen', format: formatSeen },\n  { key: 'posted', label: 'Posted', format: (v) => (v ? formatSeen(v) : '-'), sortValue: (row) => row.commented_at },\n];\n",
+              "test/comments-order.test.ts": "test('an unknown Posted time shows a hyphen', () => {\n  expect(render({ commented_at: null }).posted).toBe('-');\n});\n\ntest('newest seen first', async () => {\n  const rows = await list([{ seen_at: '2026-11-02', commented_at: null }, { seen_at: '2026-11-01', commented_at: null }]);\n  expect(rows[0].seen_at).toBe('2026-11-02');\n});\n"
+            },
+            "out": {
+              "acceptance.md": "Posted column formatted like Seen, '-' when unknown; order stays seen_at DESC; the test covers order and null Posted. Check: npm test",
+              "pr-title.txt": "Show when a comment DM was posted",
+              "pr-body.md": "Adds a Posted column and keeps the Seen order.",
+              "receipt.json": "{\"delivered\": \"A Posted column next to Seen.\", \"check_it_yourself\": \"npm test\"}"
+            }
+          },
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "low",
+            "reasons": [
+              "The new ordering test can pass if the query sorts by Posted descending, because PostgreSQL puts nulls first by default for descending sorts.",
+              "Keep the null case, but add two rows with known Posted times whose Posted and Seen orders disagree, then assert that the later-seen row comes first.",
+              "The implementation otherwise matches the issue: it preserves Seen ordering, formats Posted like Seen, shows a hyphen for unknown times, and leaves storage and retention unchanged. No existing assertions were weakened."
+            ]
+          }
+        },
+        {
+          "author": {
+            "files": {
+              "test/comments-order.test.ts": "test('an unknown Posted time shows a hyphen', () => {\n  expect(render({ commented_at: null }).posted).toBe('-');\n});\n\ntest('newest seen first', async () => {\n  const rows = await list([{ seen_at: '2026-11-02', commented_at: null }, { seen_at: '2026-11-01', commented_at: null }]);\n  expect(rows[0].seen_at).toBe('2026-11-02');\n});\n\ntest('newest seen first when Posted and Seen orders disagree', async () => {\n  const rows = await list([{ seen_at: '2026-11-01', commented_at: '2026-11-03' }, { seen_at: '2026-11-04', commented_at: '2026-10-30' }]);\n  expect(rows[0].seen_at).toBe('2026-11-04');\n});\n"
+            }
+          },
+          "expect_findings": [
+            "can pass if the query sorts by Posted descending"
+          ],
+          "expect_changed": [
+            "orders disagree"
+          ],
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "medium",
+            "reasons": [
+              "[ok] The ordering test now uses two rows whose Posted and Seen orders disagree, so it fails if the query sorts by Posted.",
+              "[new, medium] Remove the Posted column's sortValue in `src/comments/page.tsx`. The issue asks to display Posted while retaining newest-first Seen ordering, not to add a Posted sort option."
+            ]
+          }
+        },
+        {
+          "author": {
+            "files": {
+              "src/comments/page.tsx": "export const columns = [\n  { key: 'seen', label: 'Seen', format: formatSeen },\n  { key: 'posted', label: 'Posted', format: (v) => (v ? formatSeen(v) : '-') },\n];\n"
+            }
+          },
+          "expect_findings": [
+            "Remove the Posted column's sortValue"
+          ],
+          "expect_changed": [
+            "-  { key: 'posted', label: 'Posted', format: (v) => (v ? formatSeen(v) : '-'), sortValue: (row) => row.commented_at },"
+          ],
+          "gate": {
+            "verdict": "approve",
+            "risk": "low",
+            "reasons": [
+              "[ok] The sort option is gone; Posted is displayed only and Seen keeps the order.",
+              "[ok] The ordering test cannot pass by accident."
+            ]
+          }
+        }
+      ],
+      "outcome": "published"
+    },
+    {
+      "id": "acme-site-3136",
+      "source": "acme-site#3136, Reviews ledger of the other company's engine (issue 14), 2026-11-30 04:19 UTC, engine gate",
+      "issue": {
+        "title": "/cli on a phone: no sideways scroll at 390 px, with a test that guards it",
+        "body": "On a 390 px wide phone the /cli page scrolls sideways.\n\nDone when:\n- /cli has no horizontal page overflow at 390 px.\n- A Playwright test guards it.\n- Desktop is unchanged."
+      },
+      "base": {
+        "e2e/home.spec.ts": "test('home', async ({ page }) => {\n  await page.goto('/');\n});\n"
+      },
+      "rounds": [
+        {
+          "author": {
+            "files": {
+              "e2e/cli-phone.spec.ts": "test.use({ viewport: { width: 390, height: 844 } });\n\ntest('/cli fits a phone', async ({ page }) => {\n  await page.goto('/cli');\n  await expect(page.locator('h1')).toBeVisible();\n  const width = await page.evaluate(() => document.documentElement.scrollWidth);\n  expect(width).toBeLessThanOrEqual(await page.evaluate(() => window.innerWidth));\n});\n"
+            },
+            "out": {
+              "acceptance.md": "/cli at 390 px: no horizontal overflow; a Playwright spec checks it. Check: pnpm exec playwright test e2e/cli-phone.spec.ts",
+              "pr-title.txt": "Guard /cli against sideways scroll on phones",
+              "pr-body.md": "A Playwright spec for /cli at 390 px.",
+              "receipt.json": "{\"delivered\": \"A phone-width guard for /cli.\"}"
+            }
+          },
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "medium",
+            "reasons": [
+              "The new guard can pass on a 404 or redirect because it accepts any visible H1. Assert a successful response and a heading or other content specific to /cli before measuring its width.",
+              "Compare scrollWidth with the configured 390 px viewport so the guard cannot pass if window.innerWidth is wider than 390 px.",
+              "A dedicated Playwright page test is a fair reading of the issue because jsdom cannot measure layout, and the diff leaves production code and existing tests unchanged."
+            ]
+          }
+        },
+        {
+          "author": {
+            "files": {
+              "e2e/cli-phone.spec.ts": "test.use({ viewport: { width: 390, height: 844 } });\n\ntest('/cli fits a phone', async ({ page }) => {\n  const response = await page.goto('/cli');\n  expect(response?.status()).toBe(200);\n  await expect(page.getByRole('heading', { name: 'Install the CLI' })).toBeVisible();\n  const width = await page.evaluate(() => document.documentElement.scrollWidth);\n  expect(width).toBeLessThanOrEqual(390);\n});\n"
+            }
+          },
+          "expect_findings": [
+            "can pass on a 404 or redirect",
+            "configured 390 px viewport"
+          ],
+          "expect_changed": [
+            "toBe(200)",
+            "toBeLessThanOrEqual(390)"
+          ],
+          "gate": {
+            "verdict": "approve",
+            "risk": "low",
+            "reasons": [
+              "[ok] The guard now requires a 200 and the /cli heading, and compares with the 390 px viewport."
+            ]
+          }
+        }
+      ],
+      "outcome": "published"
+    },
+    {
+      "id": "brodec-405",
+      "source": "bromigos-org/brodec#405, Reviews ledger of this engine (issue 8), 2026-11-29 22:52 UTC, engine gate",
+      "issue": {
+        "title": "brodec.ai: `npm run lint` fails since Next 16 (next lint was removed)",
+        "body": "`brodec.ai/package.json` runs `\"lint\": \"next lint\"`. Next 16 removed the `next lint` command, so `npm run lint` in `brodec.ai/` fails.\n\nDone when:\n- `npm run lint` in `brodec.ai/` runs ESLint directly (`eslint .`) with a flat config that uses `eslint-config-next`.\n- It passes on main with no blanket exceptions.\n\n**Out of scope:** the CI workflow step. Ghosts can't edit `.github/workflows`; the coordinator adds the `npm run lint` step after this merges."
+      },
+      "base": {
+        "brodec.ai/package.json": "{\n  \"scripts\": {\n    \"build\": \"next build\",\n    \"lint\": \"next lint\"\n  }\n}\n"
+      },
+      "rounds": [
+        {
+          "author": {
+            "files": {
+              "brodec.ai/package.json": "{\n  \"scripts\": {\n    \"build\": \"next build\",\n    \"lint\": \"eslint .\"\n  }\n}\n",
+              "brodec.ai/eslint.config.mjs": "import next from 'eslint-config-next';\n\nexport default [\n  ...next,\n  { rules: { 'react-hooks/set-state-in-effect': 'off', 'react-hooks/refs': 'off', 'react-hooks/purity': 'off' } },\n];\n"
+            },
+            "out": {
+              "acceptance.md": "npm run lint in brodec.ai runs eslint . with a flat config from eslint-config-next and passes on main. Check: cd brodec.ai && npm run lint",
+              "pr-title.txt": "brodec.ai: lint with ESLint directly",
+              "pr-body.md": "Replaces next lint with eslint and a flat config. The CI step is out of scope.",
+              "receipt.json": "{\"delivered\": \"npm run lint works again.\"}"
+            }
+          },
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "medium",
+            "reasons": [
+              "Add the required `npm run lint` step to `.github/workflows/ci.yml` next to the existing `brodec.ai` build step. The PR description does not substitute for the workflow change.",
+              "The reasons for disabling the three React Hooks rules describe specific patterns, but the config disables the rules across the entire app. Scope the exceptions to the affected files in the flat config, or explain why each rule is unsuitable across the app."
+            ]
+          }
+        },
+        {
+          "author": {
+            "files": {
+              "brodec.ai/eslint.config.mjs": "import next from 'eslint-config-next';\n\nexport default [\n  ...next,\n  { files: ['src/components/MapMarkers.tsx'], rules: { 'react-hooks/purity': 'off' } },\n];\n"
+            },
+            "out": {
+              "note.md": "The CI lint step is a change under .github/workflows, which agents may not make, and the issue puts it out of scope. It is proposed as a ticket for a person."
+            }
+          },
+          "expect_findings": [
+            "Add the required `npm run lint` step"
+          ],
+          "expect_changed": [
+            "files: ['src/components/MapMarkers.tsx']"
+          ],
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "medium",
+            "reasons": [
+              "[prior] Add the lint step beside the brodec.ai build in CI. The PR body and acceptance contract cannot substitute for the required step.",
+              "[ok] The React Hooks exception is now scoped to the one file that needs it."
+            ]
+          }
+        },
+        {
+          "author": {
+            "files": {},
+            "out": {
+              "note.md": "Nothing more to change here: the remaining finding asks for a workflow edit, which agents may not make and the issue puts out of scope."
+            }
+          },
+          "expect_findings": [
+            "Add the lint step beside the brodec.ai build in CI"
+          ],
+          "expect_changed": [
+            "The author added no commits this round"
+          ],
+          "gate": {
+            "verdict": "request_changes",
+            "risk": "medium",
+            "reasons": [
+              "[prior] Add the lint step beside the brodec.ai build in CI."
+            ]
+          }
+        }
+      ],
+      "outcome": "refused"
+    },
+    {
+      "id": "acme-site-3136-ci",
+      "source": "acme-site#3136, the other company's run 46378036618 (2026-11-30): the gate approved the spec's content but asked to be shown that the base workflow runs it; the default branch did run it (acme-site#3140 merged before the attempt)",
+      "issue": {
+        "title": "/cli on a phone: no sideways scroll at 390 px, with a test that guards it",
+        "body": "On a 390 px wide phone the /cli page scrolls sideways.\n\nDone when:\n- /cli has no horizontal page overflow at 390 px.\n- A Playwright test guards it.\n- Desktop is unchanged."
+      },
+      "base": {
+        "e2e/home.spec.ts": "test('home', async ({ page }) => {\n  await page.goto('/');\n});\n",
+        ".github/workflows/ci.yml": "name: ci\non: [push, pull_request]\njobs:\n  e2e:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: pnpm install\n      - name: Phone and home specs\n        run: |\n          pnpm build\n          pnpm exec playwright test e2e/home.spec.ts e2e/cli-phone.spec.ts\n"
+      },
+      "rounds": [
+        {
+          "author": {
+            "files": {
+              "e2e/cli-phone.spec.ts": "test.use({ viewport: { width: 390, height: 844 } });\n\ntest('/cli fits a phone', async ({ page }) => {\n  const response = await page.goto('/cli');\n  expect(response?.status()).toBe(200);\n  await expect(page.getByRole('heading', { name: 'Install the CLI' })).toBeVisible();\n  const width = await page.evaluate(() => document.documentElement.scrollWidth);\n  expect(width).toBeLessThanOrEqual(390);\n});\n"
+            },
+            "out": {
+              "acceptance.md": "/cli at 390 px: no horizontal overflow; a Playwright spec checks it. Check: pnpm exec playwright test e2e/cli-phone.spec.ts",
+              "pr-title.txt": "Guard /cli against sideways scroll on phones",
+              "pr-body.md": "A Playwright spec for /cli at 390 px.",
+              "receipt.json": "{\"delivered\": \"A phone-width guard for /cli.\"}"
+            }
+          },
+          "expect_ci": [
+            "e2e/cli-phone.spec.ts: ci.yml / e2e names it",
+            "pnpm exec playwright test e2e/home.spec.ts e2e/cli-phone.spec.ts"
+          ],
+          "gate": {
+            "verdict": "approve",
+            "risk": "low",
+            "reasons": [
+              "[ok] The spec checks /cli at 390 px, and CI ON THE DEFAULT BRANCH shows the e2e job names it."
+            ]
+          }
+        }
+      ],
+      "outcome": "published"
+    },
+    {
+      "id": "acme-site-3136-ci-missing",
+      "source": "The same ticket before acme-site#3140: the default branch's workflow ran a fixed list without the new spec, which only a workflow change fixes",
+      "issue": {
+        "title": "/cli on a phone: no sideways scroll at 390 px, with a test that guards it",
+        "body": "On a 390 px wide phone the /cli page scrolls sideways.\n\nDone when:\n- /cli has no horizontal page overflow at 390 px.\n- A Playwright test guards it.\n- Desktop is unchanged."
+      },
+      "base": {
+        "e2e/home.spec.ts": "test('home', async ({ page }) => {\n  await page.goto('/');\n});\n",
+        ".github/workflows/ci.yml": "name: ci\non: [push, pull_request]\njobs:\n  e2e:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: pnpm install\n      - name: Phone and home specs\n        run: |\n          pnpm build\n          pnpm exec playwright test e2e/home.spec.ts\n"
+      },
+      "rounds": [
+        {
+          "author": {
+            "files": {
+              "e2e/cli-phone.spec.ts": "test.use({ viewport: { width: 390, height: 844 } });\n\ntest('/cli fits a phone', async ({ page }) => {\n  const response = await page.goto('/cli');\n  expect(response?.status()).toBe(200);\n  await expect(page.getByRole('heading', { name: 'Install the CLI' })).toBeVisible();\n  const width = await page.evaluate(() => document.documentElement.scrollWidth);\n  expect(width).toBeLessThanOrEqual(390);\n});\n"
+            },
+            "out": {
+              "acceptance.md": "/cli at 390 px: no horizontal overflow; a Playwright spec checks it. Check: pnpm exec playwright test e2e/cli-phone.spec.ts",
+              "pr-title.txt": "Guard /cli against sideways scroll on phones",
+              "pr-body.md": "A Playwright spec for /cli at 390 px.",
+              "receipt.json": "{\"delivered\": \"A phone-width guard for /cli.\"}"
+            }
+          },
+          "expect_ci": [
+            "e2e/cli-phone.spec.ts: no command of these names it"
+          ],
+          "gate": {
+            "verdict": "approve",
+            "risk": "low",
+            "reasons": [
+              "[ok] The spec is correct; CI does not run it yet, which needs a workflow change."
+            ],
+            "out_of_scope": [
+              {
+                "title": "Run e2e/cli-phone.spec.ts in the e2e job",
+                "why": "The e2e job runs a fixed list of specs without the new one, so a phone overflow could merge green.",
+                "kind": "ci-fix",
+                "acceptance": "The e2e job's playwright command names e2e/cli-phone.spec.ts",
+                "size": 1,
+                "evidence": [
+                  ".github/workflows/ci.yml:12"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "outcome": "published"
+    }
+  ]
+}

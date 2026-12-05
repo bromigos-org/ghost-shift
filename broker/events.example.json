@@ -1,0 +1,49 @@
+{
+  "relay": "https://events.example.org",
+  "businesses": {
+    "example-co": {
+      "tick_keeper": false,
+      "sources": [
+        {
+          "name": "github",
+          "kind": "github",
+          "arrives": "relay",
+          "class": "work",
+          "rules": [
+            {"when": {"type": ["check_suite.completed", "pull_request.closed", "pull_request.labeled", "issues.opened", "issues.labeled"]}, "then": ["tick"]},
+            {"when": {"type": ["release.published"]}, "then": ["schedule"]}
+          ]
+        },
+        {
+          "name": "gcp-alerts",
+          "kind": "pubsub",
+          "arrives": "held",
+          "subscription": "projects/example-prod/subscriptions/example-agent-alerts-lab",
+          "facts": {"repo": {"from": "policy", "map": {"5xx": "example-api", "flood": "example-web"}}},
+          "escalate_after": "2h",
+          "money_item": {"tracker": "plane", "project": "EXAMPLE", "labels": []},
+          "rules": [
+            {"when": {"facts": {"kind": "money"}}, "then": ["money", "brief"]},
+            {"when": {"type": ["incident.opened", "incident.closed"]}, "then": ["ticket"]}
+          ],
+          "max_per_hour": 3,
+          "max_per_day": 12
+        },
+        {
+          "name": "agents-mail",
+          "kind": "gmail",
+          "arrives": "held",
+          "subscription": "",
+          "topic": "",
+          "mailbox": "",
+          "alerts_as": "gcp-alerts",
+          "enabled": false,
+          "waits_for": ["subscription", "topic", "mailbox"],
+          "rules": [
+            {"when": {"facts": {"kind": "vendor-notice"}}, "then": ["brief"]}
+          ]
+        }
+      ]
+    }
+  }
+}

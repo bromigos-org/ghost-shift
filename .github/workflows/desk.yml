@@ -1,0 +1,421 @@
+name: Desk
+
+# VECTOR's desk (docs/desk.md): VECTOR's own machine for a founders' call.
+# A desktop with a real browser and a terminal on a virtual display, live on
+# the lab's private network (the live view: helm/deskview in the infrastructure
+# repository), driven by VECTOR's brain as one session.
+#
+#   prepare  the lane, no model: one call at a time; the call's page (an
+#            issue here, the anchor of the call's session); what the earlier
+#            calls showed, made and decided; this checkout, handed on.
+#   records  the lane, no model, no GitHub token, nothing handed on but its
+#            outputs: the records of this call and the earlier ones from the
+#            business's tracker, read through the broker.
+#   ticket   the lane, no model: a one-time ticket for the desk's purpose,
+#            naming the call's session.
+#   desk     the desk pool (vars.AGENT_DESK: the lane's desk pool, a VM of
+#            its own whose network the lab sets, docs/business-lanes.md
+#            "VECTOR's desk"): exchanges the ticket for the account's Claude
+#            token, a media grant and a session grant, installs its tools,
+#            and runs the desk until the call ends or `hours` pass. It holds
+#            no GitHub credential and cannot ask for an identity token.
+#   finish   the lane, no model: what the desk handed on is hostile data.
+#            Its artifacts are recorded on the call's session and listed on
+#            the call's page with its decisions; its tickets go to the tick
+#            like any ghost's.
+#
+# Started by a person in allowed_actors (Actions > Desk > Run workflow, or
+# `gh workflow run desk.yml`), or by an owner from the app (the account
+# broker dispatches it with the business's events App, naming the owner's
+# signed start request); never by a workflow's own token. To end the call
+# early: an owner's Stop in the app, or cancel the run; the finish job still
+# records what was stored.
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "The call's date, YYYY-MM-DD (empty: today in the business's time zone)"
+        required: false
+        type: string
+        default: ""
+      account:
+        description: Which Claude account the brain runs on (1..AGENT_ACCOUNT_COUNT)
+        required: false
+        type: string
+        default: "1"
+      meet:
+        description: "The call's Google Meet address; VECTOR joins it at the start (empty: a founder gives it in the chat)"
+        required: false
+        type: string
+        default: ""
+      hours:
+        description: "How long the desk stays up, at most desk.yml's `hours`"
+        required: false
+        type: string
+        default: "3"
+      # A start from the app (docs/desk.md, "Start and stop from the app"): the
+      # account broker dispatches with the business's events App and names the
+      # owner's start request, which the session store signed. Empty for a
+      # person's run.
+      request:
+        description: "Set by the lab's start from the app: the owner's start request (leave empty)"
+        required: false
+        type: string
+        default: ""
+      request_sig:
+        description: "Set by the lab's start from the app: the session store's signature (leave empty)"
+        required: false
+        type: string
+        default: ""
+
+run-name: desk ${{ inputs.date || 'today' }}
+
+permissions: {}
+
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+
+# One desk per business at a time. No concurrency group (a second dispatch
+# would then wait hours for the first): the prepare job refuses a run while an
+# earlier one is under way, with a plain line saying which.
+
+jobs:
+  prepare:
+    name: Prepare the call
+    if: vars.AGENTS_ENABLED == 'true'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # The call's page: made on first use, read for the earlier calls.
+      issues: write
+      # One call at a time: the desk runs that are under way.
+      actions: read
+    outputs:
+      suffix: ${{ steps.suffix.outputs.suffix }}
+      issue: ${{ steps.prepare.outputs.issue }}
+      anchor: ${{ steps.prepare.outputs.anchor }}
+      date: ${{ steps.prepare.outputs.date }}
+      dates: ${{ steps.prepare.outputs.dates }}
+      request_id: ${{ steps.prepare.outputs.request_id }}
+      in_id: ${{ steps.upload.outputs.artifact-id }}
+      in_sha256: ${{ steps.pack.outputs.in_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      # A name made for this run, so no artifact of another run is taken
+      # for this one's.
+      - name: Name this run's files
+        id: suffix
+        run: echo "suffix=$(python3 -c 'import secrets; print(secrets.token_hex(12))')" >> "$GITHUB_OUTPUT"
+
+      - name: The call, its page and what earlier calls left
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALL_DATE: ${{ inputs.date }}
+          DESK_REQUEST: ${{ inputs.request }}
+          DESK_REQUEST_SIG: ${{ inputs.request_sig }}
+          DESK_IN: ${{ runner.temp }}/desk-in
+          # The live view's address: the call's page for the company's people, which VECTOR says in the Meet chat on joining.
+          DESK_VIEW_URL: ${{ vars.AGENT_DESK_VIEW }}
+        run: python3 scripts/desk_prepare.py
+
+      - name: Pack it with this checkout
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desk-in/control"
+          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/desk-in/control"
+          tar -cf "$RUNNER_TEMP/desk-in.tar" -C "$RUNNER_TEMP/desk-in" calls control
+          echo "in_sha256=$(sha256sum "$RUNNER_TEMP/desk-in.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Hand it on
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desk-in-${{ steps.suffix.outputs.suffix }}
+          path: ${{ runner.temp }}/desk-in.tar
+          retention-days: 1
+          compression-level: 1
+
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/desk-in" "$RUNNER_TEMP/desk-in.tar" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/desk-in" "$RUNNER_TEMP/desk-in.tar" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # The call records: one read each through the broker. This job hands
+  # nothing on but its outputs and never fails for a record it could not
+  # read: the desk starts without it and says so.
+  records:
+    name: The call records
+    needs: prepare
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # accounts.source: broker. For one step, "Read the call records": it
+      # asks GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (desk.yml, the
+      # environment `agents`) and answers with one call's record from the
+      # business's tracker, read only. Nothing else comes of it: the broker
+      # gives this job's identity no ticket, no feed and no account's token.
+      # This job may have the permission because it runs no model and has
+      # nothing of a target repository on its machine.
+      id-token: write
+    outputs:
+      r0: ${{ steps.records.outputs.r0 }}
+      r1: ${{ steps.records.outputs.r1 }}
+      r2: ${{ steps.records.outputs.r2 }}
+      r3: ${{ steps.records.outputs.r3 }}
+      r4: ${{ steps.records.outputs.r4 }}
+      r5: ${{ steps.records.outputs.r5 }}
+      r6: ${{ steps.records.outputs.r6 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Read the call records
+        id: records
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          DESK_DATES: ${{ needs.prepare.outputs.dates }}
+        run: python3 scripts/desk_records.py fetch
+
+  # accounts.source: broker. Gets the one-time ticket that the `desk` job
+  # exchanges for its account's Claude token. No model runs here, and nothing
+  # of a target repository is on this machine: only this repository's own
+  # scripts, checked out at the commit this run was started on. This is the
+  # only kind of job that may ask GitHub for an identity token (OIDC): a job
+  # that can ask for one can ask for one made out to anybody, so a model's
+  # job must never be able to. The environment holds no secret; it puts the
+  # account's number into the identity token, which is where the broker
+  # reads it. docs/security.md, "The account broker".
+  ticket:
+    name: Ticket (desk)
+    needs: [prepare, records]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.records.result == 'success'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agent-account-${{ inputs.account }}
+    timeout-minutes: 10
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # Asking GitHub for the identity token the broker checks.
+      id-token: write
+    # Not a secret: good for one exchange, at the broker, from inside the
+    # lab, for a few hours. The model's job masks it before it uses it.
+    outputs:
+      ticket: ${{ steps.ticket.outputs.ticket }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only. Nothing is installed on a machine that can ask for
+      # identity tokens; the next step needs Python's standard library alone.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Get a one-time ticket from the account broker
+        id: ticket
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          TICKET_PURPOSE: desk
+          # The call's session: its page, which the prepare job made.
+          DESK_SESSION_ANCHOR: ${{ needs.prepare.outputs.anchor }}
+          # A start from the app: the request prepare checked, which the broker spends here, once.
+          DESK_REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
+        run: python3 scripts/account_ticket.py
+
+  desk:
+    name: VECTOR's desk
+    needs: [prepare, records, ticket]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.records.result == 'success' && needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''
+    runs-on: ${{ vars.AGENT_DESK }}
+    # desk.yml's `hours` is at most 5; the dispatch's `hours` cuts it shorter.
+    # Room for the install and the wrap-up.
+    timeout-minutes: 330
+    # An empty job token: this job can neither read nor write anything on
+    # GitHub, nor ask GitHub for an identity token.
+    permissions: {}
+    outputs:
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch what the prepare job made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.in_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Check the hash and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.in_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/desk-in.tar" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/desk-area"
+          tar -xf "$RUNNER_TEMP/in/desk-in.tar" -C "$RUNNER_TEMP/desk-area"
+          rm -rf "$RUNNER_TEMP/in"
+
+      - name: Put the call records on the machine
+        env:
+          DESK_CALLS: ${{ runner.temp }}/desk-area/calls
+          DESK_RECORD_0: ${{ needs.records.outputs.r0 }}
+          DESK_RECORD_1: ${{ needs.records.outputs.r1 }}
+          DESK_RECORD_2: ${{ needs.records.outputs.r2 }}
+          DESK_RECORD_3: ${{ needs.records.outputs.r3 }}
+          DESK_RECORD_4: ${{ needs.records.outputs.r4 }}
+          DESK_RECORD_5: ${{ needs.records.outputs.r5 }}
+          DESK_RECORD_6: ${{ needs.records.outputs.r6 }}
+        run: python3 "$RUNNER_TEMP/desk-area/control/scripts/desk_records.py" write
+
+      - name: Install the desk's machine
+        run: bash "$RUNNER_TEMP/desk-area/control/desk/ensure-desk.sh" "$RUNNER_TEMP/desk-kit"
+
+      # accounts.source: broker. This job's one-time ticket (the `ticket` job
+      # got it; no model ran there) is exchanged at the account broker in the
+      # lab for this account's Claude token. The ticket is masked first and is
+      # spent by this; the token is masked before anything else and goes to
+      # the next step only. No answer, or a refusal, ends the job here.
+      - name: Exchange this job's ticket at the account broker
+        id: account
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          ACCOUNT_TICKET: ${{ needs.ticket.outputs.ticket }}
+        run: python3 "$RUNNER_TEMP/desk-area/control/scripts/account_token.py"
+
+      # The brain runs with every tool and `bypassPermissions`, as an
+      # author's agent does: "0" keeps the CLI from forcing the permission
+      # mode back (docs/security.md, "What each job can reach").
+      - name: Run the desk
+        env:
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
+          DESK_HOME: ${{ runner.temp }}/desk-home
+          DESK_OUT: ${{ runner.temp }}/desk-out
+          DESK_CALLS: ${{ runner.temp }}/desk-area/calls
+          DESK_SETTINGS: ${{ runner.temp }}/desk-area/control/desk.yml
+          DESK_HOURS: ${{ inputs.hours }}
+          DESK_MEET_URL: ${{ inputs.meet }}
+          # The desk pod's own volume (infrastructure helm/business `desk`): Chrome's
+          # profile, so VECTOR's seat stays signed in from call to call.
+          DESK_PROFILE: /home/runner/desk-profile/chrome
+          DESK_SESSION_GRANT_FILE: ${{ runner.temp }}/agent-session/grant.json
+          DESK_MEDIA_GRANT_FILE: ${{ runner.temp }}/agent-media/grant.json
+          # The model-gateway key, when the broker gave one (scripts/account_token.py): the live pass (docs/desk.md, "Heard in the call").
+          DESK_GATEWAY_KEY_FILE: ${{ runner.temp }}/agent-gateway/key
+          DESK_KIT: ${{ runner.temp }}/desk-kit
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.account.outputs.token }}
+        run: python3 "$RUNNER_TEMP/desk-area/control/scripts/desk_run.py"
+
+      - name: Hand the result on
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desk-out"
+          tar -cf "$RUNNER_TEMP/desk-out.tar" -C "$RUNNER_TEMP/desk-out" --exclude=./artifacts .
+
+      - name: Upload the result
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desk-out-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/desk-out.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
+
+      # No call records, prompts or screens at rest on the runner. The
+      # machine is thrown away after the job; this does not rely on that.
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/desk-area" "$RUNNER_TEMP/desk-home" "$RUNNER_TEMP/desk-out" "$RUNNER_TEMP/desk-out.tar" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/in" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/desk-area" "$RUNNER_TEMP/desk-home" "$RUNNER_TEMP/desk-out" "$RUNNER_TEMP/desk-out.tar" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  finish:
+    name: What the call leaves behind
+    needs: [prepare, desk]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      # Starting a tick at once when the call ends, so its wrap-up runs now
+      # (docs/meetings.md, "The wrap-up"), not at the next tick.
+      actions: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Read as hostile data by the script: the three files it knows, from
+      # the archive, in memory (scripts/desk_finish.py).
+      - name: Fetch the desk's result
+        if: needs.desk.result == 'success' && needs.desk.outputs.out_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.desk.outputs.out_id }}
+          path: ${{ runner.temp }}/out
+
+      - name: Record what the desk showed, made and decided
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESK_RESULT_TAR: ${{ runner.temp }}/out/desk-out.tar
+          DESK_VIEW_URL: ${{ vars.AGENT_DESK_VIEW }}
+          CALL_ISSUE: ${{ needs.prepare.outputs.issue }}
+          CALL_DATE: ${{ needs.prepare.outputs.date }}
+        run: python3 scripts/desk_finish.py
+
+      # The call is over: a tick now, which starts the call's wrap-up
+      # (agentlib/planner.py `call_ended`). Never a failure: without it the
+      # next tick does the same within ten minutes.
+      - name: Start a tick for the call's wrap-up
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run tick.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f by=desk

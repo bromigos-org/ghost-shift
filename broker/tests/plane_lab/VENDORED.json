@@ -1,0 +1,18 @@
+{
+  "what": "Plane integration fixture derived from the source commit below; private example names neutralized for public tests.",
+  "files": {
+    "helm/plane/content/bots.py": "bots.py",
+    "helm/plane/content/pages/working-with-ghosts.html": "page-working-with-ghosts.html",
+    "helm/plane/content/projects/ghost.yaml": "ghost.yaml",
+    "helm/plane/content/setup.py": "setup.py",
+    "helm/plane/content/workspace.py": "workspace.py"
+  },
+  "content_sha256": "d3ac9c735e61debea1e90fa7390d171105806842312342c651705d8816c9f2a5",
+  "images": {
+    "plane_backend": "docker.io/makeplane/plane-backend@sha256:d7b76302e6e3f9b79cde7fc55deb2731cab7f9d1bb699df85ac5710ab2c75ae0",
+    "postgres": "postgres:15.20-alpine@sha256:e18480a22d6e48f4d816a6696769b1ec09ac73a824c5649e49c7d8b684913f3d",
+    "valkey": "valkey/valkey:7.2.16-alpine@sha256:3056ae42eccb4cf4ef5e5a403a68f6dbd8038774456086c152961bb79a467c6d",
+    "rabbitmq": "rabbitmq:3.13.7-management-alpine@sha256:606d8c0d6b3c18d1da9afc53bc7cdb2a8d5486df91b5a9830e9e07626c9ae281"
+  },
+  "source_commit": "941afd3eff9218f80817ee823e3416268d1af062"
+}

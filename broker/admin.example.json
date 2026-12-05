@@ -1,0 +1,51 @@
+{"businesses": {"example": {
+  "token_url": "https://admin.example/oauth/token",
+  "mcp_url": "https://admin.example/mcp",
+  "auth": "basic",
+  "scopes": ["marketing.view"],
+  "connections": {
+    "studio": {"auth": "token", "mcp_url": "https://studio.example/mcp"},
+    "studio_cli": {"auth": "token", "api_url": "https://api.studio.example"},
+    "calendar": {"scopes": ["marketing.drafts.create"]}
+  },
+  "time_zone": "America/Los_Angeles",
+  "acts_switch": "off",
+  "connection_switches": {"studio": "off", "studio_cli": "off", "calendar": "off"},
+  "outward_switch": "off",
+  "budgets": {
+    "studio": {"unit": "credits", "period": "week", "amount": 500, "per_act": 60, "per_run": 120},
+    "studio_cli": {"unit": "credits", "period": "day", "amount": 40, "per_act": 10},
+    "calendar": {"unit": "credits", "period": "week", "amount": 1}
+  },
+  "queries": [
+    {"name": "comment_trends", "tool": "get_comment_trends", "arguments": {"days": 14},
+     "shape": {"keys": ["days", "date", "comments", "replies", "total"], "dimensions": {"platform": ["instagram", "tiktok"]}, "max_items": 400}}
+  ],
+  "acts": [
+    {"name": "make_video", "tool": "generate_video", "connection": "studio",
+     "fields": {"prompt": {"type": "string", "max": 600, "required": true},
+                "aspect": {"type": "string", "values": ["9:16", "16:9", "1:1"]},
+                "seconds": {"type": "integer", "max": 30}},
+     "fixed": {"quality": "standard"},
+     "answer": {"keys": ["credits_used"], "dimensions": {"state": ["queued", "done"]},
+                "types": {"asset_id": {"type": "id"}, "asset_url": {"type": "url", "hosts": ["studio.example"]}}},
+     "result": {"id": "asset_id", "link": "asset_url", "status": "state"},
+     "cost": {"from_answer": "credits_used", "reserve": 60}},
+    {"name": "make_image", "tool": "gen_image", "connection": "studio_cli", "via": "http", "path": "/v1/gen/image",
+     "fields": {"prompt": {"type": "string", "max": 600, "required": true}},
+     "answer": {"keys": ["cost", "credits"], "dimensions": {"state": ["done"]},
+                "types": {"id": {"type": "id"}, "url": {"type": "url", "hosts": ["studio.example"]}}},
+     "result": {"id": "id", "link": "url", "status": "state"},
+     "cost": {"from_answer": "cost.credits", "estimate": {"path": "/v1/gen/image", "arguments": {"cost_only": true}, "cost_field": "estimate.credits"}}},
+    {"name": "draft_in_calendar", "tool": "draft_post", "connection": "calendar",
+     "fields": {"asset_url": {"type": "url", "hosts": ["studio.example"], "required": true, "max": 300},
+                "caption": {"type": "string", "max": 200}},
+     "answer": {"keys": [], "types": {"draft_id": {"type": "id"}}},
+     "result": {"id": "draft_id"},
+     "cost": {"per_call": 0}},
+    {"name": "boost_post", "tool": "boost_post", "connection": "studio", "outward": true,
+     "fields": {"post_id": {"type": "id", "required": true}, "days": {"type": "integer", "max": 7, "required": true}},
+     "answer": {"keys": ["spent"], "types": {"boost_id": {"type": "id"}}},
+     "result": {"id": "boost_id"},
+     "cost": {"from_answer": "spent", "reserve": 50}}
+  ]}}}

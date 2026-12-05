@@ -1,0 +1,289 @@
+# The sandbox caches (docs/caches.md): one repository's dependency store,
+# built from its lock files on the default branch, checked, and kept by the
+# account broker in the business's own bucket, for the sandboxes to read
+# instead of downloading the same packages cold on every run.
+#
+# Never part of a model's run, and nothing of the repository runs anywhere
+# here: only its lock files are fetched, and only package managers download
+# what they name, from the public registries. Four jobs, each with only what
+# it needs (a key already kept is refused at the upload, so building it
+# again costs only the build):
+#
+#   prepare  the lane: a read-only App token for the one target repository.
+#            Its `cache:` entry in projects.yml, its lock files at the
+#            default branch's head, the checks on them, the key.
+#   build    the shell, with no credential at all, through the egress proxy:
+#            the download and the packing.
+#   scan     the lane, with no credential: the build's hand-over read as
+#            hostile data, every entry checked (agentlib/depcache.py).
+#   publish  the lane: this job's identity token, for a signed upload of
+#            that one archive and its manifest. The archive is opaque bytes
+#            to it.
+#
+# Artifacts: every one a later job reads is fetched by the id its uploading
+# step reported and checked against the SHA-256 that job announced.
+#
+# Never add caching to this workflow: a cache written by a model's job would
+# be read by jobs that hold credentials.
+
+run-name: cache ${{ inputs.repo }} ${{ inputs.ecosystem }} ${{ inputs.arch }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "The repository (its name in projects.yml)"
+        required: true
+        type: string
+      ecosystem:
+        description: "go or pnpm (its `cache:` entry in projects.yml)"
+        required: true
+        type: string
+      dir:
+        description: "The folder of its lock file (its `cache:` entry)"
+        required: false
+        default: "."
+        type: string
+      arch:
+        description: "amd64 or arm64"
+        required: false
+        default: amd64
+        type: string
+      runner:
+        description: "The lane's runner label (the trusted jobs)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: cache-${{ inputs.repo }}-${{ inputs.ecosystem }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+
+jobs:
+  prepare:
+    name: Prepare (the lock files)
+    # A business with no GitHub App (the repository variable AGENT_APP is
+    # `none`: the sandbox, infrastructure docs/sandbox.md) builds no cache: the
+    # target repository's lock files are read with the App's token alone.
+    # This job is skipped, so no later one runs (each needs its success)
+    # and nothing is minted (tests/test_no_app.py).
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_APP != 'none'
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      key: ${{ steps.prepare.outputs.key }}
+      in_sha256: ${{ steps.prepare.outputs.in_sha256 }}
+      suffix: ${{ steps.prepare.outputs.suffix }}
+      in_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Read-only, and scoped BY NAME to the one target repository.
+      - name: Mint a read-only App token for the target repository
+        id: read-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.repo }}
+          permission-metadata: read
+          permission-contents: read
+
+      - name: Read the lock files and work out the key
+        id: prepare
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          TARGET_REPO: ${{ inputs.repo }}
+          ECOSYSTEM: ${{ inputs.ecosystem }}
+          LOCK_DIR: ${{ inputs.dir }}
+          CACHE_ARCH: ${{ inputs.arch }}
+        run: python3 scripts/sandbox_cache.py prepare
+
+      - name: Hand the lock files on
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cache-in-${{ steps.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/cache-in.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    name: Build (sandbox, no credentials)
+    needs: prepare
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != ''
+    runs-on: ${{ vars.AGENT_SHELL || inputs.runner }}
+    timeout-minutes: 60
+    # An empty job token: this job cannot read or write anything on GitHub,
+    # and cannot ask GitHub for an identity token. It holds no ticket and no key.
+    permissions: {}
+    outputs:
+      out_sha256: ${{ steps.build.outputs.out_sha256 }}
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the lock files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.in_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Check them against the prepare job's hash
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.in_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/cache-in.tar" | sha256sum -c -
+          mv "$RUNNER_TEMP"/in/cache-in.tar "$RUNNER_TEMP/cache-in.tar"
+          mkdir -p "$RUNNER_TEMP/cache-area"
+          tar -xf "$RUNNER_TEMP/cache-in.tar" -C "$RUNNER_TEMP/cache-area" control
+
+      - name: Download and pack the store
+        id: build
+        run: python3 "$RUNNER_TEMP/cache-area/control/scripts/sandbox_cache.py" build
+
+      - name: Hand the store on
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cache-out-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/cache-out.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Remove everything
+        if: always()
+        run: |
+          chmod -R u+w "$RUNNER_TEMP/cache-area" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/cache-area" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  scan:
+    name: Check the store (no credentials)
+    needs: [prepare, build]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.build.result == 'success' && needs.build.outputs.out_id != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      ok_sha256: ${{ steps.scan.outputs.ok_sha256 }}
+      ok_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the lock files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.in_id }}
+          path: ${{ runner.temp }}/got-in
+
+      - name: Check them against the prepare job's hash
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.in_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/got-in/cache-in.tar" | sha256sum -c -
+          mv "$RUNNER_TEMP"/got-in/cache-in.tar "$RUNNER_TEMP/cache-in.tar"
+          mkdir -p "$RUNNER_TEMP/cache-area"
+          tar -xf "$RUNNER_TEMP/cache-in.tar" -C "$RUNNER_TEMP/cache-area" control
+
+      - name: Fetch the store
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.out_id }}
+          path: ${{ runner.temp }}/got-out
+
+      - name: Check it against the build job's hash
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.out_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/got-out/cache-out.tar" | sha256sum -c -
+          mv "$RUNNER_TEMP"/got-out/cache-out.tar "$RUNNER_TEMP/cache-out.tar"
+
+      - name: Check every entry
+        id: scan
+        run: python3 "$RUNNER_TEMP/cache-area/control/scripts/sandbox_cache.py" scan
+
+      - name: Hand the checked store on
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cache-ok-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/cache-ok.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  # A signed upload of the checked archive and its manifest, with this job's
+  # identity token (cache.yml, environment `agents`). It runs nothing of the
+  # repository and never opens the archive: it checks its hash and size
+  # against the manifest the scan job wrote, and sends the bytes.
+  publish:
+    name: Publish
+    needs: [prepare, scan]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.scan.result == 'success' && needs.scan.outputs.ok_id != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      # accounts.source: broker. For one step, "Upload it and commit its
+      # manifest": it asks GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (cache.yml, the
+      # environment `agents`) and answers with a signed upload of one object
+      # of the business's caches, and keeps its manifest. Nothing else comes
+      # of it: no ticket, no feed and no account's token. This job may have
+      # the permission because it runs nothing of a repository, holds no
+      # GitHub token and never opens the archive it sends.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only. Nothing is installed on a machine that can ask for
+      # identity tokens; the next steps need Python's standard library alone.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Fetch the checked store
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.scan.outputs.ok_id }}
+          path: ${{ runner.temp }}/ok
+
+      - name: Check it against the scan job's hash
+        env:
+          EXPECTED_SHA256: ${{ needs.scan.outputs.ok_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/ok/cache-ok.tar" | sha256sum -c -
+          mv "$RUNNER_TEMP"/ok/cache-ok.tar "$RUNNER_TEMP/cache-ok.tar"
+
+      - name: Upload it and commit its manifest
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/sandbox_cache.py publish

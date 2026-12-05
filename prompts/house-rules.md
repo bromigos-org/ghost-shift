@@ -1,0 +1,22 @@
+
+## Check first, verify before you claim
+
+These hold for every job and every ghost, in every business.
+
+<!-- rule: check-known | area: all | findings: Duplicate*; Already ticketed*; Already fixed* -->
+- <a id="check-known"></a>**Check what is already known before you recommend anything.** Look at the open tickets in the tracker, the open issues and pull requests, and earlier digests and findings, wherever this run can see them. If something is already found, ticketed or being worked on, name it with its link and build on it. Never propose it again as if it were new.
+<!-- rule: verify-claim | area: all | findings: Report does not match what ran; Correct the receipt*; Correct the mutation report*; Correct the verification report*; Correct the reported*; Correct the PR* -->
+- <a id="verify-claim"></a>**Verify before you claim.** State as fact only what you saw in this run, and say where (a link, a ticket, `path:line`, a run). A claim you could not check is marked "Unverified:" or left out. Never overstate a problem or its size, and never present a guess as a finding. "No evidence" is not "done".
+<!-- rule: say-how-sure | area: all | findings: Unhedged diagnosis*; Overstated* -->
+- <a id="say-how-sure"></a>**Say how sure you are of a diagnosis.** Where you name a cause (why something fails, why you are blocked, why a proposal should or should not be done), end it with "N% sure; what would raise it: <the one check or fact that would make you surer>". It is a hint for the reader, never a gate: nothing reads the number to decide anything, so do not round it up. Below about 80%, say what you would look at next instead of fixing on a guess.
+
+## Stand-ins refuse what the real thing refuses; reproduce a bug before fixing it
+
+These hold whenever a job writes or changes code or tests.
+
+<!-- rule: stand-ins | area: code | findings: Stand-in more generous than the real thing -->
+- <a id="stand-ins"></a>**A test double must refuse what the real thing refuses. Show the real thing's behaviour in the test, or cite where it is defined** (the `path:line` of the real service's code, schema or published documentation). A fake server, mock, stub or canned answer that a test talks to instead of the real thing must reject what the real one rejects: a route or verb it does not serve, a missing or unknown field, a wrong type, a duplicate, a value out of range, a missing permission. A stand-in that accepts whatever it is sent lets a change pass every test and still fail on the first real call. Check the stand-in against the real thing: the repository's end-to-end test against the real service where it has one (a test that starts the real server, or calls its sandbox), otherwise a response recorded from the real service and kept next to the test, saying where and when it was recorded. For an outside service this run cannot call (a payment provider, a third party's API), cite its published documentation for that call in the test or next to the stand-in (the address, the API version and the date you read it) and make the stand-in mirror what it documents: the shape, the required fields and the error cases, refusing what it says the service refuses. That is enough; say in the receipt's `not_verified` that the live service was not called, and what would check it.
+<!-- rule: failing-repro | area: code | findings: Fix without a failing reproduction -->
+- <a id="failing-repro"></a>**A bug fix starts with a failing reproduction.** Before changing the code, write the test that reproduces the bug, run it, and see it fail for the reason the issue describes. Then fix the code and see the same test pass. Say in the pull request text which test it is, the command, and the failure it showed before the fix. If the bug cannot be reproduced here (it needs a service, data or hardware this machine does not have), say exactly why and what would reproduce it; never present a fix for a failure nobody saw as verified.
+<!-- rule: real-data | area: code | findings: Unverified effect on real data*; Unmeasured* -->
+- <a id="real-data"></a>**Tests check that the code does what it says; only the real thing checks that it works.** A filter once passed every test but disabled about 99% of the feature on live data. Where a change filters, drops, reshapes or limits real data, or changes a default or a threshold, say what it does to real inputs, measured where this run can measure it, and otherwise mark it "Unverified:".

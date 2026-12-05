@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "widgets": [
+    {
+      "id": "how-it-works",
+      "kind": "diagram",
+      "title": "How it works",
+      "size": "large",
+      "hint": "The fleet from where work comes in to where it lands, and what stands around it",
+      "options": {
+        "lang": "d2",
+        "source": "direction: down\nin: Work comes in {\n  direction: right\n  founders: \"Founders\\ncalls \u00b7 channels \u00b7 Dossiers \u00b7 app\"\n  tracker: \"Tracker\\nPlane \u00b7 Linear\"\n  scouts: \"Scouts & doctors\\nfindings\"\n  github: \"GitHub\\npushes \u00b7 PRs \u00b7 reviews\"\n}\nplanner: \"Planner tick\\none per company\"\nvector: \"VECTOR\\nthe lead \u00b7 answers \u00b7 unsticks\"\nrun: \"Ghost run\\nin a sandboxed lab runner\" {\n  direction: right\n  cc: \"Claude Code\\nClaude accounts\"\n  codex: \"Codex\\nChatGPT plan\"\n  oc: \"OpenCode\\nlab models\"\n}\ngateway: \"LiteLLM gateway\\nChatGPT \u00b7 Copilot \u00b7 lab models\"\nreview: \"Review\\nby another model family\"\nmerge: \"Merge\\nordinary repos on green\"\nstore: \"Session store\\ncards \u00b7 sessions \u00b7 Dossiers\"\nsurfaces: \"Desktop \u00b7 desk \u00b7 briefs\\nwhere you read it\"\naround: Around it all {\n  near: bottom-center\n  grid-columns: 3\n  grid-gap: 28\n  broker: \"Broker\\ngrants \u00b7 budgets \u00b7 kill switch\"\n  doctor: \"Shift doctor\\nrepeat fixes become checks\"\n  coord: \"Coordinator\\nand builders \u00b7 the merge gate\"\n}\nin -> planner -> vector -> run -> review -> merge -> store -> surfaces\nrun.codex -> gateway\nrun.oc -> gateway",
+        "numbered": true,
+        "caption": "Example workflow from incoming work to reviewed changes.",
+        "tones": {
+          "vector": "lead",
+          "merge": "warn",
+          "gateway": "info"
+        },
+        "hints": {
+          "in.founders": "The founders bring work from calls, channels, Dossiers and the desktop app",
+          "in.tracker": "Tickets in the trackers, Plane and Linear",
+          "in.scouts": "What the scouts and doctors find",
+          "in.github": "Pushes, pull requests and reviews on GitHub",
+          "planner": "Each company's planner tick reads all four",
+          "vector": "VECTOR answers every question that is not a founder's to answer, unsticks work, and accepts the system's own proposals, up to 5 a day",
+          "run": "Ghosts do the work in sandboxed lab runners",
+          "run.cc": "Claude Code, on the Claude accounts",
+          "run.codex": "Codex, on the ChatGPT plan, through the LiteLLM gateway",
+          "run.oc": "OpenCode, on the lab's models, through the LiteLLM gateway",
+          "gateway": "The LiteLLM gateway serves ChatGPT, Copilot and the lab's models",
+          "review": "Every change is reviewed by a different model family, twice on risky paths, and by a design judge when it changes a screen",
+          "merge": "Ordinary repositories merge on green; engine changes need a person",
+          "store": "Cards, sessions, Dossiers, channels and connections land in the session store",
+          "surfaces": "The desktop app, the desk and the briefs read the store",
+          "around.broker": "One-use tickets and grants for each run, the budgets and the kill switch",
+          "around.doctor": "The shift doctor turns a fix done twice into a check",
+          "around.coord": "The coordinator and builders build the closed engine parts, roll out the lab and run the merge gate"
+        },
+        "links": {
+          "in.founders": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/working-with-ghosts.md"
+          },
+          "in.tracker": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/plane.md"
+          },
+          "in.scouts": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/schedules.md"
+          },
+          "in.github": {
+            "kind": "pr",
+            "ref": "example-org/control#767"
+          },
+          "planner": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/how-it-works.md"
+          },
+          "vector": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/lead.md"
+          },
+          "run": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/ghosts.md"
+          },
+          "run.cc": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/accounts.md"
+          },
+          "run.codex": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/accounts.md"
+          },
+          "run.oc": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/accounts.md"
+          },
+          "gateway": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/accounts.md"
+          },
+          "review": {
+            "kind": "card",
+            "ref": "EXAMPLE-726"
+          },
+          "merge": {
+            "kind": "card",
+            "ref": "EXAMPLE-693"
+          },
+          "store": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/sessions.md"
+          },
+          "surfaces": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/desk.md"
+          },
+          "around.broker": {
+            "kind": "pr",
+            "ref": "example-org/infrastructure#496"
+          },
+          "around.doctor": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/shift-doctor.md"
+          },
+          "around.coord": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/coordinator-jobs.md"
+          },
+          "around": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/security.md"
+          },
+          "in": {
+            "kind": "url",
+            "ref": "https://github.com/example-org/control/blob/main/docs/tickets.md"
+          }
+        }
+      }
+    }
+  ]
+}

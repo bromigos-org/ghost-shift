@@ -1,0 +1,89 @@
+name: Shell
+
+# The shell media kit (shell/, docs/media.md): what a ghost uses in its shell
+# to take screenshots, record web pages and desktop apps, narrate them in the
+# lab's voice, caption and export them.
+#
+#   test  On pull requests and on pushes to main that touch shell/, the
+#         broker (whose media port the kit talks to) or this file:
+#           1. the kit's unit tests, and the kit's client against the
+#              broker's real media port (voice service and storage faked);
+#           2. the shell image built (shell/Dockerfile: GitHub's runner image
+#              plus shell/ensure-media.sh, the same script a lane runs);
+#           3. inside that image, headless: a tiny local page recorded for 5
+#              seconds with a narrated line and exported in every format, a
+#              screenshot, and a desktop app recorded on a virtual display.
+#              The lab is out of reach from here, so the voice is the kit's
+#              mock (tones, and a transcript that is exactly the text).
+#
+# Like ci.yml this runs on the repository's own Docker runners, never a model lane, and gets nothing of the agents':
+# no environment, no secret, no variable but CI_RUNNER_DOCKER (the repository Docker runner label), a read-only token. The image is
+# built to be tested and is not pushed anywhere: a business lane runs
+# GitHub's public runner image and installs the kit at the job's start.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "shell/**"
+      - "broker/**"
+      - ".github/workflows/shell.yml"
+  pull_request:
+    paths:
+      - "shell/**"
+      - "broker/**"
+      - ".github/workflows/shell.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shell-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Media kit, headless
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The broker's one dependency, exact versions, every file checked
+      # against its hash, wheels only. The browser tests are skipped here;
+      # they run in the image below.
+      - name: Unit tests, and the kit against the broker's media port
+        env:
+          SHELL_MEDIA_BROKER_REQUIRED: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r broker/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s shell/tests -v
+
+      - name: Build the shell image
+        run: docker build --pull -t agent-shell:test shell
+
+      # As a lane runs it: the runner image's own non-root user, no screen,
+      # nothing of the lab.
+      - name: End to end, inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src:ro" -e SHELL_MEDIA_E2E_REQUIRED=1 -e PYTHONDONTWRITEBYTECODE=1 -w /tmp agent-shell:test \
+            /opt/shell-media/venv/bin/python -m unittest discover -s /src/shell/tests -v
+          docker run --rm agent-shell:test media doctor

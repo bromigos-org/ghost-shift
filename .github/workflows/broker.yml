@@ -1,0 +1,268 @@
+name: Broker
+
+# The account broker (broker/): the service in the lab that hands a model
+# job its Claude token for a one-time ticket, so that no token is stored at
+# GitHub (docs/security.md, "The account broker"). It also keeps the status
+# feed the tick leaves, for screens inside the lab (docs/status-feed.md), and
+# the start requests the lead leaves, for the tick (docs/lead.md).
+#
+#   test     On pull requests and on pushes to main that touch broker/: the
+#            broker's tests, the broker against a real Plane
+#            (broker/tests/plane_e2e.sh: the Plane backend image the lab
+#            runs, seeded with the lab's own Job scripts vendored in
+#            broker/tests/plane_lab at a pinned infrastructure SHA), an image
+#            build, and the image started the way the lab runs it
+#            (read-only, not root, no capabilities).
+#   publish  On pushes to main only, after `test`: builds the image again
+#            from the same commit and pushes it to this organisation's
+#            package registry as agent-broker:sha-<commit>. The job summary
+#            has the digest; the lab pins that digest, never a tag.
+#
+# Like ci.yml this runs on the repository's own Docker runners, never a model lane, and gets nothing of the agents':
+# no environment, no secret, no variable but CI_RUNNER_DOCKER (the repository Docker runner label). `publish` holds this run's own job
+# token with `packages: write`, the one permission a push to the registry
+# needs. Nothing here runs a model or reads a Claude token: the image
+# carries code only, and the tokens reach the broker in the lab, from the
+# lab's secret store.
+#
+# No third-party actions: docker's own command line builds and pushes.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "broker/**"
+      - ".github/workflows/broker.yml"
+  pull_request:
+    paths:
+      - "broker/**"
+      - ".github/workflows/broker.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: broker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests and image build
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The one dependency, exact versions, every file checked against its
+      # hash, wheels only.
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r broker/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s broker/tests -v
+
+      # Every call the broker makes, answered by the Plane the lab runs. The
+      # script's last line says every check ran: a check that ends early
+      # fails here.
+      - name: The broker against a real Plane
+        run: |
+          set -euo pipefail
+          PYTHON="$RUNNER_TEMP/venv/bin/python" bash broker/tests/plane_e2e.sh | tee "$RUNNER_TEMP/plane-e2e.log"
+          grep -qx "plane_e2e: every check ran" "$RUNNER_TEMP/plane-e2e.log"
+
+      - name: Build the image
+        run: docker build --pull -t agent-broker:test broker
+
+      # As the lab runs it: a read-only root filesystem, the image's own
+      # non-root user, no capabilities. It must answer /healthz on both
+      # ports, refuse a ticket request with no identity token and an
+      # exchange with no ticket, take no status feed without an identity
+      # token and serve none on the main port, serve the (empty) mirror on
+      # the readers' port and nothing else there, refuse the lead's routes
+      # without the lead's token and serve nothing else on its port, refuse
+      # Plane's and Linear's routes without the tick's identity token and
+      # serve them on no other port, refuse the session store's relay
+      # without it and serve it on no other port, refuse the media and
+      # session grants' routes without a live grant and serve them on no
+      # other port, and have no shell to offer.
+      - name: Start it the way the lab does, and ask it
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/broker/config" "$RUNNER_TEMP/broker/accounts"
+          cp broker/config.example.json "$RUNNER_TEMP/broker/config/config.json"
+          cp broker/media.example.json "$RUNNER_TEMP/broker/config/media.json"
+          chmod -R a+rX "$RUNNER_TEMP/broker"
+          docker run -d --name broker --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e BROKER_SESSIONS_URL=http://127.0.0.1:9/v1/append \
+            -v "$RUNNER_TEMP/broker/config:/config:ro" -v "$RUNNER_TEMP/broker/accounts:/accounts:ro" \
+            -p 127.0.0.1:18080:8080 -p 127.0.0.1:18081:8081 -p 127.0.0.1:18082:8082 -p 127.0.0.1:18083:8083 -p 127.0.0.1:18084:8084 -p 127.0.0.1:18086:8086 -p 127.0.0.1:18087:8087 -p 127.0.0.1:18089:8089 agent-broker:test
+          trap 'docker logs broker || true; docker rm -f broker >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -fsS -m 2 http://127.0.0.1:18080/healthz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          # The main listener's answer also says when the process started, and how
+          # the one before it stopped (the related change; no state directory here: unknown), and the
+          # largest feed it takes (the related change).
+          curl -sS -m 5 http://127.0.0.1:18080/healthz | grep -Eq '^\{"status":"ok","started_at":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z","previous_stop":"unknown","feed_max_bytes":1048576\}$'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/v1/ticket)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/v1/redeem)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/v1/account-token)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/accounts)" = 404
+          # The health listener (the kubelet's): /healthz and no other route.
+          test "$(curl -sS -m 5 http://127.0.0.1:18081/healthz)" = '{"status":"ok"}'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/redeem)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/ticket)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/v1/feed)" = 404
+          # The status feed's mirror. In: on the main port, and only with an
+          # identity token. Out: on the readers' port, which serves that one
+          # route (nothing was left yet, so the list is empty).
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1}' http://127.0.0.1:18080/v1/feed)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/feed)" = 405
+          test "$(curl -sS -m 5 http://127.0.0.1:18082/v1/feed)" = '{"schema":1,"feeds":[]}'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1}' http://127.0.0.1:18082/v1/feed)" = 405
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/healthz)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18082/v1/ticket)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18082/v1/redeem)" = 404
+          # The lead's port: its three routes, each only with a lead token
+          # (the example configuration's business has none), and nothing
+          # else. The tick's two routes are on the main port, only with the
+          # tick's identity token.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/v1/lead/requests)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' http://127.0.0.1:18083/v1/lead/results)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/v1/lead/feed)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/v1/feed)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/healthz)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18083/v1/ticket)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/v1/lead/pending)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/lead/pending)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"results":[]}' http://127.0.0.1:18080/v1/lead/results)" = 403
+          # The holds on Claude accounts (holds.py): reported on the main port,
+          # only with the tick's identity token; read, and nothing else, on
+          # the holds' port (none yet).
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1,"holds":[]}' http://127.0.0.1:18080/v1/holds)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/holds)" = 405
+          test "$(curl -sS -m 5 http://127.0.0.1:18089/v1/holds)" = '{"schema":1,"holds":[]}'
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1,"holds":[]}' http://127.0.0.1:18089/v1/holds)" = 405
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18089/v1/ticket)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18089/healthz)" = 404
+          # Plane's webhooks: on their own port, and a business without a
+          # Plane and a webhook secret has none; the heartbeat's bell is on
+          # the main port, only with its identity token, and on no other.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18086/v1/plane/webhook/example)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18086/healthz)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18086/v1/wake)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18087/v1/wake)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/v1/wake)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18087/healthz)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18087/v1/ticket)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18080/v1/plane/webhook/example)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18080/v1/lead/requests)" = 404
+          # Plane's two routes (docs/plane.md): on the main port, only with
+          # the tick's identity token; nowhere else.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"projects":["X"],"label":"ghost-ready"}' http://127.0.0.1:18080/v1/plane/items)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"updates":[]}' http://127.0.0.1:18080/v1/plane/updates)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/v1/plane/items)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18082/v1/plane/updates)" = 404
+          # Linear's two (docs/linear.md): the same.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"projects":["X"],"label":"ghost-ready"}' http://127.0.0.1:18080/v1/linear/items)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"updates":[]}' http://127.0.0.1:18080/v1/linear/updates)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/v1/linear/items)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18082/v1/linear/updates)" = 404
+          # The media port (docs/media.md): a run's grant's four routes,
+          # each only with a live grant (none was handed out, so every
+          # one is refused), nothing else; and no media route on the other
+          # ports.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/v1/media/grant)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' http://127.0.0.1:18084/v1/media/grant)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"text":"hi","voice":"vector"}' http://127.0.0.1:18084/v1/media/tts)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X PUT --data-binary x -H 'Content-Type: text/plain; charset=utf-8' http://127.0.0.1:18084/v1/media/objects/a.txt)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/healthz)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18084/v1/redeem)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/v1/feed)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/media/grant)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/v1/media/grant)" = 404
+          # The session grant's four routes (docs/media.md, "The session
+          # grant"): on the media port, each only with a live session grant
+          # (none was handed out); nowhere else.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/v1/session/grant)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' http://127.0.0.1:18084/v1/session/inbox)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"key":"a","text":"hi"}' http://127.0.0.1:18084/v1/session/report)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18084/v1/session/ask)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/v1/session/other)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/session/grant)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18080/v1/session/ask)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/v1/session/grant)" = 404
+          # The session store's relay (docs/sessions.md): on the main port,
+          # only with the tick's identity token; nowhere else.
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{"schema":1,"events":[{}]}' http://127.0.0.1:18080/v1/sessions/events)" = 403
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/sessions/events)" = 405
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18082/v1/sessions/events)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/v1/sessions/events)" = 404
+          test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18081/v1/sessions/events)" = 404
+          test "$(docker inspect --format '{{.Config.User}}' agent-broker:test)" = "65532:65532"
+          if docker exec broker /bin/sh -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+
+  publish:
+    name: Publish the image
+    needs: test
+    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/agent-broker"
+          docker build --pull \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" broker
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## agent-broker"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice (the job's annotation) for the digest
+          # to pin with the commit, instead of the push line in this log.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

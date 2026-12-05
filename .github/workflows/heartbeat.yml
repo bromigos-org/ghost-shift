@@ -1,0 +1,115 @@
+name: Heartbeat
+
+# The fleet's own clock. GitHub's `schedule` trigger starts runs late or not
+# at all (here: hours late, for a schedule of minutes), so the tick is not
+# left to it. One run of this workflow is one beat (scripts/heartbeat.py):
+# it starts the tick, sleeps until the next beat is due (`limits.tick_minutes`
+# in business.yml), starts this workflow again, and ends.
+#
+# The chain, and why there is exactly one. Every run is in one concurrency
+# group, and GitHub keeps, per group, at most ONE run running and ONE run
+# waiting ("pending"); a run that arrives while another is already waiting
+# takes its place, and the one that was waiting is cancelled. Nothing here
+# cancels a run that is running (`cancel-in-progress: false`). So:
+#
+#   * A beat starts its successor as its last act. The successor waits until
+#     the beat has ended, then runs: one link after the other.
+#   * A run that turns up while the chain is alive (the restarter below, or a
+#     person's `gh workflow run heartbeat.yml`) waits behind the running
+#     beat. When that beat starts its own successor, one of the two waiting
+#     runs is cancelled and the other one is the next link. Whichever it is,
+#     there is one next link: a restarter never makes a second chain, it
+#     shows up as a cancelled run or as an ordinary beat.
+#   * When the chain is broken (a beat failed to start its successor, a run
+#     was cancelled, the runner pool was away), nothing is running or
+#     waiting, and the next run to arrive simply is the first link again.
+#
+# The triggers:
+#   workflow_dispatch  how every link is started (by the beat before it,
+#                      with this workflow's own token), and how a person
+#                      starts the chain: `gh workflow run heartbeat.yml`.
+#   schedule           the restarter, once an hour. It is GitHub's schedule,
+#                      so it may be hours late; it only matters when the
+#                      chain is broken. tick.yml's own schedule is a second
+#                      one, for the tick itself.
+#
+# The kill switch ends the chain: with AGENTS_ENABLED anything but `true` the
+# next run's job is skipped, so it starts no successor. (A running beat
+# cannot look the switch up: a workflow's token has no permission for
+# repository variables. A switch that goes off during a beat therefore costs
+# one more run, started and skipped at once, on no runner.) After switching
+# on again, start the chain: `gh workflow run heartbeat.yml`.
+#
+# What the job holds: this workflow's own token with `actions: write`
+# (starting tick.yml and this workflow, listing the tick's runs) and
+# `contents: read` (checking out this repository's scripts). No environment,
+# no secret, no App key, no identity token, no model, and nothing of any
+# target repository. It runs on a pool of its own (repository variable
+# AGENT_TIMER) whose machines reach GitHub and nothing else: not the model
+# gateway, not the account broker. Without that variable no runner is asked
+# for at all: it never falls back to the lane or to a hosted runner.
+# docs/security.md, "The heartbeat".
+#
+# The same in both forms of the workflows (`accounts.source` in business.yml,
+# scripts/account_source.py): it has nothing to do with accounts, and that
+# script leaves this file alone.
+
+run-name: heartbeat
+
+on:
+  schedule:
+    # The restarter: hourly, on a minute when little else in the world is due.
+    - cron: "43 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One beat at a time, and at most one waiting: see the header.
+concurrency:
+  group: agents-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  beat:
+    name: Beat
+    # The kill switch, and the timer pool. Anything other than exactly
+    # `true`, or no pool: no runner is asked for, and the chain ends.
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_TIMER != ''
+    runs-on: ${{ vars.AGENT_TIMER }}
+    # Above the longest interval business.yml may set (30 minutes), with
+    # room for the tries to start the next beat, and to wait out a GitHub rate
+    # limit until its reset (at most an hour) rather than end the chain
+    # (scripts/heartbeat.py JOB_MINUTES, which must equal this).
+    timeout-minutes: 75
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # Starting tick.yml and the next heartbeat; listing the tick's runs.
+      actions: write
+      # accounts.source: broker. Asking the account broker whether Plane
+      # rang the bell (the early tick, docs/plane.md): one identity token
+      # (OIDC) made out to the broker, which checks that it is this job's
+      # (heartbeat.yml, the default branch) and answers one bit. Nothing
+      # else comes of it: no ticket, no feed, no account's token, no item.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+    steps:
+      # scripts/ and the files at the top (business.yml): all a beat reads.
+      - name: Check out this repository's scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Start the tick, wait, start the next beat
+        env:
+          # This workflow's own token: starts the tick and the next beat.
+          CONTROL_TOKEN: ${{ github.token }}
+          AGENT_TIMER: ${{ vars.AGENT_TIMER }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_BROKER_WAKE_URL: ${{ vars.AGENT_BROKER_WAKE_URL }}
+        run: python3 scripts/heartbeat.py

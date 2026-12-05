@@ -1,0 +1,56 @@
+name: diagrams
+
+# The architecture diagrams in docs/diagrams/: every NAME.mmd must render with the pinned
+# Mermaid CLI (docs/diagrams/render.sh). A diagram that does not parse fails the run. The
+# rendered SVGs are kept for a day as an artifact, to look at. Like ci.yml it gets nothing:
+# a read-only token, no environment, no secrets.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "docs/diagrams/**"
+      - ".github/workflows/diagrams.yml"
+  pull_request:
+    paths:
+      - "docs/diagrams/**"
+      - ".github/workflows/diagrams.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagrams-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: The diagrams render
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Render every diagram
+        id: render
+        run: |
+          docs/diagrams/render.sh "$RUNNER_TEMP/diagrams"
+          echo "suffix=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the rendered diagrams
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagrams-${{ steps.render.outputs.suffix }}
+          path: ${{ runner.temp }}/diagrams
+          retention-days: 1

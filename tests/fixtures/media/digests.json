@@ -1,0 +1,75 @@
+{
+ "blobs": {
+  "docs/images/hero.webp": "1111111111111111111111111111111111111111",
+  "docs/images/app.webp": "2222222222222222222222222222222222222222",
+  "desktop/waybar/style.css": "3333333333333333333333333333333333333333",
+  "desktop/waybar/scripts/a.sh": "4444444444444444444444444444444444444444",
+  "desktop/lib/shiftwin.py": "5555555555555555555555555555555555555555",
+  "desktop/lib/other.py": "6666666666666666666666666666666666666666",
+  "widgets/draw.py": "7777777777777777777777777777777777777777",
+  "README.md": "8888888888888888888888888888888888888888",
+  "themes/wick/a.toml": "9999999999999999999999999999999999999999",
+  "themes/mire/b.toml": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "store/play/01.png": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "lib/x/y/z.py": "cccccccccccccccccccccccccccccccccccccccc"
+ },
+ "cases": [
+  {
+   "sources": [
+    "desktop/waybar/"
+   ],
+   "digest": "8cd6a35ff72b30e311b73f9bbfedbfa67b50539082baae971ad934c72966a137",
+   "files": 2
+  },
+  {
+   "sources": [
+    "desktop/lib/shift*.py"
+   ],
+   "digest": "a5d69d6f7d10cf05f92e81a0bd762984af01f916db273cb1614bda55aa986b7c",
+   "files": 1
+  },
+  {
+   "sources": [
+    "**/*.py"
+   ],
+   "digest": "3489f97dc7c61b7921c92361eb14d33d74eadfc05d8bf2d1c1ca4356a1118146",
+   "files": 4
+  },
+  {
+   "sources": [
+    "themes/*/a.toml"
+   ],
+   "digest": "c20dd7ebc495d90a4ad97ec40adf17c1fc650d867bb6bf70962f5c9b1e13b1ee",
+   "files": 1
+  },
+  {
+   "sources": [
+    "lib/**/z.py",
+    "README.md"
+   ],
+   "digest": "54c61a5c6ff83c34923f2985ae002d45948fb7282f8baaaf7c41a7ca060d4022",
+   "files": 2
+  },
+  {
+   "sources": [
+    "widgets/dra?.py"
+   ],
+   "digest": "67be36506128b143d841e48594e505c5cad0c47845f9bf778453353ddc883070",
+   "files": 1
+  },
+  {
+   "sources": [
+    "nothing/**"
+   ],
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "files": 0
+  },
+  {
+   "sources": [
+    "themes/**"
+   ],
+   "digest": "5ccdd63a4ab0e7de791673614412b0922a77602b11d87014288fc12f794a55dd",
+   "files": 2
+  }
+ ]
+}

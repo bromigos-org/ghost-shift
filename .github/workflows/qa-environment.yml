@@ -1,0 +1,85 @@
+name: QA environment
+run-name: QA environment ${{ inputs.profile }} at ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Trusted preparation profile
+        required: true
+        type: choice
+        options: [board, flutter]
+      source_sha:
+        description: Reviewed full commit SHA in the profile's mapped repository
+        required: true
+        type: string
+
+permissions: {}
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+concurrency:
+  group: qa-environment-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Prepare and publish the pinned environment
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_APP != 'none' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    environment: agents
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      QA_PROFILE: ${{ inputs.profile }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Check out the trusted engine revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the profile's one trusted repository
+        id: resolve
+        run: python3 scripts/qa_environment.py resolve
+
+      # Existing cache.yml grant: read only, scoped by name to this one repository.
+      - name: Mint the existing read-only source identity
+        id: read-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.resolve.outputs.repo }}
+          permission-metadata: read
+          permission-contents: read
+
+      - name: Read and validate only the pinned manifests
+        id: prepare
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+        run: python3 scripts/qa_environment.py prepare
+
+      # No source artifact is uploaded. The private bundle stays local to this
+      # job; the fixed build runs with an empty Docker config and no token env.
+      - name: Verify provenance and build the fixed recipe
+        env:
+          EXPECTED_SHA256: ${{ steps.prepare.outputs.bundle_sha256 }}
+        run: python3 scripts/qa_environment.py build
+
+      - name: Push and verify an anonymous digest pull
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: python3 scripts/qa_environment.py publish
+
+      - name: Remove this job's private preparation files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/qa-manifests.json"
+          rm -rf "$RUNNER_TEMP/qa-image"

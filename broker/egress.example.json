@@ -1,0 +1,6 @@
+{
+  "proxy_url": "http://egress-proxy:3129",
+  "grant_seconds": 21600,
+  "github_permissions": {"contents": "read", "metadata": "read"},
+  "businesses": {"example": {"purposes": ["author"]}}
+}

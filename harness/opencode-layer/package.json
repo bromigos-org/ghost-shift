@@ -1,0 +1,10 @@
+{
+  "name": "bromigos-opencode-layer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A thin OpenCode 2.4.3 server plugin that makes unattended runs on local open models more reliable.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

@@ -1,0 +1,78 @@
+name: CI
+
+# The unit tests for the planner and the scripts. The only workflow here that
+# runs on pushes and pull requests, and it gets nothing: a read-only token, no
+# environment, no secrets.
+
+on:
+  # merge-queue/**: the coordinator's merge queue tests each queued pull request
+  # merged onto main with the ones ahead of it (no GitHub merge queue on the
+  # org's plan for private repositories); merge_group: GitHub's own, if it is
+  # turned on. Neither publishes: every publish job here needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+# A pull request's newer push cancels its older run; a push to main never cancels another
+# main run (each commit has its own group), so every main commit ends with a result a copy
+# can take as green (2026-12-02: 15 main commits in a row ended "cancelled").
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER || 'ghost-shift' }}"]
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/run_suite.sh: faulthandler on, and once more after a crash
+      # (exit 139) only, said in the summary (the related change).
+      - name: Run the tests
+        run: bash tests/run_suite.sh tests
+
+      # Our OpenCode layer (harness/opencode-layer, written from its SPEC.md):
+      # node's own test runner, no dependencies, nothing installed. The
+      # engine's own code, which no business setting changes and a copy
+      # cannot edit (scripts/engine.py), so like the engine's builds it runs
+      # here only (vars.ENGINE_BUILDS): a copy's lane image need not carry
+      # node. The engine's runner image does (`node --version` first).
+      - name: Run the layer's tests
+        if: vars.ENGINE_BUILDS == 'true'
+        working-directory: harness/opencode-layer
+        run: |
+          node --version
+          node --test test/*.test.js
+
+  # The same suite in a copy made for another business (tests/make_copy.py):
+  # another name, organisation and owner, `include_public: false`, no
+  # tickets block, and one neutral job in schedules/ (no CI doctor, no shift
+  # doctor). docs/new-business.md promises that .github/, scripts/, prompts/
+  # and tests/ never need per-business edits; this holds every change to it.
+  copy:
+    name: Unit tests (as a copy)
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER || 'ghost-shift' }}"]
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make a copy for another business
+        run: python3 tests/make_copy.py "$RUNNER_TEMP/copy"
+
+      - name: Run the tests in the copy
+        working-directory: ${{ runner.temp }}/copy
+        run: |
+          bash tests/run_suite.sh tests
+          bash tests/run_suite.sh lead/tests

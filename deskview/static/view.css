@@ -1,0 +1,53 @@
+/* The live view's layout, on the Ghost UI (ghost.css). Built to read when a founder shares this tab
+   in a call at 1080p and when it is small: the desk's screen as large as it fits, the chat beside it. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--side); box-shadow: 0 1px 0 var(--ring); flex: none; }
+header .who { display: grid; gap: 1px; min-width: 0; }
+header .who .callsign { color: var(--accent-text); font-size: 13px; }
+header .sub { color: var(--ink2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+header .tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+main { flex: 1 1 auto; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 14px; padding: 14px 16px 16px; min-height: 0; }
+.stage { position: relative; min-height: 0; border-radius: var(--r-card); background: var(--stage); box-shadow: inset 0 0 0 1px var(--ring); overflow: hidden; display: grid; place-items: center; }
+.stage > div { width: 100%; height: 100%; }
+.stage canvas { display: block; }
+.away { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--ink2); text-align: center; padding: 24px; }
+.away b { color: var(--ink); font: 600 18px/1.3 var(--sans); }
+aside { display: flex; flex-direction: column; min-height: 0; border-radius: var(--r-card); background: var(--side); box-shadow: inset 0 0 0 1px var(--ring); padding: 14px; gap: 10px; }
+aside .head { display: flex; align-items: center; gap: 8px; color: var(--ink2); font: 600 13px/1.3 var(--sans); }
+aside .head svg { width: 16px; height: 16px; color: var(--accent-text); }
+#feed { flex: 1 1 auto; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px; }
+.msg { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 8px; align-items: start; }
+.msg .face { width: 24px; height: 24px; border-radius: 50%; overflow: hidden; background: radial-gradient(#0f2a12, var(--stage)); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 45%, transparent); }
+.msg .face img { width: 100%; height: 100%; object-fit: cover; }
+.msg .face.person { display: grid; place-items: center; background: var(--s3); box-shadow: none; color: var(--ink); font: 700 11px/1 var(--sans); }
+.msg .bubble { border-radius: var(--r-row); padding: 8px 12px; background: var(--s1); box-shadow: inset 0 0 0 1px var(--ring); white-space: pre-wrap; overflow-wrap: anywhere; font: 400 14px/1.5 var(--sans); }
+.msg.person .bubble { background: var(--s2); box-shadow: none; }
+.msg.note .bubble { background: transparent; box-shadow: inset 0 0 0 1px var(--line-soft); color: var(--ink2); }
+.msg .meta { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.msg .meta b { font: 600 12px/1.2 var(--sans); letter-spacing: .07em; text-transform: uppercase; color: var(--ink2); }
+.msg.person .meta b { text-transform: none; letter-spacing: 0; color: var(--ink); }
+.msg .meta time { font: 400 11.5px/1 var(--mono); color: var(--ink3); }
+.empty { color: var(--ink3); font-size: 13px; }
+.composer { display: flex; align-items: flex-end; gap: 8px; padding: 6px 6px 6px 14px; border-radius: var(--r-composer); background: var(--s2); }
+.composer textarea { flex: 1; min-height: 32px; max-height: 140px; resize: none; border: 0; outline: none; background: transparent; color: var(--ink); font: 400 14px/1.5 var(--sans); padding: 6px 0; }
+.composer textarea::placeholder { color: var(--ink3); }
+.composer:focus-within { box-shadow: 0 0 0 2px var(--accent-text); }
+.hint { color: var(--ink3); font-size: 12px; margin: 0; display: flex; gap: 6px; align-items: flex-start; }
+.hint svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+#signin { flex: 1; display: grid; place-items: center; padding: 16px; }
+#signin .card { max-width: 460px; display: grid; gap: 14px; padding: 20px; border-radius: var(--r-card-large); }
+#signin .top { display: flex; align-items: center; gap: 12px; }
+#signin h2 { margin: 0; font: 600 18px/1.3 var(--sans); }
+#signin p { margin: 0; color: var(--ink2); }
+#signin form { display: flex; gap: 8px; }
+#signin input { flex: 1; min-height: 44px; border: 0; border-radius: var(--r-md); background: var(--s2); color: var(--ink); padding: 0 14px; font: 400 14px var(--mono); box-shadow: inset 0 0 0 1px var(--ring); }
+#signin input:focus { outline: 2px solid var(--accent-text); }
+.error { color: var(--red-text); min-height: 1.2em; font-size: 13px; }
+code { font: 400 12.5px var(--mono); color: var(--accent-text); }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-rows: minmax(240px, 56vh) auto; } header .sub { display: none; } }
+
+/* The BRODEC app's view (a desk grant): the screen alone, no chat beside it. */
+body.app-view main > aside, body.app-view #share { display: none; }
+#code-box .code { font: 600 28px/1.2 "Geist Mono", monospace; letter-spacing: .18em; margin: 6px 0; }
+#code-box .muted { opacity: .7; }

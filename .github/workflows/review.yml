@@ -1,0 +1,703 @@
+name: Review
+
+# A second model judges one agent pull request at one commit. Started by
+# tick.yml when a green agent pull request has no verdict that counts for its
+# head: a person pushed to the agent branch, or the default branch moved since
+# the review. (An agent's own commits are reviewed inside work.yml, BEFORE
+# they are pushed.) The tick writes the start into the run ledger first, and
+# the first step of the first job here looks that line up: a run started
+# with a workflow's token that the planner did not decide stops there
+# (scripts/start_check.py). A person in allowed_actors can start one by hand.
+#
+# Never add caching to this workflow.
+#
+# NOTHING from the pull request is checked out or executed. The jobs read the
+# diff, the pull request text and the linked issue through the API, and send
+# them to a model that has no tools. That is why this may run on the lab lane
+# for any repository, public ones included: no repository code reaches the
+# lab, only a diff reaches a model. (The reviewers are reached through an
+# in-cluster gateway, reachable only from the lab.) See docs/security.md.
+#
+# Jobs:
+#   review  GitHub token and the gateway key. Fetches, asks the pre-filter
+#           and the gate reviewer (HTTP calls; no model runs on this
+#           machine) and writes the verdict, unless the gate approved a
+#           change to high-risk paths.
+#   claude  Only then: the second reviewer. One Claude token, no GitHub
+#           credential, an empty job token, no tools. Where the token comes
+#           from is `accounts.source` in business.yml: with `broker` a small
+#           `ticket` job in front of it (no model, nothing of the target
+#           repository) gets a one-time ticket from the account broker, and
+#           this job exchanges it; with `github-secrets` it is the
+#           environment's secret.
+#   report  Only after `claude`. GitHub token. Parses the answer (untrusted)
+#           and writes the verdict; both must have approved.
+#
+# Artifacts are fetched by id and checked against the uploading job's hash.
+#
+# The verdict the planner trusts is written to the `Reviews` ledger in THIS
+# repository, with this workflow's own token and this run's id. The pull request gets a copy of
+# the verdict, for people.
+
+run-name: review ${{ inputs.repo }}#${{ inputs.pr }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository name, without the organisation
+        required: true
+        type: string
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      sha:
+        description: The head commit to review (40 hex characters)
+        required: true
+        type: string
+      runner:
+        description: Runner label (the lab lane)
+        required: true
+        type: string
+      account:
+        description: Claude account for the second reviewer (0 for none)
+        required: false
+        type: string
+        default: "0"
+      task_hash:
+        description: Fingerprint of the issue as the agents were given it (empty if unknown)
+        required: false
+        type: string
+        default: ""
+      epoch:
+        description: When the start label went on (0 if unknown); comments made later open nothing
+        required: false
+        type: string
+        default: "0"
+      author_family:
+        # Which model family wrote the change (docs/how-it-works.md, "Which
+        # model writes"): the review is by another family. The planner sets it
+        # from the run ledger; empty is Claude.
+        description: "Which model family wrote the change: empty for Claude, or gpt (the planner sets it)"
+        required: false
+        type: string
+        default: ""
+      nonce:
+        # Not a secret. The planner writes each start into the run ledger
+        # with a nonce and passes the same one here; the first step of the
+        # first job looks it up (scripts/start_check.py). A person who
+        # starts a run by hand leaves it empty.
+        description: "The nonce of this start in the run ledger (the planner sets it; leave it empty)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+# One review per pull request at a time; a review of a newer commit replaces
+# one in flight.
+concurrency:
+  group: review-${{ inputs.repo }}-${{ inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+  AGENT_ACCOUNT_COUNT: ${{ vars.AGENT_ACCOUNT_COUNT }}
+  IN_REPO: ${{ inputs.repo }}
+  IN_PR: ${{ inputs.pr }}
+  IN_SHA: ${{ inputs.sha }}
+  IN_ACCOUNT: ${{ inputs.account }}
+  IN_AUTHOR_FAMILY: ${{ inputs.author_family }}
+  IN_TASK_HASH: ${{ inputs.task_hash }}
+  IN_EPOCH: ${{ inputs.epoch }}
+
+jobs:
+  # The ledgers this run's start check reads, from the session store in the
+  # lab (docs/sessions.md, "The ledgers in the store"; docs/security.md,
+  # "The engine's ledgers"). Identity only: no GitHub token, no secret, no
+  # model, nothing of a target repository. It hands the next job one file,
+  # this run's own artifact, which names this run and this job; that job
+  # holds the GitHub token and never an identity token. Without the broker,
+  # or whatever goes wrong, it hands nothing on and the next job reads
+  # GitHub, as before: never a failed run.
+  ledgers:
+    name: Fetch the ledgers from the lab
+    if: vars.AGENTS_ENABLED == 'true'
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 5
+    outputs:
+      # The id its upload step reported and the file's SHA-256: the next job
+      # fetches this artifact by its id alone and reads it only after its
+      # hash matched.
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+      out_sha256: ${{ steps.fetch.outputs.out_sha256 }}
+    permissions:
+      contents: read
+      # accounts.source: broker. For one step, "Fetch the ledgers": it asks
+      # GitHub for identity tokens (OIDC) made out to the account broker,
+      # which checks that each is this job's (this workflow, the environment
+      # `agents`) and answers with the ledgers' lines the session store
+      # holds, read only. Nothing else comes of it: no ticket, no feed, no
+      # write. This job may have the permission because it runs no model,
+      # holds no GitHub token and has nothing of a target repository on its
+      # machine; the job it hands its one file to holds the GitHub token and
+      # never an identity token.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        continue-on-error: true
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Fetch the ledgers
+        id: fetch
+        if: vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers/ledgers.json" --only runs
+
+      - name: Hand them to this run's next job
+        id: upload
+        if: steps.fetch.outputs.out_sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ledgers-${{ steps.fetch.outputs.suffix }}
+          path: ${{ runner.temp }}/ledgers/ledgers.json
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
+  review:
+    name: Review
+    # After the ledgers job, whatever became of it: it never stops a run.
+    needs: ledgers
+    # A business with no GitHub App (the repository variable AGENT_APP is
+    # `none`: the sandbox, infrastructure docs/sandbox.md) reviews nothing: a
+    # target repository is reached with the App's token alone. This job is
+    # skipped, so no later one runs (each needs its success or its start
+    # check's output) and nothing is minted (tests/test_no_app.py).
+    if: ${{ !cancelled() && vars.AGENTS_ENABLED == 'true' && vars.AGENT_APP != 'none' }}
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # The Reviews issue in this repository; and this run's start line in
+      # the Runs issue.
+      issues: write
+      # Reading the runs the start check asks about: the one that wrote the
+      # start line, and whether another run used it first.
+      actions: read
+    outputs:
+      # How the start check let this run go on (empty: it did not).
+      start: ${{ steps.start.outputs.start }}
+      suffix: ${{ steps.fetch.outputs.suffix }}
+      scope_digest: ${{ steps.fetch.outputs.scope_digest }}
+      task_hash: ${{ steps.fetch.outputs.task_hash }}
+      # What the fetch made (the prompt, the facts, the pictures) and this
+      # repository's scripts, for the gate's job.
+      work_id: ${{ steps.upload.outputs.artifact-id }}
+      work_sha256: ${{ steps.handover.outputs.work_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The ledgers this run's own `ledgers` job fetched from the lab: by the
+      # id its upload step reported, after it succeeded, then held to the
+      # hash it announced; the scripts read the file only if it also names
+      # this run and that job (agentlib/ledgerread.py `use_file`). None, or
+      # a mismatch: GitHub, as before (the related change). Never a failed run.
+      - name: Take the ledgers from this run's ledgers job
+        if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ledgers.outputs.out_id }}
+          path: ${{ runner.temp }}/ledgers
+
+      - name: Check them against the ledgers job's hash
+        if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != ''
+        continue-on-error: true
+        env:
+          EXPECTED_SHA256: ${{ needs.ledgers.outputs.out_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/ledgers/ledgers.json" | sha256sum -c -
+          mv "$RUNNER_TEMP/ledgers/ledgers.json" "$RUNNER_TEMP/ledgers.json"
+
+      # Before anything else. A run started with a workflow's own token (the
+      # tick's, a work run's hand-over, or any other job's that may start
+      # workflows here) goes on only if the run ledger holds the start line
+      # the planner wrote for exactly this dispatch: its nonce, and a digest
+      # of all its inputs. A person in allowed_actors may start a run by
+      # hand. Until this has passed nothing is installed, no token for
+      # another repository is minted and nothing of one is read; if it
+      # fails, no later job of this run does anything. docs/security.md,
+      # "A start the planner did not decide".
+      - name: Check that the planner started this run
+        id: start
+        env:
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers.json
+          # This workflow's own token: it reads the ledger and the runs.
+          CONTROL_TOKEN: ${{ github.token }}
+          START_INPUTS: ${{ toJSON(inputs) }}
+        run: python3 scripts/start_check.py review --record-hand
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh
+
+      # One repository, by name: read its contents (the diff) and issues,
+      # comment on its pull requests. Nothing else.
+      - name: Mint the App token for the target repository
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.repo }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: write
+
+      - name: Fetch the diff, the pull request and the issue; build the prompt
+        id: fetch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          # To read the first run's acceptance contract from the ledger here.
+          CONTROL_TOKEN: ${{ github.token }}
+        run: python3 scripts/review.py fetch
+
+      # The gate asks the models in a job of its own, with no GitHub
+      # credential (docs/security.md, "The gate's key"): this job hands it
+      # what the fetch made, by artifact, with its hash.
+      - name: Pack the review for the gate's job
+        id: handover
+        run: python3 scripts/review.py handover
+
+      - name: Hand the review to the gate's job
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review-work-${{ steps.fetch.outputs.suffix }}
+          path: ${{ runner.temp }}/review-work.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - name: Remove the prompt and the answer
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/review-work" "$RUNNER_TEMP/review-work.tar" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/review-work" "$RUNNER_TEMP/review-work.tar" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # accounts.source: broker. The gate's one-time ticket (purpose
+  # `review-gate`), which the `gate` job exchanges at the account broker
+  # for the business's model-gateway key: no model key is kept in GitHub
+  # (docs/security.md, "The gate's key"). No model runs here. It runs under
+  # the run's account environment only so the broker can check its identity
+  # (account 0 means no Claude reviewer; account 1 supplies identity only).
+  gateticket:
+    name: Ticket (review-gate)
+    needs: review
+    if: vars.AGENTS_ENABLED == 'true' && needs.review.result == 'success' && needs.review.outputs.work_id != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agent-account-${{ inputs.account == '0' && '1' || inputs.account }}
+    timeout-minutes: 10
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # Asking GitHub for the identity token the broker checks.
+      id-token: write
+    outputs:
+      ticket: ${{ steps.ticket.outputs.ticket }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only, as in every ticket job.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Get a one-time ticket from the account broker
+        id: ticket
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          TICKET_PURPOSE: review-gate
+        run: python3 scripts/account_ticket.py
+
+  # The gate (docs/security.md, "The gate's key"): asks the pre-filter and
+  # the gate reviewer over HTTP, through the in-cluster gateway, so it is on
+  # the lane. It holds the gateway key and no GitHub credential at all (an
+  # empty job token): what the review job fetched comes in, the verdict goes
+  # out, by artifact. With the account broker the key comes for this run's
+  # `review-gate` ticket and the job has no environment; with github-secrets
+  # it is the `agents` environment's REVIEW_GATEWAY_KEY, the one secret it
+  # names.
+  gate:
+    name: Gate (pre-filter and gate reviewer)
+    needs: [review, gateticket]
+    if: vars.AGENTS_ENABLED == 'true' && needs.review.result == 'success' && needs.review.outputs.work_id != '' && needs.gateticket.result == 'success' && needs.gateticket.outputs.ticket != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 50
+    permissions: {}
+    outputs:
+      claude: ${{ steps.gate.outputs.claude }}
+      issue: ${{ steps.gate.outputs.issue }}
+      base: ${{ steps.gate.outputs.base }}
+      # The gate's verdict, and for the second reviewer its prompt: one
+      # artifact, two archives, each with its hash.
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+      out_sha256: ${{ steps.gate.outputs.out_sha256 }}
+      prompt_sha256: ${{ steps.gate.outputs.prompt_sha256 }}
+      # The design judge's record for a visual ticket (docs/media.md): the
+      # report job applies it to the second reviewer's verdict.
+      judge: ${{ steps.gate.outputs.judge }}
+      # The fingerprint and size of the system's list of changed files: the
+      # report job holds the second reviewer's coverage to them.
+      paths_sha256: ${{ steps.gate.outputs.paths_sha256 }}
+      paths_count: ${{ steps.gate.outputs.paths_count }}
+      # The gate's out-of-scope findings (agentlib/ghosttickets.py), written
+      # down by the report job with the second reviewer's.
+      findings: ${{ steps.gate.outputs.findings }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # By artifact id, from the job that made it; never by name.
+      - name: Fetch what the review job fetched
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.review.outputs.work_id }}
+          path: ${{ runner.temp }}/in
+
+      # Nothing in the archive is read before its hash matches the one the
+      # review job announced.
+      - name: Check the hash and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.review.outputs.work_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/review-work.tar" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/review-area"
+          tar -xf "$RUNNER_TEMP/in/review-work.tar" -C "$RUNNER_TEMP/review-area"
+          rm -rf "$RUNNER_TEMP/in"
+
+      - name: Ask the pre-filter and the gate reviewer
+        id: gate
+        timeout-minutes: 45
+        env:
+          # accounts.source: broker. The gateway key, from the account broker
+          # for this run's `review-gate` ticket; no model key is kept in GitHub.
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          GATE_TICKET: ${{ needs.gateticket.outputs.ticket }}
+        run: python3 "$RUNNER_TEMP/review-area/control/scripts/review.py" gate
+
+      - name: Hand the verdict on
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-out-${{ needs.review.outputs.suffix }}
+          path: ${{ runner.temp }}/gate-hand
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/gate-hand" "$RUNNER_TEMP/review-in" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/gate-hand" "$RUNNER_TEMP/review-in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # accounts.source: broker. Gets the one-time ticket that the `claude` job
+  # exchanges for its account's Claude token. No model runs here, and nothing
+  # of a target repository is on this machine: only this repository's own
+  # scripts, checked out at the commit this run was started on. This is the
+  # only kind of job that may ask GitHub for an identity token (OIDC): a job
+  # that can ask for one can ask for one made out to anybody, so a model's
+  # job must never be able to. The environment holds no secret; it puts the
+  # account's number into the identity token, which is where the broker
+  # reads it. docs/security.md, "The account broker".
+  ticket:
+    name: Ticket (review)
+    needs: [review, gate]
+    if: vars.AGENTS_ENABLED == 'true' && needs.gate.result == 'success' && needs.gate.outputs.claude == 'true' && needs.gate.outputs.out_id != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agent-account-${{ inputs.account }}
+    timeout-minutes: 10
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # Asking GitHub for the identity token the broker checks.
+      id-token: write
+    # Not a secret: good for one exchange, at the broker, from inside the
+    # lab, for a few hours. The model's job masks it before it uses it.
+    outputs:
+      ticket: ${{ steps.ticket.outputs.ticket }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only. Nothing is installed on a machine that can ask for
+      # identity tokens; the next step needs Python's standard library alone.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Get a one-time ticket from the account broker
+        id: ticket
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          TICKET_PURPOSE: review
+        run: python3 scripts/account_ticket.py
+
+  claude:
+    name: Second review (Claude, no tools)
+    needs: [review, gate, ticket]
+    if: vars.AGENTS_ENABLED == 'true' && needs.gate.result == 'success' && needs.gate.outputs.claude == 'true' && needs.gate.outputs.out_id != '' && needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''
+    # The shell pool when the business has one (the repository variable
+    # AGENT_SHELL), as in work.yml.
+    runs-on: ${{ vars.AGENT_SHELL || inputs.runner }}
+    timeout-minutes: 20
+    # An empty job token: this job cannot read or write anything on GitHub,
+    # and cannot ask GitHub for an identity token.
+    permissions: {}
+    outputs:
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # By artifact id, from the job that made it; never by name.
+      - name: Fetch what the earlier job prepared
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gate.outputs.out_id }}
+          path: ${{ runner.temp }}/in
+
+      # Nothing in the archive is read before its hash matches the one that
+      # job announced.
+      - name: Check the hash and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.gate.outputs.prompt_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/review-in.tar" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/review-area"
+          tar -xf "$RUNNER_TEMP/in/review-in.tar" -C "$RUNNER_TEMP/review-area"
+          rm -rf "$RUNNER_TEMP/in"
+          bash "$RUNNER_TEMP/review-area/control/scripts/ensure-runner.sh" --bubblewrap
+
+      # accounts.source: broker. This job's one-time ticket (the `ticket` job
+      # got it; no model ran there) is exchanged at the account broker in the
+      # lab for this account's Claude token. The ticket is masked first and is
+      # spent by this; the token is masked before anything else and goes to
+      # the next step only. No answer, or a refusal, ends the job here.
+      - name: Exchange this job's ticket at the account broker
+        id: account
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          ACCOUNT_TICKET: ${{ needs.ticket.outputs.ticket }}
+        run: python3 "$RUNNER_TEMP/review-area/control/scripts/account_token.py"
+
+      - name: Ask Claude (no tools)
+        env:
+          # Claude Code keeps credentials out of the environment of every
+          # process its tools start, and runs them under bubblewrap (the
+          # step above installs it if the runner lacks it).
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.account.outputs.token }}
+        run: python3 "$RUNNER_TEMP/review-area/control/scripts/review.py" claude
+
+      - name: Hand the result on
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review-out-${{ needs.review.outputs.suffix }}
+          path: ${{ runner.temp }}/review-out.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
+
+      # No prompts or transcripts at rest on the runner. The machine is thrown
+      # away after the job; this does not rely on that alone.
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/review-result" "$RUNNER_TEMP/review-home" "$RUNNER_TEMP/review-cli" "$RUNNER_TEMP/review-empty" "$RUNNER_TEMP/review-out.tar" "$RUNNER_TEMP/in" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/review-result" "$RUNNER_TEMP/review-home" "$RUNNER_TEMP/review-cli" "$RUNNER_TEMP/review-empty" "$RUNNER_TEMP/review-out.tar" "$RUNNER_TEMP/in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # The verdict, from the gate's job or from the second reviewer's after it:
+  # this job alone writes it down. Also when the review job failed after the
+  # start check let the run go on (an "unavailable" verdict, so the planner
+  # counts the try); never when the start check did not.
+  report:
+    name: Write the verdict
+    needs: [review, gate, claude]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.review.outputs.start != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    # The step that writes the verdict waits up to 30 minutes for GitHub's
+    # rate limit (scripts/review.py REPORT_LIMIT_WAIT); the rest takes a few.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+      # Deleting this run's artifacts (they hold a diff).
+      actions: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh
+
+      - name: Mint the App token for the target repository
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.repo }}
+          permission-issues: read
+          permission-pull-requests: write
+
+      - name: Fetch the second reviewer's answer
+        if: needs.claude.result == 'success' && needs.claude.outputs.out_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.claude.outputs.out_id }}
+          path: ${{ runner.temp }}/out
+
+      - name: Fetch the gate's verdict
+        if: needs.gate.result == 'success' && needs.gate.outputs.out_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gate.outputs.out_id }}
+          path: ${{ runner.temp }}/gate
+
+      - name: Write the verdict
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          CONTROL_TOKEN: ${{ github.token }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          GATE_TAR: ${{ runner.temp }}/gate/gate-out.tar
+          GATE_SHA256: ${{ needs.gate.outputs.out_sha256 }}
+          HANDOFF_TAR: ${{ runner.temp }}/out/review-out.tar
+          CLAUDE_RESULT: ${{ needs.claude.result }}
+          REVIEW_ISSUE: ${{ needs.gate.outputs.issue }}
+          SCOPE_DIGEST: ${{ needs.review.outputs.scope_digest }}
+          REVIEW_TASK_HASH: ${{ needs.review.outputs.task_hash }}
+          REVIEW_BASE: ${{ needs.gate.outputs.base }}
+          REVIEW_PATHS_SHA256: ${{ needs.gate.outputs.paths_sha256 }}
+          REVIEW_PATHS_COUNT: ${{ needs.gate.outputs.paths_count }}
+          REVIEW_FINDINGS: ${{ needs.gate.outputs.findings }}
+          REVIEW_JUDGE: ${{ needs.gate.outputs.judge }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/review.py report
+
+      # GitHub's rate limit kept the finished verdict from being written
+      # within the step's wait: the step left exactly what it would have
+      # written, with the head commit and this run's id, in one file. Kept
+      # as this run's artifact (this attempt's suffix: a re-run's upload
+      # never meets an earlier attempt's name); the next tick's planner checks it and writes
+      # it to the Reviews ledger as this run's verdict, once
+      # (scripts/agentlib/keptverdict.py; docs/security.md, "A verdict kept
+      # for the next tick"). No file, nothing uploaded.
+      - name: Keep the unwritten verdict for the next tick
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review-kept-verdict-${{ needs.review.outputs.suffix }}
+          path: ${{ runner.temp }}/review-kept/kept-verdict.json
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
+
+      - name: Remove the answer
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/out" "$RUNNER_TEMP/gate" "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/review-taken" "$RUNNER_TEMP/review-kept" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/gate" "$RUNNER_TEMP/agent-review" "$RUNNER_TEMP/review-taken" "$RUNNER_TEMP/review-kept" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # The verdict is in (from the review job, or the report job after the
+  # second reviewer): the tick merges an approval, starts a fix round or
+  # asks a person now, not at the next beat (docs/how-it-works.md, "What
+  # starts a tick"). This workflow's own token, one script, nothing else.
+  wake:
+    name: Wake the tick
+    needs: [review, report]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.review.result == 'success'
+    runs-on: ${{ inputs.runner }}
+    # The default branch only, like every job here with a GitHub token.
+    environment: agents
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # Starting tick.yml.
+      actions: write
+    steps:
+      - name: Check out this repository's scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Wake the tick
+        continue-on-error: true
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+        run: python3 scripts/wake_tick.py review

@@ -1,0 +1,11 @@
+-- The dashboards' statistics (docs/sessions.md, "Statistics"): `GET
+-- /v1/stats` reads a company's events of a few types over a window of time
+-- (merges, starts, verdicts, the tracker's cycles). Without this the only way
+-- to them is through a company's whole log (the primary key leads with the
+-- session), which grows with every tick; with it each read is a range.
+--
+-- Additive only: one index, no change to any row, table, grant or policy.
+-- Run once at start in the migration's one transaction, like the others; on
+-- a log of a year (a few hundred thousand rows) it builds in about a second,
+-- during which appends wait.
+CREATE INDEX IF NOT EXISTS event_type_time ON event (tenant_id, type, occurred_at);

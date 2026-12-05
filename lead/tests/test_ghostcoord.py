@@ -1,0 +1,45 @@
+import json
+import unittest
+
+from test_lead import Base, Server
+import lead
+
+
+class GhostCoordination(Base):
+    def setUp(self):
+        super().setUp()
+        self.request_number = 0
+
+    def ask(self, receipt):
+        self.request_number += 1
+        server = Server(self, lambda method, path, body: (200, json.dumps(receipt).encode(), "application/json"))
+        app = self.make(lead.parse_settings(json.dumps(self.settings_dict(
+            sessions_url=server.url, sessions_token_file=self.settings.broker_token_file))))
+        return app.intake({"text": "Nudge them", "ref": f"$receipt-{self.request_number}", "provenance": "owner_verified", "channel": "brodec-dm",
+                           "received_at": "2026-12-03T20:00:00Z"})
+
+    def test_malformed_receipts_never_claim_coordination(self):
+        for rows in ([None], [{"http_status": 200}], [{"http_status": 200, "state": "queued", "message_id": "m1", "delivery": "now"}],
+                     [{"http_status": 200, "state": "queued", "message_id": "m1", "delivery": {"when": "unknown"}}]):
+            with self.subTest(rows=rows):
+                answer = self.ask({"schema": 1, "command_id": "a" * 64, "receipts": rows, "recipients": 1,
+                                   "counts": dict(active=1, next_run=0, pending=0, ended=0, refused=0, inactive=0)})
+                self.assertEqual(answer["outcome"], "kept")
+        self.assertEqual(self.gateway.seen, [])
+        self.assertEqual(self.broker.seen, [])
+
+    def test_held_and_refused_messages_are_not_counted_as_delivered(self):
+        rows = [{"http_status": 200, "state": "held", "delivery": {"when": "now"}},
+                {"http_status": 409, "error": "not_enabled"}, {"http_status": 200, "state": "expired"}]
+        answer = self.ask({"schema": 1, "command_id": "a" * 64, "receipts": rows, "recipients": 114,
+                           "counts": dict(active=0, next_run=0, pending=111, ended=0, refused=2, inactive=1)})
+        self.assertEqual(answer["outcome"], "coordinated")
+        self.assertIn("0 active recipients", answer["line"])
+        self.assertIn("0 queued for their next run", answer["line"])
+        self.assertIn("2 held or refused", answer["line"])
+        self.assertIn("1 no longer deliverable", answer["line"])
+        self.assertIn("111 awaiting delivery", answer["line"])
+
+
+if __name__ == "__main__":
+    unittest.main()

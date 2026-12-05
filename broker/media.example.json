@@ -1,0 +1,12 @@
+{
+  "voice_url": "http://voice.voice.svc.cluster.local:7860",
+  "storage": {"endpoint": "http://rustfs-svc.rustfs.svc.cluster.local:9000", "bucket": "agent-media", "region": "us-east-1"},
+  "media_url": "http://agent-broker.agent-broker.svc.cluster.local:8084",
+  "grant_seconds": 14400,
+  "painter": {"url": "http://comfyui.comfyui.svc.cluster.local:8188", "unet": "qwen_image_2512_fp8_e4m3fn.safetensors",
+              "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "vae": "qwen_image_vae.safetensors",
+              "lora": "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors"},
+  "businesses": {
+    "example": {"purposes": ["author", "schedule"], "voices": {"vector": "bf3fe4beef178e35", "default": "default"}, "paint": true}
+  }
+}

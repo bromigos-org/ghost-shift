@@ -1,0 +1,1452 @@
+{
+ "schema": 1,
+ "taken_at": "2026-11-29T12:00:00Z",
+ "org": "acme",
+ "window_hours": 24,
+ "exclude_patterns": [
+  "paused-product"
+ ],
+ "repos": [
+  {
+   "name": "app",
+   "visibility": "private",
+   "default_branch": "main"
+  },
+  {
+   "name": "lab",
+   "visibility": "private",
+   "default_branch": "master"
+  }
+ ],
+ "jobs": [
+  {
+   "repo": "app",
+   "run_id": 1000,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5000,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T13:00:00Z",
+   "started_at": "2026-11-28T13:00:24Z",
+   "completed_at": "2026-11-28T13:12:24Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x0",
+   "url": "https://github.com/acme/app/actions/runs/1000/job/5000"
+  },
+  {
+   "repo": "app",
+   "run_id": 1001,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5001,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T13:35:00Z",
+   "started_at": "2026-11-28T13:35:48Z",
+   "completed_at": "2026-11-28T13:47:48Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x1",
+   "url": "https://github.com/acme/app/actions/runs/1001/job/5001"
+  },
+  {
+   "repo": "app",
+   "run_id": 1002,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5002,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T14:10:00Z",
+   "started_at": "2026-11-28T14:11:30Z",
+   "completed_at": "2026-11-28T14:23:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x2",
+   "url": "https://github.com/acme/app/actions/runs/1002/job/5002"
+  },
+  {
+   "repo": "app",
+   "run_id": 1003,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5003,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T14:45:00Z",
+   "started_at": "2026-11-28T14:47:00Z",
+   "completed_at": "2026-11-28T14:59:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x3",
+   "url": "https://github.com/acme/app/actions/runs/1003/job/5003"
+  },
+  {
+   "repo": "app",
+   "run_id": 1004,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5004,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T15:20:00Z",
+   "started_at": "2026-11-28T15:22:30Z",
+   "completed_at": "2026-11-28T15:34:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x4",
+   "url": "https://github.com/acme/app/actions/runs/1004/job/5004"
+  },
+  {
+   "repo": "app",
+   "run_id": 1005,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5005,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T15:55:00Z",
+   "started_at": "2026-11-28T15:58:06Z",
+   "completed_at": "2026-11-28T16:10:06Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x5",
+   "url": "https://github.com/acme/app/actions/runs/1005/job/5005"
+  },
+  {
+   "repo": "app",
+   "run_id": 1006,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5006,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T16:30:00Z",
+   "started_at": "2026-11-28T16:34:00Z",
+   "completed_at": "2026-11-28T16:46:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x6",
+   "url": "https://github.com/acme/app/actions/runs/1006/job/5006"
+  },
+  {
+   "repo": "app",
+   "run_id": 1007,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5007,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T17:05:00Z",
+   "started_at": "2026-11-28T17:09:24Z",
+   "completed_at": "2026-11-28T17:21:24Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x7",
+   "url": "https://github.com/acme/app/actions/runs/1007/job/5007"
+  },
+  {
+   "repo": "app",
+   "run_id": 1008,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5008,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T17:40:00Z",
+   "started_at": "2026-11-28T17:45:12Z",
+   "completed_at": "2026-11-28T17:57:12Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x8",
+   "url": "https://github.com/acme/app/actions/runs/1008/job/5008"
+  },
+  {
+   "repo": "app",
+   "run_id": 1009,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5009,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T18:15:00Z",
+   "started_at": "2026-11-28T18:21:00Z",
+   "completed_at": "2026-11-28T18:33:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x9",
+   "url": "https://github.com/acme/app/actions/runs/1009/job/5009"
+  },
+  {
+   "repo": "app",
+   "run_id": 1010,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5010,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T18:50:00Z",
+   "started_at": "2026-11-28T18:57:18Z",
+   "completed_at": "2026-11-28T19:09:18Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x10",
+   "url": "https://github.com/acme/app/actions/runs/1010/job/5010"
+  },
+  {
+   "repo": "app",
+   "run_id": 1011,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5011,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T19:25:00Z",
+   "started_at": "2026-11-28T19:33:00Z",
+   "completed_at": "2026-11-28T19:45:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x11",
+   "url": "https://github.com/acme/app/actions/runs/1011/job/5011"
+  },
+  {
+   "repo": "app",
+   "run_id": 1012,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5012,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T20:00:00Z",
+   "started_at": "2026-11-28T20:09:06Z",
+   "completed_at": "2026-11-28T20:21:06Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x12",
+   "url": "https://github.com/acme/app/actions/runs/1012/job/5012"
+  },
+  {
+   "repo": "app",
+   "run_id": 1013,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5013,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T20:35:00Z",
+   "started_at": "2026-11-28T20:44:54Z",
+   "completed_at": "2026-11-28T20:56:54Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x13",
+   "url": "https://github.com/acme/app/actions/runs/1013/job/5013"
+  },
+  {
+   "repo": "app",
+   "run_id": 1014,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5014,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T21:10:00Z",
+   "started_at": "2026-11-28T21:20:12Z",
+   "completed_at": "2026-11-28T21:32:12Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x14",
+   "url": "https://github.com/acme/app/actions/runs/1014/job/5014"
+  },
+  {
+   "repo": "app",
+   "run_id": 1015,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5015,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T21:45:00Z",
+   "started_at": "2026-11-28T21:55:30Z",
+   "completed_at": "2026-11-28T22:07:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x15",
+   "url": "https://github.com/acme/app/actions/runs/1015/job/5015"
+  },
+  {
+   "repo": "app",
+   "run_id": 1016,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5016,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T22:20:00Z",
+   "started_at": "2026-11-28T22:30:36Z",
+   "completed_at": "2026-11-28T22:42:36Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x16",
+   "url": "https://github.com/acme/app/actions/runs/1016/job/5016"
+  },
+  {
+   "repo": "app",
+   "run_id": 1017,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5017,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T22:55:00Z",
+   "started_at": "2026-11-28T23:05:42Z",
+   "completed_at": "2026-11-28T23:17:42Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x17",
+   "url": "https://github.com/acme/app/actions/runs/1017/job/5017"
+  },
+  {
+   "repo": "app",
+   "run_id": 1018,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5018,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-28T23:30:00Z",
+   "started_at": "2026-11-28T23:40:42Z",
+   "completed_at": "2026-11-28T23:52:42Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x18",
+   "url": "https://github.com/acme/app/actions/runs/1018/job/5018"
+  },
+  {
+   "repo": "app",
+   "run_id": 1019,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5019,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T00:05:00Z",
+   "started_at": "2026-11-29T00:15:48Z",
+   "completed_at": "2026-11-29T00:27:48Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x19",
+   "url": "https://github.com/acme/app/actions/runs/1019/job/5019"
+  },
+  {
+   "repo": "app",
+   "run_id": 1020,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5020,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T00:40:00Z",
+   "started_at": "2026-11-29T00:51:00Z",
+   "completed_at": "2026-11-29T01:03:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x20",
+   "url": "https://github.com/acme/app/actions/runs/1020/job/5020"
+  },
+  {
+   "repo": "app",
+   "run_id": 1021,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5021,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T01:15:00Z",
+   "started_at": "2026-11-29T01:27:30Z",
+   "completed_at": "2026-11-29T01:39:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x21",
+   "url": "https://github.com/acme/app/actions/runs/1021/job/5021"
+  },
+  {
+   "repo": "app",
+   "run_id": 1022,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5022,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T01:50:00Z",
+   "started_at": "2026-11-29T02:04:00Z",
+   "completed_at": "2026-11-29T02:16:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x22",
+   "url": "https://github.com/acme/app/actions/runs/1022/job/5022"
+  },
+  {
+   "repo": "app",
+   "run_id": 1023,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5023,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T02:25:00Z",
+   "started_at": "2026-11-29T02:41:00Z",
+   "completed_at": "2026-11-29T02:53:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x23",
+   "url": "https://github.com/acme/app/actions/runs/1023/job/5023"
+  },
+  {
+   "repo": "app",
+   "run_id": 1024,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5024,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T03:00:00Z",
+   "started_at": "2026-11-29T03:18:30Z",
+   "completed_at": "2026-11-29T03:30:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x24",
+   "url": "https://github.com/acme/app/actions/runs/1024/job/5024"
+  },
+  {
+   "repo": "app",
+   "run_id": 1025,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5025,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T03:35:00Z",
+   "started_at": "2026-11-29T03:56:00Z",
+   "completed_at": "2026-11-29T04:08:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x25",
+   "url": "https://github.com/acme/app/actions/runs/1025/job/5025"
+  },
+  {
+   "repo": "app",
+   "run_id": 1026,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5026,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T04:10:00Z",
+   "started_at": "2026-11-29T04:34:00Z",
+   "completed_at": "2026-11-29T04:46:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x26",
+   "url": "https://github.com/acme/app/actions/runs/1026/job/5026"
+  },
+  {
+   "repo": "app",
+   "run_id": 1027,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5027,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T04:45:00Z",
+   "started_at": "2026-11-29T05:12:30Z",
+   "completed_at": "2026-11-29T05:24:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x27",
+   "url": "https://github.com/acme/app/actions/runs/1027/job/5027"
+  },
+  {
+   "repo": "app",
+   "run_id": 1028,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5028,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T05:20:00Z",
+   "started_at": "2026-11-29T05:51:00Z",
+   "completed_at": "2026-11-29T06:03:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x28",
+   "url": "https://github.com/acme/app/actions/runs/1028/job/5028"
+  },
+  {
+   "repo": "app",
+   "run_id": 1029,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5029,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T05:55:00Z",
+   "started_at": "2026-11-29T06:30:00Z",
+   "completed_at": "2026-11-29T06:42:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x29",
+   "url": "https://github.com/acme/app/actions/runs/1029/job/5029"
+  },
+  {
+   "repo": "app",
+   "run_id": 1030,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5030,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T06:30:00Z",
+   "started_at": "2026-11-29T07:09:00Z",
+   "completed_at": "2026-11-29T07:21:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x30",
+   "url": "https://github.com/acme/app/actions/runs/1030/job/5030"
+  },
+  {
+   "repo": "app",
+   "run_id": 1031,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5031,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T07:05:00Z",
+   "started_at": "2026-11-29T07:49:00Z",
+   "completed_at": "2026-11-29T08:01:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x31",
+   "url": "https://github.com/acme/app/actions/runs/1031/job/5031"
+  },
+  {
+   "repo": "app",
+   "run_id": 1032,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5032,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T07:40:00Z",
+   "started_at": "2026-11-29T08:28:30Z",
+   "completed_at": "2026-11-29T08:40:30Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x32",
+   "url": "https://github.com/acme/app/actions/runs/1032/job/5032"
+  },
+  {
+   "repo": "app",
+   "run_id": 1033,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5033,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T08:15:00Z",
+   "started_at": "2026-11-29T09:06:00Z",
+   "completed_at": "2026-11-29T09:18:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x33",
+   "url": "https://github.com/acme/app/actions/runs/1033/job/5033"
+  },
+  {
+   "repo": "app",
+   "run_id": 1034,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5034,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T08:50:00Z",
+   "started_at": "2026-11-29T09:42:36Z",
+   "completed_at": "2026-11-29T09:54:36Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x34",
+   "url": "https://github.com/acme/app/actions/runs/1034/job/5034"
+  },
+  {
+   "repo": "app",
+   "run_id": 1035,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5035,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T09:25:00Z",
+   "started_at": "2026-11-29T10:20:00Z",
+   "completed_at": "2026-11-29T10:32:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x35",
+   "url": "https://github.com/acme/app/actions/runs/1035/job/5035"
+  },
+  {
+   "repo": "app",
+   "run_id": 1036,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5036,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T10:00:00Z",
+   "started_at": "2026-11-29T11:00:12Z",
+   "completed_at": "2026-11-29T11:12:12Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x36",
+   "url": "https://github.com/acme/app/actions/runs/1036/job/5036"
+  },
+  {
+   "repo": "app",
+   "run_id": 1037,
+   "workflow": "Image",
+   "event": "push",
+   "job_id": 5037,
+   "name": "Build the image",
+   "labels": [
+    "lab-ci-docker"
+   ],
+   "created_at": "2026-11-29T10:35:00Z",
+   "started_at": "2026-11-29T11:38:42Z",
+   "completed_at": "2026-11-29T11:50:42Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-docker-x37",
+   "url": "https://github.com/acme/app/actions/runs/1037/job/5037"
+  },
+  {
+   "repo": "app",
+   "run_id": 2000,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6000,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T16:00:00Z",
+   "started_at": "2026-11-28T16:00:20Z",
+   "completed_at": "2026-11-28T16:08:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x0",
+   "url": "https://github.com/acme/app/actions/runs/2000/job/6000"
+  },
+  {
+   "repo": "app",
+   "run_id": 2001,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6001,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T16:29:00Z",
+   "started_at": "2026-11-28T16:29:20Z",
+   "completed_at": "2026-11-28T16:37:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x1",
+   "url": "https://github.com/acme/app/actions/runs/2001/job/6001"
+  },
+  {
+   "repo": "app",
+   "run_id": 2002,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6002,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T16:58:00Z",
+   "started_at": "2026-11-28T16:58:20Z",
+   "completed_at": "2026-11-28T17:06:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x2",
+   "url": "https://github.com/acme/app/actions/runs/2002/job/6002"
+  },
+  {
+   "repo": "app",
+   "run_id": 2003,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6003,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T17:27:00Z",
+   "started_at": "2026-11-28T17:27:20Z",
+   "completed_at": "2026-11-28T17:35:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x3",
+   "url": "https://github.com/acme/app/actions/runs/2003/job/6003"
+  },
+  {
+   "repo": "app",
+   "run_id": 2004,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6004,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T17:56:00Z",
+   "started_at": "2026-11-28T17:56:20Z",
+   "completed_at": "2026-11-28T18:04:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x4",
+   "url": "https://github.com/acme/app/actions/runs/2004/job/6004"
+  },
+  {
+   "repo": "app",
+   "run_id": 2005,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6005,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T18:25:00Z",
+   "started_at": "2026-11-28T18:25:20Z",
+   "completed_at": "2026-11-28T18:33:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x5",
+   "url": "https://github.com/acme/app/actions/runs/2005/job/6005"
+  },
+  {
+   "repo": "app",
+   "run_id": 2006,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6006,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T18:54:00Z",
+   "started_at": "2026-11-28T18:54:20Z",
+   "completed_at": "2026-11-28T19:02:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x6",
+   "url": "https://github.com/acme/app/actions/runs/2006/job/6006"
+  },
+  {
+   "repo": "app",
+   "run_id": 2007,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6007,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T19:23:00Z",
+   "started_at": "2026-11-28T19:23:20Z",
+   "completed_at": "2026-11-28T19:31:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x7",
+   "url": "https://github.com/acme/app/actions/runs/2007/job/6007"
+  },
+  {
+   "repo": "app",
+   "run_id": 2008,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6008,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T19:52:00Z",
+   "started_at": "2026-11-28T19:52:20Z",
+   "completed_at": "2026-11-28T20:00:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x8",
+   "url": "https://github.com/acme/app/actions/runs/2008/job/6008"
+  },
+  {
+   "repo": "app",
+   "run_id": 2009,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6009,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T20:21:00Z",
+   "started_at": "2026-11-28T20:21:20Z",
+   "completed_at": "2026-11-28T20:29:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x9",
+   "url": "https://github.com/acme/app/actions/runs/2009/job/6009"
+  },
+  {
+   "repo": "app",
+   "run_id": 2010,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6010,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T20:50:00Z",
+   "started_at": "2026-11-28T20:50:20Z",
+   "completed_at": "2026-11-28T20:58:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x10",
+   "url": "https://github.com/acme/app/actions/runs/2010/job/6010"
+  },
+  {
+   "repo": "app",
+   "run_id": 2011,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6011,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T21:19:00Z",
+   "started_at": "2026-11-28T21:19:20Z",
+   "completed_at": "2026-11-28T21:27:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x11",
+   "url": "https://github.com/acme/app/actions/runs/2011/job/6011"
+  },
+  {
+   "repo": "app",
+   "run_id": 2012,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6012,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T21:48:00Z",
+   "started_at": "2026-11-28T21:48:20Z",
+   "completed_at": "2026-11-28T21:56:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x12",
+   "url": "https://github.com/acme/app/actions/runs/2012/job/6012"
+  },
+  {
+   "repo": "app",
+   "run_id": 2013,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6013,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T22:17:00Z",
+   "started_at": "2026-11-28T22:17:20Z",
+   "completed_at": "2026-11-28T22:25:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x13",
+   "url": "https://github.com/acme/app/actions/runs/2013/job/6013"
+  },
+  {
+   "repo": "app",
+   "run_id": 2014,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6014,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T22:46:00Z",
+   "started_at": "2026-11-28T22:46:20Z",
+   "completed_at": "2026-11-28T22:54:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x14",
+   "url": "https://github.com/acme/app/actions/runs/2014/job/6014"
+  },
+  {
+   "repo": "app",
+   "run_id": 2015,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6015,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T23:15:00Z",
+   "started_at": "2026-11-28T23:15:20Z",
+   "completed_at": "2026-11-28T23:23:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x15",
+   "url": "https://github.com/acme/app/actions/runs/2015/job/6015"
+  },
+  {
+   "repo": "app",
+   "run_id": 2016,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6016,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-28T23:44:00Z",
+   "started_at": "2026-11-28T23:44:20Z",
+   "completed_at": "2026-11-28T23:52:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x16",
+   "url": "https://github.com/acme/app/actions/runs/2016/job/6016"
+  },
+  {
+   "repo": "app",
+   "run_id": 2017,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6017,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T00:13:00Z",
+   "started_at": "2026-11-29T00:13:20Z",
+   "completed_at": "2026-11-29T00:21:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x17",
+   "url": "https://github.com/acme/app/actions/runs/2017/job/6017"
+  },
+  {
+   "repo": "app",
+   "run_id": 2018,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6018,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T00:42:00Z",
+   "started_at": "2026-11-29T00:42:20Z",
+   "completed_at": "2026-11-29T00:50:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x18",
+   "url": "https://github.com/acme/app/actions/runs/2018/job/6018"
+  },
+  {
+   "repo": "app",
+   "run_id": 2019,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6019,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T01:11:00Z",
+   "started_at": "2026-11-29T01:11:20Z",
+   "completed_at": "2026-11-29T01:19:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x19",
+   "url": "https://github.com/acme/app/actions/runs/2019/job/6019"
+  },
+  {
+   "repo": "app",
+   "run_id": 2020,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6020,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T01:40:00Z",
+   "started_at": "2026-11-29T01:40:20Z",
+   "completed_at": "2026-11-29T01:48:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x20",
+   "url": "https://github.com/acme/app/actions/runs/2020/job/6020"
+  },
+  {
+   "repo": "app",
+   "run_id": 2021,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6021,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T02:09:00Z",
+   "started_at": "2026-11-29T02:09:20Z",
+   "completed_at": "2026-11-29T02:17:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x21",
+   "url": "https://github.com/acme/app/actions/runs/2021/job/6021"
+  },
+  {
+   "repo": "app",
+   "run_id": 2022,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6022,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T02:38:00Z",
+   "started_at": "2026-11-29T02:38:20Z",
+   "completed_at": "2026-11-29T02:46:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x22",
+   "url": "https://github.com/acme/app/actions/runs/2022/job/6022"
+  },
+  {
+   "repo": "app",
+   "run_id": 2023,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6023,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T03:07:00Z",
+   "started_at": "2026-11-29T03:07:20Z",
+   "completed_at": "2026-11-29T03:15:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x23",
+   "url": "https://github.com/acme/app/actions/runs/2023/job/6023"
+  },
+  {
+   "repo": "app",
+   "run_id": 2024,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6024,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T03:36:00Z",
+   "started_at": "2026-11-29T03:36:20Z",
+   "completed_at": "2026-11-29T03:44:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x24",
+   "url": "https://github.com/acme/app/actions/runs/2024/job/6024"
+  },
+  {
+   "repo": "app",
+   "run_id": 2025,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6025,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T04:05:00Z",
+   "started_at": "2026-11-29T04:05:20Z",
+   "completed_at": "2026-11-29T04:13:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x25",
+   "url": "https://github.com/acme/app/actions/runs/2025/job/6025"
+  },
+  {
+   "repo": "app",
+   "run_id": 2026,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6026,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T04:34:00Z",
+   "started_at": "2026-11-29T04:34:20Z",
+   "completed_at": "2026-11-29T04:42:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x26",
+   "url": "https://github.com/acme/app/actions/runs/2026/job/6026"
+  },
+  {
+   "repo": "app",
+   "run_id": 2027,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6027,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T05:03:00Z",
+   "started_at": "2026-11-29T05:03:20Z",
+   "completed_at": "2026-11-29T05:11:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x27",
+   "url": "https://github.com/acme/app/actions/runs/2027/job/6027"
+  },
+  {
+   "repo": "app",
+   "run_id": 2028,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6028,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T05:32:00Z",
+   "started_at": "2026-11-29T05:32:20Z",
+   "completed_at": "2026-11-29T05:40:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x28",
+   "url": "https://github.com/acme/app/actions/runs/2028/job/6028"
+  },
+  {
+   "repo": "app",
+   "run_id": 2029,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6029,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T06:01:00Z",
+   "started_at": "2026-11-29T06:01:20Z",
+   "completed_at": "2026-11-29T06:09:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x29",
+   "url": "https://github.com/acme/app/actions/runs/2029/job/6029"
+  },
+  {
+   "repo": "app",
+   "run_id": 2030,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6030,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T06:30:00Z",
+   "started_at": "2026-11-29T06:30:20Z",
+   "completed_at": "2026-11-29T06:38:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x30",
+   "url": "https://github.com/acme/app/actions/runs/2030/job/6030"
+  },
+  {
+   "repo": "app",
+   "run_id": 2031,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6031,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T06:59:00Z",
+   "started_at": "2026-11-29T06:59:20Z",
+   "completed_at": "2026-11-29T07:07:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x31",
+   "url": "https://github.com/acme/app/actions/runs/2031/job/6031"
+  },
+  {
+   "repo": "app",
+   "run_id": 2032,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6032,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T07:28:00Z",
+   "started_at": "2026-11-29T07:28:20Z",
+   "completed_at": "2026-11-29T07:36:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x32",
+   "url": "https://github.com/acme/app/actions/runs/2032/job/6032"
+  },
+  {
+   "repo": "app",
+   "run_id": 2033,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6033,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T07:57:00Z",
+   "started_at": "2026-11-29T07:57:20Z",
+   "completed_at": "2026-11-29T08:05:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x33",
+   "url": "https://github.com/acme/app/actions/runs/2033/job/6033"
+  },
+  {
+   "repo": "app",
+   "run_id": 2034,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6034,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T08:26:00Z",
+   "started_at": "2026-11-29T08:26:20Z",
+   "completed_at": "2026-11-29T08:34:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x34",
+   "url": "https://github.com/acme/app/actions/runs/2034/job/6034"
+  },
+  {
+   "repo": "app",
+   "run_id": 2035,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6035,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T08:55:00Z",
+   "started_at": "2026-11-29T08:55:20Z",
+   "completed_at": "2026-11-29T09:03:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x35",
+   "url": "https://github.com/acme/app/actions/runs/2035/job/6035"
+  },
+  {
+   "repo": "app",
+   "run_id": 2036,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6036,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T09:24:00Z",
+   "started_at": "2026-11-29T09:24:20Z",
+   "completed_at": "2026-11-29T09:32:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x36",
+   "url": "https://github.com/acme/app/actions/runs/2036/job/6036"
+  },
+  {
+   "repo": "app",
+   "run_id": 2037,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6037,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T09:53:00Z",
+   "started_at": "2026-11-29T09:53:20Z",
+   "completed_at": "2026-11-29T10:01:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x37",
+   "url": "https://github.com/acme/app/actions/runs/2037/job/6037"
+  },
+  {
+   "repo": "app",
+   "run_id": 2038,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6038,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T10:22:00Z",
+   "started_at": "2026-11-29T10:22:20Z",
+   "completed_at": "2026-11-29T10:30:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x38",
+   "url": "https://github.com/acme/app/actions/runs/2038/job/6038"
+  },
+  {
+   "repo": "app",
+   "run_id": 2039,
+   "workflow": "CI",
+   "event": "pull_request",
+   "job_id": 6039,
+   "name": "Tests",
+   "labels": [
+    "lab-ci-general"
+   ],
+   "created_at": "2026-11-29T10:51:00Z",
+   "started_at": "2026-11-29T10:51:20Z",
+   "completed_at": "2026-11-29T10:59:00Z",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_name": "lab-ci-general-x39",
+   "url": "https://github.com/acme/app/actions/runs/2039/job/6039"
+  }
+ ],
+ "jobs_truncated": false,
+ "lanes": [
+  {
+   "label": "lab-ci-docker",
+   "namespace": "runners-ci-docker",
+   "max_runners": 1,
+   "file": "helm/arc-runners/values.yaml",
+   "line": 1061
+  },
+  {
+   "label": "lab-ci-general",
+   "namespace": "runners-ci-general",
+   "max_runners": 6,
+   "file": "helm/arc-runners/values.yaml",
+   "line": 1120
+  }
+ ],
+ "lanes_changed_at": "2026-11-20T18:00:00Z",
+ "failed_runs": [],
+ "stacked_pulls": [],
+ "pins": [],
+ "tag_runs": [],
+ "releases": [],
+ "could_not_fetch": [],
+ "lab_repo": "lab"
+}

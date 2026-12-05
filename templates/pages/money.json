@@ -1,0 +1,486 @@
+{
+ "schema": 1,
+ "name": "money",
+ "title": "Money",
+ "about": "Revenue, costs and margins, where we make and lose money, and the way to our goals",
+ "topics": [
+  "money",
+  "revenue",
+  "costs",
+  "margin",
+  "goals"
+ ],
+ "audience": "owners",
+ "pinned": true,
+ "layout": "grid",
+ "widgets": [
+  {
+   "id": "mrr",
+   "kind": "number",
+   "title": "MRR",
+   "size": "compact",
+   "hint": "Monthly recurring revenue now, against the start of the month",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "mrr",
+    "previous": "mrr_bridge.start"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "paying",
+   "kind": "number",
+   "title": "Paying customers",
+   "size": "compact",
+   "hint": "Customers paying now, on a plan or a pack, against 30 days ago",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "paying_total",
+    "previous": "paying_total_prev_30d"
+   },
+   "every": 3600
+  },
+  {
+   "id": "margin",
+   "kind": "number",
+   "title": "Gross margin",
+   "size": "compact",
+   "hint": "Revenue less the cost of serving it (AI, cloud), the last 30 days against the 30 before",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "gross_margin_pct_30d",
+    "previous": "gross_margin_pct_prev_30d"
+   },
+   "every": 3600,
+   "options": {
+    "format": "number",
+    "unit": "%"
+   }
+  },
+  {
+   "id": "net",
+   "kind": "number",
+   "title": "Net revenue, 30 days",
+   "size": "compact",
+   "hint": "Revenue after refunds and fees, the last 30 days against the 30 before",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "net_revenue_30d",
+    "previous": "net_revenue_prev_30d"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "ai-cost",
+   "kind": "number",
+   "title": "AI cost, 30 days",
+   "size": "compact",
+   "hint": "What the AI providers cost over the last 30 days, against the 30 before",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "value": "ai_cost_30d",
+    "previous": "ai_cost_prev_30d"
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true,
+    "lower_is_better": true
+   }
+  },
+  {
+   "id": "goal-paying",
+   "kind": "progress",
+   "title": "New paying customers toward O1",
+   "size": "standard",
+   "hint": "O1: new paying customers in 30 days equal to 2% of the 30 days' visitors, by 2027-01-31",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "value": "new_paying_30d",
+    "previous": "new_paying_prev_30d",
+    "target": "visitors_30d"
+   },
+   "options": {
+    "target_scale": 0.02,
+    "agreed": true,
+    "goal": "O1, by 2027-01-31",
+    "look": "coins",
+    "target_hint": "Target = 2% of the last 30 days' visitors (visitors_30d × 0.02) new paying customers in those 30 days, worked out live"
+   }
+  },
+  {
+   "id": "goal-mrr",
+   "kind": "progress",
+   "title": "MRR toward the next milestone",
+   "size": "standard",
+   "hint": "No MRR target is set: the next round milestone, not agreed",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "value": "mrr",
+    "previous": "mrr_bridge.start"
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true,
+    "agreed": false,
+    "look": "meter"
+   }
+  },
+  {
+   "id": "goal-conversion",
+   "kind": "progress",
+   "title": "Visitor to paid toward 2%",
+   "size": "standard",
+   "hint": "Of the last 30 days' visitors, the share who paid, in percent",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "value": "visitor_to_paid_30d",
+    "previous": "visitor_to_paid_prev_30d"
+   },
+   "options": {
+    "target": 2,
+    "agreed": true,
+    "unit": "%",
+    "goal": "O1, by 2027-01-31",
+    "look": "meter"
+   }
+  },
+  {
+   "id": "per-day",
+   "kind": "series",
+   "title": "Revenue against cost, by day",
+   "size": "wide",
+   "hint": "Each day's revenue and what it cost to serve (AI, cloud), the last 90 days",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "per_day",
+    "x": "date",
+    "y": [
+     "revenue",
+     "cost"
+    ]
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "per-month",
+   "kind": "series",
+   "title": "Revenue against cost, by month",
+   "size": "standard",
+   "hint": "Each UTC month's revenue (before Stripe's fees) and AI cost; the last month to date",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "monthly_pnl",
+    "x": "month",
+    "y": [
+     "revenue",
+     "ai_cost"
+    ]
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "pnl",
+   "kind": "table",
+   "title": "Monthly P&L",
+   "size": "wide",
+   "hint": "Each UTC month: revenue before fees, Stripe's fees, AI cost, cloud, fixed expenses and what is left (net); blank where a part is not known",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "monthly_pnl",
+    "columns": [
+     "month",
+     "revenue",
+     "fees",
+     "ai_cost",
+     "cloud_cost",
+     "fixed",
+     "net"
+    ]
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "by-plan",
+   "kind": "bars",
+   "title": "Where we make and lose money: by plan",
+   "size": "standard",
+   "hint": "Gross margin by plan tier over 30 days: each tier's MRR against the AI cost of the credits its customers used; below zero loses money",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "margin_by_tier",
+    "label": "tier",
+    "value": "margin_pct"
+   },
+   "options": {
+    "format": "number",
+    "unit": "%"
+   }
+  },
+  {
+   "id": "by-model",
+   "kind": "table",
+   "title": "Where we make and lose money: by model",
+   "size": "standard",
+   "hint": "Per credit, by model: what a credit earns (one price for all) against what the model costs; losing money is flagged",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "margin_by_model",
+    "columns": [
+     "model",
+     "price_per_credit",
+     "cost_per_credit",
+     "losing_money"
+    ]
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true,
+    "decimals": 4
+   }
+  },
+  {
+   "id": "cost-by-model",
+   "kind": "bars",
+   "title": "AI cost by model",
+   "size": "standard",
+   "hint": "What each model cost the last 30 days",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "cost_by_model",
+    "label": "model",
+    "value": "cost_30d"
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "expenses",
+   "kind": "bars",
+   "title": "Expenses by category",
+   "size": "standard",
+   "hint": "Every expense over 30 days by category: AI providers, cloud, payment fees, agents, fixed tools",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "expenses_30d",
+    "label": "category",
+    "value": "amount"
+   },
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "arpu",
+   "kind": "number",
+   "title": "ARPU",
+   "size": "compact",
+   "hint": "Average revenue per user, paying or not, a month",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.arpu"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "arppu",
+   "kind": "number",
+   "title": "ARPPU",
+   "size": "compact",
+   "hint": "Average revenue per paying user, a month",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.arppu"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "per-credit",
+   "kind": "number",
+   "title": "Margin per credit",
+   "size": "compact",
+   "hint": "What one credit earns after its AI cost",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.margin_per_credit"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true,
+    "decimals": 4
+   }
+  },
+  {
+   "id": "contribution",
+   "kind": "number",
+   "title": "Contribution margin",
+   "size": "compact",
+   "hint": "Revenue less every cost that grows with use, as a share of revenue",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.contribution_margin_pct"
+   },
+   "every": 3600,
+   "options": {
+    "format": "number",
+    "unit": "%"
+   }
+  },
+  {
+   "id": "ltv",
+   "kind": "number",
+   "title": "LTV estimate",
+   "size": "compact",
+   "hint": "Lifetime value: ARPPU times gross margin over monthly churn. An estimate",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.ltv_estimate"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "cac",
+   "kind": "number",
+   "title": "CAC",
+   "size": "compact",
+   "hint": "Cost to win a customer: none until there is acquisition spend, so no payback or LTV:CAC yet",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "map": {
+    "value": "unit_economics.cac"
+   },
+   "every": 3600,
+   "options": {
+    "format": "money",
+    "currency": "USD",
+    "cents": true
+   }
+  },
+  {
+   "id": "break-even",
+   "kind": "table",
+   "title": "Break-even (a projection)",
+   "size": "standard",
+   "hint": "The month the monthly net turns positive at the current trend: a projection, with its basis",
+   "source": {
+    "name": "admin.money_counts"
+   },
+   "every": 3600,
+   "map": {
+    "select": "break_even_projection",
+    "columns": [
+     "key",
+     "value"
+    ]
+   }
+  },
+  {
+   "id": "how",
+   "kind": "note",
+   "title": "How to read this",
+   "size": "standard",
+   "hint": "Where the numbers come from",
+   "options": {
+    "text": "Every number is read from the business's own admin system (money_counts), in cents, never a customer's data. A figure the system cannot give yet is blank, with its reason on hover, never a zero; an estimate says so on hover. Margins below zero lose money. The O1 meter counts new paying customers in the last 30 days against 2% of that window's visitors, by 2027-01-31. The MRR milestone is not agreed. Break-even is a projection."
+   }
+  }
+ ]
+}

@@ -1,0 +1,78 @@
+name: Public release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (major.minor.patch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: vars.PUBLIC_RELEASES == 'true' && github.repository == 'bromigos-org/ghost-shift' && !github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out public source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install signature verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Prepare source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; immutable versions cannot be replaced' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/public-release"
+          git archive --format=tar --prefix="ghost-shift-$VERSION/" "$GITHUB_SHA" | gzip -n > "$RUNNER_TEMP/public-release/ghost-shift-$VERSION.tar.gz"
+      - name: Build and sign public images
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/public-release-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null 2>&1; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for component in broker sessions; do
+            image="ghcr.io/bromigos-org/ghost-shift/$component"
+            context=.
+            if test "$component" = broker; then context=broker; fi
+            docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -f "$component/Dockerfile" -t "$image:sha-$GITHUB_SHA" "$context"
+            docker push "$image:sha-$GITHUB_SHA"
+            digest=$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            reference="$image@$digest"
+            cosign sign --yes "$reference"
+            cosign verify --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/public-release.yml@refs/heads/main" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$reference" > "$RUNNER_TEMP/public-release/$component.signature.json"
+            printf '%s\n' "$reference" > "$RUNNER_TEMP/public-release/$component.ref"
+          done
+      - name: Publish immutable source and catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/public_release.py --version "$VERSION" --commit "$GITHUB_SHA" --assets "$RUNNER_TEMP/public-release"
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ghost Shift $VERSION" --notes 'Public source and keyless-signed broker/session images. Fleet activation requires separate company credentials and readiness checks.' "$RUNNER_TEMP/public-release/ghost-shift-$VERSION.tar.gz" "$RUNNER_TEMP/public-release/channel.json" "$RUNNER_TEMP/public-release/broker.signature.json" "$RUNNER_TEMP/public-release/sessions.signature.json"
