@@ -82,7 +82,7 @@ test("doctor lists every job and lane with its live model", () => {
 })
 
 test("the core packages never import a host program", () => {
-  for (const dir of ["../src", "../../delegate/src", "../../session/src"]) {
+  for (const dir of ["../src", "../../delegate/src", "../../session/src", "../../control/src"]) {
     const base = new URL(`${dir}/`, import.meta.url)
     for (const name of fs.readdirSync(base)) {
       const source = fs.readFileSync(new URL(name, base), "utf8")

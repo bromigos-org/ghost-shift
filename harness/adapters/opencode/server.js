@@ -7,8 +7,12 @@
 //   ctx.session.create/prompt/get   a delegated job runs as a child session of the caller
 //   ctx.session.hook("prompt")      `@job` in the person's message is turned into a delegate instruction
 //   ctx.provider.get         which gateway routes this OpenCode is configured with
-//   ctx.event.subscribe      runs starting and ending, written to the core's session event stream
-// No experimental hooks.
+//   ctx.event.subscribe      the session's happenings, written to the core's session event stream (lib/translate.js)
+//   ctx.permission.get/reply, ctx.session.update/form, ctx.vcs.diff
+//                            the control socket's acts (lib/engine.js): answer a permission request or a
+//                            question, add a session-only rule, read the working diff
+// No experimental hooks. The control socket itself lives in packages/control; lib/hub.js serves it once
+// per ghost process.
 
 import {
   agentId,
@@ -19,7 +23,8 @@ import {
   systemPrompt,
 } from "../../packages/jobs/src/index.js"
 import { DELEGATE_INPUT, renderBrief, validateBrief } from "../../packages/delegate/src/index.js"
-import { createEventLog, jsonlSink, STEER_SCHEMA, validateSteer } from "../../packages/session/src/index.js"
+import { STEER_SCHEMA, validateSteer } from "../../packages/session/src/index.js"
+import { hubFor } from "./lib/hub.js"
 import { permissionRules } from "./lib/permissions.js"
 
 export const id = "ghost-shift.harness"
@@ -31,6 +36,9 @@ export const TOOL = "delegate"
 //   engines:   child engines this host can start (CC: rungs need "claude-code"; none until that engine lands)
 //   lead:      make the Lead the session's default agent (default true)
 //   events:    a folder for the session event stream, one JSON Lines file per session (default: none)
+//   control:   serve the control socket at $XDG_RUNTIME_DIR/ghost-shift/control.sock (default: on when
+//              `events` is set; false turns it off)
+//   sinks:     extra event sinks (tests, a later account sync)
 export function liveRows(available, options = {}) {
   const rows = resolveAll({ available, engines: new Set(options.engines ?? []) })
   return new Map(rows.filter((row) => !row.unavailable).map((row) => [agentId(row.job, row.lane), row]))
@@ -68,9 +76,9 @@ export async function setup(ctx) {
   const provider = options.provider ?? "lab"
   let live = liveRows(Array.isArray(options.available) ? new Set(options.available) : null, options)
   const registrations = []
-  const log = createEventLog({ sinks: [...(options.events ? [jsonlSink(options.events)] : []), ...(options.sinks ?? [])] })
-  const controller = new AbortController()
-  if (options.events || options.sinks) watchRuns(ctx, log, controller.signal)
+  const hub = hubFor(options, { applySteer, tool: TOOL })
+  const log = hub.log
+  const detach = await hub.attach({ ctx, live: () => live })
 
   registrations.push(
     await ctx.agent.transform((editor) => {
@@ -97,7 +105,7 @@ export async function setup(ctx) {
           "Hand one goal to one ghost job (scout, researcher, planner, builder, tester, reviewer, ...). The job runs in a child session on its own model and its answer comes back to you when it finishes. Give a full brief: goal, deliverable, scope, check, stopWhen. One goal per call; start several calls for several goals.",
         input: DELEGATE_INPUT,
         options: { codemode: false },
-        execute: (input, context) => delegate(ctx, live, provider, input, context, log),
+        execute: (input, context) => delegate(ctx, live, provider, input, context, log, hub.translator),
       })
     }),
   )
@@ -124,39 +132,19 @@ export async function setup(ctx) {
   return Object.assign(
     async () => {
       closed = true
-      controller.abort()
+      await detach()
       for (const registration of registrations.splice(0)) await registration.dispose()
     },
     { refreshed },
   )
 }
 
-// Runs as session events: OpenCode's documented event stream in, the core's event stream out.
-const RUN_EVENTS = {
-  "session.created": (data) => ["session.started", { agent: data.agent ?? null, model: data.model?.id ?? null, parent: data.parentID ?? null }],
-  "session.execution.started": () => ["run.started", {}],
-  "session.execution.succeeded": () => ["run.ended", { outcome: "succeeded" }],
-  "session.execution.failed": (data) => ["run.ended", { outcome: "failed", error: data.error?.message ?? null }],
-  "session.execution.interrupted": (data) => ["run.ended", { outcome: "interrupted", reason: data.reason ?? null }],
-}
-
-function watchRuns(ctx, log, signal) {
-  ;(async () => {
-    for await (const event of ctx.event.subscribe({ types: Object.keys(RUN_EVENTS), signal })) {
-      const sessionID = event?.data?.sessionID
-      if (!sessionID) continue
-      const [type, data] = RUN_EVENTS[event.type](event.data)
-      await log.emit(sessionID, type, data).catch(() => {})
-    }
-  })().catch(() => {})
-}
-
-// An inbound steer (core/session's message) applied to a live session. Nothing calls this from outside
-// yet: the transport (another window, an account sync) is its own piece of work.
+// An inbound steer (core/session's message) applied to a live session. The control socket's `steer`
+// method calls this; a later account sync will too.
 export async function applySteer(ctx, steer, { provider = "lab", log } = {}) {
   const problems = validateSteer(steer)
   if (problems.length) throw new Error(`bad steer: ${problems.join("; ")}`)
-  await log?.emit(steer.session, "steer.received", { steer })
+  await log?.emit(steer.session, "steer.received", { steer }, { actor: steer.from === "remote" ? "remote" : "person" })
   if (steer.kind === "message") return ctx.session.prompt({ sessionID: steer.session, text: steer.text, delivery: "steer" })
   if (steer.kind === "stop") return ctx.session.interrupt({ sessionID: steer.session })
   if (steer.kind === "model") return ctx.session.switchModel({ sessionID: steer.session, model: { providerID: provider, id: steer.model } })
@@ -164,7 +152,7 @@ export async function applySteer(ctx, steer, { provider = "lab", log } = {}) {
 
 export { STEER_SCHEMA }
 
-export async function delegate(ctx, live, provider, input, context, log) {
+export async function delegate(ctx, live, provider, input, context, log, translator) {
   const caller = await ctx.session.get({ sessionID: context.sessionID })
   const depth = caller?.parentID ? 1 : 0
   const callerJob = fromAgentId(String(context.agent ?? ""))?.job ?? null
@@ -187,7 +175,9 @@ export async function delegate(ctx, live, provider, input, context, log) {
   })
   const childID = child?.id ?? child?.data?.id
   await log?.emit(context.sessionID, "job.delegated", { child: childID, job: input.job, lane: input.lane ?? null, model: row.model, skipped: row.skipped, brief: input }).catch(() => {})
-  await ctx.session.prompt({ sessionID: childID, text: renderBrief(input) })
+  const text = renderBrief(input)
+  translator?.expectMessage(childID, text, "ghost")
+  await ctx.session.prompt({ sessionID: childID, text })
   return {
     content: `Started the ${entry.name} on ${row.model} (session ${childID}). Its answer comes back to this session when it finishes; carry on meanwhile or end your turn.`,
   }

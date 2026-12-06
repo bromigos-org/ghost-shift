@@ -6,6 +6,8 @@
 //   ghost doctor --models [--json]      every job and lane with the model it runs on now
 //   ghost config                        print the OpenCode settings ghost runs with
 //   ghost host [pin|latest|dev]         install an OpenCode build and print its path
+//   ghost ctl <method> [json params]    call the control socket, e.g. `ghost ctl sessions.list`,
+//                                       `ghost ctl events.follow '{"session":"ses_...","after":0}'`
 //
 // Gateway: GHOST_GATEWAY_URL (an OpenAI-compatible base URL ending in /v1; LITELLM_BASE_URL also read) and
 // GHOST_GATEWAY_KEY in the environment. The key is only ever referenced as {env:GHOST_GATEWAY_KEY} in the
@@ -14,12 +16,19 @@
 // Isolation: ghost keeps its own OpenCode settings and session database under $XDG_DATA_HOME/ghost-shift,
 // so it never changes the settings of an OpenCode you already have. Every other folder of your config
 // directory is linked into ghost's, so git, gh and other tools that read it work as usual.
+//
+// Control: while a session runs, ghost serves $XDG_RUNTIME_DIR/ghost-shift/control.sock (this user only):
+// list sessions, read and follow their events, start, steer, answer permission requests and questions.
+//
+// System-wide install (bromigOS): when /usr/lib/ghost-shift/opencode/bin/opencode exists (or GHOST_OPENCODE
+// names a binary), ghost runs that OpenCode instead of fetching one into the user's home.
 
 import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { connect, controlPaths } from "../packages/control/src/index.js"
 import { doctorModels, formatDoctor, resolveAll } from "../packages/jobs/src/index.js"
 import { installHost } from "../contract/host.mjs"
 
@@ -29,6 +38,42 @@ const dataHome = process.env.XDG_DATA_HOME || path.join(home, ".local", "share")
 const configHome = process.env.XDG_CONFIG_HOME || path.join(home, ".config")
 const stateHome = process.env.XDG_STATE_HOME || path.join(home, ".local", "state")
 const ROOT = path.join(dataHome, "ghost-shift")
+
+export const SYSTEM_OPENCODE = "/usr/lib/ghost-shift/opencode/bin/opencode"
+
+// The OpenCode ghost runs: GHOST_OPENCODE, else a root-owned system install, else the pinned build fetched
+// into ghost's own folder.
+function opencodeHost() {
+  const named = process.env.GHOST_OPENCODE || (fs.existsSync(SYSTEM_OPENCODE) ? SYSTEM_OPENCODE : null)
+  if (named) return { version: "system", binary: named }
+  return installHost("pin", { root: path.join(ROOT, "hosts") })
+}
+
+async function ctl(method, raw) {
+  const paths = controlPaths()
+  if (!method || !paths) {
+    console.error(paths ? "usage: ghost ctl <method> [json params]" : "ghost: XDG_RUNTIME_DIR is not set, so there is no control socket")
+    return 2
+  }
+  let params = {}
+  try {
+    params = raw ? JSON.parse(raw) : {}
+  } catch {
+    console.error("ghost: params are one JSON object")
+    return 2
+  }
+  const client = await connect(paths.control).catch(() => null)
+  if (!client) {
+    console.error(`ghost: no ghost is running (${paths.control})`)
+    return 1
+  }
+  client.onEvent((event) => console.log(JSON.stringify(event)))
+  const response = await client.call(method, params)
+  console.log(JSON.stringify(response, null, 2))
+  if (method === "events.follow" && response.ok) return new Promise(() => {}) // until Ctrl-C
+  client.close()
+  return response.ok ? 0 : 1
+}
 
 const gatewayUrl = () => (process.env.GHOST_GATEWAY_URL || process.env.LITELLM_BASE_URL || "").replace(/\/+$/, "")
 
@@ -114,11 +159,12 @@ async function main(argv) {
     console.log(`${host.version}\t${host.binary}`)
     return 0
   }
+  if (command === "ctl") return ctl(rest[0], rest[1])
   if (command === "--help" || command === "-h" || command === "help") {
-    console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 16).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+    console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 25).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
     return 0
   }
-  const host = installHost("pin", { root: path.join(ROOT, "hosts") })
+  const host = opencodeHost()
   if (!gatewayUrl()) console.error("ghost: no gateway set (GHOST_GATEWAY_URL); jobs on gateway models stay off until it is.")
   const env = { ...process.env, XDG_CONFIG_HOME: prepareConfigHome(), OPENCODE_DB: path.join(ROOT, "ghost.db") }
   if (!env.GHOST_GATEWAY_KEY && env.LAB_GATEWAY_KEY) env.GHOST_GATEWAY_KEY = env.LAB_GATEWAY_KEY
