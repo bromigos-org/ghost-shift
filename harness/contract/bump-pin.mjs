@@ -1,6 +1,7 @@
-// After the contract ran on `latest`: if it passed on a newer version than the pin, move the pin.
-//   node contract/bump-pin.mjs <latest report.json>
-// Prints the new version (and rewrites hosts.json) when the pin should move; prints nothing otherwise.
+// After the contract passed on `latest`: if that version is newer than the pin, move the pin.
+//   node contract/bump-pin.mjs [--dry-run] <version that passed on latest>
+// Prints the new version when the pin should move, and rewrites hosts.json unless --dry-run; prints
+// nothing otherwise.
 
 import fs from "node:fs"
 import path from "node:path"
@@ -22,11 +23,13 @@ export function decide(report, hosts) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))
+  const args = process.argv.slice(2)
+  const dryRun = args.includes("--dry-run")
+  const report = { ok: true, channel: "latest", version: String(args.find((arg) => arg !== "--dry-run") ?? "").trim() }
   const hosts = JSON.parse(fs.readFileSync(hostsFile, "utf8"))
   const version = decide(report, hosts)
   if (version) {
-    fs.writeFileSync(hostsFile, `${JSON.stringify({ ...hosts, pin: version }, null, 2)}\n`)
+    if (!dryRun) fs.writeFileSync(hostsFile, `${JSON.stringify({ ...hosts, pin: version }, null, 2)}\n`)
     console.log(version)
   }
 }

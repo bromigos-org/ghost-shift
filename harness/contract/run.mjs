@@ -1,8 +1,8 @@
 // The contract rig: runs the harness's plugins inside a real, unmodified OpenCode 2 and checks they work.
 //
-//   node contract/run.mjs [pin|latest|dev|<version>]  (default: pin)
+//   node contract/run.mjs [pin|latest|dev|<version>] [--keep] [--output <file>]  (default: pin)
 //
-// For the chosen build it installs OpenCode into harness/.hosts/, starts a scripted fake model, and starts
+// For the chosen build it installs OpenCode into $XDG_CACHE_HOME/ghost-shift/hosts/, starts a scripted fake model, and starts
 // `opencode serve` in a throwaway home and project, with the OpenCode adapter and opencode-layer loaded
 // and the fake model as the only provider. Then it checks, through OpenCode's own HTTP API:
 //   1. every ghost job is an agent with its live model, the Lead is primary and the rest are subagents;
@@ -11,7 +11,8 @@
 //      and "@builder ..." the same way, with the Builder writing a file from its child session;
 //   3. the layer's keep-going behaviour fires from the documented event stream: a run that stops with an
 //      open todo gets a reminder and finishes it.
-// Prints one line per check, writes harness/.contract/<version>.json, and exits 1 on any failure.
+// Prints one line per check, writes $XDG_CACHE_HOME/ghost-shift/contract/<channel>.json, and exits 1 on any
+// failure. With --output, a pass also appends `version=<version>` to that file (a step's GITHUB_OUTPUT).
 // "It typechecks" is not the bar; a real server running a real session is.
 
 import { spawn } from "node:child_process"
@@ -23,7 +24,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { agentId, resolveAll } from "../packages/jobs/src/index.js"
 import { startFakeModel } from "./fake-model.mjs"
-import { HARNESS, installHost } from "./host.mjs"
+import { CACHE, HARNESS, installHost } from "./host.mjs"
 
 const MODELS = [...new Set(resolveAll({}).flatMap((row) => row.chain).filter((rung) => !rung.startsWith("CC:")))]
 
@@ -203,7 +204,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
 
   const failed = results.filter((r) => !r.ok)
   const report = { channel, version: host.version, reported: host.reported, ok: failed.length === 0, results, at: new Date().toISOString() }
-  const dir = path.join(HARNESS, ".contract")
+  const dir = path.join(CACHE, "contract")
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, `${channel}.json`), JSON.stringify(report, null, 2))
   if (failed.length) {
@@ -220,7 +221,10 @@ export async function runContract(channel = "pin", { keep = false, log = console
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   const keep = args.includes("--keep")
-  const channel = args.find((arg) => !arg.startsWith("--")) ?? "pin"
+  const outIndex = args.indexOf("--output")
+  const output = outIndex >= 0 ? args[outIndex + 1] : null
+  const channel = args.find((arg, i) => !arg.startsWith("--") && i !== outIndex + 1) ?? "pin"
   const report = await runContract(channel, { keep })
+  if (report.ok && output) fs.appendFileSync(output, `version=${report.version}\n`)
   process.exit(report.ok ? 0 : 1)
 }

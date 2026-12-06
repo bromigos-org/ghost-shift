@@ -3,15 +3,18 @@
 //   node contract/host.mjs pin|latest|dev|<version>     prints the version and the binary's path
 //
 // Only the platform package (@opencode/cli-<os>-<arch>) is fetched, with install scripts off; npm checks
-// the registry's integrity hash. Builds land in harness/.hosts/<version>/ and are reused.
+// the registry's integrity hash. Builds land in $XDG_CACHE_HOME/ghost-shift/hosts/<version>/ (outside the
+// repository) and are reused.
 
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
+import os from "node:os"
 import { fileURLToPath } from "node:url"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 export const HARNESS = path.resolve(here, "..")
+export const CACHE = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "ghost-shift")
 export const HOSTS = JSON.parse(fs.readFileSync(path.join(here, "hosts.json"), "utf8"))
 
 export function platformPackage() {
@@ -27,7 +30,7 @@ export function resolveVersion(channel) {
   return execFileSync("npm", ["view", `${HOSTS.package}@${channel}`, "version"], { encoding: "utf8" }).trim()
 }
 
-export function installHost(channel, { root = path.join(HARNESS, ".hosts") } = {}) {
+export function installHost(channel, { root = path.join(CACHE, "hosts") } = {}) {
   const version = resolveVersion(channel)
   const prefix = path.join(root, version)
   const pkg = platformPackage()

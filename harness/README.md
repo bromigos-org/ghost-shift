@@ -85,14 +85,14 @@ adapter. Nothing needs an account.
 
 ## The contract rig
 
-`node contract/run.mjs <pin|latest|dev|version>` installs that OpenCode build into `harness/.hosts/`, starts a
+`node contract/run.mjs <pin|latest|dev|version>` installs that OpenCode build into `$XDG_CACHE_HOME/ghost-shift/hosts/`, starts a
 scripted fake model, and runs `opencode serve` in a throwaway home and project with our plugins loaded.
 Through OpenCode's own API it checks that every job is an agent on its live model, that `@scout` to the
 Lead leads to a `delegate` call, a Scout child session on the Scout's model and the answer coming back,
 and that the reliability layer's keep-going behaviour fires. The `Harness` workflow runs it on GitHub's
-hosted runners for all three builds on every change and daily; when `latest` passes on a newer version
-than `contract/hosts.json`'s pin, it pushes a branch that moves the pin and prints the link to open its pull
-request. A `dev` failure is a warning.
+hosted runners for all three builds on every harness pull request and every push to main; when `latest`
+passes on a newer version than `contract/hosts.json`'s pin, it says so in a notice and the run summary
+with the one-line change to make (no job token in this repository writes to it). A `dev` failure is a warning.
 
 ## Origins and licence
 
