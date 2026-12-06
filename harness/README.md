@@ -6,8 +6,9 @@ it, starting with the lab's own models. It runs on the **unmodified OpenCode 2 p
 makes it ghost lives in our own packages and one thin plugin. It works on its own, with no account and
 without BRODEC.
 
-Status: build steps 0 and 1 of the harness plan. Fallback on usage limits, Claude Code and Codex children,
-session import and export, and BRODEC viewing come in later steps.
+Status: build steps 0 and 1 of the harness plan, plus the control socket and the full session event
+stream (BROMI-1572). Fallback on usage limits, Claude Code and Codex children, session import and export,
+and BRODEC viewing (through `brodec-machine`, BROMI-1573) come in later steps.
 
 ## Try it
 
@@ -20,6 +21,7 @@ node bin/ghost.mjs doctor --models          # every job with the model it runs o
 export GHOST_GATEWAY_URL=https://your-gateway.example/v1 GHOST_GATEWAY_KEY=...   # an OpenAI-compatible gateway
 node bin/ghost.mjs doctor --models          # now checks which routes the gateway really serves
 node bin/ghost.mjs /path/to/a/repo          # a session; then: "@scout where is the config read?"
+node bin/ghost.mjs ctl sessions.list         # while a session runs: its sessions, state and waiting requests
 npm test                                    # unit tests
 node contract/run.mjs pin                   # the contract in a real OpenCode (also: latest, dev)
 ```
@@ -64,8 +66,9 @@ in your message tells the Lead to hand that part to the Builder.
 ```
 packages/jobs        the job registry, model chains, prompt presets, @job addressing, doctor   (no host imports)
 packages/delegate    the brief, one goal per child, depth 1                                       (no host imports)
-packages/session     the session event stream and steer messages                                  (no host imports)
-adapters/opencode    the OpenCode 2 server plugin: jobs as agents, the delegate tool, @job, events
+packages/session     the session event stream (v1), redaction, ATIF export, steer messages        (no host imports)
+packages/control     the control socket: protocol, same-user Unix socket, permission options      (no host imports)
+adapters/opencode    the OpenCode 2 server plugin: jobs as agents, the delegate tool, @job, events, control acts
 opencode-layer       reliability behaviours for unattended runs on open models (its own README)
 contract             the contract rig: our plugins in a real `opencode serve`, against pin, latest and dev
 bin/ghost.mjs        the `ghost` command
@@ -76,12 +79,19 @@ The core packages never import OpenCode (a unit test checks). If OpenCode change
 only `adapters/opencode` moves; a Pi adapter stays a costed plan B. The adapter uses only documented hooks
 and the documented event stream, no `experimental` ones.
 
-**Sessions.** Every session writes one ordered stream of plain-JSON events with stable ids
-(`<session>/<seq>`): runs starting and ending, and each job delegated with the model it got (see `packages/session`).
-Locally they go to `$XDG_STATE_HOME/ghost-shift/sessions/<session>.jsonl`. The same stream is the seam for a
-later sync to a Bromigos account (so BRODEC can show and steer ghost sessions) and for session export; an
-inbound **steer** message (add a message, stop, switch model) is defined in the core and applied by the
-adapter. Nothing needs an account.
+**Sessions.** Every session writes one ordered stream of plain-JSON events with stable, gapless ids
+(`<session>/<seq>`, schema `ghost-shift.session-event/1`): messages, tool calls, permission requests and
+answers, questions, diffs, test and build results, state changes, runs and delegations, each with who
+caused it. Text is cut and secrets are masked first; model thinking is never in it. Locally the stream
+goes to `$XDG_STATE_HOME/ghost-shift/sessions/<session>.jsonl`, and it folds into an ATIF trajectory for export.
+
+**Control.** While ghost runs it serves `$XDG_RUNTIME_DIR/ghost-shift/control.sock`, reachable only by the
+same user: list sessions, read and follow events from any seq, start a session (ASK mode by default),
+steer it, and answer its permission requests and questions. An answer can pick only an option ghost
+offered; "always" saves a rule for that session only, never for the project; DENY says that it also
+denies the session's other waiting requests. This is what BRODEC's machine agent uses to show and drive
+ghost sessions from the phone. Nothing needs an account. Protocol, events and the system-wide install
+layout for bromigOS: [`docs/control-socket.md`](docs/control-socket.md).
 
 ## The contract rig
 
@@ -89,7 +99,9 @@ adapter. Nothing needs an account.
 scripted fake model, and runs `opencode serve` in a throwaway home and project with our plugins loaded.
 Through OpenCode's own API it checks that every job is an agent on its live model, that `@scout` to the
 Lead leads to a `delegate` call, a Scout child session on the Scout's model and the answer coming back,
-and that the reliability layer's keep-going behaviour fires. The `Harness` workflow runs it on GitHub's
+that the reliability layer's keep-going behaviour fires, and that the control socket works end to end: a
+session started over it asks for its edit and its command, takes "always", a refused option, a question
+and DENY, and writes a gapless stream a reader can resume. The `Harness` workflow runs it on GitHub's
 hosted runners for all three builds on every harness pull request and every push to main; when `latest`
 passes on a newer version than `contract/hosts.json`'s pin, it says so in a notice and the run summary
 with the one-line change to make (no job token in this repository writes to it). A `dev` failure is a warning.

@@ -31,3 +31,19 @@ export function permissionRules(policyName, { delegateTool = "delegate" } = {}) 
   if (!policy.delegate) rules.push(rule(delegateTool, "*", "deny"))
   return rules
 }
+
+// ASK mode for a session started from the control socket: every edit and shell command the job could run
+// waits for an answer, and nothing the job's own rules deny becomes askable. These are session rules, which
+// OpenCode evaluates after the agent's rules (last match wins), so the job's edit and shell rules are
+// repeated after the two "ask" rules with their allows turned into asks.
+export function askRules(rules) {
+  const out = [
+    { action: "edit", resource: "*", effect: "ask" },
+    { action: "shell", resource: "*", effect: "ask" },
+  ]
+  for (const rule of rules) {
+    if (rule.action !== "edit" && rule.action !== "shell") continue
+    out.push(rule.effect === "allow" ? { ...rule, effect: "ask" } : rule)
+  }
+  return out
+}

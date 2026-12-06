@@ -9,6 +9,10 @@
 //   Scout:  answers "SCOUT-ANSWER: ...".
 //   Builder: writes built.txt (with `write`, or `patch` where OpenCode gives the model that), then answers
 //           "BUILDER-DONE".
+//   Builder, "CONTROL-PROBE" (a session started over the control socket, in ASK mode):
+//           adds ctl.txt (asks), updates ctl.txt (no ask after "always"), runs `npm test` (asks), asks a
+//           question, then answers "CONTROL-DONE".
+//   Builder, "DENY-PROBE": adds deny.txt (asks; the contract denies it), then answers "DENY-DONE".
 //   other (OpenCode's own `build` agent, for the layer's keep-going check):
 //           first run -> writes one pending todo and stops; when reminded about open todos -> marks it done
 //           and answers "ALL-DONE".
@@ -71,6 +75,22 @@ export function script(body) {
   }
 
   if (system.includes("You are the Scout")) return { text: "SCOUT-ANSWER: fixture.txt" }
+
+  if (system.includes("You are the Builder") && all.includes("CONTROL-PROBE")) {
+    const done = convo.filter((m) => m.role === "tool").length
+    const edit = (body) => (toolNames.includes("write") ? { name: "write", args: { path: "ctl.txt", content: body.content } } : { name: "patch", args: { patchText: body.patch } })
+    if (done === 0) return { tool: edit({ content: "one\n", patch: "*** Begin Patch\n*** Add File: ctl.txt\n+one\n*** End Patch" }) }
+    if (done === 1) return { tool: edit({ content: "one\ntwo\n", patch: "*** Begin Patch\n*** Update File: ctl.txt\n@@\n one\n+two\n*** End Patch" }) }
+    if (done === 2) return { tool: { name: "shell", args: { command: "npm test" } } }
+    if (done === 3) return { tool: { name: "question", args: { questions: [{ question: "Which colour?", header: "Colour", options: [{ label: "Red", description: "warm" }, { label: "Blue", description: "cool" }] }] } } }
+    return { text: "CONTROL-DONE" }
+  }
+
+  if (system.includes("You are the Builder") && all.includes("DENY-PROBE")) {
+    if (last?.role === "tool" || /reject|denied/i.test(text(last))) return { text: "DENY-DONE" }
+    if (toolNames.includes("write")) return { tool: { name: "write", args: { path: "deny.txt", content: "no\n" } } }
+    return { tool: { name: "patch", args: { patchText: "*** Begin Patch\n*** Add File: deny.txt\n+no\n*** End Patch" } } }
+  }
 
   if (system.includes("You are the Builder")) {
     if (last?.role === "tool") return { text: "BUILDER-DONE" }

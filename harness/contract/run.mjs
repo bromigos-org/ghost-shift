@@ -10,7 +10,12 @@
 //      session runs as the Scout on its own model, and its answer comes back to the Lead;
 //      and "@builder ..." the same way, with the Builder writing a file from its child session;
 //   3. the layer's keep-going behaviour fires from the documented event stream: a run that stops with an
-//      open todo gets a reminder and finishes it.
+//      open todo gets a reminder and finishes it;
+//   4. the control socket: it is private to the user; a session started over it runs in ASK mode; its
+//      permission requests and question reach the event stream typed, with the options ghost offers; an
+//      answer that picks anything else is refused; "always" adds a session-only rule (nothing is saved for
+//      the project) and the next edit of that file does not ask; DENY rejects; a reader that asks for the
+//      events after a seq gets exactly the rest, with gapless ids.
 // Prints one line per check, writes $XDG_CACHE_HOME/ghost-shift/contract/<channel>.json, and exits 1 on any
 // failure. With --output, a pass also appends `version=<version>` to that file (a step's GITHUB_OUTPUT).
 // "It typechecks" is not the bar; a real server running a real session is.
@@ -22,6 +27,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { connect, controlPaths, request } from "../packages/control/src/index.js"
 import { agentId, resolveAll } from "../packages/jobs/src/index.js"
 import { startFakeModel } from "./fake-model.mjs"
 import { CACHE, HARNESS, installHost } from "./host.mjs"
@@ -70,6 +76,10 @@ export async function runContract(channel = "pin", { keep = false, log = console
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(project, { recursive: true })
   fs.writeFileSync(path.join(project, "fixture.txt"), "contract fixture marker\n")
+  fs.writeFileSync(path.join(project, "package.json"), `${JSON.stringify({ name: "contract-project", private: true, scripts: { test: "node -e \"process.exit(0)\"" } })}\n`)
+  // Unix socket paths are short, so the runtime folder sits directly under a short temp root.
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir().length < 40 ? os.tmpdir() : "/tmp", "gs-rt-"))
+  const eventsDir = path.join(home, ".local", "state", "ghost-shift", "sessions")
 
   const model = await startFakeModel()
   const config = {
@@ -101,7 +111,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
       },
     },
     plugins: [
-      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab" } },
+      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab", events: eventsDir } },
       { package: path.join(HARNESS, "opencode-layer"), options: {} },
     ],
   }
@@ -116,6 +126,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
     XDG_DATA_HOME: path.join(home, ".local", "share"),
     XDG_STATE_HOME: path.join(home, ".local", "state"),
     XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_RUNTIME_DIR: runtime,
     OPENCODE_PASSWORD: password,
   }
   const logFile = path.join(sandbox, "serve.log")
@@ -193,6 +204,9 @@ export async function runContract(channel = "pin", { keep = false, log = console
     await api("POST", `/api/session/${buildID}/prompt`, { text: "Start the contract work." })
     const finished = await until("the reminded run", async () => ((await messagesText(buildID)) ?? "").includes("ALL-DONE"), { timeout: 60_000 }).catch(() => false)
     check("a run that stops with an open todo is reminded and finishes it", finished)
+
+    // 4. The control socket.
+    await controlChecks({ check, project, eventsDir, runtime, api })
   } catch (error) {
     check("the contract ran to the end", false, error.message)
   } finally {
@@ -212,10 +226,90 @@ export async function runContract(channel = "pin", { keep = false, log = console
     log(`\nlast server log lines:\n${tail}`)
   }
   fs.writeFileSync(path.join(sandbox, "model-requests.json"), JSON.stringify(model.requests.map((r) => ({ model: r.model, answer: r.answer, messages: r.body.messages })), null, 1))
+  fs.rmSync(runtime, { recursive: true, force: true })
   if (!keep) fs.rmSync(sandbox, { recursive: true, force: true })
   else log(`sandbox kept at ${sandbox}`)
   log(`${report.ok ? "contract passed" : `contract FAILED (${failed.length} of ${results.length})`} on OpenCode ${host.version} (${channel})`)
   return report
+}
+
+async function controlChecks({ check, project, eventsDir, runtime, api }) {
+  const paths = controlPaths({ XDG_RUNTIME_DIR: runtime })
+  const call = async (method, params) => request(paths.control, method, params)
+  const hello = await until("the control socket", async () => (fs.existsSync(paths.control) ? (await call("hello")).result : null), { timeout: 30_000 }).catch(() => null)
+  const mode = fs.existsSync(paths.control) ? fs.statSync(paths.control).mode & 0o777 : null
+  check("the control socket answers and only this user can reach it", hello?.protocol === "ghost-shift.control/1" && mode === 0o600 && (fs.statSync(paths.dir).mode & 0o777) === 0o700, `mode ${mode?.toString(8)}`)
+  if (!hello) return
+
+  const events = async (session, after = 0) => (await call("events.read", { session, after, limit: 5000 })).result?.events ?? []
+  const waitFor = (session, what, find, timeout = 30_000) => until(what, async () => (await events(session)).find(find), { timeout }).catch(() => null)
+
+  const started = await call("session.start", { folder: project, job: "builder", mode: "ask", text: "CONTROL-PROBE: make ctl.txt" })
+  const session = started.result?.session
+  check("session.start runs a ghost job in ASK mode", Boolean(session), JSON.stringify(started.error ?? ""))
+  if (!session) return
+
+  const follower = await connect(paths.control)
+  const followed = []
+  follower.onEvent((event) => followed.push(event.seq))
+  await follower.call("events.follow", { session, after: 0 })
+
+  const asked = await waitFor(session, "the edit's permission request", (e) => e.type === "permission.asked")
+  const options = asked?.data.options ?? []
+  check(
+    "a permission request reaches the stream typed, with ghost's options",
+    asked && asked.data.tool && asked.data.category === "normal" && options.map((o) => o.id).join() === "once,always,deny" && /also denies the session's other waiting requests/.test(options[2].label),
+    asked ? `${asked.data.summary}; ${options.map((o) => o.id).join(", ")}` : "no request",
+  )
+  if (!asked) return
+  const refused = await call("permission.reply", { session, request_id: asked.data.request_id, option: "allow-everything" })
+  check("an answer that picks an option ghost did not offer is refused", refused.error?.code === "not_offered", refused.error?.code)
+  const always = await call("permission.reply", { session, request_id: asked.data.request_id, option: "always" })
+  check("always answers once and saves a rule for this session only", always.ok && always.result.reply === "once", JSON.stringify(always.error ?? always.result))
+
+  const shell = await waitFor(session, "the command's permission request", (e) => e.type === "permission.asked" && e.data.request_id !== asked.data.request_id)
+  const editAsks = (await events(session)).filter((e) => e.type === "permission.asked" && e.data.action === "edit").length
+  const saved = await api("GET", "/api/permission/saved").catch(() => null)
+  const savedCount = Array.isArray(saved?.data) ? saved.data.length : Array.isArray(saved) ? saved.length : null
+  check("after always, the next edit of that file does not ask, and nothing is saved for the project", editAsks === 1 && shell?.data.action === "shell" && savedCount === 0, `edit asks ${editAsks}, saved ${savedCount}, next ${shell?.data.action}`)
+  if (shell) await call("permission.reply", { session, request_id: shell.data.request_id, option: "once" })
+
+  const question = await waitFor(session, "the question", (e) => e.type === "question.asked")
+  const wrong = question ? await call("question.reply", { session, request_id: question.data.request_id, answers: { q0: ["Red", "Blue"] } }) : null
+  const answered = question ? await call("question.reply", { session, request_id: question.data.request_id, answers: { q0: "Blue" } }) : null
+  const canAnswer = hello.engines?.[0]?.answers_questions === true
+  // OpenCode before 2.4.5 has no plugin API for questions: the socket must say so, and the contract answers
+  // through OpenCode's own API so the session can finish.
+  if (question && !canAnswer) await api("POST", `/api/session/${session}/form/${question.data.request_id}/reply`, { answer: { q0: "Blue" } }).catch(() => null)
+  check(
+    "a question reaches the stream with its choices and takes a remote answer",
+    question?.data.questions?.[0]?.options?.join() === "Red,Blue" && wrong?.error?.code === "not_offered" && (canAnswer ? answered?.ok : answered?.error?.code === "unavailable"),
+    canAnswer ? JSON.stringify(answered?.error ?? "") : "this OpenCode answers questions only at the machine (needs 2.4.5)",
+  )
+
+  const done = await waitFor(session, "the session's last answer", (e) => e.type === "message.assistant" && e.data.text.includes("CONTROL-DONE"), 45_000)
+  const all = await events(session)
+  const types = new Set(all.map((e) => e.type))
+  const wanted = ["session.started", "message.user", "run.started", "tool.started", "tool.finished", "permission.asked", "permission.answered", "question.asked", "question.answered", "diff.changed", "check.finished", "state.changed", "message.assistant"]
+  const missing = wanted.filter((type) => !types.has(type))
+  const remote = all.filter((e) => e.actor === "remote").map((e) => e.type)
+  const ctl = fs.existsSync(path.join(project, "ctl.txt")) ? fs.readFileSync(path.join(project, "ctl.txt"), "utf8") : ""
+  check(
+    "the session's stream has every v1 event type, remote acts marked remote, and the work landed",
+    done && missing.length === 0 && remote.includes("message.user") && remote.includes("permission.answered") && (!canAnswer || remote.includes("question.answered")) && ctl.includes("two") && all.find((e) => e.type === "check.finished")?.data.ok === true,
+    missing.length ? `missing ${missing.join(", ")}` : `remote: ${[...new Set(remote)].join(", ")}`,
+  )
+  const gapless = all.every((e, i) => e.seq === i + 1 && e.id === `${session}/${i + 1}`)
+  const tail = await events(session, 5)
+  check("ids are gapless and a reader resuming after a seq gets exactly the rest", gapless && tail.length === all.length - 5 && tail[0]?.seq === 6 && followed.length >= all.length - 1 && followed[0] === 1, `${all.length} events, followed ${followed.length}`)
+  follower.close()
+
+  const deny = (await call("session.start", { folder: project, job: "builder", mode: "ask", text: "DENY-PROBE: make deny.txt" })).result?.session
+  const denyAsk = deny ? await waitFor(deny, "the deny probe's request", (e) => e.type === "permission.asked") : null
+  const denied = denyAsk ? await call("permission.reply", { session: deny, request_id: denyAsk.data.request_id, option: "deny" }) : null
+  const answer = deny ? await waitFor(deny, "the deny answer", (e) => e.type === "permission.answered") : null
+  await waitFor(deny, "the deny probe's end", (e) => e.type === "run.ended", 20_000)
+  check("DENY rejects the request and the file is not written", denied?.result?.reply === "reject" && answer?.data.option === "deny" && !fs.existsSync(path.join(project, "deny.txt")), JSON.stringify(denied?.error ?? ""))
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
