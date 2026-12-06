@@ -12,7 +12,7 @@
 
 import { agentId, getJob } from "../../../packages/jobs/src/index.js"
 import { redactDeep } from "../../../packages/session/src/index.js"
-import { askRules, permissionRules } from "./permissions.js"
+import { askRules, hardDenyAskRules, permissionRules } from "./permissions.js"
 
 const idOf = (value) => value?.id ?? value?.data?.id
 
@@ -37,24 +37,27 @@ export function createOpenCodeEngine({ hub }) {
       return Boolean(await ctx().session.get({ sessionID: session }).catch(() => null))
     },
 
-    async startSession({ folder, job, lane, model, mode, text, title, jobName }) {
+    async startSession({ folder, job, lane, model, mode, text, title, jobName, hardDenies = "deny" }) {
       const key = agentId(job, lane)
       const row = hub.live().get(key)
       if (!row && !model) throw Object.assign(new Error(`the ${jobName} has no live model on this machine`), { code: "unavailable" })
-      const permissions = mode === "ask" ? askRules(permissionRules(getJob(job).policy, { delegateTool: hub.tool })) : undefined
+      const policy = getJob(job).policy
+      const asks = hardDenies === "ask" ? hardDenyAskRules(policy) : []
+      const rules = [...(mode === "ask" ? askRules(permissionRules(policy, { delegateTool: hub.tool })) : []), ...asks]
+      const permissions = rules.length ? rules : undefined
       const created = await ctx().session.create({
         agent: key,
         model: { providerID: hub.provider, id: model ?? row.model },
         title: (title ?? `${jobName}: ${text}`).slice(0, 80),
         location: { directory: folder },
         ...(permissions ? { permissions } : {}),
-        metadata: { ghostShift: { job, lane: lane ?? null, mode, startedBy: "remote" } },
+        metadata: { ghostShift: { job, lane: lane ?? null, mode, hardDenies: asks.length ? "ask" : "deny", startedBy: "remote" } },
       })
       const session = idOf(created)
       if (permissions) translator.rules.set(session, permissions)
       translator.expectMessage(session, text, "remote")
       await ctx().session.prompt({ sessionID: session, text })
-      return { session, job, model: model ?? row.model, mode }
+      return { session, job, model: model ?? row.model, mode, hard_denies: asks.length ? "ask" : "deny" }
     },
 
     async steer(steer) {

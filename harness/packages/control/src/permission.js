@@ -46,10 +46,11 @@ export function categorize({ action = "", resources = [], detail = "" } = {}) {
   return "normal"
 }
 
-export function permissionOptions({ category = "normal", rejectsOthers = true, exact = true } = {}) {
+export function permissionOptions({ category = "normal", rejectsOthers = true, exact = true, hardDeny = false } = {}) {
   const options = [{ id: "once", label: "Allow once", widens: false }]
-  // "always" saves the exact action and resource; a resource that is itself a pattern would save more.
-  if (category === "normal" && exact) options.push({ id: "always", label: "Always allow this in this session", widens: true })
+  // "always" saves the exact action and resource; a resource that is itself a pattern would save more. A
+  // hard deny that asks (`hard_denies: "ask"`) is allowed one at a time, never for the rest of the session.
+  if (category === "normal" && exact && !hardDeny) options.push({ id: "always", label: "Always allow this in this session", widens: true })
   options.push({
     id: "deny",
     label: rejectsOthers ? "Deny (this also denies the session's other waiting requests)" : "Deny",
@@ -60,7 +61,7 @@ export function permissionOptions({ category = "normal", rejectsOthers = true, e
 
 // The `permission.asked` event data for one request. `request` is engine-neutral:
 //   { id, tool, action, resources, command?, files? }
-export function describePermission(request, { rejectsOthers = true, redact = (text) => text } = {}) {
+export function describePermission(request, { rejectsOthers = true, redact = (text) => text, hardDeny = false } = {}) {
   const resources = (request.resources ?? []).map(String)
   const detail = request.command ?? (resources.join("\n") || request.action)
   const category = categorize({ action: request.action, resources, detail })
@@ -72,8 +73,9 @@ export function describePermission(request, { rejectsOthers = true, redact = (te
     summary: redact(`Wants to ${what}`, 300),
     detail: redact(detail, 2000),
     resources: resources.slice(0, 20).map((resource) => redact(resource, 300)),
-    options: permissionOptions({ category, rejectsOthers, exact: resources.length > 0 && !resources.some((resource) => /[*?[\]{}]/.test(resource)) }),
+    options: permissionOptions({ category, rejectsOthers, hardDeny, exact: resources.length > 0 && !resources.some((resource) => /[*?[\]{}]/.test(resource)) }),
     category,
+    ...(hardDeny ? { hard_deny: true } : {}),
   }
 }
 

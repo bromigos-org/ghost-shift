@@ -9,6 +9,7 @@
 import { fromAgentId } from "../../../packages/jobs/src/index.js"
 import { redact, redactDeep, TEXT_LIMITS } from "../../../packages/session/src/index.js"
 import { describePermission } from "../../../packages/control/src/index.js"
+import { isHardDeny } from "./permissions.js"
 
 export const SUBSCRIBED = [
   "session.created",
@@ -105,6 +106,7 @@ export function createTranslator({ log, sessionInfo = async () => null, engine =
       folder: info.location?.directory ?? null,
       title: redact(info.title ?? "", TEXT_LIMITS.summary),
       mode: meta.mode ?? null,
+      ...(meta.hardDenies === "ask" ? { hard_denies: "ask" } : {}),
       engine: engine(),
     })
     return entry
@@ -162,7 +164,7 @@ export function createTranslator({ log, sessionInfo = async () => null, engine =
       const tool = toolNames.get(data.source?.id) ?? data.action
       const command = SHELL_TOOLS.has(data.action) || SHELL_TOOLS.has(tool) ? String(data.metadata?.command ?? data.resources?.[0] ?? "") : undefined
       const request = { id: data.id, tool, action: data.action, resources: data.resources ?? [], command }
-      const offered = describePermission(request, { rejectsOthers: true, redact })
+      const offered = describePermission(request, { rejectsOthers: true, redact, hardDeny: command !== undefined && isHardDeny(command) })
       permissions.set(data.id, { session: data.sessionID, request, offered })
       await emit(data.sessionID, "permission.asked", offered)
       await setState(data.sessionID, "blocked", "permission")

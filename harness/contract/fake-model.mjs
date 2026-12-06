@@ -13,6 +13,7 @@
 //           adds ctl.txt (asks), updates ctl.txt (no ask after "always"), runs `npm test` (asks), asks a
 //           question, then answers "CONTROL-DONE".
 //   Builder, "DENY-PROBE": adds deny.txt (asks; the contract denies it), then answers "DENY-DONE".
+//   Builder, "HARD-PROBE": runs `git push origin HEAD` (a hard deny), then answers "HARD-DONE".
 //   other (OpenCode's own `build` agent, for the layer's keep-going check):
 //           first run -> writes one pending todo and stops; when reminded about open todos -> marks it done
 //           and answers "ALL-DONE".
@@ -90,6 +91,11 @@ export function script(body) {
     if (last?.role === "tool" || /reject|denied/i.test(text(last))) return { text: "DENY-DONE" }
     if (toolNames.includes("write")) return { tool: { name: "write", args: { path: "deny.txt", content: "no\n" } } }
     return { tool: { name: "patch", args: { patchText: "*** Begin Patch\n*** Add File: deny.txt\n+no\n*** End Patch" } } }
+  }
+
+  if (system.includes("You are the Builder") && all.includes("HARD-PROBE")) {
+    if (last?.role === "tool" || /reject|denied/i.test(text(last))) return { text: "HARD-DONE" }
+    return { tool: { name: "shell", args: { command: "git push origin HEAD" } } }
   }
 
   if (system.includes("You are the Builder")) {

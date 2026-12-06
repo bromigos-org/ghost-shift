@@ -28,6 +28,7 @@ export const METHODS = [
   "attach.info",
 ]
 export const MODES = ["ask", "auto"]
+export const HARD_DENIES = ["deny", "ask"]
 export const LANES = ["quick", "standard", "deep"]
 
 export class ControlError extends Error {
@@ -102,7 +103,9 @@ export function createControl({ engine, eventsDir, version = "0", pid = process.
       const mode = params.mode ?? "ask"
       need(MODES.includes(mode), "params.mode is ask or auto")
       need(typeof params.text === "string" && params.text.trim(), "params.text is the first message")
-      return engine.startSession({ folder: params.folder, job, jobName: getJob(job).name, lane: params.lane, model: params.model, mode, text: params.text, title: params.title })
+      const hardDenies = params.hard_denies ?? "deny"
+      need(HARD_DENIES.includes(hardDenies), "params.hard_denies is deny or ask")
+      return engine.startSession({ folder: params.folder, job, jobName: getJob(job).name, lane: params.lane, model: params.model, mode, text: params.text, title: params.title, hardDenies })
     },
 
     steer: async (params) => {
