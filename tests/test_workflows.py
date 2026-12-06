@@ -19,7 +19,7 @@ from agentlib import config
 ROOT = config.repo_root()
 WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
 # Engine CI holds no model credentials and uses repository-owned runners.
-PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml")
+PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml", "harness.yml")
 # Pull request and push jobs: GitHub-hosted in a public repository (no pull
 # request ever reaches a self-hosted runner there), the repository's own runner
 # in a private one (where hosted minutes are billed unseen).
@@ -217,7 +217,7 @@ class Workflows(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(temp, "agent-home")))
 
     def test_the_expected_workflows_exist(self):
-        self.assertEqual(sorted(workflows()), ["broker.yml", "cache.yml", "ci.yml", "desk.yml", "deskview.yml", "diagrams.yml", "heartbeat.yml", "lead.yml", "qa-environment.yml", "review.yml", "schedule.yml",
+        self.assertEqual(sorted(workflows()), ["broker.yml", "cache.yml", "ci.yml", "desk.yml", "deskview.yml", "diagrams.yml", "harness.yml", "heartbeat.yml", "lead.yml", "qa-environment.yml", "review.yml", "schedule.yml",
                                              "sessions-tick.yml", "sessions.yml", "shell.yml", "tick.yml", "work.yml"])
 
     def test_only_schedule_and_dispatch_trigger_anything_with_credentials(self):
@@ -546,6 +546,8 @@ class Workflows(unittest.TestCase):
     TICKET = {"contents": "read", "id-token": "write"}
     GRANTS = {
         "ci.yml": {None: READ, "test": INHERITS, "copy": INHERITS},
+        # The coding harness (harness/): its tests and the OpenCode contract.
+        "harness.yml": {None: READ, "unit": INHERITS, "contract": INHERITS, "latest": INHERITS, "pin-bump": INHERITS},
         "broker.yml": {None: READ, "test": INHERITS, "publish": {"contents": "read", "packages": "write"}},
         "lead.yml": {None: READ, "test": INHERITS, "publish": {"contents": "read", "packages": "write"}},
         "shell.yml": {None: READ, "test": INHERITS},

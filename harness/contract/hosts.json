@@ -1,0 +1,5 @@
+{
+  "package": "@opencode/cli",
+  "pin": "2.4.3",
+  "channels": ["pin", "latest", "dev"]
+}

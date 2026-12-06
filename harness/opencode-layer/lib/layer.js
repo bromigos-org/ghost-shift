@@ -111,7 +111,7 @@ export function createLayer({ options: raw, root, synthetic, log, notice, run } 
     async idle(event) {
       const state = sessions.get(event.sessionID)
       for (const part of parts) {
-        if (part.idle) await guard(part, "experimental.idle", () => part.idle(event, state))
+        if (part.idle) await guard(part, "idle", () => part.idle(event, state))
       }
     },
   }

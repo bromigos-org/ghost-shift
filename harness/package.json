@@ -1,0 +1,17 @@
+{
+  "name": "ghost-shift-harness",
+  "private": true,
+  "description": "The Ghost Shift coding harness, `ghost`: host-neutral core packages and a thin OpenCode 2 adapter.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ghost": "bin/ghost.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"packages/*/test/*.test.js\" \"adapters/*/test/*.test.js\" \"contract/test/*.test.js\" \"opencode-layer/test/*.test.js\"",
+    "contract": "node contract/run.mjs"
+  }
+}

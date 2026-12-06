@@ -2,11 +2,9 @@
 //
 // The todo list is whatever the model last sent to `todowrite` (core/src/tool/plugin/todo.ts:12-22:
 // `{ todos: [{ content, status }] }`, status pending | in_progress | completed | cancelled), seen in
-// tool `execute.after`. When the session is about to go idle, OpenCode runs the session hook
-// `experimental.idle` (packages/plugin/src/promise/session.ts:202-205, triggered at
-// core/src/session/runner/llm.ts:188), and a synthetic message admitted there runs in the same
-// execution instead of the session going idle (packages/plugin/src/README.md:126-133). That hook
-// warns a plugin that always admits input must bound its own loop, so this one stops after
+// tool `execute.after`. When a session's run ends (the documented `session.execution.succeeded` event,
+// read in lib/idle-watch.js), a synthetic message starts the next run. A plugin that always admits input
+// must bound its own loop, so this one stops after
 // `maxIdleWithoutProgress` idles in a row with nothing done, or `maxInjections` in total.
 
 import { hasTool, MARK } from "./util.js"

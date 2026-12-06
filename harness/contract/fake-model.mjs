@@ -1,0 +1,142 @@
+// A scripted OpenAI-compatible model for the contract rig. It answers OpenCode's chat completion
+// requests by reading who is asking (the job's system prompt) and where the conversation is, so a real
+// `opencode serve` can run a whole session with no real model and no network.
+//
+// Scripts:
+//   Lead:   a message addressed to @scout -> calls `delegate` for the Scout; after the tool result -> waits;
+//           once the Scout's answer arrives -> "LEAD-DONE".
+//   Lead:   a message addressed to @builder -> delegates to the Builder; its answer -> "LEAD-BUILT".
+//   Scout:  answers "SCOUT-ANSWER: ...".
+//   Builder: writes built.txt (with `write`, or `patch` where OpenCode gives the model that), then answers
+//           "BUILDER-DONE".
+//   other (OpenCode's own `build` agent, for the layer's keep-going check):
+//           first run -> writes one pending todo and stops; when reminded about open todos -> marks it done
+//           and answers "ALL-DONE".
+
+import http from "node:http"
+
+const text = (message) => {
+  const content = message?.content
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) return content.map((part) => part?.text ?? "").join("\n")
+  return ""
+}
+
+export function script(body) {
+  const messages = body.messages ?? []
+  const system = messages.filter((m) => m.role === "system").map(text).join("\n")
+  const convo = messages.filter((m) => m.role !== "system")
+  const last = convo.at(-1)
+  const all = convo.map(text).join("\n")
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? t.name)
+
+  if (!hasTools) return { text: "Contract session" }
+
+  if (system.includes("You are the Lead")) {
+    if (all.includes("BUILDER-DONE")) return { text: "LEAD-BUILT" }
+    if (all.includes("SCOUT-ANSWER")) return { text: "LEAD-DONE" }
+    if (last?.role === "tool") return { text: "Waiting for the Scout." }
+    if (all.includes("@builder")) {
+      return {
+        tool: {
+          name: "delegate",
+          args: {
+            job: "builder",
+            goal: "Create built.txt containing the word built.",
+            deliverable: "The new file in the project.",
+            scope: "This project directory only.",
+            check: "built.txt exists and contains built.",
+            stopWhen: "After the file is written.",
+          },
+        },
+      }
+    }
+    if (all.includes("@scout")) {
+      return {
+        tool: {
+          name: "delegate",
+          args: {
+            job: "scout",
+            goal: "Find the file that holds the contract fixture marker.",
+            deliverable: "The file path.",
+            scope: "This project directory only.",
+            check: "The path exists.",
+            stopWhen: "After one search, or if nothing is found.",
+          },
+        },
+      }
+    }
+    return { text: "Nothing addressed." }
+  }
+
+  if (system.includes("You are the Scout")) return { text: "SCOUT-ANSWER: fixture.txt" }
+
+  if (system.includes("You are the Builder")) {
+    if (last?.role === "tool") return { text: "BUILDER-DONE" }
+    // OpenCode gives GPT models the `patch` tool instead of `write` and `edit`.
+    if (toolNames.includes("write")) return { tool: { name: "write", args: { path: "built.txt", content: "built\n" } } }
+    return { tool: { name: "patch", args: { patchText: "*** Begin Patch\n*** Add File: built.txt\n+built\n*** End Patch" } } }
+  }
+
+  if (toolNames.includes("todowrite")) {
+    const reminded = /still open/i.test(all)
+    if (reminded && last?.role === "tool") return { text: "ALL-DONE" }
+    if (reminded) return { tool: { name: "todowrite", args: { todos: [{ content: "finish the contract", status: "completed" }] } } }
+    if (last?.role === "tool") return { text: "Stopping for now." }
+    return { tool: { name: "todowrite", args: { todos: [{ content: "finish the contract", status: "pending" }] } } }
+  }
+  return { text: "OK" }
+}
+
+export function startFakeModel({ port = 0 } = {}) {
+  const requests = []
+  let calls = 0
+  const server = http.createServer((req, res) => {
+    let raw = ""
+    req.on("data", (chunk) => (raw += chunk))
+    req.on("end", () => {
+      if (req.method === "GET" && req.url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        return res.end(JSON.stringify({ object: "list", data: [] }))
+      }
+      if (!req.url.endsWith("/chat/completions")) {
+        res.writeHead(404)
+        return res.end()
+      }
+      let body
+      try {
+        body = JSON.parse(raw)
+      } catch {
+        res.writeHead(400)
+        return res.end()
+      }
+      const answer = script(body)
+      requests.push({ model: body.model, body, answer })
+      const id = `chatcmpl-${++calls}`
+      const created = Math.floor(Date.now() / 1000)
+      const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      const toolCall = answer.tool && { index: 0, id: `call_${calls}`, type: "function", function: { name: answer.tool.name, arguments: JSON.stringify(answer.tool.args) } }
+      const finish = answer.tool ? "tool_calls" : "stop"
+      if (!body.stream) {
+        res.writeHead(200, { "content-type": "application/json" })
+        const message = answer.tool ? { role: "assistant", content: null, tool_calls: [{ ...toolCall, index: undefined }] } : { role: "assistant", content: answer.text }
+        return res.end(JSON.stringify({ id, object: "chat.completion", created, model: body.model, choices: [{ index: 0, message, finish_reason: finish }], usage }))
+      }
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" })
+      const send = (delta, finish_reason = null, extra = {}) =>
+        res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: body.model, choices: [{ index: 0, delta, finish_reason }], ...extra })}\n\n`)
+      send({ role: "assistant", content: "" })
+      if (answer.tool) send({ tool_calls: [toolCall] })
+      else send({ content: answer.text })
+      send({}, finish, { usage })
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+  })
+  return new Promise((resolve) =>
+    server.listen(port, "127.0.0.1", () =>
+      resolve({ url: `http://127.0.0.1:${server.address().port}/v1`, requests, close: () => new Promise((r) => server.close(r)) }),
+    ),
+  )
+}
