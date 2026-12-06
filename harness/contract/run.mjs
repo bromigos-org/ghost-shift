@@ -223,7 +223,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const keep = args.includes("--keep")
   const outIndex = args.indexOf("--output")
   const output = outIndex >= 0 ? args[outIndex + 1] : null
-  const channel = args.find((arg, i) => !arg.startsWith("--") && i !== outIndex + 1) ?? "pin"
+  const channel = args.find((arg, i) => !arg.startsWith("--") && (outIndex < 0 || i !== outIndex + 1)) ?? "pin"
   const report = await runContract(channel, { keep })
   if (report.ok && output) fs.appendFileSync(output, `version=${report.version}\n`)
   process.exit(report.ok ? 0 : 1)
