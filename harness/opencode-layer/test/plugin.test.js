@@ -10,13 +10,22 @@ test("default export is the { id, setup } shape core/src/plugin/module.ts:81-94 
   assert.equal(typeof plugin.setup, "function")
 })
 
-test("setup registers exactly the 2.4.3 hook names and cleanup disposes them", async () => {
+test("setup registers only documented hooks, subscribes to events, and cleanup undoes both", async () => {
   const host = fakeHost({ directory: tempDir() })
   const cleanup = await plugin.setup(host.ctx)
   assert.deepEqual(host.registered.tool.map((entry) => entry.name).sort(), ["execute.after", "execute.before"])
-  assert.deepEqual(host.registered.session.map((entry) => entry.name).sort(), ["context", "experimental.idle"])
+  assert.deepEqual(host.registered.session.map((entry) => entry.name).sort(), ["context"])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(host.subscribers(), 1)
   await cleanup()
   assert.equal(host.registered.tool.length + host.registered.session.length, 0)
+  assert.equal(host.subscribers(), 0)
+})
+
+test("no experimental hook names are used", async () => {
+  const fs = await import("node:fs")
+  const source = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "")
+  assert.doesNotMatch(source, /experimental\./)
 })
 
 test("every behaviour can be switched off", async () => {

@@ -1,0 +1,16 @@
+{
+  "name": "@ghost-shift/harness-jobs",
+  "version": "0.1.0",
+  "description": "The harness core's job registry: ghost jobs, model chains, tool policies, prompt presets and @job addressing. No host program imports.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

@@ -6,7 +6,8 @@
 // - tool execute.after: callbacks see a shallow copy; `result` / `error` are copied back
 //   (packages/plugin/src/promise/adapter.ts:285-296, core/src/tool.ts:179-231)
 // - session hooks get the event itself (packages/plugin/src/promise/adapter.ts:681-683)
-// - the idle loop: run the hook; if it admitted input, the model takes another turn (core/src/session/runner/llm.ts:181-193)
+// - events: ctx.event.subscribe({ types, signal }) yields events in order (server plugin docs, "Events");
+//   idle() emits session.execution.succeeded, and any synthetic message the plugin sends then starts the next run
 
 import fs from "node:fs"
 import os from "node:os"
@@ -46,7 +47,9 @@ export function fakeHost({ directory, options = {} } = {}) {
   }
   const callbacks = (domain, name) => registered[domain].filter((entry) => entry.name === name).map((entry) => entry.callback)
 
+  const bus = eventBus()
   const ctx = {
+    event: { subscribe: bus.subscribe },
     app: { name: "opencode", version: "2.4.3", channel: "test" },
     location: { directory },
     options,
@@ -95,14 +98,33 @@ export function fakeHost({ directory, options = {} } = {}) {
     return event
   }
 
-  /** The runner's idle step: true when a hook admitted input (the session keeps going). */
+  /**
+   * A run ends: true when the plugin sent a synthetic message (which starts the next run).
+   * `background` is work still running for the session, given as the events that started it; it ends
+   * right after, as when a shell or child finishes and wakes the session.
+   */
   async function idle({ sessionID = "ses_1", background = [] } = {}) {
     const before = synthetic.length
-    for (const callback of callbacks("session", "experimental.idle")) await callback({ sessionID, background })
+    const ends = []
+    for (const [i, work] of background.entries()) {
+      if (work.kind === "subagent") {
+        const child = work.childID ?? `${work.sessionID}_child${i}`
+        await bus.emit({ type: "session.created", data: { sessionID: child, parentID: work.sessionID } })
+        await bus.emit({ type: "session.execution.started", data: { sessionID: child } })
+        ends.push({ type: "session.execution.failed", data: { sessionID: child, error: { message: "test" } } })
+      } else {
+        const shell = { id: work.shellID ?? `sh_${i}`, command: work.command }
+        await bus.emit({ type: "session.shell.started", data: { sessionID: work.sessionID, shell } })
+        ends.push({ type: "session.shell.ended", data: { sessionID: work.sessionID, shell, output: { output: "", cursor: 0, size: 0, truncated: false } } })
+      }
+    }
+    await bus.emit({ type: "session.execution.started", data: { sessionID } })
+    await bus.emit({ type: "session.execution.succeeded", data: { sessionID } })
+    for (const event of ends) await bus.emit(event)
     return synthetic.length > before
   }
 
-  return { ctx, registered, synthetic, call, context, idle }
+  return { ctx, registered, synthetic, call, context, idle, subscribers: bus.count }
 }
 
 export function textOf(result) {
@@ -134,4 +156,51 @@ export function tools(root) {
       return { output: `Edited ${input.path}`, content: `Edited ${input.path}` }
     },
   }
+}
+
+/**
+ * The host's event stream. emit() resolves once every subscriber has finished with the event, which a
+ * subscriber shows by asking for the next one (the plugin's for-await loop handles one event at a time).
+ */
+function eventBus() {
+  const subscribers = new Set()
+  function subscribe({ types, signal } = {}) {
+    const sub = { types, queue: [], wake: null, handled: null }
+    subscribers.add(sub)
+    signal?.addEventListener("abort", () => {
+      subscribers.delete(sub)
+      sub.wake?.({ done: true, value: undefined })
+      sub.handled?.()
+    })
+    return {
+      [Symbol.asyncIterator]() {
+        return this
+      },
+      next() {
+        sub.handled?.()
+        sub.handled = null
+        if (signal?.aborted) return Promise.resolve({ done: true, value: undefined })
+        if (sub.queue.length) return Promise.resolve({ done: false, value: sub.queue.shift() })
+        return new Promise((resolve) => (sub.wake = resolve))
+      },
+      return() {
+        subscribers.delete(sub)
+        return Promise.resolve({ done: true, value: undefined })
+      },
+    }
+  }
+  async function emit(event) {
+    const waits = []
+    for (const sub of subscribers) {
+      if (sub.types && !sub.types.includes(event.type)) continue
+      waits.push(new Promise((resolve) => (sub.handled = resolve)))
+      if (sub.wake) {
+        const wake = sub.wake
+        sub.wake = null
+        wake({ done: false, value: event })
+      } else sub.queue.push(event)
+    }
+    await Promise.all(waits)
+  }
+  return { subscribe, emit, count: () => subscribers.size }
 }

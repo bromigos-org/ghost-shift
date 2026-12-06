@@ -1,0 +1,110 @@
+name: Harness
+
+# The coding harness (harness/): unit tests, and the contract rig against three OpenCode 2 builds:
+# our pin, upstream `latest` and the nightly `dev`. A `dev` failure is an early warning, a `latest`
+# failure blocks moving the pin, and a `latest` pass on a newer version opens a pull request that moves it.
+#
+# This repository is public, so these jobs run on GitHub's hosted runners only: never on the lab's
+# self-hosted runners, never on a paid runner service. No secrets are used; the rig's model is a local fake.
+
+on:
+  pull_request:
+    paths: ["harness/**", ".github/workflows/harness.yml"]
+  push:
+    branches: [main]
+    paths: ["harness/**", ".github/workflows/harness.yml"]
+  schedule:
+    - cron: "17 13 * * *" # daily, 05:17 Pacific (standard time)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Run the harness's unit tests
+        working-directory: harness
+        run: npm test
+
+  contract:
+    name: Contract on OpenCode ${{ matrix.channel }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [pin, latest, dev]
+    # The nightly build may break; that is the early warning, not a red pull request.
+    continue-on-error: ${{ matrix.channel == 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Run the contract in a real opencode serve
+        working-directory: harness
+        run: node contract/run.mjs ${{ matrix.channel }}
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-${{ matrix.channel }}
+          path: harness/.contract/${{ matrix.channel }}.json
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  pin-bump:
+    name: Move the pin when latest passes
+    needs: contract
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: contract-latest
+          path: contract-latest
+        continue-on-error: true
+      - name: Open a pull request that moves the pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [ -f contract-latest/latest.json ] || { echo "no latest result; nothing to do"; exit 0; }
+          version=$(node harness/contract/bump-pin.mjs contract-latest/latest.json)
+          [ -n "$version" ] || { echo "the pin stays"; exit 0; }
+          branch="harness/pin-opencode-$version"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "$branch already open"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add harness/contract/hosts.json
+          git commit -m "Harness: pin OpenCode $version (contract passed on latest)"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "Harness: pin OpenCode $version" \
+            --body "The harness contract passed on OpenCode $version (upstream latest) in $RUN_URL, so the pin moves from the version in hosts.json to $version. Opened by the Harness workflow."

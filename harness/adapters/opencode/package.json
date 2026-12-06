@@ -1,0 +1,17 @@
+{
+  "name": "@ghost-shift/harness-opencode",
+  "version": "0.1.0",
+  "description": "The harness's thin OpenCode 2 adapter: ghost jobs as agents, the delegate tool and @job addressing, on the unmodified OpenCode program.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "server.js",
+  "exports": {
+    ".": "./server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}
