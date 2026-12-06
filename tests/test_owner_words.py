@@ -15,7 +15,6 @@ import fake_github as fx  # noqa: F401  (puts scripts/ on the path)
 
 from agentlib import groom, ownerlane, triage
 
-import test_owner_lane as tol
 import test_triage as tt
 
 ITEM_348 = (
@@ -45,7 +44,7 @@ BUY_WORDS = ("<h3>What this is</h3><p>Show the price of each plan on the pricing
 
 
 def policy(lane: bool = True):
-    return tt.policy(lead=True, extra=tol.LANE if lane else "")
+    return tt.policy(lead=True, extra="owner_lane:\n  enabled: true\n  logins: [GitHub account, organisation owner]\n" if lane else "")
 
 
 def fields(html: str, title: str = "A feature") -> dict:

@@ -4,7 +4,7 @@ the desk's items reach the call's page by the finish job, are read back only
 from the desk workflow's own run, and are matched against the call's record.
 A match keeps its ticket and is never filed twice; what the reading missed is
 found at the record's line and filed as today; what the record lacks is never
-filed. On the redacted call record of tests/fixtures/meetings. Fixtures only."""
+filed. On the synthetic call record of tests/fixtures/portable. Fixtures only."""
 
 from __future__ import annotations
 
@@ -34,13 +34,13 @@ def heard(identity, type_, quote, state="said", ref=None, ticket=None, **more):
 
 HEARD = [
     # Heard live, handed over and started in the call; the reading found it too.
-    heard(f"live/{RUN}.1/1", "automation", "we need a system that doesn't require like human input every time", "started", "app#77", 1),
+    heard(f"live/{RUN}.1/1", "automation", "the sample trigger should run without manual input each time", "started", "app#77", 1),
     # Heard live; the reading missed it.
-    heard(f"live/{RUN}.1/2", "action", "The system can read your pinned comment on each new post", title="Read the pinned comment on each new post"),
+    heard(f"live/{RUN}.1/2", "action", "The sample service can read the pinned comment on each demo post", title="Read the pinned comment on each new post"),
     # Heard live and handed over, but the record has no such words.
     heard(f"live/{RUN}.1/3", "action", "rebuild the billing page tonight", "recorded", ticket=2),
     # Taken back in the call.
-    heard(f"live/{RUN}.1/4", "action", "my agents will know what you're talking about", "withdrawn"),
+    heard(f"live/{RUN}.1/4", "action", "the sample agents will have the test instructions", "withdrawn"),
 ]
 
 

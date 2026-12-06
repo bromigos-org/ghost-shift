@@ -1,0 +1,143 @@
+{
+  "synthetic": true,
+  "cases": [
+    {
+      "repo": "sample-app",
+      "pr": 100,
+      "stop": "The writer started on this issue 4 times.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 101,
+      "stop": "The writer started on this issue 4 times.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 102,
+      "stop": "There were 3 reviews, the review cap.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 103,
+      "stop": "There were 3 reviews, the review cap.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 104,
+      "stop": "The reviewer turned it down 3 times.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 105,
+      "stop": "The reviewer turned it down 3 times.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 106,
+      "stop": "Several fix rounds and a clean restart did not make it green.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 107,
+      "stop": "Several fix rounds and a clean restart did not make it green.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 108,
+      "stop": "No checks have run on this pull request.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 109,
+      "stop": "No checks have run on this pull request.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 110,
+      "stop": "The agent escalated a decision on this ticket again.",
+      "starts": [
+        {
+          "family": "claude"
+        }
+      ]
+    },
+    {
+      "repo": "sample-app",
+      "pr": 111,
+      "stop": "The agent escalated a decision on this ticket again.",
+      "starts": [
+        {
+          "family": "claude"
+        },
+        {
+          "family": "gpt"
+        }
+      ]
+    }
+  ]
+}

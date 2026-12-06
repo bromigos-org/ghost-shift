@@ -1,11 +1,5 @@
-"""Stuck is never the end: the hand-off ladder (agentlib/ladder.py; decision
-20261202-210000). The owner, 2 Dec 2026: "instead of getting
-stuck, it should tag a different agent with a different model to do the
-work." Each stop climbs one rung: the same writer once more, another model
-family on the branch, VECTOR's narrowing, a builder's ticket with the trail.
-The replay is the stuck pull requests of that day (agents 651, 667, 688, 690,
-702; bromigOS 312, 324, 340, 358, 360, 362; vector 39), from their own stop
-words and start lines: each moves to the next rung without a person."""
+"""Synthetic stop cases cover every supported ladder class, with one or both
+writer families already tried. Each climbs to a builder without a person."""
 
 import dataclasses
 import json
@@ -22,7 +16,7 @@ from agentlib import ladder, planner, unstick
 import test_unstick as tu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(HERE, "fixtures", "ladder", "stuck-2026-12-02.json"), encoding="utf-8") as _handle:
+with open(os.path.join(HERE, "fixtures", "portable", "ladder.json"), encoding="utf-8") as _handle:
     CASES = json.load(_handle)["cases"]
 
 
@@ -35,7 +29,7 @@ def line(card, move, at, klass="starts", writer="", where="issue", pr=0, request
 
 
 class Replay(unittest.TestCase):
-    def test_every_stuck_pull_request_of_the_day_climbs_to_a_builder_without_a_person(self):
+    def test_every_stop_class_climbs_to_a_builder_without_a_person(self):
         self.assertEqual(len(CASES), 12)
         for case in CASES:
             klass = unstick.classify(case["stop"])

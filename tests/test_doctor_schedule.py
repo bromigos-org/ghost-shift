@@ -537,6 +537,10 @@ class PipelineHealth(Base):
                                            "gaps": [{"path": ".github/workflows/core.yml", **doctor.ci_gaps(PUSH_ONLY, "main")}]}]}
 
     def test_the_ci_gap_ticket_lands_on_the_coordinators_desk(self):
+        import test_triage
+        patcher = mock.patch.object(schedule.policies, "load", return_value=test_triage.policy())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.gap()
         self.hand_over()
         self.assertEqual(self.run_file_job("act"), 0)

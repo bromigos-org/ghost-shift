@@ -35,6 +35,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
+          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
+
       # tests/run_suite.sh: faulthandler on, and once more after a crash
       # (exit 139) only, said in the summary (the related change).
       - name: Run the tests
@@ -67,6 +73,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
+          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
 
       - name: Make a copy for another business
         run: python3 tests/make_copy.py "$RUNNER_TEMP/copy"

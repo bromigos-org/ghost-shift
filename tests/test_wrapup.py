@@ -1,6 +1,5 @@
-"""A call's wrap-up (agentlib/wrapup.py, docs/meetings.md), on a redacted
-call record (tests/fixtures/meetings: two founders, placeholders for every
-name) and canned answers for two of its parts, as the model job hands them
+"""A call's wrap-up (agentlib/wrapup.py, docs/meetings.md), on a synthetic
+call record (tests/fixtures/portable: invented test dialogue) and canned answers for two of its parts, as the model job hands them
 on. Fixture config only: nothing here reads this repository's own business."""
 
 import json
@@ -13,7 +12,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from agentlib import schedules, trackeritems, wrapup  # noqa: E402
 
-with open(os.path.join(ROOT, "tests", "fixtures", "meetings", "2026-11-29.txt"), encoding="utf-8") as _handle:
+with open(os.path.join(ROOT, "tests", "fixtures", "portable", "call.txt"), encoding="utf-8") as _handle:
     RECORD_TEXT = _handle.read()
 RECORD = {"date": "2026-11-29", "title": "Founders call", "ref": "ABC-40", "url": "https://tracker.example/doc/1", "updated_at": "", "text": RECORD_TEXT,
           "truncated": False, "kind": "linear"}
@@ -28,35 +27,35 @@ def item(type_, quote, line, **more):
 PART_1 = [
     # An implied monitor: "it never worked and nobody knew". The model named
     # line 160; the words are on 165.
-    item("automation", "It doesn't look like it ever worked", 160, title="Watch comment-to-DM delivery for silent failures", automation="monitor",
+    item("automation", "The sample notification never arrived", 160, title="Watch comment-to-DM delivery for silent failures", automation="monitor",
          certainty="implied", speaker="Founder B"),
     # A figure the assistant later corrected in the call.
-    item("highlight", "So 393 warm signups haven't heard from you at all.", 333, title="393 warm signups never heard from us"),
+    item("highlight", "So 17 sample registrations have no notification.", 333, title="17 sample registrations lack a notification"),
 ]
 PART_2 = [
-    item("highlight", "My earlier read overstated it.", 359, title="Held signups: 422, mostly bots; two drafts unapproved",
-         corrects={"line": 333, "quote": "393 warm signups haven't heard from you at all"}),
+    item("highlight", "The later sample count corrects my estimate.", 359, title="Held samples: 24, mostly duplicates; two drafts unapproved",
+         corrects={"line": 333, "quote": "17 sample registrations have no notification"}),
     # Limits said with a decision stay with it; one the record never says goes.
-    item("decision", "we're going to do manual posting on all social accounts but we can automate the salesfunnel side on all accounts", 395,
-         title="Post by hand; automate the sales funnel, Instagram first", qualifiers=["for now", "on all accounts", "start with Instagram", "until March"]),
-    item("decision", "I always want to have some kind of discount going while we try to get these first customers", 370,
-         title="Keep a discount running", qualifiers=["while we try to get these first customers"]),
-    item("automation", "compare that post's reach to normal", 401, title="Compare reach on automated posts with the baseline", automation="monitor",
+    item("decision", "we will post manually on all demo channels but we can automate sample onboarding on all accounts", 395,
+         title="Post by hand; automate sample onboarding, sandbox first", qualifiers=["for now", "on all accounts", "start with the sandbox", "until March"]),
+    item("decision", "Keep a sample discount while we test the first checkout flows", 370,
+         title="Keep a discount running", qualifiers=["while we test the first checkout flows"]),
+    item("automation", "compare the sample post reach with its baseline", 401, title="Compare reach on automated posts with the baseline", automation="monitor",
          certainty="implied"),
-    item("automation", "follow after this call we need to make sure that we are putting it in motion", 430,
+    item("automation", "after this demo call check that each agreed sample task is moving", 430,
          title="Check every call item is moving a few days after the call", automation="monitor", speaker="Founder A"),
-    item("automation", "we need a system that doesn't require like human input every time", 408, title="Detect the pinned trigger word without a person",
+    item("automation", "the sample trigger should run without manual input each time", 408, title="Detect the pinned trigger word without a person",
          automation="scheduled", speaker="Founder A"),
     # The same ask again from an overlapping part, a shorter quote.
-    item("automation", "it ever worked", 165, title="DM monitor", automation="monitor", owner="Founder B's agents", certainty="implied"),
+    item("automation", "notification never arrived", 165, title="DM monitor", automation="monitor", owner="Founder B's agents", certainty="implied"),
     # Already ticketed (the tracker has ABC-3); a ref the tracker has not.
-    item("action", "Build a 27% off offer for trial users that points them to the pro plan", 369, title="Build a 27% trial offer", ticket="ABC-3"),
-    item("action", "add it to the trial reminder emails", 369, title="Add the offer to trial reminder emails", ticket="ABC-99", owner="Founder A"),
+    item("action", "Build a 15% sample offer that points test users to the sample plan", 369, title="Build a 15% sample offer", ticket="ABC-3"),
+    item("action", "add the sample offer to the test reminder", 369, title="Add the offer to trial reminder emails", ticket="ABC-99", owner="Founder A"),
     # An outward action: listed, never filed.
-    item("action", "getting those people that actually say the trigger word to the website", 395, title="Message everyone who said the trigger word",
+    item("action", "send the demo website link to test users who say the trigger word", 395, title="Message everyone who said the trigger word",
          outward=True),
-    item("suggested", "run it on one post for a few days", 401, title="Trial the automation on one post first"),
-    item("manual", "we're going to do manual posting on all social accounts", 395, title="Posting stays manual"),
+    item("suggested", "try this on one sample post for two days", 401, title="Trial the automation on one post first"),
+    item("manual", "we will post manually on all demo channels", 395, title="Posting stays manual"),
     # Words that are nowhere in the record: never filed.
     item("action", "We will spend ten thousand on ads tomorrow", 200, title="Spend ten thousand on ads"),
 ]
@@ -72,29 +71,29 @@ class Build(unittest.TestCase):
         self.by_title = {i["title"]: i for i in self.built["items"]}
 
     def test_a_quote_is_found_at_its_true_line_and_an_invented_one_is_unverified(self):
-        dm = next(i for i in self.built["items"] if i["automation"] == "monitor" and "ever worked" in i["quote"])
+        dm = next(i for i in self.built["items"] if i["automation"] == "monitor" and "notification never arrived" in i["quote"])
         self.assertEqual(dm["lines"], [165])
         self.assertEqual([i["title"] for i in self.built["unverified"]], ["Spend ten thousand on ads"])
         self.assertNotIn("Spend ten thousand on ads", self.by_title)
 
     def test_duplicates_across_parts_merge_by_quote_keeping_what_either_knew(self):
-        monitors = [i for i in self.built["items"] if "ever worked" in i["quote"]]
+        monitors = [i for i in self.built["items"] if "notification never arrived" in i["quote"]]
         self.assertEqual(len(monitors), 1)
-        self.assertEqual(monitors[0]["quote"], "It doesn't look like it ever worked")
+        self.assertEqual(monitors[0]["quote"], "The sample notification never arrived")
         self.assertEqual(monitors[0]["owner"], "Founder B's agents")
 
     def test_qualifiers_stay_with_their_decision_only_when_the_record_says_them(self):
-        funnel = self.by_title["Post by hand; automate the sales funnel, Instagram first"]
-        self.assertEqual(funnel["qualifiers"], ["for now", "on all accounts", "start with Instagram"])
-        self.assertEqual(self.by_title["Keep a discount running"]["qualifiers"], ["while we try to get these first customers"])
+        funnel = self.by_title["Post by hand; automate sample onboarding, sandbox first"]
+        self.assertEqual(funnel["qualifiers"], ["for now", "on all accounts", "start with the sandbox"])
+        self.assertEqual(self.by_title["Keep a discount running"]["qualifiers"], ["while we test the first checkout flows"])
 
     def test_a_later_correction_supersedes_the_earlier_statement(self):
-        early = self.by_title["393 warm signups never heard from us"]
+        early = self.by_title["17 sample registrations lack a notification"]
         self.assertEqual(early["superseded_by"], 359)
-        self.assertNotIn("superseded_by", self.by_title["Held signups: 422, mostly bots; two drafts unapproved"])
+        self.assertNotIn("superseded_by", self.by_title["Held samples: 24, mostly duplicates; two drafts unapproved"])
 
     def test_a_ticket_counts_only_when_the_tracker_has_it(self):
-        self.assertEqual(self.by_title["Build a 27% trial offer"]["ticket"], "ABC-3")
+        self.assertEqual(self.by_title["Build a 15% sample offer"]["ticket"], "ABC-3")
         self.assertIsNone(self.by_title["Add the offer to trial reminder emails"]["ticket"])
         self.assertTrue(any("ABC-99 is not in the tracker" in n for n in self.built["notes"]))
 
@@ -104,7 +103,7 @@ class Build(unittest.TestCase):
                        "Check every call item is moving a few days after the call", "Detect the pinned trigger word without a person",
                        "Add the offer to trial reminder emails", "Message everyone who said the trigger word"):
             self.assertIn(wanted, titles)
-        self.assertNotIn("Build a 27% trial offer", titles, "already ticketed")
+        self.assertNotIn("Build a 15% sample offer", titles, "already ticketed")
         self.assertNotIn("Trial the automation on one post first", titles, "suggested, not agreed")
 
 
@@ -132,7 +131,7 @@ class Render(unittest.TestCase):
 
     def test_the_wrap_up_says_what_was_corrected_and_keeps_the_limits(self):
         self.assertIn("corrected at L0359: the later statement stands", self.text)
-        self.assertIn('"for now"; "on all accounts"; "start with Instagram"', self.text)
+        self.assertIn('"for now"; "on all accounts"; "start with the sandbox"', self.text)
         self.assertNotIn("until March", self.text)
         self.assertIn("[owner: owner unclear]", self.text)
         self.assertIn("[founders only: an outward action]", self.text)
@@ -263,8 +262,7 @@ class Schedule(unittest.TestCase):
 
 class Fixture(unittest.TestCase):
     def test_the_fixture_names_no_private_person(self):
-        """The call's record is redacted: founders and contacts are
-        placeholders; its structure and its asks are kept."""
+        """The synthetic record uses fictional speakers and fixed citation lines."""
         self.assertIn("Founder A:", RECORD_TEXT)
         self.assertIn("Founder B:", RECORD_TEXT)
         self.assertGreater(len(RECORD_TEXT.splitlines()), 500)
