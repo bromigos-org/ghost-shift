@@ -34,7 +34,7 @@ jobs:
     # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
     # is set on the engine's repository alone).
     if: vars.ENGINE_BUILDS == 'true'
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Check out
