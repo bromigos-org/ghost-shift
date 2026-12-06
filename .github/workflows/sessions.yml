@@ -15,8 +15,8 @@ name: Sessions
 #            registry as agent-sessions:sha-<commit>. The job summary has the
 #            digest; the lab pins that digest, never a tag.
 #
-# Like ci.yml and broker.yml this runs on the repository's own Docker runners, never a model lane, and gets nothing of
-# the agents': no environment, no secret, no variable but CI_RUNNER_DOCKER (the repository Docker runner label). `publish` holds this
+# Like ci.yml and broker.yml this runs on GitHub-hosted runners in a public repository and on its own Docker runner in a private one, never a model lane, and gets nothing of
+# the agents': no environment, no secret, no variable but CI_RUNNER_DOCKER (a private repository's Docker runner label) and ENGINE_BUILDS. `publish` holds this
 # run's own job token with `packages: write`, the one permission a push to the
 # registry needs. The database here is a throwaway service container with a
 # password made up for this run.
@@ -70,7 +70,7 @@ jobs:
     # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
     # is set on the engine's repository alone).
     if: vars.ENGINE_BUILDS == 'true'
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -109,6 +109,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
 
       # The dependencies, exact versions, every file checked against its
       # hash, wheels only. The database tests must run: a skipped one fails.
@@ -271,7 +276,7 @@ jobs:
     name: Publish the image
     needs: test
     if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read

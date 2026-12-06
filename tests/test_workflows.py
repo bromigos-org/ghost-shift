@@ -20,9 +20,14 @@ ROOT = config.repo_root()
 WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
 # Engine CI holds no model credentials and uses repository-owned runners.
 PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml")
-PAID = "[self-hosted, \"${{ vars.CI_RUNNER || 'ghost-shift' }}\"]"
-LEAD_PUBLISH_RUNNER = "[self-hosted, \"${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}\"]"
-LEAD_TEST_RUNNER = "[self-hosted, \"${{ vars.CI_RUNNER || 'ghost-shift' }}\"]"
+# Pull request and push jobs: GitHub-hosted in a public repository (no pull
+# request ever reaches a self-hosted runner there), the repository's own runner
+# in a private one (where hosted minutes are billed unseen).
+PAID = "${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}"
+LEAD_PUBLISH_RUNNER = "${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}"
+LEAD_TEST_RUNNER = PAID
+# Started by hand only (qa-environment.yml, public-release.yml): the lab's Docker runner.
+OWN_DOCKER = "[self-hosted, \"${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}\"]"
 
 
 def read(path):
@@ -344,7 +349,7 @@ class Workflows(unittest.TestCase):
         publisher = LEAD_PUBLISH_RUNNER
         self.assertIn(f"    runs-on: {publisher}\n", found["publish"])
         for body in found.values():
-            self.assertEqual(set(re.findall(r"uses:\s*([A-Za-z0-9._/-]+)@", body)), {"actions/checkout"})
+            self.assertLessEqual(set(re.findall(r"uses:\s*([A-Za-z0-9._/-]+)@", body)), {"actions/checkout", "actions/setup-python"})
         # Any dependency is installed by hash, and the image is tried the way
         # the lab runs it, and pushed under its own name.
         for needle in extra:
@@ -2578,7 +2583,9 @@ class Workflows(unittest.TestCase):
                     # a hosted runner as a fallback.
                     self.assertEqual(value.strip(), timer, name)
                 else:
-                    self.assertIn(value.strip(), allowed | {LEAD_PUBLISH_RUNNER, LEAD_TEST_RUNNER}, name)
+                    self.assertIn(value.strip(), allowed | {LEAD_PUBLISH_RUNNER, LEAD_TEST_RUNNER, OWN_DOCKER}, name)
+                if value.strip() == OWN_DOCKER:
+                    self.assertEqual(triggers(text), ["workflow_dispatch"], f"{name}: a self-hosted runner only for a job started by hand")
                 if value.strip() == PAID:
                     self.assertIn(name, PLAIN, "only a plain workflow, which holds nothing of the agents', runs on the paid runner")
         self.assertEqual(sorted(name for name, text in workflows().items() if "AGENT_TIMER" in code(text)), [self.HEARTBEAT[0]])

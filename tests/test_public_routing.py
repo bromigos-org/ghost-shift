@@ -95,12 +95,21 @@ class PublicBehavior(unittest.TestCase):
                     assert pubsub.classify(local + "@" + domain, "status") not in {"billing", "cloud-alert"}
 
     def test_docker_image_jobs_always_require_self_hosted_runners(self) -> None:
+        """qa-environment, started by hand, needs the lab's Docker runner. The
+        lead image runs on pull requests, so a public repository builds it on
+        GitHub's hosted runners and a private one on its own Docker runner."""
+        hosted_or_own = ("${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', "
+                         "vars.CI_RUNNER%s || 'ghost-shift%s')) || 'ubuntu-latest' }}")
         for name in ("lead", "qa-environment"):
             with self.subTest(case=name):
                 workflow = Path(__file__).parents[1] / ".github/workflows" / (name + ".yml")
-                selectors = [miniyaml.loads(line.strip())["runs-on"] for line in workflow.read_text().splitlines()
-                             if line.strip().startswith("runs-on:")]
-                assert selectors
-                for selector in selectors:
-                    assert isinstance(selector, list) and selector[0] == "self-hosted"
-                assert ["self-hosted", "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"] in selectors
+                lines = [line.strip() for line in workflow.read_text().splitlines() if line.strip().startswith("runs-on:")]
+                assert lines
+                if name == "qa-environment":
+                    selectors = [miniyaml.loads(line)["runs-on"] for line in lines]
+                    for selector in selectors:
+                        assert isinstance(selector, list) and selector[0] == "self-hosted"
+                    assert ["self-hosted", "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"] in selectors
+                else:
+                    selectors = [line.split(":", 1)[1].strip() for line in lines]
+                    assert set(selectors) == {hosted_or_own % ("", ""), hosted_or_own % ("_DOCKER", "-docker")}

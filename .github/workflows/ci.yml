@@ -2,7 +2,9 @@ name: CI
 
 # The unit tests for the planner and the scripts. The only workflow here that
 # runs on pushes and pull requests, and it gets nothing: a read-only token, no
-# environment, no secrets.
+# environment, no secrets. A public repository runs it on GitHub-hosted runners
+# only, so no pull request reaches a self-hosted runner; a private copy runs it
+# on its own runner (CI_RUNNER), where hosted minutes would be billed.
 
 on:
   # merge-queue/**: the coordinator's merge queue tests each queued pull request
@@ -27,13 +29,18 @@ concurrency:
 jobs:
   test:
     name: Unit tests
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER || 'ghost-shift' }}"]
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
 
       - name: Install pinned test dependencies
         run: |
@@ -66,13 +73,18 @@ jobs:
   # and tests/ never need per-business edits; this holds every change to it.
   copy:
     name: Unit tests (as a copy)
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER || 'ghost-shift' }}"]
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
 
       - name: Install pinned test dependencies
         run: |
