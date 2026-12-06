@@ -91,7 +91,8 @@ Through OpenCode's own API it checks that every job is an agent on its live mode
 Lead leads to a `delegate` call, a Scout child session on the Scout's model and the answer coming back,
 and that the reliability layer's keep-going behaviour fires. The `Harness` workflow runs it on GitHub's
 hosted runners for all three builds on every change and daily; when `latest` passes on a newer version
-than `contract/hosts.json`'s pin, it opens a pull request that moves the pin. A `dev` failure is a warning.
+than `contract/hosts.json`'s pin, it pushes a branch that moves the pin and prints the link to open its pull
+request. A `dev` failure is a warning.
 
 ## Origins and licence
 

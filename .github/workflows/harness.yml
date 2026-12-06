@@ -2,7 +2,9 @@ name: Harness
 
 # The coding harness (harness/): unit tests, and the contract rig against three OpenCode 2 builds:
 # our pin, upstream `latest` and the nightly `dev`. A `dev` failure is an early warning, a `latest`
-# failure blocks moving the pin, and a `latest` pass on a newer version opens a pull request that moves it.
+# failure blocks moving the pin, and a `latest` pass on a newer version pushes a branch that moves it and
+# prints the link to open its pull request (Actions here may not open pull requests itself, and the repository
+# has no app credentials for it).
 #
 # This repository is public, so these jobs run on GitHub's hosted runners only: never on the lab's
 # self-hosted runners, never on a paid runner service. No secrets are used; the rig's model is a local fake.
@@ -77,7 +79,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -88,9 +89,9 @@ jobs:
           name: contract-latest
           path: contract-latest
         continue-on-error: true
-      - name: Open a pull request that moves the pin
+      - name: Push a branch that moves the pin
         env:
-          GH_TOKEN: ${{ github.token }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -98,13 +99,16 @@ jobs:
           version=$(node harness/contract/bump-pin.mjs contract-latest/latest.json)
           [ -n "$version" ] || { echo "the pin stays"; exit 0; }
           branch="harness/pin-opencode-$version"
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "$branch already open"; exit 0; fi
+          compare="$REPO_URL/compare/main...$branch?expand=1"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch is already pushed: $compare"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git add harness/contract/hosts.json
-          git commit -m "Harness: pin OpenCode $version (contract passed on latest)"
+          git commit -m "Harness: pin OpenCode $version (contract passed on latest in $RUN_URL)"
           git push origin "$branch"
-          gh pr create --base main --head "$branch" \
-            --title "Harness: pin OpenCode $version" \
-            --body "The harness contract passed on OpenCode $version (upstream latest) in $RUN_URL, so the pin moves from the version in hosts.json to $version. Opened by the Harness workflow."
+          echo "::notice title=OpenCode pin can move to $version::Open the pull request: $compare"
+          printf 'The contract passed on OpenCode %s (latest). Open the pull request that moves the pin: %s\n' "$version" "$compare" >> "$GITHUB_STEP_SUMMARY"
