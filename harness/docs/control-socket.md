@@ -34,7 +34,7 @@ Code: [`packages/control`](../packages/control) (protocol, socket, permission mo
 | `sessions.list` | | `sessions`: one row per session: `session`, `job`, `lane`, `agent`, `model`, `parent`, `folder`, `title`, `mode`, `engine`, `state`, `last_seq`, `updated`, `pending` (`permissions`, `questions`) |
 | `events.read` | `session`, `after` (seq, default 0), `limit` (default 500, max 5000) | `events`, `last_seq`, `more` |
 | `events.follow` | `session`, `after` | `{following}`, then `{"id": <request id>, "event": {...}}` lines until the connection closes |
-| `session.start` | `folder` (absolute), `job` (default `lead`), `lane`, `model`, `mode` (`ask` default, or `auto`), `text`, `title` | `session`, `job`, `model`, `mode` |
+| `session.start` | `folder` (absolute), `job` (default `lead`), `lane`, `model`, `mode` (`ask` default, or `auto`), `hard_denies` (`deny` default, or `ask`), `text`, `title` | `session`, `job`, `model`, `mode`, `hard_denies` |
 | `steer` | `session`, `kind` (`message`, `stop`, `model`), `text`, `model`, `id` | `steer` (its id) |
 | `permission.reply` | `session`, `request_id`, `option` (an `options[].id` from the request), `message` | `option`, `reply`, `saved` |
 | `question.reply` | `session`, `request_id`, `answers` (`{<key>: "label"}` or a list where `multiple`), or `cancel: true` | `answered` or `cancelled` |
@@ -44,7 +44,10 @@ Code: [`packages/control`](../packages/control) (protocol, socket, permission mo
 **Modes.** `ask`: every file edit and shell command the job could run waits for an answer, and nothing the
 job's own rules deny becomes askable. `auto`: the job runs within its own rules without asking; the
 machine's own AUTO mode is a separate switch on the machine side. Hard denies (push, merge, `commit
---amend`, `reset --hard`) never prompt in either mode, so no answer can allow them. Sessions started over
+--amend`, `reset --hard`) never prompt in either mode, so no answer can allow them, unless the session is
+started with `hard_denies: "ask"`: then, for a job that may run commands at all, they ask instead, the
+request carries `hard_deny: true`, and only `once` and `deny` are offered (never `always`). A caller turns
+that on only on its owner's word (brodec-machine: `[ghost] auto_hard_denies`, off by default). Sessions started over
 the socket are marked `startedBy: "remote"`. A separate git worktree for remotely started sessions is the
 caller's choice (pass its folder).
 
@@ -60,7 +63,8 @@ command, or the files), `resources`, `category`, and `options`:
 | `deny` | Deny (this also denies the session's other waiting requests) | no | replies `reject`. OpenCode rejects all of the session's waiting requests with it, so the label says so before the tap |
 
 A remote answer may pick only an option ghost offered for that request id, and only while the request is
-still waiting (`not_offered`, `not_pending` otherwise). `category` is `normal`, or reserved: `money`,
+still waiting (`not_offered`, `not_pending` otherwise). A hard deny asked under `hard_denies: "ask"` has
+`hard_deny: true` and no `always`. `category` is `normal`, or reserved: `money`,
 `secret`, `legal`, `send_as_person`. It is pattern-based (Vault, `.env`, SSH keys, kubeconfig, payments,
 contracts, `gh pr comment`, mail and webhooks…). A false positive only asks for the stronger confirmation.
 
@@ -80,7 +84,7 @@ machine), `remote` (came in over the socket), `agent` (the model), `ghost` (the 
 
 | Type | Data |
 |---|---|
-| `session.started` | `job`, `lane`, `agent`, `model`, `parent`, `folder`, `title`, `mode`, `engine` (`name`, `version`, `pid`, `socket`) |
+| `session.started` | `job`, `lane`, `agent`, `model`, `parent`, `folder`, `title`, `mode`, `hard_denies` (only when `ask`), `engine` (`name`, `version`, `pid`, `socket`) |
 | `run.started`, `run.ended` | `outcome` (`succeeded`, `failed`, `interrupted`), `error`, `reason` |
 | `state.changed` | `state`: `working`, `blocked` (waiting on a permission or question), `idle` (finished its turn), `done` (reserved for a session finished for good, such as handed off); `why` |
 | `message.user`, `message.assistant` | `text` (`message`: OpenCode's message id) |

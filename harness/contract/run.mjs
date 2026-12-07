@@ -310,6 +310,26 @@ async function controlChecks({ check, project, eventsDir, runtime, api }) {
   const answer = deny ? await waitFor(deny, "the deny answer", (e) => e.type === "permission.answered") : null
   await waitFor(deny, "the deny probe's end", (e) => e.type === "run.ended", 20_000)
   check("DENY rejects the request and the file is not written", denied?.result?.reply === "reject" && answer?.data.option === "deny" && !fs.existsSync(path.join(project, "deny.txt")), JSON.stringify(denied?.error ?? ""))
+
+  // Hard denies: denied without a question by default; with hard_denies "ask" they ask, "once" or "deny" only.
+  const plain = (await call("session.start", { folder: project, job: "builder", mode: "auto", text: "HARD-PROBE: push" })).result?.session
+  await waitFor(plain, "the hard probe's end", (e) => e.type === "run.ended", 30_000)
+  const plainEvents = plain ? await events(plain) : []
+  check(
+    "a hard deny (git push) is refused without asking by default",
+    plain && !plainEvents.some((e) => e.type === "permission.asked") && plainEvents.some((e) => e.type === "tool.finished" && e.data.ok === false),
+    plain ? plainEvents.map((e) => e.type).join(",") : "no session",
+  )
+  const hard = await call("session.start", { folder: project, job: "builder", mode: "auto", text: "HARD-PROBE: push", hard_denies: "ask" })
+  const hardSession = hard.result?.session
+  const hardAsk = hardSession ? await waitFor(hardSession, "the hard deny's request", (e) => e.type === "permission.asked") : null
+  const hardDenied = hardAsk ? await call("permission.reply", { session: hardSession, request_id: hardAsk.data.request_id, option: "deny" }) : null
+  const started2 = hardSession ? (await events(hardSession)).find((e) => e.type === "session.started") : null
+  check(
+    "with hard_denies ask, a push asks with only once or deny, and deny holds",
+    hard.result?.hard_denies === "ask" && started2?.data.hard_denies === "ask" && hardAsk?.data.hard_deny === true && hardAsk.data.options.map((o) => o.id).join() === "once,deny" && hardDenied?.result?.reply === "reject",
+    hardAsk ? `${hardAsk.data.summary}; ${hardAsk.data.options.map((o) => o.id).join(",")}` : JSON.stringify(hard.error ?? "no request"),
+  )
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

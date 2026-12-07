@@ -128,9 +128,11 @@ test("the control socket: private, typed requests, events after a seq, follow, a
 
     assert.equal((await request(paths.control, "session.start", { folder: "relative", text: "x" })).error.code, "bad_request")
     assert.equal((await request(paths.control, "session.start", { folder: runtime, job: "wizard", text: "x" })).error.code, "bad_request")
+    assert.equal((await request(paths.control, "session.start", { folder: runtime, job: "builder", text: "x", hard_denies: "allow" })).error.code, "bad_request")
     const started = await request(paths.control, "session.start", { folder: runtime, job: "builder", text: "add a test" })
     assert.equal(started.result.session, "ses_new")
     assert.equal(engine.acts.find((a) => a[0] === "start")[1].mode, "ask", "remote sessions start in ASK mode by default")
+    assert.equal(engine.acts.find((a) => a[0] === "start")[1].hardDenies, "deny", "hard denies stay denied unless asked")
     assert.equal((await request(paths.control, "made.up")).error.code, "bad_request")
   } finally {
     await server.close()

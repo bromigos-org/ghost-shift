@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createEventLog, memorySink } from "../../../packages/session/src/index.js"
 import { createOpenCodeEngine } from "../lib/engine.js"
-import { askRules, permissionRules } from "../lib/permissions.js"
+import { askRules, hardDenyAskRules, isHardDeny, permissionRules } from "../lib/permissions.js"
 import { checkKind, createTranslator } from "../lib/translate.js"
 
 const S = "ses_1"
@@ -87,6 +87,25 @@ test("ASK mode asks for every edit and command and never turns a deny into a que
   const scout = [...permissionRules("readOnly"), ...askRules(permissionRules("readOnly"))]
   assert.equal(last(scout, "edit", "src/a.js"), "deny")
   assert.equal(last(scout, "shell", "rm -rf x"), "deny")
+})
+
+test("hard_denies ask makes push and merge ask, only for jobs that may run commands, and never always", () => {
+  const last = (rules, action, resource) => rules.filter((r) => r.action === action && (r.resource === resource || r.resource === "*")).at(-1)?.effect
+  const builder = [...permissionRules("worktree"), ...askRules(permissionRules("worktree")), ...hardDenyAskRules("worktree")]
+  assert.equal(last(builder, "shell", "git push*"), "ask")
+  assert.equal(last(builder, "shell", "gh pr merge*"), "ask")
+  const auto = [...permissionRules("worktree"), ...hardDenyAskRules("worktree")]
+  assert.equal(last(auto, "shell", "git push*"), "ask")
+  assert.deepEqual(hardDenyAskRules("readOnly"), [])
+  assert.deepEqual(hardDenyAskRules("lead"), [])
+  assert.ok(isHardDeny("git push origin HEAD") && isHardDeny("  gh pr merge 12 --squash") && isHardDeny("git reset --hard HEAD~1"))
+  assert.ok(!isHardDeny("git status") && !isHardDeny("npm test") && !isHardDeny(""))
+  const translator = createTranslator({ log: createEventLog({ sinks: [memorySink()] }) })
+  return translator.handle({ type: "permission.asked", data: { id: "per_h", sessionID: S, action: "shell", resources: ["git push origin HEAD"], metadata: { command: "git push origin HEAD" } } }).then(() => {
+    const offered = translator.permissions.get("per_h").offered
+    assert.equal(offered.hard_deny, true)
+    assert.deepEqual(offered.options.map((o) => o.id), ["once", "deny"])
+  })
 })
 
 function engineWith() {

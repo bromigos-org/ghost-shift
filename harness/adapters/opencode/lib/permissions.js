@@ -4,7 +4,16 @@
 import { FILE_SCOPES, POLICIES } from "../../../packages/jobs/src/index.js"
 
 const SEARCH_COMMANDS = ["rg *", "grep *", "git grep *", "git log*", "git show *", "git diff*", "git status*", "ls*", "find *", "cat *", "head *", "tail *", "wc *"]
-const NEVER = ["git push*", "gh pr merge*", "git commit --amend*", "git reset --hard*"]
+// Hard denies: no job may run these, and in either mode they never prompt, unless the session was
+// started with `hard_denies: "ask"` (then they ask, and only "once" or "deny" is offered).
+export const HARD_DENIES = ["git push*", "gh pr merge*", "git commit --amend*", "git reset --hard*"]
+const NEVER = HARD_DENIES
+
+// Whether a shell command is one of the hard denies (OpenCode's wildcard: a trailing `*` matches the rest).
+export function isHardDeny(command) {
+  const line = String(command ?? "").trim().replace(/\s+/g, " ")
+  return HARD_DENIES.some((glob) => (glob.endsWith("*") ? line.startsWith(glob.slice(0, -1)) : line === glob))
+}
 
 export function permissionRules(policyName, { delegateTool = "delegate" } = {}) {
   const policy = POLICIES[policyName]
@@ -46,4 +55,12 @@ export function askRules(rules) {
     out.push(rule.effect === "allow" ? { ...rule, effect: "ask" } : rule)
   }
   return out
+}
+
+// `hard_denies: "ask"` for a session started from the control socket: the hard denies ask instead, for a
+// job that may run shell commands at all (a read-only job's are still denied). Session rules come after
+// the agent's (last match wins), so these go last.
+export function hardDenyAskRules(policyName) {
+  if (POLICIES[policyName]?.shell !== "full") return []
+  return HARD_DENIES.map((resource) => ({ action: "shell", resource, effect: "ask" }))
 }
