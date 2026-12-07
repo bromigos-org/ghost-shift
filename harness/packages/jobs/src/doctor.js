@@ -17,7 +17,7 @@ export function formatDoctor(report) {
     g.checked
       ? g.error
         ? `gateway: not reachable (${g.error}); live picks below assume every route answers`
-        : `gateway: ${g.models.length} routes answer`
+        : `gateway: ${g.models.length} ${g.models.length === 1 ? "model answers" : "models answer"}`
       : "gateway: not checked (set the gateway URL and key to check live routes)",
   )
   out.push(`child engines: ${report.engines.length ? report.engines.join(", ") : "none on this host (CC: rungs are skipped)"}`)
