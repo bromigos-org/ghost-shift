@@ -14,6 +14,7 @@
 //           question, then answers "CONTROL-DONE".
 //   Builder, "DENY-PROBE": adds deny.txt (asks; the contract denies it), then answers "DENY-DONE".
 //   Builder, "HARD-PROBE": runs `git push origin HEAD` (a hard deny), then answers "HARD-DONE".
+//   Lead:   "FALLOVER-PROBE" -> "FALLOVER-DONE" (on whichever model it reaches; see `limit` below).
 //   other (OpenCode's own `build` agent, for the layer's keep-going check):
 //           first run -> writes one pending todo and stops; when reminded about open todos -> marks it done
 //           and answers "ALL-DONE".
@@ -39,6 +40,7 @@ export function script(body) {
   if (!hasTools) return { text: "Contract session" }
 
   if (system.includes("You are the Lead")) {
+    if (all.includes("FALLOVER-PROBE")) return { text: "FALLOVER-DONE" }
     if (all.includes("BUILDER-DONE")) return { text: "LEAD-BUILT" }
     if (all.includes("SCOUT-ANSWER")) return { text: "LEAD-DONE" }
     if (last?.role === "tool") return { text: "Waiting for the Scout." }
@@ -115,8 +117,29 @@ export function script(body) {
   return { text: "OK" }
 }
 
+// The providers' real answers when a plan runs out, as they reach a gateway (status, headers, body).
+// `resetsAt` is seconds since the epoch.
+export const LIMIT_SHAPES = {
+  chatgpt: (resetsAt) => ({
+    status: 429,
+    headers: {},
+    body: { error: { type: "usage_limit_reached", message: "The usage limit has been reached", plan_type: "plus", resets_at: resetsAt } },
+  }),
+  anthropic: (resetsAt, now = Date.now() / 1000) => ({
+    status: 429,
+    headers: { "retry-after": String(Math.max(1, Math.ceil(resetsAt - now))), "anthropic-ratelimit-requests-reset": new Date(resetsAt * 1000).toISOString() },
+    body: { type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } },
+  }),
+  copilot: (resetsAt, now = Date.now() / 1000) => ({
+    status: 429,
+    headers: { "retry-after": String(Math.max(1, Math.ceil(resetsAt - now))) },
+    body: { error: { message: "You have exceeded your premium requests allowance. Your quota resets at the start of next month.", code: "quota_exceeded" } },
+  }),
+}
+
 export function startFakeModel({ port = 0 } = {}) {
   const requests = []
+  const limits = new Map() // model -> { status, headers, body }: its turns (requests with tools) get this answer
   let calls = 0
   const server = http.createServer((req, res) => {
     let raw = ""
@@ -136,6 +159,12 @@ export function startFakeModel({ port = 0 } = {}) {
       } catch {
         res.writeHead(400)
         return res.end()
+      }
+      const limited = limits.get(body.model)
+      if (limited && Array.isArray(body.tools) && body.tools.length) {
+        requests.push({ model: body.model, body, limited: limited.status })
+        res.writeHead(limited.status, { "content-type": "application/json", ...limited.headers })
+        return res.end(JSON.stringify(limited.body))
       }
       const answer = script(body)
       requests.push({ model: body.model, body, answer })
@@ -162,7 +191,12 @@ export function startFakeModel({ port = 0 } = {}) {
   })
   return new Promise((resolve) =>
     server.listen(port, "127.0.0.1", () =>
-      resolve({ url: `http://127.0.0.1:${server.address().port}/v1`, requests, close: () => new Promise((r) => server.close(r)) }),
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}/v1`,
+        requests,
+        limit: (model, shape) => (shape ? limits.set(model, shape) : limits.delete(model)),
+        close: () => new Promise((r) => server.close(r)),
+      }),
     ),
   )
 }

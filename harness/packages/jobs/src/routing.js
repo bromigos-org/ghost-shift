@@ -24,13 +24,19 @@ export const isLab = (rung) => rung === LAB_SHORT || rung === LAB_CODING
 // Pick the first rung this host can run now.
 //   available: Set of gateway route names that answer, or null when unknown (then every gateway rung counts)
 //   engines:   Set of child engines this host can start, e.g. new Set(["claude-code"])
+//   chains:    config's own chains, by "job" or "job:lane", read before the registry's
+//   exclude:   Map of rung -> why to skip it now (a plan that ran out: plans.js)
 // Returns { model, rung, engine, family, skipped: [{rung, why}], unavailable }.
-export function resolve(jobId, { lane, writerFamily, available = null, engines = new Set() } = {}) {
+export function resolve(jobId, { lane, writerFamily, available = null, engines = new Set(), chains = {}, exclude = null } = {}) {
   const entry = getJob(jobId)
   if (!entry) throw new Error(`unknown job: ${jobId}`)
-  const chain = chainFor(jobId, { lane, writerFamily })
+  const chain = chainOf(jobId, { lane, writerFamily, chains })
   const skipped = []
   for (const rung of chain) {
+    if (exclude?.has(rung)) {
+      skipped.push({ rung, why: exclude.get(rung) })
+      continue
+    }
     const parsed = parseRung(rung)
     if (parsed.engine === "gateway") {
       if (available && !available.has(parsed.model)) {
@@ -45,6 +51,13 @@ export function resolve(jobId, { lane, writerFamily, available = null, engines =
   }
   // A strict job stops here. A non-strict one also stops: its chain already ends on its weakest rung.
   return { rung: null, model: null, engine: null, family: null, chain, skipped, unavailable: true }
+}
+
+// A job's chain: config's own for "job:lane" or "job" when it gives one, else the registry's.
+export function chainOf(jobId, { lane, writerFamily, chains = {} } = {}) {
+  const own = chains[lane ? `${jobId}:${lane}` : jobId] ?? (lane ? undefined : chains[jobId])
+  if (Array.isArray(own) && own.length && own.every((rung) => typeof rung === "string" && rung)) return own
+  return chainFor(jobId, { lane, writerFamily })
 }
 
 // Every job and lane with its live pick, for the doctor and for the adapter's agent list.

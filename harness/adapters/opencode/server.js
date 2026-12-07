@@ -39,8 +39,11 @@ export const TOOL = "delegate"
 //   control:   serve the control socket at $XDG_RUNTIME_DIR/ghost-shift/control.sock (default: on when
 //              `events` is set; false turns it off)
 //   sinks:     extra event sinks (tests, a later account sync)
+//   fallover:  when a plan runs out, move the session to the next model of its job's chain (default on;
+//              false turns it off): { minRetryMs, holdMs, plans: { "<rung or prefix*>": plan }, chains:
+//              { "<job>" or "<job>:<lane>": [rungs] } } (lib/fallover.js, packages/jobs/src/plans.js)
 export function liveRows(available, options = {}) {
-  const rows = resolveAll({ available, engines: new Set(options.engines ?? []) })
+  const rows = resolveAll({ available, engines: new Set(options.engines ?? []), chains: (typeof options.fallover === "object" && options.fallover?.chains) || {} })
   return new Map(rows.filter((row) => !row.unavailable).map((row) => [agentId(row.job, row.lane), row]))
 }
 
@@ -74,11 +77,12 @@ export function addressNote(mentions) {
 export async function setup(ctx) {
   const options = ctx.options ?? {}
   const provider = options.provider ?? "lab"
-  let live = liveRows(Array.isArray(options.available) ? new Set(options.available) : null, options)
+  let routes = Array.isArray(options.available) ? new Set(options.available) : null
+  let live = liveRows(routes, options)
   const registrations = []
   const hub = hubFor(options, { applySteer, tool: TOOL })
   const log = hub.log
-  const detach = await hub.attach({ ctx, live: () => live })
+  const detach = await hub.attach({ ctx, live: () => live, routes: () => routes })
 
   registrations.push(
     await ctx.agent.transform((editor) => {
@@ -105,7 +109,7 @@ export async function setup(ctx) {
           "Hand one goal to one ghost job (scout, researcher, planner, builder, tester, reviewer, ...). The job runs in a child session on its own model and its answer comes back to you when it finishes. Give a full brief: goal, deliverable, scope, check, stopWhen. One goal per call; start several calls for several goals.",
         input: DELEGATE_INPUT,
         options: { codemode: false },
-        execute: (input, context) => delegate(ctx, live, provider, input, context, log, hub.translator),
+        execute: (input, context) => delegate(ctx, live, provider, input, context, log, hub.translator, hub.fallover),
       })
     }),
   )
@@ -123,8 +127,9 @@ export async function setup(ctx) {
     ? Promise.resolve()
     : (async () => {
         await new Promise((resolve) => setTimeout(resolve, 0))
-        const routes = await configuredRoutes(ctx, provider).catch(() => null)
-        if (closed || !routes || routes.size === 0) return
+        const found = await configuredRoutes(ctx, provider).catch(() => null)
+        if (closed || !found || found.size === 0) return
+        routes = found
         live = liveRows(routes, options)
         await ctx.agent.reload()
       })().catch(() => {})
@@ -152,7 +157,7 @@ export async function applySteer(ctx, steer, { provider = "lab", log } = {}) {
 
 export { STEER_SCHEMA }
 
-export async function delegate(ctx, live, provider, input, context, log, translator) {
+export async function delegate(ctx, live, provider, input, context, log, translator, fallover = null) {
   const caller = await ctx.session.get({ sessionID: context.sessionID })
   const depth = caller?.parentID ? 1 : 0
   const callerJob = fromAgentId(String(context.agent ?? ""))?.job ?? null
@@ -160,7 +165,8 @@ export async function delegate(ctx, live, provider, input, context, log, transla
   if (problems.length) return { content: `Not delegated:\n- ${problems.join("\n- ")}` }
 
   const key = agentId(input.job, input.lane)
-  const row = live.get(key)
+  // A plan that ran out is skipped for new work too, until it resets.
+  const row = fallover ? fallover.current(input.job, input.lane, live.get(key)) : live.get(key)
   const entry = getJob(input.job)
   if (!row) {
     const all = resolveAll({}).find((r) => agentId(r.job, r.lane) === key)

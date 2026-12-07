@@ -16,6 +16,9 @@
 //      answer that picks anything else is refused; "always" adds a session-only rule (nothing is saved for
 //      the project) and the next edit of that file does not ask; DENY rejects; a reader that asks for the
 //      events after a seq gets exactly the rest, with gapless ids.
+//   5. when a plan runs out: for ChatGPT's, Anthropic's and Copilot's real 429 answers, the session's next
+//      turn runs on the next model of its chain with no human step, the switch is a `model.switched` event
+//      with its reason and reset time, and after the reset the session is back on its first model.
 // Prints one line per check, writes $XDG_CACHE_HOME/ghost-shift/contract/<channel>.json, and exits 1 on any
 // failure. With --output, a pass also appends `version=<version>` to that file (a step's GITHUB_OUTPUT).
 // "It typechecks" is not the bar; a real server running a real session is.
@@ -28,8 +31,8 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { connect, controlPaths, request } from "../packages/control/src/index.js"
-import { agentId, resolveAll } from "../packages/jobs/src/index.js"
-import { startFakeModel } from "./fake-model.mjs"
+import { agentId, resolve, resolveAll } from "../packages/jobs/src/index.js"
+import { LIMIT_SHAPES, startFakeModel } from "./fake-model.mjs"
 import { CACHE, HARNESS, installHost } from "./host.mjs"
 
 const MODELS = [...new Set(resolveAll({}).flatMap((row) => row.chain).filter((rung) => !rung.startsWith("CC:")))]
@@ -111,7 +114,8 @@ export async function runContract(channel = "pin", { keep = false, log = console
       },
     },
     plugins: [
-      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab", events: eventsDir } },
+      // A retry 5 s away counts as a plan limit here, so the rig need not wait an hour for a reset.
+      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab", events: eventsDir, fallover: { minRetryMs: 5000 } } },
       { package: path.join(HARNESS, "opencode-layer"), options: {} },
     ],
   }
@@ -207,6 +211,9 @@ export async function runContract(channel = "pin", { keep = false, log = console
 
     // 4. The control socket.
     await controlChecks({ check, project, eventsDir, runtime, api })
+
+    // 5. When a plan runs out (last: a plan that is out changes every later pick until it resets).
+    await falloverChecks({ check, api, model, eventsDir, messagesText })
   } catch (error) {
     check("the contract ran to the end", false, error.message)
   } finally {
@@ -231,6 +238,45 @@ export async function runContract(channel = "pin", { keep = false, log = console
   else log(`sandbox kept at ${sandbox}`)
   log(`${report.ok ? "contract passed" : `contract FAILED (${failed.length} of ${results.length})`} on OpenCode ${host.version} (${channel})`)
   return report
+}
+
+// For each provider's real usage-limit answer: the Lead's model answers it, the session's next turn runs on
+// the next model of the Lead's chain with no human step, the stream records the switch with its reason and
+// reset time, and once the reset passes the session is back on its first model.
+async function falloverChecks({ check, api, model, eventsDir, messagesText }) {
+  const lead = resolve("lead", { available: new Set(MODELS) })
+  const first = lead.model
+  const next = resolve("lead", { available: new Set(MODELS), exclude: new Map(lead.chain.filter((rung) => rung.startsWith("gpt-")).map((rung) => [rung, "plan limit"])) }).model
+  const events = (session) => {
+    const file = path.join(eventsDir, `${session}.jsonl`)
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []
+  }
+  for (const [provider, shape] of Object.entries(LIMIT_SHAPES)) {
+    const resetsAt = Math.ceil(Date.now() / 1000) + 12
+    model.limit(first, shape(resetsAt))
+    const session = await api("POST", "/api/session", { agent: "lead", title: `contract: fallover ${provider}` })
+    const id = session.data?.id ?? session.id
+    const asked = model.requests.length
+    await api("POST", `/api/session/${id}/prompt`, { text: `FALLOVER-PROBE ${provider}` })
+    const done = await until(`the ${provider} probe's answer`, async () => ((await messagesText(id)) ?? "").includes("FALLOVER-DONE"), { timeout: 45_000 }).catch(() => false)
+    const after = model.requests.slice(asked).filter((r) => JSON.stringify(r.body.messages ?? "").includes(`FALLOVER-PROBE ${provider}`))
+    const hit = after.findIndex((r) => r.limited)
+    const ranOn = after.slice(hit + 1).find((r) => !r.limited)?.model
+    check(`${provider}: after its usage limit the next turn runs on the next model, with no human step`, done && hit >= 0 && ranOn === next, `limited ${hit >= 0}, then ${ranOn ?? "nothing"}`)
+    const switched = events(id).find((e) => e.type === "model.switched" && e.data.reason === "plan_limit")
+    const want = new Date(resetsAt * 1000).toISOString()
+    check(
+      `${provider}: the timeline records the switch with its reason and reset time`,
+      switched && switched.data.from === first && switched.data.to === next && switched.data.plan === "chatgpt" && Math.abs(Date.parse(switched.data.resets_at) - Date.parse(want)) <= 2000,
+      switched ? `${switched.data.from} -> ${switched.data.to}, ${switched.data.reason}, resets ${switched.data.resets_at} (${switched.data.provider})` : "no model.switched",
+    )
+    model.limit(first, null)
+    const back = await until(`the ${provider} plan's reset`, async () => events(id).find((e) => e.type === "model.switched" && e.data.reason === "plan_reset"), { timeout: 30_000 }).catch(() => null)
+    const again = model.requests.length
+    await api("POST", `/api/session/${id}/prompt`, { text: `FALLOVER-PROBE ${provider} again` })
+    const returned = await until(`the ${provider} session's next turn`, async () => model.requests.slice(again).find((r) => JSON.stringify(r.body.messages ?? "").includes("again") && r.body.tools?.length), { timeout: 30_000 }).catch(() => null)
+    check(`${provider}: when the plan resets the session moves back to its first model`, back?.data.to === first && returned?.model === first, `${back ? `back to ${back.data.to}` : "no plan_reset"}, next turn on ${returned?.model ?? "nothing"}`)
+  }
 }
 
 async function controlChecks({ check, project, eventsDir, runtime, api }) {
