@@ -68,6 +68,17 @@ resets. The rules are in [`packages/jobs/src/plans.js`](packages/jobs/src/plans.
 how long to hold a plan whose answer gave no reset time; `fallover: false` turns it off. The lab's own
 models (through your gateway, keyed by `{env:GHOST_GATEWAY_KEY}` in your OpenCode config) are on no plan.
 
+**When a run loops or claims too much.** ghost watches each session's own events, never the model's
+words about itself. The same tool call with the same input 3 times in a row, the same failure 3 times in a
+row, or 5 runs in a row with no tool use and no person in between is a loop. The first loop in a session
+is redirected (ghost tells the model to change approach); the next moves it to a stronger model of its
+job's chain (`model.switched`, reason `stuck`), and a third stops the run and pauses the session with a
+note for the owner. When the model says the tests, the build or the lint pass, ghost checks that against
+the session's own check runs since its last edit; if none ran, or the last one failed, the model is told
+to run it and report the real result. Each act is a `run.guarded` or `claim.checked` event. The rules are
+in [`packages/guard`](packages/guard/src/index.js); the plugin's `guard` option sets the counts, turns off
+escalation (`escalate: false`) or claim checks (`claims: false`), and `guard: false` turns it all off.
+
 **Delegation.** The Lead hands out work only through the `delegate` tool: one goal per call, and a brief
 with the goal, deliverable, scope, exact check and stop-when. The job runs in a child session on its own
 model, and its answer comes back to the Lead. Children cannot delegate again (depth 1). Writing `@builder`
@@ -105,6 +116,7 @@ the log kept.
 packages/jobs        the job registry, model chains, prompt presets, @job addressing, doctor   (no host imports)
 packages/delegate    the brief, one goal per child, depth 1                                       (no host imports)
 packages/session     the session event stream (v1), redaction, ATIF export, steer messages        (no host imports)
+packages/guard       the loop guard and claim checks, from the session event stream                (no host imports)
 packages/control     the control socket: protocol, same-user Unix socket, permission options      (no host imports)
 packages/transfer    moving sessions: Claude Code, Codex and ghost readers, the bundle, writers   (no host imports)
 adapters/opencode    the OpenCode 2 server plugin: jobs as agents, the delegate tool, @job, events, control acts
