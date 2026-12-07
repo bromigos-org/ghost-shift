@@ -141,10 +141,19 @@ export function makeBundle(history, { company, now = () => new Date().toISOStrin
   }
 }
 
-// What the checks look for in a finished bundle: any secret shape the masks know, left unmasked.
+// What the checks look for in a finished bundle: any secret shape the masks know, left unmasked in any of
+// its text. Each string is checked as itself, not as JSON: in JSON text an escaped newline after a mask
+// ("tokens:[secret]\n") reads as part of a value and would be flagged again.
 export function leftoverSecrets(bundle) {
-  const raw = JSON.stringify(bundle)
-  return raw === redact(raw, raw.length + 1) ? [] : ["a secret-shaped value is still in the bundle"]
+  const found = []
+  const walk = (value, where) => {
+    if (typeof value === "string") {
+      if (redact(value, value.length + 1) !== value) found.push(`a secret-shaped value is still in ${where}`)
+    } else if (Array.isArray(value)) value.forEach((item, index) => walk(item, `${where}[${index}]`))
+    else if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) walk(item, where ? `${where}.${key}` : key)
+  }
+  walk(bundle, "")
+  return found
 }
 
 // Each company's bundles in their own folder, this user only. A bundle is read back only through its own

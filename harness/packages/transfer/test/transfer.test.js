@@ -92,6 +92,14 @@ test("into Codex: a rollout it resumes, and ghost's own text with the history fe
   assert.match(text, /Person: Fix the footer link\./)
 })
 
+test("a masked value followed by a new line is not flagged again; an unmasked one is", () => {
+  const bundle = makeBundle({ source: { tool: "codex" }, turns: [{ role: "assistant", text: "", at: null, tools: [{ call: "c1", name: "exec", input: "tools.exec({cmd, max_output_tokens: 400000\n})", output: null, ok: null }] }] }, { company: "acme" })
+  assert.match(bundle.trajectory.steps[0].tool_calls[0].arguments.input, /max_output_tokens: \[secret\]\n/)
+  assert.deepEqual(leftoverSecrets(bundle), [])
+  bundle.brief.goal = `use ${OPENAI_KEY}`
+  assert.deepEqual(leftoverSecrets(bundle), ["a secret-shaped value is still in brief.goal"])
+})
+
 test("each company's bundles stay its own", () => {
   const store = bundleStore(tmp())
   const bundle = makeBundle(readCodex(codexFixture(tmp())), { company: "acme" })
