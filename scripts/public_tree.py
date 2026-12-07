@@ -84,7 +84,7 @@ DENY = (
 PUBLIC_OWN = (
     "README.md", "INSTALL.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE",
     "business.yml", "policy.yml", "schedules/*.md", "docs/new-business.md",
-    ".github/workflows/privacy.yml", ".github/public-words.txt",   # its CI's privacy check (scan --public)
+    ".github/public-words.txt",                       # the words its CI's privacy check takes (scan --public)
 )
 
 # --- the privacy check ------------------------------------------------------
