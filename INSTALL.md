@@ -1,6 +1,18 @@
 # Install your own fleet
 
-This source tree does not include a hosted service, shared account, or preconfigured cluster. On Bromigos, open **Settings → Fleet** with `bromigos settings fleet`. The installer can save the same setup intent for first boot. The GUI and CLI use the same backend; saving a company does not start services.
+This source tree does not include a hosted service, shared account, or preconfigured cluster. You run the fleet on your own computer, with your own GitHub organization and model accounts.
+
+## What you need
+
+- **bromigOS 0.1.8 or later**, Desktop or Server, on an x86-64 computer with hardware virtualization turned on. Fleet setup first shipped in [bromigOS 0.1.8](https://github.com/bromigos-org/bromigOS/releases/tag/v0.1.8). Download it from [bromigos.org/download](https://bromigos.org/download); an installed system gets it with `bromigos update`. The [Fleet setup manual page](https://pkgs.bromigos.org/bromigos/manual/fleet.html) is the full guide to the screens below.
+- At least one Claude or GPT subscription for the writers. Local models can join as extra lanes, but a fleet with local models only is not supported yet.
+- Your own GitHub organization for the control repository and the GitHub Apps.
+
+Other operating systems are not supported for fleet setup yet. Without bromigOS you can still read the engine and check a configuration with the source-level checks at the end of this page; they don't start a fleet.
+
+## Set up
+
+On bromigOS, open **Settings → Lab → Fleet setup**, or run `bromigos fleet setup`. If you chose **Fleet** in the installer's lab choices, the page opens once after your first login; the installer saves only that choice. The page and the `bromigos fleet` commands below use the same backend, and saving a company does not start services.
 
 1. Create your company using the setup page or `bromigos business init`. Enter your own GitHub organization, control repository, App identities, and provider model aliases. Check GitHub identity before proceeding. An incomplete company is saved as a non-runnable draft. See [new business](docs/new-business.md). This tree's example `business.yml` is engine configuration, not the installer company manifest.
 2. Choose an available public runtime version. `bromigos fleet releases --json` lists the versions pinned by your installed OS. Set the company engine version to one listed there. If the catalog is empty, preparation is unavailable: install an OS release containing reviewed public release metadata. Do not substitute an unverified download or assume a source checkout starts a fleet.
