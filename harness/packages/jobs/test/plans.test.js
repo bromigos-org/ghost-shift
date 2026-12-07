@@ -34,13 +34,13 @@ test("the reset time comes from the answer: resets_at, resets_in_seconds, then t
 })
 
 test("each rung's plan; the lab's models are on none", () => {
-  assert.equal(planOf("gpt-6.2-sol"), "chatgpt")
-  assert.equal(planOf("copilot-gpt-6-sol"), "copilot")
+  assert.equal(planOf("chatgpt-main"), "chatgpt")
+  assert.equal(planOf("copilot-gpt-main"), "copilot")
   assert.equal(planOf("CC:opus-5.5"), "claude")
   assert.equal(planOf(LAB_SHORT), null)
   assert.equal(planOf(LAB_CODING), null)
   assert.equal(planOf("my-route"), "route:my-route")
-  assert.equal(planOf("gpt-6.2-sol", { "gpt-*": "team" }), "team")
+  assert.equal(planOf("chatgpt-main", { "chatgpt-*": "team" }), "team")
 })
 
 test("a job moves past the plan that ran out, keeps its order, and comes back after the reset", () => {
@@ -52,7 +52,7 @@ test("a job moves past the plan that ran out, keeps its order, and comes back af
   assert.deepEqual(next.skipped.map((s) => s.why), ["plan limit", "plan limit"])
   assert.equal(book.nextReset(NOW).resets_at, "2026-12-06T23:00:00.000Z")
   const later = Date.parse("2026-12-06T23:00:01Z")
-  assert.equal(resolve("lead", { exclude: book.excluded(chain, later) }).model, "gpt-6.2-sol")
+  assert.equal(resolve("lead", { exclude: book.excluded(chain, later) }).model, "chatgpt-main")
   assert.equal(book.isOut("chatgpt", later), false)
 })
 
@@ -76,4 +76,20 @@ test("config chains replace the registry's, by job or job:lane", () => {
   assert.deepEqual(resolve("lead", { chains: { lead: ["a", "b"] } }).chain, ["a", "b"])
   assert.deepEqual(resolve("builder", { lane: "quick", chains: { "builder:quick": ["x"] } }).chain, ["x"])
   assert.notDeepEqual(resolve("builder", { lane: "deep", chains: { "builder:quick": ["x"] } }).chain, ["x"])
+})
+
+test("a mapped model id spends the plan of the role it plays", () => {
+  const models = { local: "qwen3:8b", "chatgpt-main": "gpt-6.2-sol", "copilot-gpt-main": "gpt-6.2-sol-copilot" }
+  assert.equal(planOf("qwen3:8b", {}, models), null)
+  assert.equal(planOf("gpt-6.2-sol", {}, models), "chatgpt")
+  assert.equal(planOf("gpt-6.2-sol-copilot", {}, models), "copilot")
+  assert.equal(planOf("chatgpt-deep"), "chatgpt")
+  // One of your own models on a plan role too is still your own: no plan.
+  assert.equal(planOf("qwen3:8b", {}, { local: "qwen3:8b", "chatgpt-main": "qwen3:8b" }), null)
+  // `plans` may name the model id or the role.
+  assert.equal(planOf("gpt-6.2-sol", { "gpt-6.2-sol": "team" }, models), "team")
+  assert.equal(planOf("gpt-6.2-sol", { "chatgpt-*": "team" }, models), "team")
+  const book = createPlanBook({ models })
+  book.markOut(book.planOf("gpt-6.2-sol"), "2099-01-01T00:00:00Z", 0)
+  assert.deepEqual([...book.excluded(["chatgpt-main", "local", "copilot-gpt-main"], 0).keys()], ["chatgpt-main"])
 })

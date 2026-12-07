@@ -5,14 +5,39 @@
 // strategy", "Local first routing and bursting"); the first rung of each chain follows the local-first
 // jobs table, the rest follows the strategy's chains.
 //
-// A rung is a gateway route name ("gpt-6.2-sol", "hive"), or "CC:<model>" for a job that runs as a child
-// of the unmodified Claude Code program on a Claude plan sign-in (never through the gateway).
+// A rung is a role name ("chatgpt-main", "local"), or "CC:<model>" for a job that runs as a child of the
+// unmodified Claude Code program on a Claude plan sign-in (never through the gateway). A role names what a
+// model is for, never a model or route of anyone's own: the `models` map in the plugin config says which of
+// your models plays each role (`{ "local": "qwen3:8b", "chatgpt-main": "chatgpt-main" }`). A role with no
+// entry is asked for by its own name, so a gateway that serves the role names needs no map.
+//
+// The roles: local, local-coder (your own models, on no plan); chatgpt-main, chatgpt-previous, chatgpt-deep,
+// chatgpt-small (a ChatGPT plan); copilot-gpt-main, copilot-gpt-deep, copilot-gpt-small, copilot-claude-main,
+// copilot-claude-deep, copilot-claude-alt, copilot-claude-small, copilot-gemini (a Copilot plan).
 //
 // `strict`: at the end of its chain the job reports "unavailable" instead of dropping to a weaker family
 // or to the lab model. `firstPass`: a lab pass that may only reject or pre-sort; it never decides alone.
 
-export const LAB_CODING = "qwen3.8-flash-next"
-export const LAB_SHORT = "hive"
+// Your own models: short structured answers, and coding with thinking on.
+export const LAB_CODING = "local-coder"
+export const LAB_SHORT = "local"
+
+export const ROLES = [
+  LAB_SHORT,
+  LAB_CODING,
+  "chatgpt-main",
+  "chatgpt-previous",
+  "chatgpt-deep",
+  "chatgpt-small",
+  "copilot-gpt-main",
+  "copilot-gpt-deep",
+  "copilot-gpt-small",
+  "copilot-claude-main",
+  "copilot-claude-deep",
+  "copilot-claude-alt",
+  "copilot-claude-small",
+  "copilot-gemini",
+]
 
 // Tool policies, in host-neutral words. Adapters translate them into their host's permission rules.
 //   files:  none | plans | notes | docs | changelog | worktree | all
@@ -46,29 +71,29 @@ const job = (id, name, fields) => ({ id, name, character: null, strict: false, f
 
 // The Builder has three lanes; `@builder` means the standard lane.
 export const BUILDER_LANES = {
-  quick: [LAB_CODING, LAB_SHORT, "gpt-6-luna", "copilot-gpt-6-sol"],
-  standard: ["gpt-6.2-sol", "CC:opus-5.5", "copilot-claude-sonnet-5.5", "copilot-gpt-6-sol"],
-  deep: ["CC:opus-5.5", "gpt-6.2-astra"],
+  quick: [LAB_CODING, LAB_SHORT, "chatgpt-small", "copilot-gpt-main"],
+  standard: ["chatgpt-main", "CC:opus-5.5", "copilot-claude-main", "copilot-gpt-main"],
+  deep: ["CC:opus-5.5", "chatgpt-deep"],
 }
 
 export const JOBS = [
   job("lead", "Lead", {
     purpose: "Talks with the person, sizes the work, writes briefs, delegates one goal per job, steers and stops jobs, files tickets. Writes no code.",
-    chain: ["gpt-6.2-sol", "gpt-5.6-sol", LAB_SHORT],
+    chain: ["chatgpt-main", "chatgpt-previous", LAB_SHORT],
     policy: "lead",
     when: "Every session; the seat the person talks to.",
     primary: true,
   }),
   job("planner", "Planner", {
     purpose: "Turns heavy work into a contract: who is affected, what is true now, what must become true, and an exact check for each row.",
-    chain: ["CC:opus-5.5", "CC:fable-5.2", "copilot-claude-opus-5.5"],
+    chain: ["CC:opus-5.5", "CC:fable-5.2", "copilot-claude-deep"],
     strict: true,
     policy: "plans",
     when: "Heavy tickets and size-check splits; quick tickets skip planning.",
   }),
   job("plan-reviewer", "Plan Reviewer", {
     purpose: "Blocks a plan only on verified gaps: a missing reference, a row with no starting point or no exact check.",
-    chain: ["gpt-6.2-astra", "copilot-gpt-6-astra"],
+    chain: ["chatgpt-deep", "copilot-gpt-deep"],
     firstPass: { model: LAB_SHORT, may: "reject" },
     strict: true,
     otherFamilyThan: "planner",
@@ -77,20 +102,20 @@ export const JOBS = [
   }),
   job("architect", "Architect", {
     purpose: "Settles hard design and debugging decisions and answers an ESCALATE.",
-    chain: ["gpt-6.2-astra", "CC:opus-5.5", "copilot-claude-fable-5.2"],
+    chain: ["chatgpt-deep", "CC:opus-5.5", "copilot-claude-alt"],
     strict: true,
     policy: "readOnly",
     when: "When a Builder escalates, or on the Lead's call.",
   }),
   job("scout", "Scout", {
     purpose: "Fast search inside our own code: where things are and what calls what. Short answers with paths.",
-    chain: [LAB_SHORT, "gpt-6-luna", "copilot-gpt-6-luna", "copilot-claude-haiku-5.5"],
+    chain: [LAB_SHORT, "chatgpt-small", "copilot-gpt-small", "copilot-claude-small"],
     policy: "readOnly",
     when: "Start of almost every job; many run at once.",
   }),
   job("researcher", "Researcher", {
     purpose: "Outside knowledge: library docs, other projects' code and the web, with pinned links.",
-    chain: [LAB_SHORT, "gpt-6-luna", "gpt-6.2-sol"],
+    chain: [LAB_SHORT, "chatgpt-small", "chatgpt-main"],
     policy: "readOnlyWeb",
     when: "Unfamiliar libraries, reference projects, how others do something.",
   }),
@@ -103,30 +128,30 @@ export const JOBS = [
   }),
   job("designer", "Designer", {
     purpose: "Screens, icons and motion to the approved design, with before and after renders.",
-    chain: ["CC:opus-5.5", "gpt-6.2-sol", "copilot-gemini-4-argon"],
+    chain: ["CC:opus-5.5", "chatgpt-main", "copilot-gemini"],
     policy: "worktree",
     when: "UI tickets.",
   }),
   job("writer", "Writer", {
     purpose: "Docs, manual and site pages kept current with every feature.",
-    chain: [LAB_CODING, "CC:opus-5.5", "gpt-6.2-sol", "copilot-claude-sonnet-5.5"],
+    chain: [LAB_CODING, "CC:opus-5.5", "chatgpt-main", "copilot-claude-main"],
     frontierFor: "public pages, canon and lore",
     policy: "docs",
     when: "Every feature that changes what a user sees; doc audits.",
   }),
   job("tester", "Tester", {
     purpose: "Runs the contract's checks for real and returns evidence for every pass. Writes tests and reports, never product code.",
-    chain: [LAB_SHORT, "gpt-6.2-sol", "copilot-gpt-6-sol"],
+    chain: [LAB_SHORT, "chatgpt-main", "copilot-gpt-main"],
     policy: "tester",
     when: "After a Builder finishes, before review.",
   }),
   job("reviewer", "Reviewer", {
     purpose: "Gate review: approves unless a contract line fails, citing evidence; rejects faked or overfit tests.",
-    chain: ["gpt-6.2-sol", "copilot-gpt-6-sol"],
+    chain: ["chatgpt-main", "copilot-gpt-main"],
     byWriterFamily: {
-      claude: ["gpt-6.2-sol", "copilot-gpt-6-sol"],
-      gpt: ["CC:opus-5.5", "copilot-claude-opus-5.5"],
-      open: ["CC:opus-5.5", "copilot-claude-opus-5.5"],
+      claude: ["chatgpt-main", "copilot-gpt-main"],
+      gpt: ["CC:opus-5.5", "copilot-claude-deep"],
+      open: ["CC:opus-5.5", "copilot-claude-deep"],
     },
     firstPass: { model: LAB_SHORT, may: "reject" },
     strict: true,
@@ -135,33 +160,33 @@ export const JOBS = [
   }),
   job("risk-reviewer", "Risk Reviewer", {
     purpose: "Second review on payments, sign-in, data deletion and other wide-impact paths.",
-    chain: ["CC:opus-5.5", "gpt-6.2-astra"],
+    chain: ["CC:opus-5.5", "chatgpt-deep"],
     strict: true,
     policy: "readOnly",
     when: "High-risk paths only.",
   }),
   job("verifier", "Verifier", {
     purpose: "Claim receipts: matches 'tests pass' or 'done' against the commands that actually ran.",
-    chain: [LAB_SHORT, "gpt-6-luna"],
+    chain: [LAB_SHORT, "chatgpt-small"],
     policy: "readOnly",
     when: "After every answer that claims success.",
   }),
   job("judge", "Design Judge", {
     purpose: "Scores renders against the approved design, never with the model that made them.",
-    chain: ["gpt-6.2-astra", "copilot-gemini-4-argon", "copilot-claude-opus-5.5"],
+    chain: ["chatgpt-deep", "copilot-gemini", "copilot-claude-deep"],
     strict: true,
     policy: "readOnly",
     when: "Every UI change before merge.",
   }),
   job("ci-doctor", "CI Doctor", {
     purpose: "Red builds, flaky tests and broken dependencies, one fix at a time.",
-    chain: [LAB_SHORT, "gpt-6.2-sol", "CC:opus-5.5"],
+    chain: [LAB_SHORT, "chatgpt-main", "CC:opus-5.5"],
     policy: "worktree",
     when: "On a CI failure.",
   }),
   job("security", "Security", {
     purpose: "Leaked secrets, odd outbound traffic, risky dependencies and per-job access.",
-    chain: ["gpt-6.2-sol", "CC:opus-5.5"],
+    chain: ["chatgpt-main", "CC:opus-5.5"],
     firstPass: { model: LAB_SHORT, may: "presort" },
     strict: true,
     policy: "readOnlyRun",
@@ -169,32 +194,32 @@ export const JOBS = [
   }),
   job("archivist", "Archivist", {
     purpose: "Handoff briefs, decision records, session export briefs and notes kept current.",
-    chain: [LAB_SHORT, "gpt-6-luna"],
+    chain: [LAB_SHORT, "chatgpt-small"],
     policy: "notes",
     when: "End of every session; on switch, handoff or export.",
   }),
   job("triage", "Triage", {
     purpose: "Sorts new tickets: priority, duplicates, vague ones sent back.",
-    chain: [LAB_SHORT, LAB_CODING, "gpt-6.2-sol"],
+    chain: [LAB_SHORT, LAB_CODING, "chatgpt-main"],
     policy: "triage",
     when: "Every new ticket.",
   }),
   job("ops", "Ops", {
     purpose: "Lab changes through the infrastructure repository, applied only from merged config.",
-    chain: [LAB_SHORT, "CC:opus-5.5", "gpt-6.2-sol"],
+    chain: [LAB_SHORT, "CC:opus-5.5", "chatgpt-main"],
     frontierFor: "any change to the lab's config",
     policy: "worktree",
     when: "Fleet only.",
   }),
   job("release", "Release", {
     purpose: "Changelogs, release notes and version rules.",
-    chain: [LAB_SHORT, "gpt-6.2-sol"],
+    chain: [LAB_SHORT, "chatgpt-main"],
     policy: "changelog",
     when: "On release.",
   }),
   job("analyst", "Analyst", {
     purpose: "Plan headroom, cost, routing doctor, keep-or-revert calls after a change.",
-    chain: [LAB_SHORT, "gpt-6.2-sol"],
+    chain: [LAB_SHORT, "chatgpt-main"],
     policy: "readOnly",
     when: "On a schedule, and on doctor.",
   }),
@@ -232,7 +257,10 @@ export function validateRegistry(jobs = JOBS) {
     if (entry.character !== null && typeof entry.character !== "string") problems.push(`${entry.id}: character is a name or null`)
     const chains = [entry.chain, ...Object.values(entry.lanes ?? {}), ...Object.values(entry.byWriterFamily ?? {})]
     for (const chain of chains) {
-      for (const rung of chain ?? []) if (typeof rung !== "string" || !rung.trim()) problems.push(`${entry.id}: blank rung`)
+      for (const rung of chain ?? []) {
+        if (typeof rung !== "string" || !rung.trim()) problems.push(`${entry.id}: blank rung`)
+        else if (!rung.startsWith("CC:") && !ROLES.includes(rung)) problems.push(`${entry.id}: ${rung} is not a role name`)
+      }
       // A strict job never ends on the lab model: it stops "unavailable" instead.
       if (entry.strict && [LAB_SHORT, LAB_CODING].includes(chain?.at(-1))) problems.push(`${entry.id}: strict chain ends on a lab model`)
     }

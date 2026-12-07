@@ -35,13 +35,16 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { connect, controlPaths, request } from "../packages/control/src/index.js"
-import { agentId, resolve, resolveAll } from "../packages/jobs/src/index.js"
+import { agentId, parseRung, resolve, resolveAll, ROLES } from "../packages/jobs/src/index.js"
 import { LIMIT_SHAPES, startFakeModel } from "./fake-model.mjs"
 import { leftoverSecrets, makeBundle, readCodex, readGhost, toClaudeCode, toGhostText } from "../packages/transfer/src/index.js"
 import { codexFixture, OPENAI_KEY } from "../packages/transfer/test/fixtures.js"
 import { CACHE, HARNESS, installHost } from "./host.mjs"
 
-const MODELS = [...new Set(resolveAll({}).flatMap((row) => row.chain).filter((rung) => !rung.startsWith("CC:")))]
+// The fake gateway serves Ollama-style ids ("chatgpt-main:latest"), and the plugin's `models` map says
+// which plays each role, so every check below also proves the map reaches OpenCode's requests.
+const MODEL_MAP = Object.fromEntries(ROLES.map((role) => [role, `${role}:latest`]))
+const MODELS = [...new Set(resolveAll({ models: MODEL_MAP }).flatMap((row) => row.chain).filter((rung) => !rung.startsWith("CC:")).map((rung) => parseRung(rung, MODEL_MAP).model))]
 
 const freePort = () =>
   new Promise((resolve, reject) => {
@@ -96,7 +99,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
     share: "disabled",
     websearch: false,
     experimental: { todo: true },
-    model: "lab/gpt-6.2-sol",
+    model: `lab/${MODEL_MAP["chatgpt-main"]}`,
     permissions: [{ action: "*", resource: "*", effect: "allow" }],
     policies: [
       { action: "provider.use", resource: "*", effect: "deny" },
@@ -121,7 +124,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
     },
     plugins: [
       // A retry 5 s away counts as a plan limit here, so the rig need not wait an hour for a reset.
-      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab", events: eventsDir, fallover: { minRetryMs: 5000 } } },
+      { package: path.join(HARNESS, "adapters", "opencode"), options: { provider: "lab", events: eventsDir, models: MODEL_MAP, fallover: { minRetryMs: 5000 } } },
       { package: path.join(HARNESS, "opencode-layer"), options: {} },
     ],
   }
@@ -162,7 +165,7 @@ export async function runContract(channel = "pin", { keep = false, log = console
 
   try {
     // 1. Agents.
-    const expected = resolveAll({ available: new Set(MODELS) }).filter((row) => !row.unavailable)
+    const expected = resolveAll({ available: new Set(MODELS), models: MODEL_MAP }).filter((row) => !row.unavailable)
     const agents = await until("the harness's agents", async () => {
       const list = (await api("GET", "/api/agent")).data
       return list.some((agent) => agent.id === "lead") ? list : null
@@ -279,9 +282,9 @@ async function guardChecks({ check, project, runtime }) {
 }
 
 async function falloverChecks({ check, api, model, eventsDir, messagesText }) {
-  const lead = resolve("lead", { available: new Set(MODELS) })
+  const lead = resolve("lead", { available: new Set(MODELS), models: MODEL_MAP })
   const first = lead.model
-  const next = resolve("lead", { available: new Set(MODELS), exclude: new Map(lead.chain.filter((rung) => rung.startsWith("gpt-")).map((rung) => [rung, "plan limit"])) }).model
+  const next = resolve("lead", { available: new Set(MODELS), models: MODEL_MAP, exclude: new Map(lead.chain.filter((rung) => rung.startsWith("chatgpt-")).map((rung) => [rung, "plan limit"])) }).model
   const events = (session) => {
     const file = path.join(eventsDir, `${session}.jsonl`)
     return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []

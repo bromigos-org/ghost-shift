@@ -60,6 +60,7 @@ function createHub(options, { applySteer, tool, forget }) {
         liveModel: (agent) => hub.live().get(agent)?.model ?? null,
         available: () => instances[0]?.routes?.() ?? null,
         engines: () => new Set(options.engines ?? []),
+        models: options.models ?? {},
         options: typeof options.fallover === "object" ? options.fallover : {},
       })
     : null
@@ -75,6 +76,7 @@ function createHub(options, { applySteer, tool, forget }) {
           fallover: hub.fallover,
           available: () => instances[0]?.routes?.() ?? null,
           engines: () => new Set(options.engines ?? []),
+          models: options.models ?? {},
           options: typeof options.guard === "object" ? options.guard : {},
         })
   const types = [...new Set([...SUBSCRIBED, ...(hub.fallover ? FALLOVER_EVENTS : [])])]

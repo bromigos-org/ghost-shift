@@ -9,7 +9,7 @@
 //   - a rate-limit answer (429, Anthropic's `rate_limit_error`, OpenAI's `rate_limit_exceeded`) whose retry
 //     is at least `minRetryMs` away. A shorter one is a passing rate limit: the host retries it itself.
 
-import { isLab } from "./routing.js"
+import { isLab, roleOf } from "./routing.js"
 
 export const LIMIT_REASONS = ["plan_limit", "plan_reset"]
 export const DEFAULTS = { minRetryMs: 5 * 60_000, holdMs: 60 * 60_000 }
@@ -63,25 +63,30 @@ export function limitFrom(error, { now = Date.now(), minRetryMs = DEFAULTS.minRe
   return { provider: providerOf(error.body ?? error.message), status, resets_at: resetFrom(error, now) }
 }
 
-// Which plan a rung spends. The lab's own models are on no plan and never run out. `plans` (config) maps a
-// rung, or a prefix ending in "*", to a plan id; it is read before the defaults.
-export function planOf(rung, plans = {}) {
+// Which plan a rung spends. Your own models are on no plan and never run out. `plans` (config) maps a
+// rung, a model id, or a prefix ending in "*", to a plan id; it is read before the defaults. A model id
+// from the `models` map counts as the role it plays.
+export function planOf(rung, plans = {}, models = {}) {
   if (!rung) return null
-  for (const [pattern, plan] of Object.entries(plans)) {
-    if (pattern.endsWith("*") ? rung.startsWith(pattern.slice(0, -1)) : rung === pattern) return plan
+  const role = roleOf(rung, models)
+  for (const [pattern, plan] of Object.entries(plans ?? {})) {
+    for (const name of role ? [rung, role] : [rung]) {
+      if (pattern.endsWith("*") ? name.startsWith(pattern.slice(0, -1)) : name === pattern) return plan
+    }
   }
+  if (role) rung = role
   if (isLab(rung)) return null
   if (rung.startsWith("CC:")) return "claude"
   if (rung.startsWith("copilot-")) return "copilot"
-  if (/^gpt-.*-(sol|astra|luna)$/.test(rung)) return "chatgpt"
+  if (rung.startsWith("chatgpt-") || /^gpt-.*-(sol|astra|luna)$/.test(rung)) return "chatgpt"
   return `route:${rung}`
 }
 
 // The plans that are out, each until its reset (or `holdMs` from when it ran out, when the answer gave none).
-export function createPlanBook({ holdMs = DEFAULTS.holdMs, plans = {} } = {}) {
+export function createPlanBook({ holdMs = DEFAULTS.holdMs, plans = {}, models = {} } = {}) {
   const out = new Map() // plan -> { until: ms, resets_at: ISO | null }
   return {
-    planOf: (rung) => planOf(rung, plans),
+    planOf: (rung) => planOf(rung, plans, models),
     markOut(plan, resetsAt, now = Date.now()) {
       if (!plan) return null
       const until = resetsAt ? Date.parse(resetsAt) : now + holdMs
@@ -99,7 +104,7 @@ export function createPlanBook({ holdMs = DEFAULTS.holdMs, plans = {} } = {}) {
     // Rungs to skip now, for `resolve`'s `exclude`.
     excluded(chain, now = Date.now()) {
       const skip = new Map()
-      for (const rung of chain) if (this.isOut(planOf(rung, plans), now)) skip.set(rung, "plan limit")
+      for (const rung of chain) if (this.isOut(planOf(rung, plans, models), now)) skip.set(rung, "plan limit")
       return skip
     },
     nextReset(now = Date.now()) {
