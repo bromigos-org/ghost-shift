@@ -38,6 +38,8 @@ a second model reviews it, and a pull request opens](docs/diagrams/ticket-path.s
 
 The full story, step by step: [docs/how-it-works.md](docs/how-it-works.md).
 
+[Loop guard benchmark protocol](docs/loop-guard-benchmark.md)
+
 ## Install
 
 Ghost Shift is a bigger install than ghost: a cluster, GitHub Apps and model plans for your company.
