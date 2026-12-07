@@ -27,7 +27,8 @@ PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagr
 PAID = "${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}"
 LEAD_PUBLISH_RUNNER = "${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}"
 LEAD_TEST_RUNNER = PAID
-# Started by hand only (qa-environment.yml, public-release.yml): the lab's Docker runner.
+# Started by hand only (qa-environment.yml): the lab's Docker runner. (public-release.yml
+# runs on GitHub's hosted runner: tests/test_public_release.py.)
 OWN_DOCKER = "[self-hosted, \"${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}\"]"
 
 

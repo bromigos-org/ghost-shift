@@ -42,7 +42,8 @@ class PublicRelease(unittest.TestCase):
         self.assertEqual(set(jobs(text)), {"publish"})
         for guard in ("vars.PUBLIC_RELEASES == 'true'", "github.repository == 'bromigos-org/ghost-shift'", "!github.event.repository.private", "github.ref == 'refs/heads/main'"):
             self.assertIn(guard, text)
-        for forbidden in ("secrets.", "environment:", "ubuntu-latest", "agent-broker:", "agent-sessions:"):
+        self.assertIn("\n    runs-on: ubuntu-latest\n", text, "GitHub's hosted runner")
+        for forbidden in ("secrets.", "environment:", "self-hosted", "CI_RUNNER", "agent-broker:", "agent-sessions:"):
             self.assertNotIn(forbidden, text)
         self.assertIn("cosign sign --yes", text)
         self.assertIn("cosign verify --certificate-identity", text)
