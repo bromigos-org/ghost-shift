@@ -16,7 +16,9 @@
 //      answer that picks anything else is refused; "always" adds a session-only rule (nothing is saved for
 //      the project) and the next edit of that file does not ask; DENY rejects; a reader that asks for the
 //      events after a seq gets exactly the rest, with gapless ids.
-//   5. when a plan runs out: for ChatGPT's, Anthropic's and Copilot's real 429 answers, the session's next
+//   5. a Codex session imported over the control socket continues in ghost from its brief, and goes out
+//      again as a Claude Code session file with the brief and the whole history and no secret.
+//   6. when a plan runs out: for ChatGPT's, Anthropic's and Copilot's real 429 answers, the session's next
 //      turn runs on the next model of its chain with no human step, the switch is a `model.switched` event
 //      with its reason and reset time, and after the reset the session is back on its first model.
 // Prints one line per check, writes $XDG_CACHE_HOME/ghost-shift/contract/<channel>.json, and exits 1 on any
@@ -33,6 +35,8 @@ import { fileURLToPath } from "node:url"
 import { connect, controlPaths, request } from "../packages/control/src/index.js"
 import { agentId, resolve, resolveAll } from "../packages/jobs/src/index.js"
 import { LIMIT_SHAPES, startFakeModel } from "./fake-model.mjs"
+import { leftoverSecrets, makeBundle, readCodex, readGhost, toClaudeCode, toGhostText } from "../packages/transfer/src/index.js"
+import { codexFixture, OPENAI_KEY } from "../packages/transfer/test/fixtures.js"
 import { CACHE, HARNESS, installHost } from "./host.mjs"
 
 const MODELS = [...new Set(resolveAll({}).flatMap((row) => row.chain).filter((rung) => !rung.startsWith("CC:")))]
@@ -212,7 +216,10 @@ export async function runContract(channel = "pin", { keep = false, log = console
     // 4. The control socket.
     await controlChecks({ check, project, eventsDir, runtime, api })
 
-    // 5. When a plan runs out (last: a plan that is out changes every later pick until it resets).
+    // 5. A Codex session imported into ghost continues there, then goes out to Claude Code.
+    await importChecks({ check, project, eventsDir, runtime, sandbox })
+
+    // 6. When a plan runs out (last: a plan that is out changes every later pick until it resets).
     await falloverChecks({ check, api, model, eventsDir, messagesText })
   } catch (error) {
     check("the contract ran to the end", false, error.message)
@@ -277,6 +284,23 @@ async function falloverChecks({ check, api, model, eventsDir, messagesText }) {
     const returned = await until(`the ${provider} session's next turn`, async () => model.requests.slice(again).find((r) => JSON.stringify(r.body.messages ?? "").includes("again") && r.body.tools?.length), { timeout: 30_000 }).catch(() => null)
     check(`${provider}: when the plan resets the session moves back to its first model`, back?.data.to === first && returned?.model === first, `${back ? `back to ${back.data.to}` : "no plan_reset"}, next turn on ${returned?.model ?? "nothing"}`)
   }
+}
+
+async function importChecks({ check, project, eventsDir, runtime, sandbox }) {
+  const paths = controlPaths({ XDG_RUNTIME_DIR: runtime })
+  const bundle = makeBundle(readCodex(codexFixture(path.join(sandbox, "codex"))), { company: "contract" })
+  const started = await request(paths.control, "session.start", { folder: project, job: "lead", mode: "ask", title: "Imported from codex", text: toGhostText(bundle) })
+  const session = started.result?.session
+  const answered = await until("the imported session's answer", async () => readGhost(eventsDir, session).turns.find((turn) => turn.role === "assistant" && turn.text.includes("IMPORT-CONTINUED")), { timeout: 30_000 }).catch(() => null)
+  check("a Codex session imported into ghost continues there, in ASK mode, from its brief", session && answered, JSON.stringify(started.error ?? ""))
+  if (!answered) return
+  const out = toClaudeCode(makeBundle(readGhost(eventsDir, session), { company: "contract" }), { cwd: project, configDir: path.join(sandbox, "claude-config") })
+  const body = fs.readFileSync(out.file, "utf8")
+  check(
+    "exported to Claude Code, it is a session file with the brief and the whole history, and no secret",
+    body.includes("Brief for a session moved from ghost") && body.includes("Add a health check") && body.includes("IMPORT-CONTINUED") && !body.includes(OPENAI_KEY) && leftoverSecrets(JSON.parse(body.split("\n")[0])).length === 0,
+    out.file.slice(sandbox.length),
+  )
 }
 
 async function controlChecks({ check, project, eventsDir, runtime, api }) {

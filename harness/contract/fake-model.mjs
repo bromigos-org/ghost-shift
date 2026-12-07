@@ -6,6 +6,7 @@
 //   Lead:   a message addressed to @scout -> calls `delegate` for the Scout; after the tool result -> waits;
 //           once the Scout's answer arrives -> "LEAD-DONE".
 //   Lead:   a message addressed to @builder -> delegates to the Builder; its answer -> "LEAD-BUILT".
+//   Lead:   a session imported from Codex (its brief) -> "IMPORT-CONTINUED: ...".
 //   Scout:  answers "SCOUT-ANSWER: ...".
 //   Builder: writes built.txt (with `write`, or `patch` where OpenCode gives the model that), then answers
 //           "BUILDER-DONE".
@@ -41,6 +42,7 @@ export function script(body) {
 
   if (system.includes("You are the Lead")) {
     if (all.includes("FALLOVER-PROBE")) return { text: "FALLOVER-DONE" }
+    if (all.includes("Brief for a session moved from Codex")) return { text: "IMPORT-CONTINUED: the health check is in PR 42; wiring the probe is next." }
     if (all.includes("BUILDER-DONE")) return { text: "LEAD-BUILT" }
     if (all.includes("SCOUT-ANSWER")) return { text: "LEAD-DONE" }
     if (last?.role === "tool") return { text: "Waiting for the Scout." }

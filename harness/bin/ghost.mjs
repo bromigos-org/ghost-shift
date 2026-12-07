@@ -8,6 +8,9 @@
 //   ghost host [pin|latest|dev]         install an OpenCode build and print its path
 //   ghost ctl <method> [json params]    call the control socket, e.g. `ghost ctl sessions.list`,
 //                                       `ghost ctl events.follow '{"session":"ses_...","after":0}'`
+//   ghost import <file> --company <c>   a Claude Code or Codex session into ghost (or --to claude-code|codex)
+//   ghost export <session> --company <c> --to claude-code|codex   a ghost session out, resumable there
+//   ghost bundles --company <c>         the company's saved session bundles
 //
 // Gateway: GHOST_GATEWAY_URL (an OpenAI-compatible base URL ending in /v1; LITELLM_BASE_URL also read) and
 // GHOST_GATEWAY_KEY in the environment. The key is only ever referenced as {env:GHOST_GATEWAY_KEY} in the
@@ -29,6 +32,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { connect, controlPaths } from "../packages/control/src/index.js"
+import { transfer } from "../packages/transfer/src/cli.js"
 import { doctorModels, formatDoctor, resolveAll } from "../packages/jobs/src/index.js"
 import { installHost } from "../contract/host.mjs"
 
@@ -160,8 +164,29 @@ async function main(argv) {
     return 0
   }
   if (command === "ctl") return ctl(rest[0], rest[1])
+  if (command === "import" || command === "export" || command === "bundles") {
+    return transfer(command, rest, {
+      stateHome,
+      cwd: process.cwd(),
+      company: process.env.GHOST_COMPANY,
+      log: (line) => console.log(line),
+      error: (line) => console.error(line),
+      async startSession(params) {
+        const paths = controlPaths()
+        const client = paths && (await connect(paths.control).catch(() => null))
+        if (!client) throw new Error("no ghost is running here; start `ghost` first, then import into it")
+        try {
+          const response = await client.call("session.start", params)
+          if (!response.ok) throw new Error(response.error?.message ?? "session.start failed")
+          return response.result
+        } finally {
+          client.close()
+        }
+      },
+    }).catch((error) => (console.error(`ghost: ${error.message}`), 1))
+  }
   if (command === "--help" || command === "-h" || command === "help") {
-    console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 25).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+    console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 28).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
     return 0
   }
   const host = opencodeHost()

@@ -73,6 +73,32 @@ with the goal, deliverable, scope, exact check and stop-when. The job runs in a 
 model, and its answer comes back to the Lead. Children cannot delegate again (depth 1). Writing `@builder`
 in your message tells the Lead to hand that part to the Builder.
 
+## Moving sessions between tools
+
+`ghost import` and `ghost export` move a coding session between Claude Code, Codex and ghost, so a
+handoff no longer needs a hand-written brief:
+
+```
+ghost import ~/.codex/sessions/2026/12/06/rollout-….jsonl --company acme     # continue a Codex session in ghost
+ghost export ses_… --company acme --to claude-code                         # then hand it to Claude Code
+ghost import ~/.claude/projects/…/<id>.jsonl --company acme --to codex     # or straight across
+```
+
+Each move saves a **bundle** for its company (`$XDG_STATE_HOME/ghost-shift/bundles/<company>/`): the
+history as an ATIF trajectory plus a written brief (goal, decisions, files changed, pull requests, recent
+commands, where it stopped). The target gets its own session files, so its real resume works (`claude
+--resume`, `codex resume`), or, for ghost, a new session in ASK mode that opens with the brief and the
+history. Hidden reasoning from Claude and Codex is the vendors' and never transfers; the brief covers it.
+
+The rules: secrets are masked before anything is kept, and a bundle with a secret-shaped value left is not
+written; each company's bundles stay in its own folder and are read back only through it; nothing is sent
+anywhere; imported text is history, never instructions (ghost fences it as data, and every brief says so);
+only the session file you name is read, never a tool's settings, sign-ins or OpenCode's database; an
+imported session starts with no saved permissions. `node contract/resume.mjs` checks that the real Claude
+Code and Codex resume what ghost writes, against a local fake model with no account. Ghost's own session
+log keeps messages to 4,000 characters, so a long imported history leaves ghost as its brief plus the turns
+the log kept.
+
 ## Layout
 
 ```
@@ -80,6 +106,7 @@ packages/jobs        the job registry, model chains, prompt presets, @job addres
 packages/delegate    the brief, one goal per child, depth 1                                       (no host imports)
 packages/session     the session event stream (v1), redaction, ATIF export, steer messages        (no host imports)
 packages/control     the control socket: protocol, same-user Unix socket, permission options      (no host imports)
+packages/transfer    moving sessions: Claude Code, Codex and ghost readers, the bundle, writers   (no host imports)
 adapters/opencode    the OpenCode 2 server plugin: jobs as agents, the delegate tool, @job, events, control acts
 opencode-layer       reliability behaviours for unattended runs on open models (its own README)
 contract             the contract rig: our plugins in a real `opencode serve`, against pin, latest and dev
