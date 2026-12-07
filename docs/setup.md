@@ -1,6 +1,6 @@
 # Setup
 
-New to Ghost Shift? Start with [your first ghost session](first-session.md): the harness on your own machine, no account needed. This page sets up a company's fleet.
+New to Ghost Shift? Try [ghost](https://github.com/bromigos-org/ghost) first: the coding agent on your own machine, no account needed. This page sets up a company's fleet.
 
 Do these in order. Leave `AGENTS_ENABLED` at `false` until the last step: while it is not `true`, no workflow here does anything.
 
