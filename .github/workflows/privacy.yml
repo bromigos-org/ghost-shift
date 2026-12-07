@@ -1,0 +1,46 @@
+name: Privacy
+
+# Nothing private reaches this repository: every push and pull request runs
+# the engine's privacy check over the whole tree (scripts/public_tree.py
+# scan --public; docs/public-tree.md in the engine). Its fixed rules refuse
+# private addresses and hosts, secret-store paths, local paths, personal
+# e-mail addresses and credential shapes; .github/public-words.txt adds the
+# patterns named there. A read-only token, no secrets, and GitHub-hosted
+# runners only on the public repository, so no pull request reaches a
+# self-hosted runner. harness/ is left out: it is moving to its own
+# repository, which runs the same check.
+
+on:
+  push:
+    branches: [main, "merge-queue/**"]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Privacy check
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # No bytecode: a .pyc written by the check itself would be a finding.
+      - name: Scan the tree
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 scripts/public_tree.py scan . --public --words .github/public-words.txt --exclude 'harness/**'
