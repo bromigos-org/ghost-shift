@@ -11,7 +11,7 @@
     "ghost": "bin/ghost.mjs"
   },
   "scripts": {
-    "test": "node --test \"packages/*/test/*.test.js\" \"adapters/*/test/*.test.js\" \"contract/test/*.test.js\" \"opencode-layer/test/*.test.js\"",
+    "test": "node --test \"packages/*/test/*.test.js\" \"adapters/*/test/*.test.js\" \"contract/test/*.test.js\" \"opencode-layer/test/*.test.js\" \"bench/test/*.test.js\"",
     "contract": "node contract/run.mjs"
   }
 }

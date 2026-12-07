@@ -110,6 +110,18 @@ Code and Codex resume what ghost writes, against a local fake model with no acco
 log keeps messages to 4,000 characters, so a long imported history leaves ghost as its brief plus the turns
 the log kept.
 
+## The bench
+
+`node bench/run.mjs --dir <checkout> --task-file <file> --model <gateway route> --arm guard|baseline` runs
+one task headless in the unmodified OpenCode with the ghost plugins, on one gateway model (the key from
+`GHOST_GATEWAY_KEY`), with the loop guard on or off and escalation off, so a run never reaches a model it
+was not given. It prints one JSON row: time, OpenCode's own token counts, steps, loops, the guard's acts,
+claim verdicts, changed files and whether the run ended stuck (`bench/measure.js`: at its limit with no
+change, ending in a loop, five runs with no progress, or no answer; judged from the event log, never from
+the model's words). It leaves the run's changes in the checkout for the caller's checks to score, and
+`summarize` turns rows into one line per arm. The engine runs it on lab shells for the step 0 pilot
+(`docs/head-to-head-opencode-pi.md`); run it only in a sandbox, as the model works in AUTO mode.
+
 ## Layout
 
 ```
@@ -121,6 +133,7 @@ packages/control     the control socket: protocol, same-user Unix socket, permis
 packages/transfer    moving sessions: Claude Code, Codex and ghost readers, the bundle, writers   (no host imports)
 adapters/opencode    the OpenCode 2 server plugin: jobs as agents, the delegate tool, @job, events, control acts
 opencode-layer       reliability behaviours for unattended runs on open models (its own README)
+bench                one measured run of a task, guard on or off, and the per-arm summary
 contract             the contract rig: our plugins in a real `opencode serve`, against pin, latest and dev
 bin/ghost.mjs        the `ghost` command
 docs/                plans, including the OpenCode vs Pi head-to-head
