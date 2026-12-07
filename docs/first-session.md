@@ -51,7 +51,7 @@ added 1 package in 4s
 2.4.5	/home/you/.local/share/ghost-shift/hosts/2.4.5/node_modules/@opencode/cli-linux-x64/bin/opencode
 ```
 
-The harness's own checks (135 unit tests, then the contract rig in a real OpenCode against a scripted
+The harness's own checks (141 unit tests, then the contract rig in a real OpenCode against a scripted
 model, about a minute):
 
 ```sh
@@ -74,83 +74,87 @@ ghost doctor --models
 gateway: not checked (set the gateway URL and key to check live routes)
 child engines: none on this host (CC: rungs are skipped)
 
-JOB             LIVE MODEL               VIA      STRICT  CHAIN
-@lead           gpt-6.2-sol              gateway          gpt-6.2-sol > gpt-5.6-sol > hive
-@scout          hive                     gateway          hive > gpt-6-luna > copilot-gpt-6-luna > copilot-claude-haiku-5.5
-@builder        gpt-6.2-sol              gateway          gpt-6.2-sol > CC:opus-5.5 > copilot-claude-sonnet-5.5 > copilot-gpt-6-sol
+JOB             LIVE MODEL           VIA      STRICT  CHAIN
+@lead           chatgpt-main         gateway          chatgpt-main > chatgpt-previous > local
+@planner        copilot-claude-deep  gateway  yes     CC:opus-5.5 > CC:fable-5.2 > copilot-claude-deep
+@plan-reviewer  chatgpt-deep         gateway  yes     chatgpt-deep > copilot-gpt-deep  (first pass: local, reject only)
+@architect      chatgpt-deep         gateway  yes     chatgpt-deep > CC:opus-5.5 > copilot-claude-alt
 ...
 ```
 
-Every job has a chain of models, tried left to right. The names in the chains (`gpt-6.2-sol`, `hive`, …)
-are the route names ghost asks your gateway for, so your gateway has to serve at least the first ones you
-want to use. `CC:` rungs will run on Claude Code with your own Claude sign-in; that engine is not built
-yet, so they are skipped.
+Every job has a chain, tried left to right. The chains name roles, not models: `local` and
+`local-coder` are your own models, `chatgpt-main`, `chatgpt-deep` and the other `chatgpt-` roles spend a
+ChatGPT plan, and the `copilot-` roles a Copilot plan. In step 3 you say which of your models plays each
+role. `CC:` rungs will run on Claude Code with your own Claude sign-in; that engine is not built yet, so
+they are skipped.
 
 ## 3. Connect a model
 
 ghost talks to one OpenAI-compatible endpoint, set in two variables. The key is only ever referenced
 from ghost's settings as `{env:GHOST_GATEWAY_KEY}`, never written to a file.
 
+**A local model with Ollama.** Ollama serves an OpenAI-compatible endpoint itself, so nothing goes in
+between. Start it with a larger context: its default is 4,096 tokens, and the Lead's first turn alone is
+larger (without it the first job fails with `request (4267 tokens) exceeds the available context size
+(4096 tokens)`). If Ollama already runs as a service, set `OLLAMA_CONTEXT_LENGTH` there instead.
+
 ```sh
-export GHOST_GATEWAY_URL=http://127.0.0.1:4100/v1
-export GHOST_GATEWAY_KEY=sk-local-demo
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
 ```
 
-**A local model with Ollama and LiteLLM.** Ollama serves models under its own ids (`qwen3:4b-instruct`),
-not the route names in ghost's chains, so put [LiteLLM](https://docs.litellm.ai) in front to serve your
-model under those names. In this walk Ollama ran on port 11555 and LiteLLM on 4100:
+From another terminal, pull a model, tell ghost which roles it plays, and point ghost at Ollama (Ollama
+takes any key):
 
 ```sh
 ollama pull qwen3:4b-instruct
-pipx install 'litellm[proxy]'
-mkdir -p ~/.config/litellm
-cat > ~/.config/litellm/config.yaml <<'EOF'
-# One local Ollama model under the route names ghost's Lead and Scout ask for.
-model_list:
-  - model_name: gpt-6.2-sol
-    litellm_params: { model: ollama_chat/qwen3:4b-instruct, api_base: "http://127.0.0.1:11555", num_ctx: 32768 }
-  - model_name: hive
-    litellm_params: { model: ollama_chat/qwen3:4b-instruct, api_base: "http://127.0.0.1:11555", num_ctx: 32768 }
-general_settings:
-  master_key: sk-local-demo
+mkdir -p ~/.config/ghost-shift
+cat > ~/.config/ghost-shift/ghost.json <<'EOF'
+{
+  "models": {
+    "local": "qwen3:4b-instruct",
+    "local-coder": "qwen3:4b-instruct"
+  }
+}
 EOF
-litellm --config ~/.config/litellm/config.yaml --host 127.0.0.1 --port 4100
-```
-
-Ollama's default context is 4,096 tokens, and the Lead's first turn alone is larger: without `num_ctx`
-the first job fails with `request (4267 tokens) exceeds the available context size (4096 tokens)`.
-
-Check it from another terminal:
-
-```sh
+export GHOST_GATEWAY_URL=http://127.0.0.1:11434/v1
+export GHOST_GATEWAY_KEY=ollama
 ghost doctor --models
 ```
 
 ```
-gateway: 2 routes answer
+gateway: 1 model answers
 child engines: none on this host (CC: rungs are skipped)
 
-JOB             LIVE MODEL   VIA      STRICT  CHAIN
-@lead           gpt-6.2-sol  gateway          gpt-6.2-sol > gpt-5.6-sol > hive
-@planner        unavailable  -        yes     CC:opus-5.5 > CC:fable-5.2 > copilot-claude-opus-5.5
-@scout          hive         gateway          hive > gpt-6-luna > copilot-gpt-6-luna > copilot-claude-haiku-5.5
-@builder:quick  hive         gateway          qwen3.8-flash-next > hive > gpt-6-luna > copilot-gpt-6-sol
-@builder        gpt-6.2-sol  gateway          gpt-6.2-sol > CC:opus-5.5 > copilot-claude-sonnet-5.5 > copilot-gpt-6-sol
+JOB             LIVE MODEL         VIA      STRICT  CHAIN
+@lead           qwen3:4b-instruct  gateway          chatgpt-main > chatgpt-previous > local (qwen3:4b-instruct)
+@planner        unavailable        -        yes     CC:opus-5.5 > CC:fable-5.2 > copilot-claude-deep
+@plan-reviewer  unavailable        -        yes     chatgpt-deep > copilot-gpt-deep  (first pass: local, reject only)
+@architect      unavailable        -        yes     chatgpt-deep > CC:opus-5.5 > copilot-claude-alt
+@scout          qwen3:4b-instruct  gateway          local (qwen3:4b-instruct) > chatgpt-small > copilot-gpt-small > copilot-claude-small
+@researcher     qwen3:4b-instruct  gateway          local (qwen3:4b-instruct) > chatgpt-small > chatgpt-main
+@builder:quick  qwen3:4b-instruct  gateway          local-coder (qwen3:4b-instruct) > local (qwen3:4b-instruct) > chatgpt-small > copilot-gpt-main
+@builder        unavailable        -                chatgpt-main > CC:opus-5.5 > copilot-claude-main > copilot-gpt-main
 ...
+unavailable now: @planner, @plan-reviewer, @architect, @builder, @builder:deep, @designer, @reviewer, @risk-reviewer, @judge, @security
 ```
 
-Jobs whose chain names no route you serve show `unavailable`; strict ones (planner, reviewers) stop
-there rather than drop to a weaker model. Serve more names to light up more jobs. A small local model
-runs the whole flow below, slowly on a CPU, and its answers are only as good as the model.
+ghost asks the gateway which models it has and offers the jobs only those. The Lead skips the two
+ChatGPT roles nobody plays and lands on your model. Jobs with no role you fill show `unavailable`;
+strict ones (planner, reviewers) stop there rather than drop to a weaker model. Map more roles to light
+up more jobs: a bigger model of yours on `chatgpt-main` brings in the standard Builder and the Reviewer.
+A small local model runs the whole flow below, slowly on a CPU, and its answers are only as good as the
+model. A name with no tag works too: `"local": "llama3.2"` counts when Ollama lists `llama3.2:latest`.
 
-**An OpenAI-compatible gateway you already run.** Set the two variables to its base URL (ending in `/v1`)
-and key; it must serve the route names, or aliases of them. A gateway with a private certificate
-authority also needs `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`.
+**An OpenAI-compatible gateway you already run** (LiteLLM, vLLM, a provider's endpoint). Set the two
+variables to its base URL (ending in `/v1`) and key, and map the roles to the model names it serves in
+the same `ghost.json`. A role with no entry is asked for by its own name, so a gateway that serves the
+role names as aliases needs no map at all. A gateway with a private certificate authority also needs
+`NODE_EXTRA_CA_CERTS=/path/to/ca.pem`.
 
 **A ChatGPT or Copilot plan.** *Not yet walked for this page.* ghost reaches a plan the same way: through
-a gateway that signs in to it and serves it under ghost's route names (LiteLLM has sign-in providers for
-both). Claude plans will come through the `CC:` rungs on your own Claude Code sign-in, never through a
-gateway; until that engine ships they are skipped.
+a gateway that signs in to it (LiteLLM has sign-in providers for both), with the `chatgpt-` or `copilot-`
+roles mapped to the models it serves. Claude plans will come through the `CC:` rungs on your own Claude
+Code sign-in, never through a gateway; until that engine ships they are skipped.
 
 ## 4. The first job
 
@@ -172,19 +176,18 @@ ghost run "@scout which environment variable sets the port in config.py?"
 ```
 
 ```
-> lead · gpt-6.2-sol
-⚙ delegate {"job":"scout","goal":"Identify the environment variable that sets the port in config.py","deliverable":"The name of the environment variable that configures the port in config.py","scope":"The file config.py and its surrounding directory","check":"grep -l 'port' config.py","stopWhen":"No environment variable is found that sets the port"}
-> lead · gpt-6.2-sol
-I've delegated the task to the scout to identify the environment variable that sets the port in config.py. [...]
-> lead · gpt-6.2-sol
-The environment variable that sets the port in config.py is `DEMO_PORT`.
+> lead · qwen3:4b-instruct
+⚙ delegate {"job":"scout","goal":"Identify the environment variable that sets the port in config.py","deliverable":"The name of the environment variable that configures the port in config.py","scope":"The file config.py and its surrounding directory","check":"The exact line in config.py that defines the port configuration and the environment variable it uses","stopWhen":"If the file config.py does not exist or the port configuration is not found"}
+> lead · qwen3:4b-instruct
+I have delegated the task to the scout job to identify the environment variable that sets the port in config.py. [...]
+> lead · qwen3:4b-instruct
+The environment variable that sets the port in `config.py` is `DEMO_PORT`. It is defined on line 2 of the file, and if not set, it defaults to `8000`. [...]
 ```
 
-That took 2 minutes 16 seconds on a laptop CPU with the 4B model. The Scout's own steps (from its session
-log, step 6) were `grep`, `grep`, `glob`, then `read config.py`.
+That took 4 minutes 17 seconds on a laptop CPU with the 4B model.
 
 The Lead wrote a brief (goal, deliverable, scope, check, stop-when) and called `delegate`; the Scout ran
-in a child session on its own model (`hive`) and its answer came back to the Lead. Builders work in the
+in a child session on its own model (the `local` role, here `qwen3:4b-instruct`) and its answer came back to the Lead. Builders work in the
 session's folder and never push: you review the diff and push yourself.
 
 ## 5. What ghost does for you
@@ -194,16 +197,17 @@ OpenAI, ChatGPT, Anthropic or Copilot), ghost marks that plan out until the rese
 moves the session to the next rung of its job's chain on another plan, and asks it to carry on: same
 session, same history, no step of yours. When the reset passes it moves back. A strict job with no rung
 left pauses with a note saying when the first plan resets. You will see a `model.switched` event
-("moved from gpt-6.2-sol to hive: plan limit, resets 3:00 PM"). The contract rig in step 1 shows it for all
-three providers without spending a plan:
+("moved from gpt-6.2-sol to qwen3:4b-instruct: plan limit, resets 3:00 PM"). The contract rig in step 1
+shows it for all three providers without spending a plan:
 
 ```
-PASS  chatgpt: after its usage limit the next turn runs on the next model, with no human step — limited true, then hive
-PASS  chatgpt: the timeline records the switch with its reason and reset time — gpt-6.2-sol -> hive, plan_limit, resets 2026-12-07T02:57:08.000Z (openai)
-PASS  chatgpt: when the plan resets the session moves back to its first model — back to gpt-6.2-sol, next turn on gpt-6.2-sol
+PASS  chatgpt: after its usage limit the next turn runs on the next model, with no human step — limited true, then local:latest
+PASS  chatgpt: the timeline records the switch with its reason and reset time — chatgpt-main:latest -> local:latest, plan_limit, resets 2026-12-07T03:21:56.000Z (openai)
+PASS  chatgpt: when the plan resets the session moves back to its first model — back to chatgpt-main:latest, next turn on chatgpt-main:latest
 ```
 
-Your own chains, which rung spends which plan, and `fallover: false` to turn it off are options of the
+(The rig's fake gateway serves Ollama-style ids, `chatgpt-main:latest` and `local:latest`, through a
+`models` map.) Your own chains, which rung spends which plan, and `fallover: false` to turn it off are options of the
 plugin ([harness/README.md](../harness/README.md)).
 
 **When a run goes in circles.** The loop guard watches the session's own events: the same tool call three
@@ -265,26 +269,26 @@ only by your user. `ghost ctl` calls it:
 
 ```sh
 ghost ctl sessions.list
-ghost ctl events.read '{"session":"ses_db18a369affejIxRjGuCIL62Si","after":0,"limit":20}'
-ghost ctl events.follow '{"session":"ses_db18a369affejIxRjGuCIL62Si","after":0}'
+ghost ctl events.read '{"session":"ses_db17712f3ffeIHLo6NHvFK6Z0r","after":0,"limit":20}'
+ghost ctl events.follow '{"session":"ses_db17712f3ffeIHLo6NHvFK6Z0r","after":0}'
 ```
 
 `sessions.list` gives one row per session, the Lead's and each job's child, with its state, model, parent
-and last event number. One row of the walk's (folder shortened):
+and last event number. One row of the walk's, the Scout of the first job, read while a second job ran (folder shortened):
 
 ```json
 {
-  "session": "ses_db18a369affejIxRjGuCIL62Si",
+  "session": "ses_db17712f3ffeIHLo6NHvFK6Z0r",
   "state": "idle",
-  "last_seq": 15,
+  "last_seq": 11,
   "pending": { "permissions": [], "questions": [] },
   "job": "scout",
   "agent": "scout",
-  "model": "hive",
-  "parent": "ses_db18fc20cffe9hDhJa2BuGK4UO",
+  "model": "qwen3:4b-instruct",
+  "parent": "ses_db1790be2ffeT5u5cEs23431gH",
   "folder": "/home/you/demo",
-  "title": "Scout: Find where the port is defined in configuration files or environment file",
-  "engine": { "name": "opencode", "version": "2.4.5", "pid": 3661614, "socket": "…/ghost-shift/engines/3661614.sock" }
+  "title": "Scout: Identify the environment variable that sets the port in config.py",
+  "engine": { "name": "opencode", "version": "2.4.5", "pid": 3726538, "socket": "…/ghost-shift/engines/3726538.sock" }
 }
 ```
 

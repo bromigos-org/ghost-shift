@@ -25,20 +25,20 @@ function rig(options = {}) {
 
 test("a loop is redirected, then escalated to a stronger model of the job's chain, then stopped", async () => {
   const r = rig()
-  await r.emit("session.started", { job: "builder", lane: "quick", model: "hive" })
+  await r.emit("session.started", { job: "builder", lane: "quick", model: "local" })
   await r.loop()
   assert.equal(r.calls[0][0], "prompt")
   assert.match(r.calls[0][1], /same shell call/)
   await r.loop()
   await r.runner.idle()
-  assert.deepEqual(r.calls.slice(1, 2), [["switch", "gpt-6-luna"]])
+  assert.deepEqual(r.calls.slice(1, 2), [["switch", "chatgpt-small"]])
   const stuck = r.events("model.switched")[0].data
-  assert.deepEqual([stuck.from, stuck.to, stuck.reason], ["hive", "gpt-6-luna", "stuck"])
+  assert.deepEqual([stuck.from, stuck.to, stuck.reason], ["local", "chatgpt-small", "stuck"])
   await r.loop()
   await r.runner.idle()
   assert.deepEqual(r.events("run.guarded").map((e) => [e.data.kind, e.data.tool, e.data.count, e.data.action, e.data.to]), [
     ["repeat_call", "shell", 3, "redirect", null],
-    ["repeat_call", "shell", 3, "escalate", "gpt-6-luna"],
+    ["repeat_call", "shell", 3, "escalate", "chatgpt-small"],
     ["repeat_call", "shell", 3, "stop", null],
   ])
   assert.ok(r.calls.some((c) => c[0] === "interrupt"))
@@ -48,7 +48,7 @@ test("a loop is redirected, then escalated to a stronger model of the job's chai
 
 test("with no stronger model the escalation is a stop", async () => {
   const r = rig()
-  await r.emit("session.started", { job: null, model: "hive" })
+  await r.emit("session.started", { job: null, model: "local" })
   await r.loop()
   await r.loop()
   await r.runner.idle()
@@ -57,7 +57,7 @@ test("with no stronger model the escalation is a stop", async () => {
 
 test("an unproven claim is recorded and the model is told to run the check; a confirmed one is quiet", async () => {
   const r = rig()
-  await r.emit("session.started", { job: "builder", model: "hive" })
+  await r.emit("session.started", { job: "builder", model: "local" })
   await r.emit("diff.changed", { call: "e1", files: ["a.js"] })
   await r.emit("message.assistant", { text: "All tests pass." }, "agent")
   await r.runner.idle()
@@ -72,7 +72,7 @@ test("an unproven claim is recorded and the model is told to run the check; a co
 
 test("guard options turn parts off", async () => {
   const r = rig({ claims: false, escalate: false })
-  await r.emit("session.started", { job: "builder", lane: "quick", model: "hive" })
+  await r.emit("session.started", { job: "builder", lane: "quick", model: "local" })
   await r.emit("message.assistant", { text: "All tests pass." }, "agent")
   await r.loop()
   await r.loop()

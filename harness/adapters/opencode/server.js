@@ -39,11 +39,13 @@ export const TOOL = "delegate"
 //   control:   serve the control socket at $XDG_RUNTIME_DIR/ghost-shift/control.sock (default: on when
 //              `events` is set; false turns it off)
 //   sinks:     extra event sinks (tests, a later account sync)
+//   models:    which of your models plays each role: { "<role>": "<model id>" } (packages/jobs/src/registry.js
+//              lists the roles); a role with no entry is asked for by its own name
 //   fallover:  when a plan runs out, move the session to the next model of its job's chain (default on;
 //              false turns it off): { minRetryMs, holdMs, plans: { "<rung or prefix*>": plan }, chains:
 //              { "<job>" or "<job>:<lane>": [rungs] } } (lib/fallover.js, packages/jobs/src/plans.js)
 export function liveRows(available, options = {}) {
-  const rows = resolveAll({ available, engines: new Set(options.engines ?? []), chains: (typeof options.fallover === "object" && options.fallover?.chains) || {} })
+  const rows = resolveAll({ available, engines: new Set(options.engines ?? []), chains: (typeof options.fallover === "object" && options.fallover?.chains) || {}, models: options.models ?? {} })
   return new Map(rows.filter((row) => !row.unavailable).map((row) => [agentId(row.job, row.lane), row]))
 }
 

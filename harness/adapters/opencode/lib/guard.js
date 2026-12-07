@@ -10,9 +10,9 @@
 // it escalates.
 
 import { createGuard, guardMessage } from "../../../packages/guard/src/index.js"
-import { getJob, isLab, resolve } from "../../../packages/jobs/src/index.js"
+import { getJob, isLab, parseRung, resolve } from "../../../packages/jobs/src/index.js"
 
-export function createGuardRunner({ ctx, provider, log, translator, fallover = null, available = () => null, engines = () => new Set(), options = {} }) {
+export function createGuardRunner({ ctx, provider, log, translator, fallover = null, available = () => null, engines = () => new Set(), models = {}, options = {} }) {
   const guard = createGuard(options)
   const queue = []
   let draining = null
@@ -27,12 +27,16 @@ export function createGuardRunner({ ctx, provider, log, translator, fallover = n
     if (!action.job) return null
     let chain
     try {
-      chain = resolve(action.job, { lane: action.lane ?? undefined, available: available(), engines: engines(), chains: fallover?.settings?.chains ?? {} }).chain
+      chain = resolve(action.job, { lane: action.lane ?? undefined, available: available(), engines: engines(), chains: fallover?.settings?.chains ?? {}, models }).chain
     } catch {
       return null
     }
-    const exclude = new Map(chain.filter((rung) => isLab(rung) || rung === action.model || fallover?.book.isOut(fallover.book.planOf(rung))).map((rung) => [rung, "not stronger"]))
-    const pick = resolve(action.job, { lane: action.lane ?? undefined, available: available(), engines: engines(), chains: fallover?.settings?.chains ?? {}, exclude })
+    const exclude = new Map(
+      chain
+        .filter((rung) => isLab(rung) || rung === action.model || parseRung(rung, models).model === action.model || fallover?.book.isOut(fallover.book.planOf(rung)))
+        .map((rung) => [rung, "not stronger"]),
+    )
+    const pick = resolve(action.job, { lane: action.lane ?? undefined, available: available(), engines: engines(), chains: fallover?.settings?.chains ?? {}, models, exclude })
     return pick.unavailable ? null : pick.model
   }
 

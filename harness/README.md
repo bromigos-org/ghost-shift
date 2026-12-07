@@ -53,6 +53,27 @@ frontier models for planning, hard building and the final review.
 | Reviewer, Risk Reviewer, Verifier, Design Judge | `@reviewer`, `@risk-reviewer`, `@verifier`, `@judge` | nothing |
 | CI Doctor, Security, Archivist, Triage, Ops, Release, Analyst | `@ci-doctor`, `@security`, `@archivist`, `@triage`, `@ops`, `@release`, `@analyst` | as their job needs |
 
+**Your models.** A chain is a list of roles, not model names: `local` and `local-coder` are your own
+models (on no plan), `chatgpt-main`, `chatgpt-previous`, `chatgpt-deep` and `chatgpt-small` spend a ChatGPT
+plan, and `copilot-gpt-main`, `copilot-gpt-deep`, `copilot-gpt-small`, `copilot-claude-main`,
+`copilot-claude-deep`, `copilot-claude-alt`, `copilot-claude-small` and `copilot-gemini` spend a Copilot
+plan. Say which of your models plays each role in `~/.config/ghost-shift/ghost.json`:
+
+```json
+{
+  "models": {
+    "local": "qwen3:8b",
+    "local-coder": "qwen3-coder:30b",
+    "chatgpt-main": "gpt-6.2-sol"
+  }
+}
+```
+
+A role with no entry is asked for by its own name, so a gateway that already serves the role names needs
+no map. ghost asks the gateway which models it serves when it starts and offers the jobs only those; a
+name with no tag counts when Ollama lists its `:latest`. The same file may set the plugin's `fallover`
+and `guard` options. `ghost doctor --models` shows each job's chain with your model next to each role.
+
 A rung written `CC:<model>` runs as a child of the unmodified Claude Code program on the user's own
 Claude sign-in (Claude plans are never called through a gateway). That engine is build step 3; until
 then `doctor` shows those rungs as skipped and the job runs on its next rung. A **strict** job stops with
@@ -63,7 +84,7 @@ OpenAI, ChatGPT, Anthropic or Copilot, as the engine reports it; never a guess),
 until the reset time the answer gives, moves the session to the next rung of its job's chain that is on
 another plan, and asks it to carry on: same session, same history, no human step. A short rate limit is
 left to OpenCode's own retry. The switch is a `model.switched` event on the session's stream ("moved from
-gpt-6.2-sol to hive: plan limit, resets 3:00 PM"), new work skips the plan too, and when the reset passes
+gpt-6.2-sol to qwen3:8b: plan limit, resets 3:00 PM"), new work skips the plan too, and when the reset passes
 the session moves back. A strict job with no rung left is paused with a note saying when the first plan
 resets. The rules are in [`packages/jobs/src/plans.js`](packages/jobs/src/plans.js); the plugin's
 `fallover` option sets your own chains (`{ "builder:quick": [...] }`), which rung spends which plan, and

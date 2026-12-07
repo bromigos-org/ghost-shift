@@ -42,7 +42,7 @@ function fakeHost({ options = {}, sessions = {} } = {}) {
       reload: async () => runAgents(),
     },
     tool: { transform: async (fn) => (fn({ add: (tool) => tools.set(tool.name, tool) }), { dispose: async () => tools.clear() }) },
-    provider: { get: async () => ({ models: { hive: {}, "gpt-6.2-sol": {}, "copilot-gpt-6-sol": {} } }) },
+    provider: { get: async () => ({ models: { local: {}, "chatgpt-main": {}, "copilot-gpt-main": {} } }) },
     session: {
       hook: async (name, cb) => reg(hooks, { name, cb }),
       get: async ({ sessionID }) => sessions[sessionID] ?? { id: sessionID },
@@ -82,28 +82,28 @@ test("registers every job as an agent, the Lead as default, and narrows to the p
   assert.equal(host.agents.get("lead").mode, "primary")
   assert.equal(host.agents.get("scout").mode, "subagent")
   await cleanup.refreshed
-  // Only hive, gpt-6.2-sol and copilot-gpt-6-sol exist: strict jobs with no live rung drop out.
-  assert.equal(host.agents.get("scout").model.id, "hive")
+  // Only local, chatgpt-main and copilot-gpt-main exist: strict jobs with no live rung drop out.
+  assert.equal(host.agents.get("scout").model.id, "local")
   assert.equal(host.agents.has("planner"), false)
-  assert.equal(host.agents.get("builder").model.id, "gpt-6.2-sol")
-  assert.equal(host.agents.get("builder-quick").model.id, "hive")
+  assert.equal(host.agents.get("builder").model.id, "chatgpt-main")
+  assert.equal(host.agents.get("builder-quick").model.id, "local")
   await cleanup()
 })
 
 test("delegate starts a child session with the job's agent, model and brief", async () => {
-  const host = fakeHost({ options: { available: ["hive", "gpt-6.2-sol"] } })
+  const host = fakeHost({ options: { available: ["local", "chatgpt-main"] } })
   await plugin.setup(host.ctx)
   const result = await host.tools.get("delegate").execute(brief, { sessionID: "ses_lead", agent: "lead" })
-  assert.match(result.content, /Started the Scout on hive/)
+  assert.match(result.content, /Started the Scout on local/)
   assert.deepEqual(
     [host.created[0].parentID, host.created[0].agent, host.created[0].model],
-    ["ses_lead", "scout", { providerID: "lab", id: "hive" }],
+    ["ses_lead", "scout", { providerID: "lab", id: "local" }],
   )
   assert.match(host.prompts[0].text, /Goal: Find the config loader/)
 })
 
 test("delegate refuses depth 2, non-Lead callers, bad briefs and unavailable strict jobs", async () => {
-  const host = fakeHost({ options: { available: ["hive"] }, sessions: { ses_child: { id: "ses_child", parentID: "ses_lead" } } })
+  const host = fakeHost({ options: { available: ["local"] }, sessions: { ses_child: { id: "ses_child", parentID: "ses_lead" } } })
   await plugin.setup(host.ctx)
   const run = (input, context) => host.tools.get("delegate").execute(input, context)
   assert.match((await run(brief, { sessionID: "ses_child", agent: "scout" })).content, /one level deep/)
@@ -147,7 +147,7 @@ test("agentFor gives the job's prompt for the model family that runs it", () => 
 
 test("session events: delegation and runs go to the core's stream; steer is applied", async () => {
   const memory = memorySink()
-  const host = fakeHost({ options: { available: ["hive"], sinks: [memory] } })
+  const host = fakeHost({ options: { available: ["local"], sinks: [memory] } })
   const cleanup = await plugin.setup(host.ctx)
   await host.tools.get("delegate").execute(brief, { sessionID: "ses_lead", agent: "lead" })
   await new Promise((resolve) => setImmediate(resolve))
@@ -157,7 +157,7 @@ test("session events: delegation and runs go to the core's stream; steer is appl
   assert.deepEqual(lead.map((e) => e.seq), lead.map((_, i) => i + 1), "gapless seq")
   assert.equal(lead[0].type, "session.started")
   const delegated = memory.events.find((e) => e.type === "job.delegated")
-  assert.deepEqual([delegated.data.child, delegated.data.job, delegated.data.model], ["child_1", "scout", "hive"])
+  assert.deepEqual([delegated.data.child, delegated.data.job, delegated.data.model], ["child_1", "scout", "local"])
   const log = createEventLog({ sinks: [memory] })
   await applySteer(host.ctx, { schema: STEER_SCHEMA, id: "st_1", session: "ses_lead", kind: "message", text: "use the other file" }, { log })
   await applySteer(host.ctx, { schema: STEER_SCHEMA, id: "st_2", session: "ses_lead", kind: "stop" }, { log })
@@ -172,10 +172,10 @@ test("routes come from ctx.model.list when the provider carries no models (OpenC
   let loaded = false
   const ctx = {
     provider: { get: async () => { if (!loaded) throw new Error("Provider not found: lab"); return { data: { id: "lab", settings: {} } } } },
-    model: { list: async () => ({ data: [{ id: "hive", providerID: "lab" }, { id: "gpt-6.2-sol", providerID: "other" }] }) },
+    model: { list: async () => ({ data: [{ id: "local", providerID: "lab" }, { id: "chatgpt-main", providerID: "other" }] }) },
   }
   await assert.rejects(configuredRoutes(ctx, "lab"), /not found/)
   loaded = true
-  assert.deepEqual([...(await configuredRoutes(ctx, "lab"))], ["hive"])
+  assert.deepEqual([...(await configuredRoutes(ctx, "lab"))], ["local"])
   assert.equal(await configuredRoutes({ provider: { get: async () => ({}) }, model: { list: async () => [] } }, "lab"), null)
 })

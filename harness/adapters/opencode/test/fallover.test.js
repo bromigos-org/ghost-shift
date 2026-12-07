@@ -8,7 +8,7 @@ const RESETS = Date.parse("2026-12-06T23:00:00Z")
 const failed = (sessionID, error) => ({ type: "session.execution.failed", data: { sessionID, error } })
 const QUOTA = { type: "provider.quota", status: 429, message: "The usage limit has been reached", response: { body: JSON.stringify({ error: { type: "usage_limit_reached", resets_at: RESETS / 1000 } }) } }
 
-function rig({ agent = "lead", model = "gpt-6.2-sol", start = Date.parse("2026-12-06T20:00:00Z") } = {}) {
+function rig({ agent = "lead", model = "chatgpt-main", start = Date.parse("2026-12-06T20:00:00Z") } = {}) {
   let clock = start
   const sink = memorySink()
   const log = createEventLog({ sinks: [sink] })
@@ -34,7 +34,7 @@ test("a usage limit moves the session to the next model, says so, and carries on
   assert.equal(switched.actor, "engine")
   assert.deepEqual(
     { ...switched.data, skipped: switched.data.skipped.length },
-    { job: "lead", lane: null, from: "gpt-6.2-sol", to: LAB_SHORT, reason: "plan_limit", plan: "chatgpt", provider: "openai", status: 429, resets_at: "2026-12-06T23:00:00.000Z", skipped: 2 },
+    { job: "lead", lane: null, from: "chatgpt-main", to: LAB_SHORT, reason: "plan_limit", plan: "chatgpt", provider: "openai", status: 429, resets_at: "2026-12-06T23:00:00.000Z", skipped: 2 },
   )
   r.fallover.close()
 })
@@ -62,7 +62,7 @@ test("after the reset the session goes back to its first model", async () => {
   r.tick(RESETS - Date.parse("2026-12-06T20:00:00Z") + 1000)
   await r.fallover.handle({ type: "session.execution.succeeded", data: { sessionID: "s1" } })
   const back = r.events().filter((e) => e.type === "model.switched").at(-1)
-  assert.deepEqual([back.data.from, back.data.to, back.data.reason], [LAB_SHORT, "gpt-6.2-sol", "plan_reset"])
+  assert.deepEqual([back.data.from, back.data.to, back.data.reason], [LAB_SHORT, "chatgpt-main", "plan_reset"])
   assert.equal(r.fallover.moved.size, 0)
   r.fallover.close()
 })
@@ -70,7 +70,7 @@ test("after the reset the session goes back to its first model", async () => {
 test("new work skips the plan that is out until it resets", async () => {
   const r = rig()
   await r.fallover.handle(failed("s1", QUOTA))
-  const row = { job: "lead", lane: null, model: "gpt-6.2-sol", skipped: [] }
+  const row = { job: "lead", lane: null, model: "chatgpt-main", skipped: [] }
   assert.equal(r.fallover.current("lead", undefined, row).model, LAB_SHORT)
   r.tick(4 * 3600_000)
   assert.equal(r.fallover.current("lead", undefined, row), row)
@@ -78,7 +78,7 @@ test("new work skips the plan that is out until it resets", async () => {
 })
 
 test("a strict job with every plan out is paused, with a plain note for the owner", async () => {
-  const r = rig({ agent: "planner", model: "copilot-claude-opus-5.5" })
+  const r = rig({ agent: "planner", model: "copilot-claude-deep" })
   await r.fallover.handle(failed("s1", { type: "provider.quota", status: 429, message: "You have exceeded your premium requests allowance.", response: { body: '{"error":{"code":"quota_exceeded"}}' }, retryAfterMs: 3600_000 }))
   assert.deepEqual(r.calls, [])
   const types = r.events().map((e) => [e.type, e.data.state ?? e.data.text])
@@ -98,9 +98,9 @@ test("a session started on its agent runs on the agent's live model, and that is
       prompt: async () => {},
     },
   }
-  const fallover = createFallover({ ctx: () => ctx, provider: "lab", log: createEventLog({ sinks: [sink] }), liveModel: (agent) => (agent === "lead" ? "gpt-6.2-sol" : null), now: () => Date.parse("2026-12-06T20:00:00Z") })
+  const fallover = createFallover({ ctx: () => ctx, provider: "lab", log: createEventLog({ sinks: [sink] }), liveModel: (agent) => (agent === "lead" ? "chatgpt-main" : null), now: () => Date.parse("2026-12-06T20:00:00Z") })
   await fallover.handle(failed("s2", QUOTA))
   assert.deepEqual(calls, [LAB_SHORT])
-  assert.equal(sink.events.find((e) => e.type === "model.switched").data.from, "gpt-6.2-sol")
+  assert.equal(sink.events.find((e) => e.type === "model.switched").data.from, "chatgpt-main")
   fallover.close()
 })

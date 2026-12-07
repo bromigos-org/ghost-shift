@@ -26,9 +26,9 @@ export function clockTime(iso, timeZone, now = Date.now()) {
 }
 
 // options (the plugin's `fallover`): { enabled, minRetryMs, holdMs, plans, chains, timeZone }
-export function createFallover({ ctx, provider, log, translator, liveModel = () => null, available = () => null, engines = () => new Set(), options = {}, now = () => Date.now() }) {
+export function createFallover({ ctx, provider, log, translator, liveModel = () => null, available = () => null, engines = () => new Set(), models = {}, options = {}, now = () => Date.now() }) {
   const settings = { ...DEFAULTS, ...options }
-  const book = createPlanBook({ holdMs: settings.holdMs, plans: settings.plans ?? {} })
+  const book = createPlanBook({ holdMs: settings.holdMs, plans: settings.plans ?? {}, models })
   const moved = new Map() // session -> { job, lane, home, current }
   const busy = new Set()
   let timer = null
@@ -39,8 +39,8 @@ export function createFallover({ ctx, provider, log, translator, liveModel = () 
   }
 
   const pick = (job, lane) =>
-    resolve(job, { lane, available: available(), engines: engines(), chains: settings.chains ?? {}, exclude: book.excluded(chainFor(job, lane), now()) })
-  const chainFor = (job, lane) => resolve(job, { lane, available: available(), engines: engines(), chains: settings.chains ?? {} }).chain
+    resolve(job, { lane, available: available(), engines: engines(), chains: settings.chains ?? {}, models, exclude: book.excluded(chainFor(job, lane), now()) })
+  const chainFor = (job, lane) => resolve(job, { lane, available: available(), engines: engines(), chains: settings.chains ?? {}, models }).chain
 
   async function onLimit(data, retrying) {
     const sessionID = data.sessionID
@@ -128,6 +128,7 @@ export function createFallover({ ctx, provider, log, translator, liveModel = () 
   return {
     book,
     moved,
+    models,
     settings,
     // The live pick for new work while a plan is out: the row as it is when nothing in it is out.
     current(job, lane, row) {

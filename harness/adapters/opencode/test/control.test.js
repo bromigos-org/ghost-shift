@@ -8,7 +8,7 @@ import { checkKind, createTranslator } from "../lib/translate.js"
 const S = "ses_1"
 const FAKE_KEY = ["sk", "abcdefghijklmnopqrstuvwx"].join("-")
 const opencodeEvents = [
-  { type: "session.created", data: { sessionID: S, agent: "builder", model: { id: "gpt-6.2-sol", providerID: "lab" }, location: { directory: "/w" }, title: "fix", permissions: [] } },
+  { type: "session.created", data: { sessionID: S, agent: "builder", model: { id: "chatgpt-main", providerID: "lab" }, location: { directory: "/w" }, title: "fix", permissions: [] } },
   { type: "session.inbox.enqueued", data: { sessionID: S, item: { type: "user", payload: { text: "add a file" } } } },
   { type: "session.execution.started", data: { sessionID: S } },
   { type: "session.reasoning.ended", data: { sessionID: S, text: "private thinking" } },
@@ -126,7 +126,7 @@ function engineWith() {
     },
     vcs: { diff: async () => ({ data: [{ file: "a.txt", patch: "+a" }] }) },
   }
-  const hub = { translator, provider: "lab", tool: "delegate", ctx: () => ctx, ctxFor: () => ctx, live: () => new Map([["builder", { model: "gpt-6.2-sol" }]]), ownedElsewhere: async () => false, applySteer: async () => {} }
+  const hub = { translator, provider: "lab", tool: "delegate", ctx: () => ctx, ctxFor: () => ctx, live: () => new Map([["builder", { model: "chatgpt-main" }]]), ownedElsewhere: async () => false, applySteer: async () => {} }
   return { engine: createOpenCodeEngine({ hub }), translator, calls, memory }
 }
 
@@ -154,7 +154,7 @@ test("a remotely started session runs the job's agent in ASK mode, and its first
   const started = await engine.startSession({ folder: "/w", job: "builder", jobName: "Builder", mode: "ask", text: "add a test" })
   assert.equal(started.session, "ses_new")
   const create = calls.find((c) => c[0] === "create")[1]
-  assert.deepEqual([create.agent, create.model, create.location], ["builder", { providerID: "lab", id: "gpt-6.2-sol" }, { directory: "/w" }])
+  assert.deepEqual([create.agent, create.model, create.location], ["builder", { providerID: "lab", id: "chatgpt-main" }, { directory: "/w" }])
   assert.equal(create.permissions[0].effect, "ask")
   assert.equal(create.metadata.ghostShift.startedBy, "remote")
   await translator.handle({ type: "session.inbox.enqueued", data: { sessionID: "ses_new", item: { type: "user", payload: { text: "add a test" } } } })
