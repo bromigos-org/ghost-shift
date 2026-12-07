@@ -18,7 +18,10 @@ concurrency:
 jobs:
   publish:
     if: vars.PUBLIC_RELEASES == 'true' && github.repository == 'bromigos-org/ghost-shift' && !github.event.repository.private && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]
+    # GitHub's hosted runner, never one of our own machines: a public
+    # repository's job never reaches them. Docker, buildx and git are on
+    # the hosted image; cosign is installed below.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: write

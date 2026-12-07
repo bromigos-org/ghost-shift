@@ -48,7 +48,7 @@ The connections receiver defaults to Vault prefix `fleet/arc`. When migrating an
 
 ## Public release maintainers
 
-The public publisher runs only by manual dispatch on this public repository's `main`, with `PUBLIC_RELEASES=true`. Leave `ENGINE_BUILDS=false`: legacy image publishers use a different package layout. Leave `AGENTS_ENABLED=false` until a company's separate readiness checks pass.
+The public publisher runs only by manual dispatch on this public repository's `main`, with `PUBLIC_RELEASES=true`, on GitHub's hosted runner (`ubuntu-latest`): it needs no runner of yours. Leave `ENGINE_BUILDS=false`: legacy image publishers use a different package layout. Leave `AGENTS_ENABLED=false` until a company's separate readiness checks pass.
 
 Register a repository-specific self-hosted runner with Docker/buildx, Git, gzip, Python 3.13 or later, and GitHub CLI. Set `CI_RUNNER` and `CI_RUNNER_DOCKER` to that runner's label (or use separate general and Docker pools). Defaults are `ghost-shift` and `ghost-shift-docker`; a private repository never falls back to a hosted runner, and a public one uses hosted runners for pull request and push jobs. Company ticks require `AGENT_LANE`; writer/reviewer dispatches require their explicit runner inputs.
 
