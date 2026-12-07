@@ -56,6 +56,18 @@ Claude sign-in (Claude plans are never called through a gateway). That engine is
 then `doctor` shows those rungs as skipped and the job runs on its next rung. A **strict** job stops with
 "unavailable" at the end of its chain instead of dropping to a weaker model.
 
+**When a plan runs out.** When a model's answer says its plan is used up (a 429 or quota answer from
+OpenAI, ChatGPT, Anthropic or Copilot, as the engine reports it; never a guess), ghost marks that plan out
+until the reset time the answer gives, moves the session to the next rung of its job's chain that is on
+another plan, and asks it to carry on: same session, same history, no human step. A short rate limit is
+left to OpenCode's own retry. The switch is a `model.switched` event on the session's stream ("moved from
+gpt-6.2-sol to hive: plan limit, resets 3:00 PM"), new work skips the plan too, and when the reset passes
+the session moves back. A strict job with no rung left is paused with a note saying when the first plan
+resets. The rules are in [`packages/jobs/src/plans.js`](packages/jobs/src/plans.js); the plugin's
+`fallover` option sets your own chains (`{ "builder:quick": [...] }`), which rung spends which plan, and
+how long to hold a plan whose answer gave no reset time; `fallover: false` turns it off. The lab's own
+models (through your gateway, keyed by `{env:GHOST_GATEWAY_KEY}` in your OpenCode config) are on no plan.
+
 **Delegation.** The Lead hands out work only through the `delegate` tool: one goal per call, and a brief
 with the goal, deliverable, scope, exact check and stop-when. The job runs in a child session on its own
 model, and its answer comes back to the Lead. Children cannot delegate again (depth 1). Writing `@builder`
@@ -101,7 +113,9 @@ Through OpenCode's own API it checks that every job is an agent on its live mode
 Lead leads to a `delegate` call, a Scout child session on the Scout's model and the answer coming back,
 that the reliability layer's keep-going behaviour fires, and that the control socket works end to end: a
 session started over it asks for its edit and its command, takes "always", a refused option, a question
-and DENY, and writes a gapless stream a reader can resume. The `Harness` workflow runs it on GitHub's
+and DENY, and writes a gapless stream a reader can resume; and that for ChatGPT's, Anthropic's and
+Copilot's real usage-limit answers a Lead session moves to the next model by itself, records the switch
+with its reason and reset time, and moves back after the reset. The `Harness` workflow runs it on GitHub's
 hosted runners for all three builds on every harness pull request and every push to main; when `latest`
 passes on a newer version than `contract/hosts.json`'s pin, it says so in a notice and the run summary
 with the one-line change to make (no job token in this repository writes to it). A `dev` failure is a warning.

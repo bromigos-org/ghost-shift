@@ -94,6 +94,10 @@ machine), `remote` (came in over the socket), `agent` (the model), `ghost` (the 
 | `diff.changed` | `call`, `files` |
 | `check.finished` | `call`, `kind` (`test`, `build`, `lint`), `command`, `ok`, `exit_code` |
 | `job.delegated`, `model.picked`, `steer.received`, `note`, `handoff.made` | as in v0; `handoff.made` is written by BROMI-1575 |
+| `model.switched` | `job`, `lane`, `from`, `to` (model ids as in `model.picked`), `reason` (`plan_limit`: `from`'s plan ran out; `plan_reset`: back on the first choice), `plan`, `provider`, `status`, `resets_at` (ISO, or null when the answer gave none), `skipped` |
+
+A strict job with no rung left gets `state.changed` `{ state: "blocked", why: "plan_limit" }` and a `note`
+saying when the first plan resets, instead of a `model.switched`.
 
 Text is cut (messages 4,000 characters, summaries 300) and secrets are masked (key and token shapes,
 private keys, credentials in URLs, `password=`-style values) before an event is written. Model thinking

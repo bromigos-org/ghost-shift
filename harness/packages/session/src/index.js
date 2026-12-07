@@ -36,6 +36,7 @@ export const EVENT_TYPES = [
   "run.ended", // { outcome: succeeded | failed | interrupted, error?, reason? }
   "job.delegated", // { child, job, lane, model, skipped, brief }
   "model.picked", // { job, lane, model, skipped: [{ rung, why }] }
+  "model.switched", // { job, lane, from, to, reason: plan_limit | plan_reset, plan, provider, status, resets_at, skipped }
   "steer.received", // { steer }
   "note", // { text }
   "message.user", // { text }
