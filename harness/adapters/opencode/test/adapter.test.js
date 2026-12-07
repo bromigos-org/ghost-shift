@@ -166,3 +166,16 @@ test("session events: delegation and runs go to the core's stream; steer is appl
   await assert.rejects(applySteer(host.ctx, { kind: "stop" }), /bad steer/)
   await cleanup()
 })
+
+test("routes come from ctx.model.list when the provider carries no models (OpenCode 2.4), once it has loaded", async () => {
+  const { configuredRoutes } = await import("../server.js")
+  let loaded = false
+  const ctx = {
+    provider: { get: async () => { if (!loaded) throw new Error("Provider not found: lab"); return { data: { id: "lab", settings: {} } } } },
+    model: { list: async () => ({ data: [{ id: "hive", providerID: "lab" }, { id: "gpt-6.2-sol", providerID: "other" }] }) },
+  }
+  await assert.rejects(configuredRoutes(ctx, "lab"), /not found/)
+  loaded = true
+  assert.deepEqual([...(await configuredRoutes(ctx, "lab"))], ["hive"])
+  assert.equal(await configuredRoutes({ provider: { get: async () => ({}) }, model: { list: async () => [] } }, "lab"), null)
+})
