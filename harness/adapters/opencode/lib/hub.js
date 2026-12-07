@@ -6,6 +6,7 @@ import { createEventLog, jsonlSink } from "../../../packages/session/src/index.j
 import { controlPaths, createControl, isLive, makeForwarder, sessionInfo, startControlServer } from "../../../packages/control/src/index.js"
 import { createOpenCodeEngine } from "./engine.js"
 import { createFallover, FALLOVER_EVENTS } from "./fallover.js"
+import { createGuardRunner } from "./guard.js"
 import { createTranslator, SUBSCRIBED } from "./translate.js"
 
 const HUBS = Symbol.for("ghost-shift.harness.hubs")
@@ -62,12 +63,26 @@ function createHub(options, { applySteer, tool, forget }) {
         options: typeof options.fallover === "object" ? options.fallover : {},
       })
     : null
+  // The loop guard and claim checks (lib/guard.js); on unless `guard: false`.
+  hub.guard =
+    options.guard === false || options.guard?.enabled === false
+      ? null
+      : createGuardRunner({
+          ctx: hub.ctx,
+          provider,
+          log,
+          translator: hub.translator,
+          fallover: hub.fallover,
+          available: () => instances[0]?.routes?.() ?? null,
+          engines: () => new Set(options.engines ?? []),
+          options: typeof options.guard === "object" ? options.guard : {},
+        })
   const types = [...new Set([...SUBSCRIBED, ...(hub.fallover ? FALLOVER_EVENTS : [])])]
 
   const subscribe = () => {
     subscription?.abort()
     const first = instances[0]
-    if (!first || !(options.events || options.sinks || hub.fallover)) return
+    if (!first || !(options.events || options.sinks || hub.fallover || hub.guard)) return
     const controller = new AbortController()
     subscription = controller
     ;(async () => {
@@ -109,6 +124,7 @@ function createHub(options, { applySteer, tool, forget }) {
       if (instances.length === 0) {
         subscription?.abort()
         hub.fallover?.close()
+        hub.guard?.close()
         await control?.close()
         control = null
         controlStarted = null

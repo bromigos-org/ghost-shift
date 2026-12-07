@@ -128,6 +128,7 @@ export function createFallover({ ctx, provider, log, translator, liveModel = () 
   return {
     book,
     moved,
+    settings,
     // The live pick for new work while a plan is out: the row as it is when nothing in it is out.
     current(job, lane, row) {
       if (!row || !book.isOut(book.planOf(row.model), now())) return row

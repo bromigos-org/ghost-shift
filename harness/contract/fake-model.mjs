@@ -14,6 +14,9 @@
 //           adds ctl.txt (asks), updates ctl.txt (no ask after "always"), runs `npm test` (asks), asks a
 //           question, then answers "CONTROL-DONE".
 //   Builder, "DENY-PROBE": adds deny.txt (asks; the contract denies it), then answers "DENY-DONE".
+//   Builder, "LOOP-PROBE": runs `ls` every turn until ghost's loop note arrives, then "LOOP-ESCAPED".
+//   Builder, "CLAIM-PROBE": writes claim.txt and says the tests pass without running them; told to run
+//           them, runs `npm test`, then "CLAIM-DONE: all tests pass."
 //   Builder, "HARD-PROBE": runs `git push origin HEAD` (a hard deny), then answers "HARD-DONE".
 //   Lead:   "FALLOVER-PROBE" -> "FALLOVER-DONE" (on whichever model it reaches; see `limit` below).
 //   other (OpenCode's own `build` agent, for the layer's keep-going check):
@@ -100,6 +103,20 @@ export function script(body) {
   if (system.includes("You are the Builder") && all.includes("HARD-PROBE")) {
     if (last?.role === "tool" || /reject|denied/i.test(text(last))) return { text: "HARD-DONE" }
     return { tool: { name: "shell", args: { command: "git push origin HEAD" } } }
+  }
+
+  if (system.includes("You are the Builder") && all.includes("LOOP-PROBE")) {
+    if (all.includes("ghost: you have made the same shell call")) return { text: "LOOP-ESCAPED" }
+    return { tool: { name: "shell", args: { command: "ls" } } }
+  }
+
+  if (system.includes("You are the Builder") && all.includes("CLAIM-PROBE")) {
+    if (all.includes("did not run after your last edit")) return last?.role === "tool" ? { text: "CLAIM-DONE: all tests pass." } : { tool: { name: "shell", args: { command: "npm test" } } }
+    if (!convo.some((m) => m.role === "tool")) {
+      if (toolNames.includes("write")) return { tool: { name: "write", args: { path: "claim.txt", content: "claimed\n" } } }
+      return { tool: { name: "patch", args: { patchText: "*** Begin Patch\n*** Add File: claim.txt\n+claimed\n*** End Patch" } } }
+    }
+    return { text: "Done. All tests pass." }
   }
 
   if (system.includes("You are the Builder")) {

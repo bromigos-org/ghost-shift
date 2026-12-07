@@ -36,7 +36,9 @@ export const EVENT_TYPES = [
   "run.ended", // { outcome: succeeded | failed | interrupted, error?, reason? }
   "job.delegated", // { child, job, lane, model, skipped, brief }
   "model.picked", // { job, lane, model, skipped: [{ rung, why }] }
-  "model.switched", // { job, lane, from, to, reason: plan_limit | plan_reset, plan, provider, status, resets_at, skipped }
+  "model.switched", // { job, lane, from, to, reason: plan_limit | plan_reset | stuck, plan, provider, status, resets_at, skipped }
+  "run.guarded", // { kind: repeat_call | repeat_failure | no_progress, tool, count, action: redirect | escalate | stop, to }
+  "claim.checked", // { claim, verdict: confirmed | unproven | contradicted, evidence: { command, exit_code, at } | null }
   "steer.received", // { steer }
   "note", // { text }
   "message.user", // { text }

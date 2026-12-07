@@ -94,7 +94,10 @@ machine), `remote` (came in over the socket), `agent` (the model), `ghost` (the 
 | `diff.changed` | `call`, `files` |
 | `check.finished` | `call`, `kind` (`test`, `build`, `lint`), `command`, `ok`, `exit_code` |
 | `job.delegated`, `model.picked`, `steer.received`, `note`, `handoff.made` | as in v0; `handoff.made` is written by BROMI-1575 |
-| `model.switched` | `job`, `lane`, `from`, `to` (model ids as in `model.picked`), `reason` (`plan_limit`: `from`'s plan ran out; `plan_reset`: back on the first choice), `plan`, `provider`, `status`, `resets_at` (ISO, or null when the answer gave none), `skipped` |
+| `model.switched` | `job`, `lane`, `from`, `to` (model ids as in `model.picked`), `reason` (`plan_limit`: `from`'s plan ran out; `plan_reset`: back on the first choice; `stuck`: the loop guard moved it to a stronger model), `plan`, `provider`, `status`, `resets_at` (ISO, or null when the answer gave none), `skipped` |
+
+| `run.guarded` | `kind` (`repeat_call`, `repeat_failure`, `no_progress`), `tool` (null for `no_progress`), `count`, `action` (`redirect`, `escalate`, `stop`), `to` (the model when escalating, else null); an escalation also writes `model.switched` with reason `stuck`, and a stop writes `state.changed` `{ state: "blocked", why: "loop" }` and a `note` |
+| `claim.checked` | `claim` (`tests pass`, `build passes`, `lint is clean`), `verdict` (`confirmed`, `unproven`: no such check ran after the last edit, `contradicted`: the last one failed), `evidence` (`command`, `exit_code`, `at`, or null) |
 
 A strict job with no rung left gets `state.changed` `{ state: "blocked", why: "plan_limit" }` and a `note`
 saying when the first plan resets, instead of a `model.switched`.
