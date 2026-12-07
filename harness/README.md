@@ -12,6 +12,8 @@ and BRODEC viewing (through `brodec-machine`, BROMI-1573) come in later steps.
 
 ## Try it
 
+The whole path from download to a first job, with a local model and every output shown: [docs/first-session.md](../docs/first-session.md).
+
 Needs Node 22 or newer and `npm` (used only to fetch the pinned OpenCode build into ghost's own folder;
 nothing is installed system-wide).
 
