@@ -49,11 +49,17 @@ export function liveRows(available, options = {}) {
 
 // The gateway routes this OpenCode's provider is configured with. Read after setup: OpenCode is still
 // loading plugins during setup, and asking for providers then waits on ourselves.
+// OpenCode 2.4 lists a provider's models through ctx.model.list, not on the provider; older builds put them
+// on the provider. Null until the provider is loaded.
 export async function configuredRoutes(ctx, provider) {
   const info = await ctx.provider.get({ providerID: provider })
   const models = info?.models ?? info?.data?.models
-  if (!models) return null
-  return new Set(models instanceof Map ? models.keys() : Array.isArray(models) ? models.map((m) => m.id ?? m) : Object.keys(models))
+  if (models) return new Set(models instanceof Map ? models.keys() : Array.isArray(models) ? models.map((m) => m.id ?? m) : Object.keys(models))
+  const listed = await ctx.model?.list?.()
+  const all = listed?.data ?? listed
+  if (!Array.isArray(all)) return null
+  const mine = all.filter((m) => (m.providerID ?? m.provider ?? m.model?.providerID) === provider).map((m) => m.id ?? m.modelID ?? m.model?.id).filter(Boolean)
+  return mine.length ? new Set(mine) : null
 }
 
 export function agentFor(row, provider) {
@@ -126,8 +132,12 @@ export async function setup(ctx) {
   const refreshed = Array.isArray(options.available)
     ? Promise.resolve()
     : (async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0))
-        const found = await configuredRoutes(ctx, provider).catch(() => null)
+        // The provider loads after the plugins: ask again for up to 30 seconds.
+        let found = null
+        for (let attempt = 0; attempt < 60 && !closed && !found; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, attempt ? 500 : 0))
+          found = await configuredRoutes(ctx, provider).catch(() => null)
+        }
         if (closed || !found || found.size === 0) return
         routes = found
         live = liveRows(routes, options)
