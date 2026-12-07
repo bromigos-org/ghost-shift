@@ -42,6 +42,19 @@ jobs:
         with:
           python-version: "3.13"
 
+      # The privacy check (scripts/public_tree.py scan --public): its fixed
+      # rules (private addresses and hosts, secret-store paths, local paths,
+      # personal e-mail addresses, credential shapes) plus the patterns in
+      # .github/public-words.txt. The public repository only: a private copy
+      # holds its own business. harness/ is left out; it is moving to its own
+      # repository, which runs the same check. No bytecode: a .pyc the check
+      # wrote would be a finding.
+      - name: Check that nothing private is here
+        if: github.event.repository.private == false
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 scripts/public_tree.py scan . --public --words .github/public-words.txt --exclude 'harness/**'
+
       - name: Install pinned test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/test-venv"

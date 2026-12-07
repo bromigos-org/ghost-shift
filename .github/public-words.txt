@@ -1,0 +1,4 @@
+# Patterns the privacy check refuses here, besides its fixed rules (scripts/public_tree.py scan --public).
+# One regular expression per line; only what is already public may be named.
+\bBROMI-\d+\b   # the tracker's item keys
+(?i)\bvault\s+kv\s+(?:get|put|list)\b   # the secret store's commands
