@@ -53,19 +53,6 @@ jobs:
       - name: Run the tests
         run: bash tests/run_suite.sh tests
 
-      # Our OpenCode layer (harness/opencode-layer, written from its SPEC.md):
-      # node's own test runner, no dependencies, nothing installed. The
-      # engine's own code, which no business setting changes and a copy
-      # cannot edit (scripts/engine.py), so like the engine's builds it runs
-      # here only (vars.ENGINE_BUILDS): a copy's lane image need not carry
-      # node. The engine's runner image does (`node --version` first).
-      - name: Run the layer's tests
-        if: vars.ENGINE_BUILDS == 'true'
-        working-directory: harness/opencode-layer
-        run: |
-          node --version
-          node --test test/*.test.js
-
   # The same suite in a copy made for another business (tests/make_copy.py):
   # another name, organisation and owner, `include_public: false`, no
   # tickets block, and one neutral job in schedules/ (no CI doctor, no shift

@@ -6,6 +6,7 @@ jobs may ask GitHub for an identity token (the ticket jobs and the tick's
 job, with the broker; none without), and nothing business-specific outside
 business.yml, schedules/ and the docs."""
 
+import json
 import os
 import re
 import unittest
@@ -19,7 +20,7 @@ from agentlib import config
 ROOT = config.repo_root()
 WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
 # Engine CI holds no model credentials and uses repository-owned runners.
-PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml", "harness.yml")
+PLAIN = ("ci.yml", "broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml")
 # Pull request and push jobs: GitHub-hosted in a public repository (no pull
 # request ever reaches a self-hosted runner there), the repository's own runner
 # in a private one (where hosted minutes are billed unseen).
@@ -217,7 +218,7 @@ class Workflows(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(temp, "agent-home")))
 
     def test_the_expected_workflows_exist(self):
-        self.assertEqual(sorted(workflows()), ["broker.yml", "cache.yml", "ci.yml", "desk.yml", "deskview.yml", "diagrams.yml", "harness.yml", "heartbeat.yml", "lead.yml", "qa-environment.yml", "review.yml", "schedule.yml",
+        self.assertEqual(sorted(workflows()), ["broker.yml", "cache.yml", "ci.yml", "desk.yml", "deskview.yml", "diagrams.yml", "heartbeat.yml", "lead.yml", "qa-environment.yml", "review.yml", "schedule.yml",
                                              "sessions-tick.yml", "sessions.yml", "shell.yml", "tick.yml", "work.yml"])
 
     def test_only_schedule_and_dispatch_trigger_anything_with_credentials(self):
@@ -257,17 +258,26 @@ class Workflows(unittest.TestCase):
                 self.assertIn(f"    runs-on: {runner}\n", body, where)
         self.assertEqual(sorted(set(self.ENGINE_BUILDS) & set(workflows())), sorted(self.ENGINE_BUILDS), "they exist")
 
-    def test_the_layers_tests_run_in_the_engines_own_repository_only(self):
-        """harness/opencode-layer is the engine's own code, which no business
-        setting changes and a copy cannot edit: its node tests run where the
-        builds run (vars.ENGINE_BUILDS), so a copy's lane image needs no node
-        (EXAMPLECO's and the sandbox's lanes have none: "node: command not found")."""
-        text = workflows()["ci.yml"]
-        step = re.search(r"(?ms)^      - name: Run the layer's tests\n(.*?)(?=^      - |^  [a-z]|\Z)", text)
-        self.assertIsNotNone(step, "the step exists")
-        self.assertRegex(step.group(1), r"(?m)^        if: vars\.ENGINE_BUILDS == 'true'$")
-        self.assertIn("node --test", step.group(1))
-        self.assertEqual(text.count("node "), text.count("node --test") + text.count("node --version"), "node runs in that step only")
+    def test_the_layer_comes_from_ghost_at_its_pin(self):
+        """The OpenCode layer is ghost's (bromigos-org/ghost, opencode-layer/):
+        the prepare job checks ghost out into harness/ at the commit
+        ghost.lock.json pins, after the start check and before the prepare
+        step copies harness/ into the agent's area, with no credential kept.
+        Its tests run in ghost's own CI, so this engine's CI runs no node."""
+        pin = json.load(open(os.path.join(ROOT, "ghost.lock.json"), encoding="utf-8"))
+        self.assertEqual(pin["repository"], "bromigos-org/ghost")
+        self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
+        body = jobs(workflows()["work.yml"])["prepare"]
+        read, checkout = body.index("- name: Read ghost's pin"), body.index("- name: Check out ghost at its pin")
+        self.assertLess(body.index("- name: Check that the planner started this run"), read)
+        self.assertLess(read, checkout)
+        self.assertLess(checkout, body.index("run: python3 scripts/work.py prepare"))
+        step = body[checkout:body.index("- name:", checkout + 1)]
+        for line in ("repository: ${{ steps.ghost.outputs.repository }}", "ref: ${{ steps.ghost.outputs.commit }}", "path: harness", "persist-credentials: false"):
+            self.assertIn(line, step)
+        self.assertNotIn("token:", step)
+        self.assertNotIn("node ", workflows()["ci.yml"])
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "harness")), "the layer is not kept here")
 
     def test_ci_gets_nothing(self):
         text = workflows()["ci.yml"]
@@ -546,8 +556,6 @@ class Workflows(unittest.TestCase):
     TICKET = {"contents": "read", "id-token": "write"}
     GRANTS = {
         "ci.yml": {None: READ, "test": INHERITS, "copy": INHERITS},
-        # The coding harness (harness/): its tests and the OpenCode contract.
-        "harness.yml": {None: READ, "unit": INHERITS, "contract": INHERITS, "latest": INHERITS, "pin-bump": INHERITS},
         "broker.yml": {None: READ, "test": INHERITS, "publish": {"contents": "read", "packages": "write"}},
         "lead.yml": {None: READ, "test": INHERITS, "publish": {"contents": "read", "packages": "write"}},
         "shell.yml": {None: READ, "test": INHERITS},

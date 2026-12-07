@@ -89,6 +89,18 @@ class Take(unittest.TestCase):
         self.assertIn("--write", ran.calls[0][0])
         self.assertTrue(all(cwd == self.dst for _, cwd in ran.calls))
 
+    def test_the_old_harness_copy_goes_and_the_ghost_pin_comes(self):
+        """ghost moved to its own repository (bromigos-org/ghost): the engine has
+        no harness/ now, so a take removes a business's old copy, and brings
+        ghost.lock.json, the commit work.yml checks out into harness/."""
+        write(self.dst, "harness/bin/ghost.mjs", "the old copy")
+        write(self.src, "ghost.lock.json", '{"repository": "bromigos-org/ghost", "commit": "' + "a" * 40 + '"}')
+        code, report = engine.take(self.src, self.dst, SHA, now=NOW, engine="example-org/engine", run=Ran())
+        self.assertEqual(code, 0, report)
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "harness/bin/ghost.mjs")))
+        self.assertIn("harness/bin/ghost.mjs", report["remove"])
+        self.assertIn("ghost.lock.json", report["add"])
+
     def test_a_business_lists_its_own_files_inside_engine_folders(self):
         """`.engine-business` (the sandbox's proofs): never copied, changed or
         removed, and listed as kept; it can never shield an engine file."""

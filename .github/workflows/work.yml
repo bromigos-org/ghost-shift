@@ -502,6 +502,31 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/prior-session
 
+      # ghost's OpenCode layer (its opencode-layer/), from the public ghost
+      # repository at the commit ghost.lock.json pins. The prepare step
+      # copies harness/ into the agent's area, where `work_local.layer: ours`
+      # loads it. No token for another repository: ghost is public, read
+      # with this workflow's own token, and no credential is kept. After the
+      # start check, like every other read.
+      - name: Read ghost's pin
+        id: ghost
+        run: |
+          set -euo pipefail
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, re
+          pin = json.load(open("ghost.lock.json"))
+          assert re.fullmatch(r"[\w.-]+/[\w.-]+", pin["repository"]) and re.fullmatch(r"[0-9a-f]{40}", pin["commit"]), "ghost.lock.json"
+          print(f"repository={pin['repository']}\ncommit={pin['commit']}")
+          PY
+
+      - name: Check out ghost at its pin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.ghost.outputs.repository }}
+          ref: ${{ steps.ghost.outputs.commit }}
+          path: harness
+          persist-credentials: false
+
       # Read-only, and scoped BY NAME to the one target repository.
       - name: Mint a read-only App token for the target repository
         id: read-token

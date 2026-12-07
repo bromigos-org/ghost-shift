@@ -1446,8 +1446,8 @@ def prepare() -> int:
         source = os.path.join(root, entry)
         target = os.path.join(area, "control", entry)
         if entry == "harness" and not os.path.isdir(source):
-            # Our harness layers (harness/opencode-layer): only where this
-            # repository has them.
+            # ghost's OpenCode layer (harness/opencode-layer): work.yml checks
+            # ghost out there at ghost.lock.json's commit; absent elsewhere.
             continue
         if os.path.isdir(source):
             shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
@@ -2040,7 +2040,7 @@ def run() -> int:
     if harness == "opencode":
         # OpenCode (agentlib/opencode_cli.py): the lab's model by chat
         # completions, GPT by the Responses API; with `layer: ours`, our own
-        # layer from this repository (harness/opencode-layer, LAYER-SPEC).
+        # layer from ghost (harness/opencode-layer, checked out at ghost.lock.json's commit).
         layer = cfg.work_local_layer if lab else "none"
         layer_dir = os.path.join(area, "control", "harness", "opencode-layer")
         settings = {"key": token, "gateway_url": cfg.review_gateway_url, "model": model, "api": "chat" if lab else "responses", "home": temp("agent-home"),

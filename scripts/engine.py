@@ -44,8 +44,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER = ".engine.json"
 
 # The engine: mirrored whole, but for BUSINESS inside them.
+# harness: the engine has none since ghost moved to its own repository (bromigos-org/ghost;
+# work.yml checks it out at ghost.lock.json's commit for each run). Still listed, so a take
+# removes the old copy from a business's repository like any file the engine removed.
 ENGINE_DIRS = (".github", "broker", "desk", "deskview", "docs", "harness", "lead", "prompts", "scripts", "sessions", "shell", "templates", "tests")
-ENGINE_FILES = ("THIRD_PARTY_NOTICES.md", ".gitignore", "ghosts/public-index.json")
+# ghost.lock.json: the commit of ghost (bromigos-org/ghost) whose OpenCode layer work.yml checks out.
+ENGINE_FILES = ("THIRD_PARTY_NOTICES.md", ".gitignore", "ghosts/public-index.json", "ghost.lock.json")
 # A business's own, inside the engine's directories: never copied, never removed.
 BUSINESS = ("docs/decisions/", "tests/test_this_business.py")
 # A business's own, at the top (named so `files` can say it; nothing here touches them).
