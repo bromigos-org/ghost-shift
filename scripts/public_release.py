@@ -45,12 +45,30 @@ def catalog(version: str, commit: str, assets: Path) -> Channel:
     }]}
 
 
+def next_version(latest: str) -> str:
+    """The next patch release after the newest tag (`v1.2.3`), or 0.1.0 when
+    there is none yet."""
+    if not latest:
+        return "0.1.0"
+    match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", latest)
+    if not match:
+        raise ValueError("the newest release tag must be vmajor.minor.patch")
+    major, minor, patch = (int(part) for part in match.groups())
+    return f"{major}.{minor}.{patch + 1}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--assets", required=True, type=Path)
+    parser.add_argument("--next-after", help="print the next patch version after this release tag ('' for none) and stop")
+    parser.add_argument("--version")
+    parser.add_argument("--commit")
+    parser.add_argument("--assets", type=Path)
     args = parser.parse_args()
+    if args.next_after is not None:
+        print(next_version(args.next_after))
+        return
+    if not (args.version and args.commit and args.assets):
+        parser.error("--version, --commit and --assets are required")
     result = catalog(args.version, args.commit, args.assets)
     with (args.assets / "channel.json").open("x") as handle:
         json.dump(result, handle, indent=2)

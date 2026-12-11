@@ -4,9 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (major.minor.patch)
-        required: true
+        description: Release version (major.minor.patch); empty for the next patch release
+        required: false
         type: string
+  # An engine change landing on main (the engine's sync pull request, after
+  # its merge gate) cuts the next patch release by itself. This repository's
+  # own files (its README, guides, examples and this release) do not.
+  push:
+    branches: [main]
+    paths:
+      - "broker/**"
+      - "desk/**"
+      - "deskview/**"
+      - "lead/**"
+      - "prompts/**"
+      - "scripts/**"
+      - "sessions/**"
+      - "shell/**"
+      - "templates/**"
+      - "ghost.lock.json"
+      - ".github/workflows/*.yml"
+      - "!.github/workflows/public-release.yml"
+      - "!scripts/public_release.py"
 
 permissions:
   contents: read
@@ -28,7 +47,7 @@ jobs:
       packages: write
       id-token: write
     env:
-      VERSION: ${{ inputs.version }}
+      ASKED_VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out public source
@@ -39,6 +58,18 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
+      - name: Pick the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$ASKED_VERSION" ]; then
+            VERSION="$ASKED_VERSION"
+          else
+            latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+            VERSION=$(python3 scripts/public_release.py --next-after "$latest")
+          fi
+          echo "Ghost Shift $VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Prepare source archive
         shell: bash
         run: |
