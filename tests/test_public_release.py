@@ -35,9 +35,22 @@ class PublicRelease(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertFalse((assets / "channel.json").exists())
 
+    def test_the_next_version_is_the_next_patch_release(self):
+        self.assertEqual(public_release.next_version("v0.1.0"), "0.1.1")
+        self.assertEqual(public_release.next_version("v1.9.19"), "1.9.20")
+        self.assertEqual(public_release.next_version(""), "0.1.0")
+        for bad in ("0.1.0", "v1.2", "v01.2.3", "v1.2.3-rc1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                public_release.next_version(bad)
+        done = subprocess.run([sys.executable, str(ROOT / "scripts/public_release.py"), "--next-after", "v0.1.4"], capture_output=True, text=True, timeout=10)
+        self.assertEqual((done.returncode, done.stdout), (0, "0.1.5\n"))
+
     def test_publisher_is_explicit_public_only_and_holds_no_model_credentials(self):
         text = (ROOT / ".github/workflows/public-release.yml").read_text()
-        self.assertEqual(triggers(text), ["workflow_dispatch"])
+        # By hand, or an engine change landing on main: never a pull request or anything from outside.
+        self.assertEqual(triggers(text), ["push", "workflow_dispatch"])
+        self.assertIn("  push:\n    branches: [main]\n    paths:\n", text)
+        self.assertIn('      - "!.github/workflows/public-release.yml"\n', text, "its own change releases nothing")
         self.assertEqual(permissions(text), {None: {"contents": "read"}, "publish": {"contents": "write", "packages": "write", "id-token": "write"}})
         self.assertEqual(set(jobs(text)), {"publish"})
         for guard in ("vars.PUBLIC_RELEASES == 'true'", "github.repository == 'bromigos-org/ghost-shift'", "!github.event.repository.private", "github.ref == 'refs/heads/main'"):
