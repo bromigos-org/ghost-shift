@@ -325,10 +325,139 @@ class Holds:
         return count
 
 
-def fetch_peer(url: str) -> bytes:
-    """A peer's own holds (`GET <peer>/v1/holds`), at most MAX_PEER_BYTES;
-    no redirect is followed. OSError when it cannot be read."""
-    request = urllib.request.Request(url + "/v1/holds", method="GET", headers={"Accept": "application/json", "User-Agent": "agent-broker-holds"})
+# How long a Claude token handed to a run counts as that run in flight on its
+# subscription, for the other businesses that share it (`Spends`).
+SHARED_SECONDS = 3 * 3600
+MAX_SHARED_SERVED = 200
+MAX_SPENDS = 2000
+# How long a business's count of tickets ready for a free place counts (research 1.4, "Company shares"):
+# a tick reports it every ten minutes or so; one not heard for this long is taken as nothing ready.
+READY_SECONDS = 30 * 60
+MAX_READY = 10000
+
+
+class Spends:
+    """The Claude tokens handed to runs (broker.py `_redeem_answer`), by
+    subscription (`account_key`, as holds are keyed), with the business and
+    the time, for SHARED_SECONDS: this broker's own businesses' (`add`) and
+    its peers' (`set_peer`, from GET <peer>/v1/spends). A business's planner
+    counts the runs in flight on its accounts that its own readings do not
+    count yet, but it cannot see another business's runs on the same
+    subscriptions (2026-12-15: two businesses share four Claude
+    accounts, and each spent them blind to the other's starts; account 4 went
+    from 24% to 88% of its week in a day). In this process only: a restart
+    forgets the last few hours, and the planners pace on their readings, as
+    before. Thread-safe; never a token, only its key."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._own: dict[str, list] = {}
+        self._peers: dict[str, dict[str, list]] = {}
+        self._ready: dict[str, tuple] = {}              # business: (tickets ready for a free place, when its tick said so)
+        self._peer_ready: dict[str, list] = {}          # peer: [(count, at)] of its own businesses
+
+    def add(self, key: str | None, business: str, now: float) -> None:
+        if not key:
+            return
+        with self._lock:
+            kept = [(b, at) for b, at in self._own.get(key, []) if now - at < SHARED_SECONDS]
+            kept.append((business, now))
+            self._own[key] = kept[-MAX_SPENDS:]
+
+    def set_peer(self, peer: str, spends: dict, now: float) -> None:
+        """What `peer`'s own businesses spent: {key: [times]}."""
+        with self._lock:
+            self._peers[peer] = {k: [at for at in v if now - at < SHARED_SECONDS] for k, v in spends.items()}
+
+    def others(self, key: str | None, business: str, now: float) -> list:
+        """The times other businesses' runs, this broker's and its peers',
+        took this subscription's token in the last SHARED_SECONDS, oldest first."""
+        if not key:
+            return []
+        with self._lock:
+            mine = [at for b, at in self._own.get(key, []) if b != business and now - at < SHARED_SECONDS]
+            theirs = [at for spends in self._peers.values() for at in spends.get(key, []) if now - at < SHARED_SECONDS]
+        return sorted(mine + theirs)
+
+    def set_ready(self, business: str, count: int, now: float) -> None:
+        """How many of `business`'s tickets wait for a free place, as its tick
+        said it (`POST /v1/lead/ready`)."""
+        with self._lock:
+            self._ready[business] = (max(0, min(int(count), MAX_READY)), now)
+
+    def set_peer_ready(self, peer: str, ready: list, now: float) -> None:
+        with self._lock:
+            self._peer_ready[peer] = [(count, at) for count, at in ready if now - at < READY_SECONDS]
+
+    def others_ready(self, business: str, now: float) -> list:
+        """[(count, at)] of every other business that said in the last
+        READY_SECONDS, this broker's and its peers': whether a company that
+        shares the plans has work waiting for them. Never a name."""
+        with self._lock:
+            mine = [(count, at) for name, (count, at) in sorted(self._ready.items()) if name != business and now - at < READY_SECONDS]
+            theirs = [(count, at) for found in self._peer_ready.values() for count, at in found if now - at < READY_SECONDS]
+        return mine + theirs
+
+    def ready_view(self, now: float) -> list:
+        """What a peer reads: [{count, at}] of this broker's own businesses."""
+        with self._lock:
+            return [{"count": count, "at": stamp(at)} for _name, (count, at) in sorted(self._ready.items()) if now - at < READY_SECONDS]
+
+    def own_view(self, now: float) -> list:
+        """What a peer reads: [{key, at}] of this broker's own businesses' spends."""
+        with self._lock:
+            out = [{"key": key, "at": stamp(at)} for key, items in sorted(self._own.items()) for _b, at in items if now - at < SHARED_SECONDS]
+        return out[-MAX_SPENDS:]
+
+
+def parse_peer_spends(raw: bytes, now: float) -> dict | None:
+    """A peer's `{"schema": 1, "spends": [{"key", "at"}]}` as {key: [times]};
+    None for anything else (a peer from before spends answers 404)."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("spends"), list) or len(data["spends"]) > MAX_SPENDS:
+        return None
+    out: dict[str, list] = {}
+    for item in data["spends"]:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str) or not _KEY_RE.fullmatch(item["key"]):
+            return None
+        at = moment(item.get("at"))
+        if at is None or at > now + FUTURE_SKEW_SECONDS:
+            return None
+        if now - at < SHARED_SECONDS:
+            out.setdefault(item["key"], []).append(at)
+    return out
+
+
+def parse_peer_ready(raw: bytes, now: float) -> list:
+    """A peer's `ready` beside its spends ([{count, at}]) as [(count, at)];
+    [] for a peer from before it or anything else."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return []
+    found = data.get("ready") if isinstance(data, dict) and data.get("schema") == 1 else None
+    out = []
+    for item in found[:50] if isinstance(found, list) else []:
+        count, at = (item.get("count"), moment(item.get("at"))) if isinstance(item, dict) else (None, None)
+        if (isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= MAX_READY and at is not None
+                and now - READY_SECONDS < at <= now + FUTURE_SKEW_SECONDS):
+            out.append((count, at))
+    return out
+
+
+def fetch_peer_spends(url: str) -> bytes:
+    """A peer's own spends (`GET <peer>/v1/spends`), as `fetch_peer` reads holds."""
+    return fetch_peer(url, "/v1/spends")
+
+
+def fetch_peer(url: str, path: str = "/v1/holds") -> bytes:
+    """A peer's own holds (`GET <peer>/v1/holds`, or another `path` of its
+    port), at most MAX_PEER_BYTES; no redirect is followed. OSError when it
+    cannot be read."""
+    request = urllib.request.Request(url + path, method="GET", headers={"Accept": "application/json", "User-Agent": "agent-broker-holds"})
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -349,8 +478,11 @@ class Puller:
     `describe(key)` names this broker's accounts a key is, for the log:
     [(business, account)]."""
 
-    def __init__(self, holds: Holds, peers: tuple, describe, log, clock=time.time, fetch=fetch_peer, every: float = PULL_SECONDS):
+    def __init__(self, holds: Holds, peers: tuple, describe, log, clock=time.time, fetch=fetch_peer, every: float = PULL_SECONDS,
+                 spends: "Spends | None" = None, fetch_spends=fetch_peer_spends):
         self.holds, self.peers, self.describe, self.log, self.clock, self.fetch, self.every = holds, peers, describe, log, clock, fetch, every
+        # The peers' Claude runs by subscription (`Spends`), best effort: a peer that cannot say (one from before them) is left as it was.
+        self.spends, self.fetch_spends = spends, fetch_spends
         self._failing: set = set()
         self._stop = threading.Event()
 
@@ -382,6 +514,17 @@ class Puller:
                 for business, account in self.describe(key):
                     self.log(time=stamp(now), event="hold", decision="lifted", reason="peer_no_longer_holds", peer=peer, business=business,
                              account=account)
+        if self.spends is not None:
+            for peer in self.peers:
+                now = self.clock()
+                try:
+                    raw = self.fetch_spends(peer)
+                except OSError:
+                    raw = None
+                found = parse_peer_spends(raw, now) if raw is not None else None
+                if found is not None:
+                    self.spends.set_peer(peer, found, now)
+                    self.spends.set_peer_ready(peer, parse_peer_ready(raw, now), now)
         now = self.clock()
         for business, hold in self.holds.sweep(now):
             self.log(time=stamp(now), event="hold", decision="ended", business=business, account=hold.account, until=stamp(hold.until))
@@ -402,18 +545,28 @@ class Puller:
 
 class HoldsPort:
     """What the holds listener serves (BROKER_HOLDS_PORT): GET /v1/holds,
-    this broker's own holds as keys and end times, and nothing else. A port
-    of its own so that the lab's network policy can let the peer brokers
-    reach this and nothing else of the broker. Nothing here holds a secret
-    or a business's name; anyone who can connect may read."""
+    this broker's own holds as keys and end times, and GET
+    /v1/system/reports, its businesses' reports about the agent system
+    (systemreports.py: in our own words, naming nobody), and nothing else.
+    A port of its own so that the lab's network policy can let the peer
+    brokers reach this and nothing else of the broker. Nothing here holds a
+    secret; only the reports name a business."""
 
-    def __init__(self, holds: Holds, log, clock=time.time):
-        self.holds, self.log, self.clock = holds, log, clock
+    def __init__(self, holds: Holds, log, clock=time.time, reports=None, spends: "Spends | None" = None):
+        self.holds, self.log, self.clock, self.reports, self.spends = holds, log, clock, reports, spends
 
     def body_limit(self, method: str, target: str) -> int:
         return 1024   # nothing here reads a body; a small one is answered 405, not cut off
 
     def handle(self, method: str, target: str, headers: dict, remote: str = "", body: bytes = b"") -> tuple:
+        if target == "/v1/system/reports" and self.reports is not None:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            return 200, {"schema": 1, "reports": self.reports.own_view(self.clock())}
+        if target == "/v1/spends" and self.spends is not None:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            return 200, {"schema": 1, "spends": self.spends.own_view(self.clock()), "ready": self.spends.ready_view(self.clock())}
         if target != "/v1/holds":
             return 404, {"error": "not found"}
         if method != "GET":

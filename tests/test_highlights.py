@@ -87,6 +87,21 @@ class Run(unittest.TestCase):
         self.assertEqual(H.parse(text), [{"id": "x"}])
         self.assertIsNone(H.parse("```json\n{not json}\n```"))
 
+    def test_an_answer_without_a_fence_counts(self):
+        # What the lab's model sent from 24 December 2026 on: the object alone, over many lines.
+        bare = json.dumps({"pieces": [{"id": "x", "highlights": [{"text": "It {really} works", "prs": [1]}], "next": None}]}, indent=2)
+        for text in (bare, "Here it is:\n" + bare + "\nDone.", "```\n" + bare + "\n```", '{"note": 1}\n' + bare, "Use {this}:\n" + bare):
+            self.assertEqual([p["id"] for p in H.parse(text) or []], ["x"], text[:30])
+        store = Store(MOVED)
+        said = json.dumps({"pieces": [{"id": "project:app", "highlights": [{"text": "It starts faster", "prs": [43]}]}]}, indent=1)
+        self.assertTrue(H.run("b", store, lambda p: {"ok": True, "turns": 1, "text": said})[0]["ok"])
+        self.assertEqual(store.sent[0]["pieces"][0]["id"], "project:app")
+
+    def test_an_answer_that_was_cut_or_is_no_object_is_none(self):
+        bare = json.dumps({"pieces": [{"id": "x"}]}, indent=2)
+        for text in (bare[:-3], '{"other": []}', '[{"id": "x"}]', '{"pieces": "x"}', "{" * 5000, "", None):
+            self.assertIsNone(H.parse(text), str(text)[:30])
+
 
 class TheJobFile(unittest.TestCase):
     def job(self, **more):

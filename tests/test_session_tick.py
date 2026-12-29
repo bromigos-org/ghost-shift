@@ -7,13 +7,14 @@ backfill; batching and the broker's answers. No network."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
 import sys
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import fake_github as fg
@@ -22,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import session_tick  # noqa: E402
-from agentlib import leadtickets, markers, schedcatalog, schedules, sessionids, sessions, trackers  # noqa: E402
+from agentlib import leadtickets, ledgerstore, markers, schedcatalog, schedules, sessionids, sessions, trackers  # noqa: E402
 from agentlib.github import ACTIONS_BOT  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("store", os.path.join(ROOT, "sessions", "sessions.py"))
@@ -144,6 +145,18 @@ class Mapping(Fixture):
                          (f"acme/{self.work}-1/demo.mp4", "a" * 64, "agent-media", f"ghrun:{self.work}"))
         self.assertEqual(first["session"]["anchor"], f"lead:{REQUEST}")
 
+    def test_the_always_on_desks_files_count_from_its_finish_job_only(self):
+        place = "912345678901234-1"
+        item = [{"name": "plan.html", "key": f"acme/{place}/plan.html", "kind": "page", "bytes": 9, "sha256": "d" * 64}]
+        finish = fg.register(7_200_001, "desk-finish.yml", "desk finish 2026-11-27", created=fg.ago(hours=3), updated=fg.ago(hours=1))
+        self.plan["repos"]["included"].append({"repo": "control", "id": 990, "runner": "x"})
+        lines = [ledger_comment(markers.media_comment("control", 40, finish, 1, "agent-media", item, place), 9401, 24),
+                 ledger_comment(markers.media_comment("app", 12, self.work, 1, "agent-media", item, place), 9402, 24),
+                 ledger_comment(markers.media_comment("app", 12, finish, 1, "agent-media", item, place), 9403, 24)]
+        self.gh.state_issue("Reviews", 24, lines)
+        events, _ctx = self.collect()
+        self.assertEqual([e["source"]["key"] for e in events if e["type"] == "artifact.recorded"], ["24/9401/media/1"])
+
     def test_anchors_and_trust(self):
         events, ctx = self.collect(backfill=True)
         anchors = {e["session"]["anchor"] for e in events}
@@ -240,12 +253,12 @@ class Ghosts(Fixture):
 
     def test_the_first_start_line_is_the_sessions_ghost_and_the_store_takes_it(self):
         runs = self.gh.comment_map[(fg.CONTROL, 23)]
-        runs[:] = [self.ghost_line("app", 7, {"id": "koschei", "assigned_by": "rotation"}, 9401, 5),
-                   self.ghost_line("app", 7, {"id": "redline", "assigned_by": "registry"}, 9402, 1, mode="fix")] + runs
+        runs[:] = [self.ghost_line("app", 7, {"id": "designer", "assigned_by": "rotation"}, 9401, 5),
+                   self.ghost_line("app", 7, {"id": "tester", "assigned_by": "registry"}, 9402, 1, mode="fix")] + runs
         events, _ = self.collect(backfill=True)
         (event,) = self.assigned(events, f"github:{APP_ID}#7")
         registry = self.registry()
-        self.assertEqual((event["source"]["key"], event["payload"]["id"], event["payload"]["assigned_by"]), ("23/9401/ghost", "koschei", "rotation"))
+        self.assertEqual((event["source"]["key"], event["payload"]["id"], event["payload"]["assigned_by"]), ("23/9401/ghost/1", "designer", "rotation"))
         self.assertEqual((event["payload"]["roster"], event["payload"]["identity_version"]), ("public", registry.identity_version))
         self.assertEqual(event["attempt"], {"native": f"ghrun:{fg.TICK_RUN}"})
         tenant, writer = relay_writer()
@@ -253,16 +266,77 @@ class Ghosts(Fixture):
             store.check_event(each, tenant, writer)
         self.assertEqual(self.collect(backfill=True)[0], events, "the same ledger, the same events")
 
+    def test_a_ledger_the_store_alone_holds_tells_what_its_comments_told(self):
+        """2026-12-24: the Runs ledger left GitHub, its lines had no comment to take a key from, and no start, ghost or cancel of
+        a new ticket reached the store for a day."""
+        self.gh.comment_map[(fg.CONTROL, 23)].insert(0, self.ghost_line("app", 7, {"id": "designer", "assigned_by": "rotation"}, 9401, 5))
+        self.gh.comment_map[(fg.CONTROL, 23)].append(ledger_comment(markers.run_marker("cancel", "app", 7, fg.EPOCH, run=fg.TICK_RUN) + "\nnote", 9410, 23))
+        told, _ = self.collect(backfill=True)
+        read, ids = session_tick.Reader.comments, {}
+
+        def from_the_store(reader, title, *args, **kwargs):
+            comments = read(reader, title, *args, **kwargs)
+            if title not in ("Runs", "Reviews"):
+                return comments
+            ids.update({ledgerstore.DIRECT_ID_BASE + c["id"]: c["id"] for c in comments})
+            return ledgerstore.as_comments([{"key": f"st-{c['id']:032x}", "comment_id": ledgerstore.DIRECT_ID_BASE + c["id"], "body": c["body"],
+                                             "author": c["user"]["login"], "at": c["created_at"], "mirror_issue": None} for c in comments])
+
+        with mock.patch.object(session_tick.Reader, "comments", from_the_store):
+            events, _ = self.collect(backfill=True)
+
+        def plain(event):
+            """The fact, without where its line is: no comment, so no address of one."""
+            ledger, cid, *rest = event["source"]["key"].split("/") if event["source"]["adapter"] == "gh-ledger" else ("", event["source"]["key"])
+            return json.dumps({**event, "source": [event["source"]["adapter"], ids.get(int(cid), int(cid)) if ledger else cid, *rest]}, sort_keys=True)
+
+        self.assertEqual(sorted(map(plain, events)), sorted(map(plain, told)))
+        self.assertLessEqual({"attempt.started", "attempt.cancelled", "ghost.assigned", "review.verdict"},
+                             {e["type"] for e in events if e["source"]["key"].startswith("1/")})
+        keys = [e["source"]["key"] for e in events if e["source"]["adapter"] == "gh-ledger"]
+        self.assertEqual(len(keys), len(set(keys)), "one key, one event")
+        tenant, writer = relay_writer()
+        for event in events:
+            if event["source"]["key"].startswith("1/"):
+                store.check_event(event, tenant, writer)
+
+    def test_a_line_that_tells_the_store_nothing_is_counted_with_its_reason(self):
+        """Nothing is left out in silence: the run says how many lines of the last hour told nothing and why, and the broker hears it."""
+        now = fg.ago(minutes=5)
+        self.gh.comment_map[(fg.CONTROL, 23)].extend([
+            ledger_comment(fg.started("app", 7)["body"], 9501, 23, at=now), ledger_comment(fg.started("app", 7, run=777)["body"], 9502, 23, at=now),
+            ledger_comment(fg.started("gone", 1)["body"], 9503, 23, at=now),
+            ledger_comment(markers.review_start_marker("app", 99, "e" * 40, fg.TICK_RUN) + "\nnote", 9504, 23, at=now)])
+
+        def counted(**patches):
+            with mock.patch.object(session_tick.runtime, "env", side_effect=lambda name, default="": {"GITHUB_SERVER_URL": "https://github.com"}.get(name, default)):
+                reader = session_tick.Reader(self.gh, fg.cfg(), fg.NOW, False)
+                ledgers = session_tick.read_ledgers(reader)
+                ctx = session_tick.context(reader, self.plan, TENANT, ledgers)
+                with contextlib.ExitStack() as patched:
+                    for name, new in patches.items():
+                        patched.enter_context(mock.patch.object(session_tick.sessions, name, new))
+                    return session_tick.left_out(ctx, ledgers, session_tick.ledger_events(reader, ctx, ledgers, self.plan), reader.now)
+
+        found = counted()
+        self.assertEqual((found["lines"], found["out"], found["why"]), (4, 3, {"not_checked": 1, "no_session": 1, "no_ticket": 1}))
+        self.assertEqual(sorted(found["examples"]), ["app#7", "app#99", "gone#1"])
+        self.assertEqual(session_tick.left_out_words(found), "2 no_session=1 no_ticket=1 not_checked=1", "a review a later run will tell is not among them")
+        found = counted(ledger_key=lambda comment: None)                  # as it was from 2026-12-24 on
+        self.assertEqual((found["out"], found["why"]), (4, {"no_key": 4}))
+        found = counted(run_events=lambda *a, **k: [])
+        self.assertEqual(found["why"].get("not_told"), 1, "a reason nobody thought of is counted too")
+
     def test_a_ladder_hand_off_puts_the_new_ghost_on_and_says_whom_from(self):
         runs = self.gh.comment_map[(fg.CONTROL, 23)]
-        runs[:] = [self.ghost_line("app", 7, {"id": "koschei", "assigned_by": "rotation"}, 9401, 5),
-                   self.ghost_line("app", 7, {"id": "redline", "assigned_by": "handoff"}, 9402, 2, mode="fix"),
-                   self.ghost_line("app", 7, {"id": "redline", "assigned_by": "handoff"}, 9403, 1, mode="fix")] + runs
+        runs[:] = [self.ghost_line("app", 7, {"id": "designer", "assigned_by": "rotation"}, 9401, 5),
+                   self.ghost_line("app", 7, {"id": "tester", "assigned_by": "handoff"}, 9402, 2, mode="fix"),
+                   self.ghost_line("app", 7, {"id": "tester", "assigned_by": "handoff"}, 9403, 1, mode="fix")] + runs
         events, _ = self.collect(backfill=True)
         first, handed = self.assigned(events, f"github:{APP_ID}#7")
         self.assertEqual((first["payload"]["id"], handed["payload"]["id"], handed["payload"]["assigned_by"], handed["payload"]["from"]),
-                         ("koschei", "redline", "handoff", "koschei"))
-        self.assertEqual(handed["source"]["key"], "23/9402/ghost", "once: a later start of the same ghost is no new hand-off")
+                         ("designer", "tester", "handoff", "designer"))
+        self.assertEqual(handed["source"]["key"], "23/9402/ghost/1", "once: a later start of the same ghost is no new hand-off")
         tenant, writer = relay_writer()
         store.check_event(handed, tenant, writer)
 
@@ -276,32 +350,32 @@ class Ghosts(Fixture):
         plane = self.assigned(events, f"plane:{ITEM}")
         self.assertEqual(plane[0]["payload"]["id"], registry.fleet_task(TENANT, f"plane:{ITEM}")["id"])
         live, _ = self.collect()
-        self.assertEqual(self.assigned(live, f"plane:{ITEM}"), [], "outside the live window: the backfill's to send")
+        self.assertEqual(self.assigned(live, f"plane:{ITEM}"), [], "outside the run ledger's live window: told once, when it was new")
         self.assertEqual({e["source"]["key"] for e in self.assigned(live)} - {e["source"]["key"] for e in self.assigned(events)}, set())
 
     def test_review_seats_and_the_verdicts_ghost(self):
         runs = self.gh.comment_map[(fg.CONTROL, 23)]
-        gate, second = {"id": "tsarina", "assigned_by": "registry"}, {"id": "revolver_lynx", "assigned_by": "registry"}
+        gate, second = {"id": "gatekeeper", "assigned_by": "registry"}, {"id": "reviewer", "assigned_by": "registry"}
         runs.append(ledger_comment(markers.review_start_marker("app", 13, fg.SHA, fg.TICK_RUN, gate=gate, second=second) + "\nnote", 9409, 23))
         events, _ = self.collect()
-        (seat,) = [e for e in self.assigned(events, seat="gate") if e["source"]["key"] == "23/9409/gate"]
-        self.assertEqual((seat["payload"]["id"], seat["attempt"]["mode"], seat["session"]["anchor"]), ("tsarina", "review", f"lead:{REQUEST}"))
-        self.assertEqual([e for e in self.assigned(events, seat="second") if e["source"]["key"] == "23/9409/second"], [],
+        (seat,) = [e for e in self.assigned(events, seat="gate") if e["source"]["key"] == "23/9409/gate/1"]
+        self.assertEqual((seat["payload"]["id"], seat["attempt"]["mode"], seat["session"]["anchor"]), ("gatekeeper", "review", f"lead:{REQUEST}"))
+        self.assertEqual([e for e in self.assigned(events, seat="second") if e["source"]["key"] == "23/9409/second/1"], [],
                          "no second reviewer gave a verdict on that commit")
         verdict = next(e for e in events if e["type"] == "review.verdict")
-        self.assertEqual(verdict["payload"]["ghost"], "tsarina")
+        self.assertEqual(verdict["payload"]["ghost"], "gatekeeper")
         second_verdict = fg.ledger("app", 12, fg.SHA, "approve", "low", run=self.work, engine="second")
         self.gh.comment_map[(fg.CONTROL, 24)].append(ledger_comment(second_verdict["body"], 9310, 24))
         events, _ = self.collect()
-        (seat,) = [e for e in self.assigned(events, seat="second") if e["source"]["key"] == "23/9409/second"]
-        self.assertEqual(seat["payload"]["id"], "revolver_lynx")
+        (seat,) = [e for e in self.assigned(events, seat="second") if e["source"]["key"] == "23/9409/second/1"]
+        self.assertEqual(seat["payload"]["id"], "reviewer")
         verdicts = {e["payload"]["reviewer"]: e["payload"]["ghost"] for e in events if e["type"] == "review.verdict"}
-        self.assertEqual(verdicts, {"gate": "tsarina", "second": "revolver_lynx"})
+        self.assertEqual(verdicts, {"gate": "gatekeeper", "second": "reviewer"})
 
     def test_a_review_start_from_before_the_field_gets_the_resolvers_seats_never_the_author(self):
         events, _ = self.collect()
         registry = self.registry()
-        (seat,) = [e for e in self.assigned(events, seat="gate") if e["source"]["key"] == "23/9207/gate"]
+        (seat,) = [e for e in self.assigned(events, seat="gate") if e["source"]["key"] == "23/9207/gate/1"]
         author = self.assigned(self.collect(backfill=True)[0], f"lead:{REQUEST}")[0]["payload"]["id"]
         expected = registry.review(TENANT, f"lead:{REQUEST}", author)["gate"]
         self.assertEqual(seat["payload"]["id"], expected["id"])
@@ -332,6 +406,54 @@ class Sending(Fixture):
         self.assertEqual(len({a for a, _n in bodies}), 3)
         self.assertEqual(counts, {"duplicate": 450})
 
+    def test_each_batch_says_what_the_run_left_out(self):
+        said = []
+
+        def answer(request, max_bytes, timeout):
+            said.append(request.headers.get("Session-left-out"))
+            return 200, {"receipts": [{"status": "appended"}]}
+
+        event = {"type": "x", "occurred_at": "2026-11-27T00:00:00Z", "source": {"adapter": "a", "key": "1"}}
+        with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+                mock.patch.object(session_tick.brokerclient, "answer", side_effect=answer):
+            with mock.patch.dict(session_tick._saying, {"left_out": ""}):          # nothing counted yet, whatever test ran before
+                session_tick.send("http://broker:8080", [event])
+            with mock.patch.dict(session_tick._saying, {"left_out": "64 no_key=64"}):
+                session_tick.send("http://broker:8080", [event])
+        self.assertEqual(said, [None, "64 no_key=64"])
+
+    def test_an_older_store_gets_a_trackers_items_before_the_pass_is_closed(self):
+        """A pass closed before its items are in makes the store remove them (sessions/tracker.py `synced_removals`)."""
+        ids = {(name, n): f"66666666-6666-4666-8666-{name.lower()}{n:09d}" for name in ("AAA", "BBB") for n in (1, 2)}
+        document = {"projects": [{"identifier": name, "id": "p", "complete": True, "listed": 2, "cycles": [], "modules": [], "intake": [], "items": [
+            {"item": ids[name, n], "ref": f"{name}-{n}", "title": f"Ticket {n}", "state": "Todo", "group": "unstarted", "filed": "2026-12-08"}
+            for n in (1, 2)]} for name in ("AAA", "BBB")]}
+        events = session_tick.trackerindex.index_events("acme", "plane", document, "20261222-1", "UTC", datetime(2026, 12, 22, tzinfo=timezone.utc))
+        for gone, how in ((None, ""), (ids["BBB", 2], "refused"), (ids["BBB", 2], "no receipt"), (ids["BBB", 2], "maybe"), (ids["BBB", 2], "one too many")):
+            taken = []
+
+            def answer(request, max_bytes, timeout):
+                receipts = []
+                for event in json.loads(request.data)["events"]:
+                    if "filed" in event["payload"]:
+                        receipts.append({"status": "refused", "reason": "payload_key_not_allowed:filed"})
+                    elif gone and event["payload"].get("item") == gone:
+                        receipts += [] if how == "no receipt" else [{"status": "refused", "reason": "x"}] * 2 if how == "one too many" else [{"status": how, "reason": "tracker_count_not_valid"}]
+                    else:
+                        taken.append(event)
+                        receipts.append({"status": "appended"})
+                return 200, {"receipts": receipts}
+
+            with mock.patch.object(session_tick, "fresh_identity", return_value="a.b.c"), \
+                    mock.patch.object(session_tick.brokerclient, "answer", side_effect=answer):
+                counts = session_tick.send("http://broker:8080", events)
+            self.assertEqual(len(taken), 5 if gone else 6)
+            self.assertEqual([e["type"] for e in taken[-2:]], ["tracker.synced"] * 2, "after every item, the ones sent again too")
+            self.assertEqual([e["payload"]["complete"] for e in taken[-2:]], [how not in ("no receipt", "one too many"), gone is None], "a project the store may not have whole removes nothing")
+            if how != "one too many":
+                self.assertEqual((counts["appended"], counts.get("refused", 0)), (len(taken), int(how == "refused")))
+            self.assertEqual(len({e["source"]["key"] for e in taken}), len(taken))
+
     def test_the_ledger_lines_the_store_holds_are_not_sent_again(self):
         # docs/sessions.md, "Held lines": a line whose mapping grew since it
         # was first sent was refused (same key, other content) every tick.
@@ -352,7 +474,7 @@ class Sending(Fixture):
         self.assertEqual(asked, [{"adapter": "gh-ledger", "keys": ["8/1", "8/2"]}], "only plain ledger lines are asked about")
         self.assertEqual(([e["source"]["key"] for e in kept], held, why), (["8/2", "8/3", "8/4", "8/1"], 1, ""))
         # An older broker or store: everything goes, as before, and the line says why.
-        for status, body, said in ((404, {"error": {"code": "not_found"}}, "older than this tick"), (400, {}, "older than this tick"),
+        for status, body, said in ((404, {"error": {"code": "not_found"}}, "older than this tick"), (400, {}, "refused the question (held: 400)"),
                                    (503, {}, "did not answer")):
             with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
                     mock.patch.object(session_tick.brokerclient, "answer", return_value=(status, body)), mock.patch.object(session_tick, "_sleep"):
@@ -363,9 +485,30 @@ class Sending(Fixture):
                 mock.patch.object(session_tick, "_sleep"):
             self.assertEqual(session_tick.not_held("http://broker:8080", events)[1], 0, "no identity: everything is sent")
 
+    def test_a_batch_the_store_could_not_take_goes_again_until_the_slow_event_is_set_aside(self):
+        # docs/sessions.md, "Set aside": the store sets an event aside at its third try.
+        event = {"type": "x", "occurred_at": "2026-11-27T00:00:00Z", "source": {"adapter": "a", "key": "1"}}
+        refused = {"receipts": [{"status": "refused", "reason": "set_aside_too_slow"}]}
+        now, slept, answers = [0.0], [], [(503, {}), (503, {}), (200, refused)]
+
+        def answer(request, max_bytes, timeout):
+            now[0] += 30
+            return answers.pop(0)
+        with mock.patch.object(session_tick, "fresh_identity", return_value="a.b.c"), mock.patch.object(session_tick, "_clock", lambda: now[0]), \
+                mock.patch.object(session_tick, "_sleep", slept.append), mock.patch.dict(session_tick._retried, seconds=0.0), \
+                mock.patch.object(session_tick.brokerclient, "answer", side_effect=answer):
+            self.assertEqual(session_tick.send("http://broker:8080", [event]), {"refused": 1, "reasons": {"set_aside_too_slow": 1}})
+            self.assertEqual((slept, session_tick._retried["seconds"]), ([5, 15], 80.0))
+            # A store that is away altogether uses up that much of a run, not all of it.
+            answers[:] = [(503, {})] * 20
+            for _ in range(4):
+                with self.assertRaises(session_tick.NotSent):
+                    session_tick.send("http://broker:8080", [event])
+            self.assertEqual(len(answers), 20 - 3 - 2 - 1 - 1)
+
     def test_an_older_broker_or_a_refusal_is_a_warning_never_a_failure(self):
         for status in (404, 403, 503, 502):
-            with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+            with mock.patch.object(session_tick, "_sleep"), mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
                     mock.patch.object(session_tick.brokerclient, "answer", return_value=(status, {})):
                 with self.assertRaises(session_tick.NotSent):
                     session_tick.send("http://broker:8080", [{"type": "x", "occurred_at": "2026-11-27T00:00:00Z", "source": {"adapter": "a", "key": "1"}}])
@@ -492,8 +635,8 @@ class Catalog(Fixture):
             out = session_tick.page_anchors(reader, [self.owners_page_job()], say=said.append)
         return out, said, reader.warnings
 
-    def test_an_owners_page_job_names_its_own_issue_like_examplecos_224(self):
-        """EXAMPLECO's #224 (2026-12-03): open, titled exactly "Money check", its one label agent-state, opened by
+    def test_an_owners_page_job_names_its_own_issue_like_northwinds_224(self):
+        """NORTHWIND's #224 (2026-12-03): open, titled exactly "Money check", its one label agent-state, opened by
         github-actions[bot]. Its anchor is found, said in one line, and goes on the catalog record."""
         self.gh.state_issue("Money check", 224, month=None)
         out, said, warnings = self.page_anchors()
@@ -566,8 +709,58 @@ class Carried(unittest.TestCase):
         tenant, writer = relay_writer()
         store.check_event(event, tenant, writer)
 
+    def test_a_long_list_goes_in_parts_of_one_tick(self):
+        """2026-12-23: 339 cards, the list cut at 300 and never complete, 256 closed tickets' cards on the board."""
+        ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
+        feed = dict(self.feed(7), proposed_refs=[{"repo": "app", "issue": n} for n in range(1, 3101)])
+        parts = sessions.carried_event(ctx, feed)
+        self.assertEqual([(e["payload"]["part"], e["payload"]["parts"], len(e["payload"]["sessions"])) for e in parts],
+                         [(n, 11, 300) for n in range(1, 11)] + [(11, 11, 100)])
+        self.assertEqual(len({s["id"] for e in parts for s in e["payload"]["sessions"]}), 3100)
+        self.assertEqual(({e["occurred_at"] for e in parts}, {e["payload"]["complete"] for e in parts}), ({"2026-12-01T09:33:12Z"}, {True}))
+        self.assertEqual(len({e["source"]["key"] for e in parts}), 11)
+        self.assertEqual(len(sessions.batches(parts)), 1, "one request")
+        tenant, writer = relay_writer()
+        for event in parts:
+            store.check_event(event, tenant, writer)
+            self.assertLessEqual(len(json.dumps(event["payload"])), store.MAX_PAYLOAD_BYTES)
+            self.assertIsNone(store.keeping.check_payload(event["payload"], "keeper:cards", event["source"]["key"], store.keeping.CARRIED))
+        self.assertEqual((sessions.MAX_CARRIED, sessions.MAX_CARRIED_PARTS), (store.keeping.MAX_CARRIED, store.keeping.MAX_CARRIED_PARTS))
+
+    def test_a_list_longer_than_all_parts_is_not_complete(self):
+        ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
+        feed = dict(self.feed(7), proposed_refs=[{"repo": "app", "issue": n} for n in range(1, 9)])
+        with mock.patch.multiple(sessions, MAX_CARRIED=2, MAX_CARRIED_PARTS=3):
+            parts = sessions.carried_event(ctx, feed)
+        self.assertEqual([(e["payload"]["part"], e["payload"]["parts"], e["payload"]["complete"]) for e in parts], [(n, 3, False) for n in (1, 2, 3)])
+
     def test_a_feed_that_left_proposals_out_is_not_complete(self):
         ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
         (event,) = sessions.carried_event(ctx, self.feed(7, omitted=3))
         self.assertFalse(event["payload"]["complete"])
         self.assertEqual(sessions.carried_event(ctx, {"generated_at": "not a time"}), [])
+
+    def test_proposals_the_feed_cut_but_names_are_carried_and_complete(self):
+        # 2026-12-14: more than 30 proposals cut `proposed` every tick, no carried event was
+        # complete, and closed tickets stayed on the lead's lane for days.
+        ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
+        feed = dict(self.feed(7, omitted=2), proposed=[{"repo": "app", "issue": 20}],
+                    proposed_refs=[{"repo": "app", "issue": n} for n in (20, 21, 22)])
+        (event,) = sessions.carried_event(ctx, feed)
+        self.assertTrue(event["payload"]["complete"])
+        carried = {s["id"] for s in event["payload"]["sessions"]}
+        self.assertIn(ctx.session("app", 22)["id"], carried, "a proposal cut from the list is still carried")
+        self.assertEqual(len(carried), 4)
+
+    def test_refs_short_of_the_proposals_or_another_cut_list_is_not_complete(self):
+        ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
+        short = dict(self.feed(7, omitted=2), proposed=[{"repo": "app", "issue": 20}], proposed_refs=[{"repo": "app", "issue": 20}])
+        self.assertFalse(sessions.carried_event(ctx, short)[0]["payload"]["complete"])
+        waiting_cut = dict(self.feed(7, 8), omitted={"proposed": 0, "waiting": 1})
+        self.assertFalse(sessions.carried_event(ctx, waiting_cut)[0]["payload"]["complete"])
+
+    def test_a_run_that_could_not_read_a_trackers_ledger_is_never_complete(self):
+        # Its tracker tickets' sessions fall back to their GitHub anchor: nothing may go from it.
+        ctx = sessions.Context(TENANT, "acme", "control", "https://github.com", {"app": APP_ID})
+        self.assertTrue(sessions.carried_event(ctx, self.feed(7, 8))[0]["payload"]["complete"])
+        self.assertFalse(sessions.carried_event(ctx, self.feed(7, 8), partial=True)[0]["payload"]["complete"])

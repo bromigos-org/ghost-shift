@@ -119,6 +119,21 @@ class ByCode(unittest.TestCase):
         self.assertEqual((stale["kind"], stale["urgency"], stale["reasons"]), ("vendor", "high", ["follow_up_overdue"]),
                          "a vendor case unanswered for weeks")
 
+    def test_a_promised_reply_waits_on_them(self):
+        """The Apple case: two notices from a program's no-reply address, the
+        first saying they will be in touch; marked Ghosts/Waiting by the keeper,
+        the thread waits on them and a follow-up comes due."""
+        notices = [fact("no-reply@programs.example", 35, automated=True), fact("no-reply@programs.example", 30, automated=True, labels=("Ghosts/Waiting",))]
+        self.assertEqual(track(notices[:1])["skip"], "automated", "an unmarked machine's notice is no conversation")
+        waits = track(notices)
+        self.assertEqual((waits["waiting"], waits["urgency"], waits["reasons"], waits["needs_reply"], waits["draft"]),
+                         ("on_them", "high", ["follow_up_overdue", "promised_reply_overdue"], True, "needed"))
+        self.assertEqual(md.card(waits, "default")["detail"], "no answer for weeks, they said they would answer, and have not, draft needed")
+        fresh = track([fact("ann@vendor.example", 1, labels=("Ghosts/Waiting",))])
+        self.assertEqual((fresh["waiting"], fresh["urgency"], fresh["needs_reply"]), ("on_them", "none", False), "not due yet")
+        answered = track([fact("ann@vendor.example", 9, labels=("Ghosts/Waiting",)), fact("ann@vendor.example", 1)])
+        self.assertEqual((answered["waiting"], answered["reasons"]), ("on_us", []), "their newer message, unmarked, is theirs to be answered")
+
     def test_a_draft_waits_for_a_founders_yes(self):
         waiting = track([fact("someone@new.example", 3), fact("nick@example.com", 0, ours=True, draft=True, to=("someone@new.example",))])
         self.assertEqual((waiting["draft"], waiting["waiting"], waiting["needs_reply"]), ("waiting", "on_us", True), "a draft is not a reply")
@@ -191,6 +206,36 @@ class Desk(unittest.TestCase):
         self.desk.read("example", "mail_conversations", {})
         self.assertEqual(reads(), first + 1)
         self.assertNotIn("_kept", json.dumps(self.desk.snapshot(0)), "never in the state file")
+
+    def test_googles_limit_in_the_middle_loses_nothing_already_read(self):
+        """2026-12-24: after a restart every read began again at the first thread, and none came to its end."""
+        real, left = self.fake.__class__.__call__, [2]
+        limit = {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Quota exceeded for a@example.com",
+                           "errors": [{"domain": "usageLimits", "reason": "rateLimitExceeded"}]}}
+
+        def send(method, url, headers, body, timeout):
+            if "/threads/" in url:
+                if left[0] == 0:
+                    return 403, {}, json.dumps(limit).encode()
+                left[0] -= 1
+            return real(self.fake, method, url, headers, body, timeout)
+        self.desk.google.send = send
+        reads = lambda: sum(1 for path, _q in self.fake.paths() if "/threads/" in path)  # noqa: E731
+        with self.assertRaises(gd.GoogleError) as said:
+            self.desk.read("example", "mail_conversations", {})
+        self.assertEqual((said.exception.reason, said.exception.detail), ("google_busy", "PERMISSION_DENIED: Quota exceeded for <address>"))
+        left[0] = len(self.fake.threads) - 2
+        answer = self.desk.read("example", "mail_conversations", {})["mailboxes"][0]
+        self.assertEqual(reads(), len(self.fake.threads), "each thread read once: the second read went on where the first stopped")
+        self.assertEqual(answer["counts"]["total"], 3)
+
+    def test_only_googles_limit_is_busy(self):
+        body = lambda **error: json.dumps({"error": {"code": 403, **error}}).encode()  # noqa: E731
+        self.assertTrue(gd.too_fast(body(errors=[{"reason": "userRateLimitExceeded"}])))
+        self.assertTrue(gd.too_fast(body(details=[{"reason": "RATE_LIMIT_EXCEEDED"}])))
+        for no in (body(errors=[{"reason": "forbidden"}]), body(errors=[{"reason": "accessNotConfigured", "domain": "usageLimits"}]),
+                   body(message="rateLimitExceeded"), body(errors="rateLimitExceeded"), body(errors=[None, {"reason": ["x"]}]), b"[]", b"not json"):
+            self.assertFalse(gd.too_fast(no), no)
 
     def test_arguments(self):
         for bad in ({"days": 5}, {"days": True}, {"subject": "x"}):

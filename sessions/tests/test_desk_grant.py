@@ -40,9 +40,14 @@ class DeskGrant(DatabaseCase):
         self.assertEqual(status, 200, minted)
         body = deskview.check_grant(minted["grant"], minted["sig"], self.keys(), "bromigos", time.time())
         self.assertIsNotNone(body)
-        self.assertEqual((body["kind"], body["role"], body["sub"], body["aud"], body["exp"] - body["iat"]), ("view", "member", MEMBER, "desk-viewer", 300))
-        self.assertIsNone(deskview.check_grant(minted["grant"], minted["sig"], self.keys(), "exampleco", time.time()), "this company only")
-        self.assertIsNone(deskview.check_grant(minted["grant"], minted["sig"], self.keys(), "bromigos", time.time() + 301), "five minutes")
+        self.assertEqual((body["kind"], body["role"], body["sub"], body["aud"], body["exp"] - body["iat"]),
+                         ("view", "member", MEMBER, "desk-viewer", S.DESK_VIEW_GRANT_SECONDS), "a link to watch lives long")
+        self.assertIsNone(deskview.check_grant(minted["grant"], minted["sig"], self.keys(), "northwind", time.time()), "this company only")
+        self.assertIsNone(deskview.check_grant(minted["grant"], minted["sig"], self.keys(), "bromigos", time.time() + S.DESK_VIEW_GRANT_SECONDS + 1))
+        status, wheel = self.ask(OWNER, "wheel")
+        body = deskview.check_grant(wheel["grant"], wheel["sig"], self.keys(), "bromigos", time.time())
+        self.assertEqual((status, body["exp"] - body["iat"]), (200, 300), "a wheel link expires in minutes")
+        self.assertIsNone(deskview.check_grant(wheel["grant"], wheel["sig"], self.keys(), "bromigos", time.time() + 301), "five minutes")
 
     def test_the_answer_names_the_companys_view_when_it_has_one(self):
         """The app opens the company's own live view (`desk_view`), so it needs no address of its own."""

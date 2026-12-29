@@ -11,20 +11,20 @@ a real one is made, with values that share nothing with this one's:
 * business.yml: another business name, organisation, bot and owner;
   `scope.include_public: false`; its own tracker (`tickets.linear`, never
   this one's Plane) and its own `people`;
-* business.yml also turns AI attribution off (`commits.attribution: false`,
-  set inside its `commits` block when it has one, never a second block),
+* business.yml also turns AI attribution off (`commits.attribution: false`),
   as a business whose repositories refuse such lines does, and gives its
-  scheduled jobs a model of their own (`schedule_model`);
-* policy.yml: another owner, another review date, no excluded repositories;
-  what it narrows (public starts, schedule_filed, tracker items) is left as
-  it is where the business's own file already has it so;
+  scheduled jobs a model of their own (`schedule_model`): `OWN` lists every
+  value the copy sets, whatever the business's own file says or leaves out;
+* policy.yml: another owner, another review date, no excluded repositories
+  (`OWN_POLICY`);
 * goals.md: another owner;
 * schedules/: the jobs a business keeps, ADAPTED as a real copy adapts
   them (tests/fixtures/copy: a founders brief, a mission control, a weekly
   recap, a stale triage filing to the tracker, a competitor watch, each
   with other names, times and words) and no CI doctor or shift doctor;
 * only what a take carries (scripts/engine.py's list of the engine's
-  files, and the business's own files its `.engine-business` lists) plus
+  files, and the business's own files its `.engine-business` lists; its
+  marker `.engine.json` too, when this repository is itself a take) plus
   business.yml, policy.yml, goals.md and desk.yml: never this business's
   pages/, ghosts.yml (the defaults), tracker.md, security.yml, data/,
   README.md, review-rules.yml, docs/decisions/ or
@@ -32,11 +32,20 @@ a real one is made, with values that share nothing with this one's:
   wants);
 * projects.yml: its own two repositories, its control repository among
   them (`control_repo` is another name too), no merge queue;
-* business.yml has no `writers.lanes` (the shares alone decide);
-* every other optional setting differs too: no public guard, no
-  schedule_filed in policy.yml, no size check (`split:`), nothing starting alone in a public
-  repository, no tracker items from the lead, other models for authors and
-  schedules, another merge method, time zone and label names.
+* business.yml has no `writers` (the shares alone decide);
+* business.yml has no `system_work`: the copy is not the agent system's
+  home (it has no Plane project to hold the system's items), so its
+  wrap-up reports complaints to its broker, as any other business's does
+  (docs/meetings.md, "Complaints about the system");
+* business.yml's runners have names of its own (`_own_lane`);
+* policy.yml's optional settings differ too, or are left out: no schedule_filed, no size
+  check (`split:`), nothing starting alone in a public repository, no
+  tracker items from the lead; and business.yml has no public guard, other
+  models for authors and schedules, another merge method, time zone and
+  label names;
+* business.yml leaves out every other setting the engine can do without
+  (`_without_options`), so a test that takes one of ours for everyone's
+  fails here first.
 
 A test that compares this repository's own files with literals or fixtures
 fails here; a test of the engine uses fixtures, and checks a business's own
@@ -54,10 +63,13 @@ import shutil
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.join(ROOT, "scripts") not in sys.path:
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
 SKIP = {".git", "__pycache__", ".venv", "node_modules"}
 OWNER = "example-owner"
 # Another business's tracker and people, as its business.yml would say them.
-LINEAR_AND_PEOPLE = f"""tickets:
+TRACKER_AND_PEOPLE = {
+    "tickets": """
   linear:
     workspace: example-labs
     ready_label: ghost-ready
@@ -65,89 +77,87 @@ LINEAR_AND_PEOPLE = f"""tickets:
     per_tick: 1
     teams:
       EXL:
-        default_repo: ""
-
-people:
+        default_repo: ''""",
+    "people": f"""
   {OWNER}:
-    linear: Example Owner
-"""
+    linear: Example Owner""",
+}
 
 
-def _replace(text: str, pattern: str, new: str, path: str) -> str:
-    out, count = re.subn(pattern, new, text, flags=re.M)
-    if count == 0:
-        raise SystemExit(f"make_copy: {path}: nothing matched {pattern!r}; the copy would not differ")
-    return out
+# A key as agentlib/miniyaml.py has it, with what stands before it.
+_KEY = re.compile(r"( *)([A-Za-z0-9_][A-Za-z0-9_.-]*(?:\[bot\])?):(?=\s|$)")
 
 
-def _replace_unless(text: str, done: str, pattern: str, new: str, path: str) -> str:
-    """_replace, skipped when the file already has the end state (`done`
-    matches). A copy runs on its own business's files, which may already
-    say what the copy wants: the other company's policy.yml has `public_repos: never`
-    and no `schedule_filed`, and an unconditional edit stopped the copy
-    there ("nothing matched", 2026-11-30)."""
-    if re.search(done, text, flags=re.M):
-        return text
-    return _replace(text, pattern, new, path)
+def _span(lines: list, key: str, indent: str, first: int, last: int) -> tuple | None:
+    """Where `key` and what hangs on it stand among lines[first:last], without the blanks and comments after it."""
+    at = next((n for n in range(first, last) if (found := _KEY.match(lines[n])) and found.groups() == (indent, key)), None)
+    if at is None:
+        return None
+    end = after = at + 1
+    while after < last:
+        line = lines[after]
+        after += 1
+        if line.strip() and not line.lstrip().startswith("#"):
+            if not line.startswith((indent + " ", indent + "- ")):
+                break
+            end = after
+    return at, end
 
 
-def _drop_block(text: str, key: str) -> str:
-    """A top-level key and everything indented under it (and the comment
-    lines right above it), as an edit by hand would remove it."""
-    lines, out, skipping = text.splitlines(keepends=True), [], False
-    for line in lines:
-        if re.match(rf"{key}:\s*$", line):
-            skipping = True
-            while out and out[-1].lstrip().startswith("#"):
-                out.pop()
-            continue
-        if skipping and (line.startswith((" ", "\t")) or not line.strip()):
-            continue
-        skipping = False
-        out.append(line)
-    return "".join(out)
+def _comment(line: str) -> str:
+    """The comment after a line's value, with the blanks before it, as the engine's own reader finds it; '' without one."""
+    from agentlib import miniyaml
+
+    return line.rstrip()[len(miniyaml._strip_comment(line.rstrip(), 0)):]
 
 
-def _attribution_off(text: str) -> str:
-    """`commits.attribution: false`, written once. A business.yml that
-    already has a `commits` block gets its `attribution` set (or added)
-    inside that block, never a second `commits:` key: the other company's copy has
-    `attribution: false` of its own, and the appended duplicate failed its
-    CI three times (2026-11-30)."""
-    block = re.search(r"^commits:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n)*)", text if text.endswith("\n") else text + "\n", re.M)
-    if not block:
-        return text.rstrip("\n") + "\n\ncommits:\n  attribution: false\n"
-    body = block.group(1)
-    if re.search(r"^[ \t]+attribution:", body, re.M):
-        body = re.sub(r"^([ \t]+attribution:)[ \t]*\S+", r"\1 false", body, count=1, flags=re.M)
+def _set(text: str, name: str, value: str) -> str:
+    """The file with the setting `name` (`key` or `block.key`) as `value`: in its place when the file has it, however it
+    was written and with the comment after it, else added, inside its block when the file has that, never a second key.
+    A business may leave out most settings, and writes the others in its own way: another company's CI stopped here on a
+    second `commits:` (2026-11-30), on an `environment` it doesn't have and on a comment after a date (2026-12-23). No
+    line pattern of a setting's value, so none can miss. A value of more lines starts with a new line."""
+    block, _, key = name.rpartition(".")
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    indent = "  " if block else ""
+    first, more, rest = value.partition("\n")
+    around = _span(lines, block, "", 0, len(lines)) if block else (-1, len(lines))
+    found = _span(lines, key, indent, around[0] + 1, around[1]) if around else None
+    made = f"{indent}{key}:{' ' * bool(first)}{first}{_comment(lines[found[0]]) if found else ''}{more}{rest}\n"
+    if around is None:
+        return "".join(lines) + f"\n{block}:\n{made}"
+    if found:
+        lines[found[0]:found[1]] = [made]
+    elif block:
+        lines.insert(around[0] + 1, made)
     else:
-        body = "  attribution: false\n" + body
-    start, end = block.span(1)
-    return text[:start] + body + text[end:]
+        lines.append("\n" + made)
+    return "".join(lines)
 
 
-# "No line of the file is like this": the end state of an edit that
-# removes or narrows something (a regex for _replace_unless's `done`).
-_NONE_OF = r"\A(?![\s\S]*%s)"
+# What the copy's policy.yml says: another owner and review date; nothing starts alone in a public repository, schedules'
+# tickets never start alone, and the lead files no tracker items. What it leaves out goes with every other option: no
+# excluded repositories, no `schedule_filed` and no size check (`split:`), as in a business that has not opted in.
+OWN_POLICY = {
+    "lead.owner": OWNER,
+    "lead.review_by": '"2027-06-30"',
+    "start_alone.provenance": "[owner_verified, request_answer_owner, ghost_filed]",
+    "start_alone.public_repos": "false",
+    "tracker_items.enabled": "false",
+}
 
 
 def _policy(text: str, path: str) -> str:
-    """policy.yml as the copy's: another owner and review date, no excluded
-    repositories; nothing starts alone in a public repository, schedules'
-    tickets never start alone (`schedule_filed` is not listed and has no
-    caps), and the lead files no tracker items. The last three are skipped
-    where the business's own file already says so."""
-    text = _replace(text, r"^(  owner:) \S+", rf"\1 {OWNER}", path)
-    text = _replace(text, r'^(  review_by:) "[0-9-]+"', r'\1 "2027-06-30"', path)
-    text = _replace(text, r"^(  exclude_repos:) \[[^\]]*\]", r"\1 []", path)
-    text = _replace_unless(text, _NONE_OF % r"^  public_repos: true\b", r"^(  public_repos:) true", r"\1 false", path)
-    text = _replace_unless(text, _NONE_OF % r"^  provenance: \[[^\]]*\bschedule_filed\b", r"^(  provenance: \[[^\]]*?), schedule_filed\]", r"\1]", path)
-    text = _drop_block(text, "schedule_filed")
-    # The size check is a business's own switch (off by default): the copy
-    # runs without it, as a business that has not opted in.
-    text = _drop_block(text, "split")
-    text = _replace_unless(text, _NONE_OF % r"^tracker_items:\n  enabled: true\b", r"^(tracker_items:\n  enabled:) true", r"\1 false", path)
-    return text
+    """The copy's policy.yml, made as `_business` makes its business.yml."""
+    return _own(_without_options(text, path, _policy_error), path, _policy_error, OWN_POLICY)
+
+
+def _goals(text: str) -> str:
+    """goals.md with the copy's owner in its front matter; one without front matter as it is."""
+    head = re.match(r"\s*---[ \t]*\n(.*?\n)(?=[ \t]*---[ \t]*(\n|$))", text, re.S)
+    return text[:head.start(1)] + _set(head[1], "owner", OWNER) + text[head.end(1):] if head else text
 
 
 # The business files a copy starts from (each edited below, schedules/
@@ -170,41 +180,130 @@ projects:
     visibility: private
     healthy: [bugs-triaged]
     release_by: none
+  # A repository named as this engine's home names its own, with nothing of the lab's in it (no lab charts).
+  agents:
+    status: paused
+    about: "Example Labs' old copy of the engine."
+    visibility: private
 """
 
 
 def carried(root: str) -> list[str]:
     """The files the copy is made from, as paths from `root`."""
-    sys.path.insert(0, os.path.join(root, "scripts"))
     import engine
 
     own = engine.source_own(root)
     files = set(engine.engine_files(root, own)) | own
-    files |= {f for f in BUSINESS_KEPT + (engine.BUSINESS_FILES,) if os.path.isfile(os.path.join(root, f))}
+    # The take's marker goes along when this repository is itself a take: without it
+    # fake_github.taken_copy() took the copy for the engine's own home, and tests of
+    # the home's own goals.md and business.yml ran there (2026-12-17).
+    files |= {f for f in BUSINESS_KEPT + (engine.BUSINESS_FILES, engine.MARKER) if os.path.isfile(os.path.join(root, f))}
     return sorted(f for f in files if not set(f.split("/")) & SKIP)
 
 
-def _drop_lanes(text: str) -> str:
-    """`writers.lanes` and everything under it: the copy's writers take
-    work by the shares alone, as a business that has not chosen lanes."""
-    out, skipping = [], False
-    for line in text.splitlines(keepends=True):
-        if re.match(r"  lanes:\s*$", line):
-            skipping = True
-            while out and out[-1].startswith("  #"):
-                out.pop()
-            continue
-        if skipping and (line.startswith("    ") or not line.strip()):
-            continue
-        skipping = False
-        out.append(line)
-    for index, line in enumerate(out):
-        if re.match(r"writers:\s*$", line):
-            following = next((child for child in out[index + 1:] if child.strip() and not child.lstrip().startswith("#")), "")
-            if not following.startswith((" ", "\t")):
-                del out[index]
-            break
-    return "".join(out)
+# What the copy's business.yml says, whatever the business's own does: settings the engine needs, and optional ones
+# with another value than this business's. Where NORTHWIND's take of 200bdbc1 differed and engine tests failed (2026-12-22,
+# 18 of them): its shell lacks GitHub's release downloads too; a repository named `agents` is out of its scope (its own
+# engine copy); a GPT change merges after the gateway's second review.
+OWN = {
+    "business": "Example Labs",
+    "org": "example-labs",
+    "control_repo": "example-control",
+    "bot_login": '"example-labs-agent[bot]"',
+    "allowed_actors": f"\n  - {OWNER}",
+    "exclude_repos": '\n  - agents\n  - "*-archive"',
+    "scope.include_public": "false",
+    **{f"labels.{key}": f"ghost-{name}" for key, name in (
+        ("ready", "go"), ("filed", "filed"), ("pr", "pr"), ("working", "busy"), ("stuck", "stuck"), ("blocked", "blocked"), ("digest", "digest"),
+        ("state", "state"), ("lead", "lead"))},
+    "review.second_reviewer": "gateway",
+    "review.second_models": "\n    - gpt-6.2-sol\n    - gpt-6.1-sol",        # no Gemini: it pays for none
+    "events.app": '"example-labs-lab-events[bot]"',
+    "agent_model": '"sonnet"',
+    "schedule_model": '"gpt-6.2-sol"',
+    "work_gpt.model": "gpt-6.2-sol",
+    "work_gpt.merge": "after_review",
+    "environment.lacks": "[github_downloads, gpu, device]",
+    "merge_method": "merge",
+    "timezone": "Europe/Berlin",
+    "commits.attribution": "false",
+    **TRACKER_AND_PEOPLE,
+}
+
+
+def _business_error(text: str) -> str:
+    """Why the engine refuses this business.yml, naming the setting; '' when it doesn't."""
+    from agentlib import config
+
+    try:
+        config.parse(text)
+    except config.ConfigError as error:
+        return str(error)
+    return ""
+
+
+def _policy_error(text: str) -> str:
+    """The same for policy.yml."""
+    from agentlib import policy
+
+    try:
+        policy.parse(text)
+    except policy.PolicyError as error:
+        return str(error)
+    return ""
+
+
+def _without_options(text: str, path: str, refused=_business_error) -> str:
+    """The file with every setting left out that the engine can do without: whole blocks, and what is in the blocks that
+    stay, until nothing more can go. A company writes only the settings it chooses, and a test that reads one of ours
+    fails in its copy (2026-12-23: `review.second_skips_docs_and_new_tests`, two tests)."""
+    if why := refused(text):
+        raise SystemExit(f"make_copy: {path}: the engine refuses it, so no copy can be made from it: {why}")
+    lines, before = text.splitlines(keepends=True), None
+    while before != len(lines):
+        before = len(lines)
+        for indent in ("", "  "):
+            at = 0
+            while at < len(lines):
+                key = _KEY.match(lines[at])
+                left = lines[:at] + lines[_span(lines, key[2], indent, at, len(lines))[1]:] if key and key[1] == indent else None
+                if left is not None and not refused("".join(left)):
+                    lines = left
+                else:
+                    at += 1
+    return "".join(lines)
+
+
+def _own(text: str, path: str, refused, values: dict) -> str:
+    for name, value in values.items():
+        text = _set(text, name, value)
+    if why := refused(text):
+        raise SystemExit(f"make_copy: {path}: the engine refuses the copy's own values in it: {why}")
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _own_lane(text: str) -> str:
+    """Its own runners, by names that share nothing with this one's: a run is refused on a lane its business.yml does not
+    name, so a test that names this business's lane fails in any other's copy (2026-12-22: two of test_room_work did).
+    GitHub's own label stays: a business with no lab lane has it."""
+    from agentlib import miniyaml
+
+    for key, lane in miniyaml.loads(text)["runners"].items():
+        if key in ("lane", "public") and not lane.startswith("ubuntu-"):
+            text = _set(text, f"runners.{key}", "example-lane")
+    return text
+
+
+def _business(text: str, path: str) -> str:
+    """The copy's business.yml: what the engine can't do without from the business's own, then the copy's own values."""
+    return _own(_own_lane(_without_options(text, path)), path, _business_error, OWN)
+
+
+def _edit(path: str, how) -> None:
+    with open(path, encoding="utf-8") as handle:
+        text = how(handle.read())
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def make(target: str) -> None:
@@ -218,68 +317,24 @@ def make(target: str) -> None:
     # this whole repository: its projects.yml, review-rules.yml, data/,
     # README.md and the rest are this business's own, and a copy that kept
     # them let engine tests asserting them pass here and fail in the sandbox
-    # (EXAMPLE-1307).
+    #.
     for rel in carried(ROOT):
         os.makedirs(os.path.dirname(os.path.join(target, rel)), exist_ok=True)
         shutil.copy2(os.path.join(ROOT, rel), os.path.join(target, rel))
-    path = os.path.join(target, "business.yml")
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    text = _replace(text, r"^business: .*$", "business: Example Labs", path)
-    text = _replace(text, r"^org: .*$", "org: example-labs", path)
-    text = _replace(text, r"^control_repo: .*$", "control_repo: example-control", path)
-    text = _replace(text, r'^bot_login: .*$', 'bot_login: "example-labs-agent[bot]"', path)
-    text = _replace(text, r"^allowed_actors:\n(?:  - .*\n)+", f"allowed_actors:\n  - {OWNER}\n", path)
-    text = _replace(text, r"^(  include_public:) .*$", r"\1 false", path)
-    text = _drop_block(text, "public_guard")
-    text = _drop_block(text, "tickets")
-    text = _drop_block(text, "people")
-    text = text.rstrip("\n") + "\n\n" + LINEAR_AND_PEOPLE
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    # Its repositories refuse AI attribution lines in commits. It has no
-    # public guard (public_guard is dropped above and not written again): a
-    # test that needs the business to list private words must say so with a
-    # fixture, never read it from the repository it runs in.
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(_attribution_off(text))
-    # Every other optional setting differs from this repository's too: its
-    # scheduled jobs' model, its authors' model, its merge method, its time
-    # zone and its labels' names.
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    text = _replace(text, r'^schedule_model: .*$', 'schedule_model: "gpt-6.2-sol"', path)
-    text = _replace(text, r'^agent_model: .*$', 'agent_model: "sonnet"', path)
-    text = _replace(text, r'^merge_method: .*$', 'merge_method: merge', path)
-    text = _replace(text, r'^timezone: .*$', 'timezone: Europe/Berlin', path)
-    text = _drop_lanes(text)
-    for key, name in (("ready", "ghost-go"), ("filed", "ghost-filed"), ("pr", "ghost-pr"), ("working", "ghost-busy"), ("stuck", "ghost-stuck"),
-                      ("blocked", "ghost-blocked"), ("digest", "ghost-digest"), ("state", "ghost-state"), ("lead", "ghost-lead")):
-        text = _replace(text, rf"^(  {key}:) \S+", rf"\1 {name}", path)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(text)
-
-    path = os.path.join(target, "policy.yml")
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(_policy(text, path))
-
-    path = os.path.join(target, "goals.md")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-        text = _replace(text, r"^owner: \S+$", f"owner: {OWNER}", path)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
+    # No public guard and no `system_work` either (`_without_options`): a test that needs the business to list private
+    # words says so with a fixture, and the copy is not the agent system's home.
+    _edit(os.path.join(target, "business.yml"), lambda text: _business(text, os.path.join(target, "business.yml")))
+    if os.path.exists(path := os.path.join(target, "policy.yml")):
+        _edit(path, lambda text: _policy(text, path))
+    if os.path.exists(goals := os.path.join(target, "goals.md")):
+        _edit(goals, _goals)
 
     schedules = os.path.join(target, "schedules")
-    os.makedirs(schedules)
+    os.makedirs(schedules, exist_ok=True)
     adapted = os.path.join(ROOT, "tests", "fixtures", "copy")
     for name in sorted(os.listdir(adapted)):
-        if name.endswith(".md"):
+        # No experiments job: a business keeps only the jobs it wants, and engine tests once read this one's.
+        if name.endswith(".md") and name != "experiments.md":
             shutil.copy(os.path.join(adapted, name), schedules)
     # Its own repositories. Never this business's ghosts.yml, tracker.md,
     # security.yml, pages/ or tests/test_this_business.py: they were never

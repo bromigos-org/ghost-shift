@@ -1,0 +1,85 @@
+# How the engine judges a change, text by text (agentlib/judgment.py;
+# docs/how-it-works.md, "What judges alike").
+#
+# Whoever changes one of these six files adds one line at the end of its list,
+# in the same change. tests/test_judgment.py fails until it is there, and says
+# the line's first part (the id is `git hash-object FILE`):
+#   anew: something else is asked, passes, or has to be proven, or somebody else
+#         judges. Every approval given before it is void.
+#   same: a change is judged as before. Earlier approvals stand.
+#   asked:<check>: what is new is a rule plain code can decide for one change.
+#         An earlier approval stands when that check passes now, for exactly
+#         the commit it is for. The checks are judgment.py's CHECKS:
+#         second-review, third-company, link-password. A name it does not know
+#         is `anew`.
+# What a model has to judge is never `asked`: the question, the rubric, how an
+# answer is read. In doubt it is `anew`: that costs a fresh review, a wrong
+# `same` lands what today's rules would stop. The same words go for a rule that
+# moved in another file, in this change (#5008: sanitizer.py) or since the line
+# before it (#4961: highrisk.py).
+#
+# The review prompts and review-rules.yml have no list: a change of one of them
+# always voids. A list's first lines may be deleted; what was approved before
+# the first one left is void.
+# A person merges every change here (agentlib/controlpaths.py DECIDES).
+# Standard library YAML subset only (agentlib/miniyaml.py).
+
+review.yml:
+  - "8b8a0be87ea60125d8c8bf190592724fc0391bb6 anew #3066: the oldest text listed: what was approved before it is void"
+  - "2658603d2f0a6bcd51b64de34a1fabb6dc362869 same #5192: two time limits of the job that fetches the ledgers, nothing a reviewer sees"
+  - "f25b6ccc848ea29a9d9b2d2b8087cdfeb3bef2a3 same #5349: the report gets a pass to write its ledger lines with; the verdict and its checks stay"
+  - "966335bda1ff241cf83559584fd6404d2a7b0f8e same #5392: a lost Runs or Accounts line fails the run in a job after the verdict; no reviewer is asked differently"
+  - "17ca66a0b986c685bd25bff374336390722ca2f6 same #5437: the steps get the store's copy to find ledger lines by; each line that decides is still GitHub's"
+  - "83ad40414bb6667c9d5f71db373e899f2f747061 same #ledgers-review-plane: the job that fetches the ledgers brings the tracker's too, which the review already asks who vouched for the ticket; the question and the answer stay"
+
+review.py:
+  - "90ddcec5b590c6e74e021748329fa919e1d22b4e anew #3912: the oldest text listed: what was approved before it is void"
+  - "d4bdc5b1aeaeb84cb8abe086de8e929aff40fd75 same #4969: no kept verdicts are read on the lab's forge; at GitHub they are read as before"
+  - "3ebe67aa4a3411a214c198bbe94648011aeb1075 same #5084: on the lab's forge the gate's own words are kept for the home run to read again"
+  - "d6f994593f007fe8ddc1dbb07c043b63e9a91eba asked:second-review #4904: a gated file takes two approvals and its reviewers are told so; for a ghost's other changes the same is asked. The ledger names the writer"
+  - "afefadb3ae009b04bf1a9ba4ee0893cdd3603fcc asked:second-review #5280: a closed file a ghost wrote takes the two reviews of a gated one; nothing else changes"
+  - "5fdd1eaa9b10adc9b1defc61d8fb27d95d82fbb5 same #5175: the report's parts got names of their own for the chain on the lab's forge; they do as before"
+  - "72bcbaa34b41c4532966cf41e97826ca93ef12d4 same #5044: GitHub's address comes from one place"
+  - "fee83f5a7dc305bcb4e3154628054f555dbdd73f same #5344: on the lab's forge the contract comes from the store's ledgers"
+  - "68ced0a56d4095719e53499e10f64348925efb85 asked:third-company #5353: a change two companies' models wrote is judged by a third company's model first; one company's is judged as before"
+  - "34cc4b7aad6f84d80346bacdfd2f2beafb81aeb6 asked:link-password #5008: a change that adds a link with its password written out is refused (sanitizer.py, with it)"
+  - "bd52796c6cb6be4e2e2a474ff003319751d67f7c same #5109: a repository on the lab's forge is asked there; one at GitHub is read as before"
+  - "9b74619e4ab96181ee3550afc84d171faaaad1ac same #5392: where ledger lines are written, and who started a review by hand; the verdict is made as before"
+  - "6605fef0a5a8f446227f11fcad950544e4bf1b5d same #5188: on the lab's forge the finished verdict goes to the store; at GitHub two helpers got names"
+  - "2f89d46af7d7f60988729e916a81574d92ee0e60 same #5005: the input that names the pull request may be a key; one at GitHub is the same number"
+  - "26719886a6b03f96c26d1cca266be466d78c73d9 same #5437: the same ledger lines, found by the store's copy and read from GitHub one by one"
+  - "1a51d04711e86ff879a3ae0196920ffbc2fa1ea6 same #5420: when each reviewer was asked and what it cost goes into the ledger; nothing decides from it"
+  - "cc2e16dc852ee26760da5faf99dd847a357b9c51 same #5466: which pull request is a builder's: the same rule at GitHub, a new one on the forge alone"
+  - "b36216b474866f1c21536087a706175af73ad204 same #5472: projects.yml goes to the reviewers' job too, where the settings were refused without it"
+  - "383efe8ea756e6935ef54c69c4a9a0f8ee835007 same #5547: what is said and how long is waited when a plan is spent; no answer that approves is read differently"
+  - "151c6d450aed481c79ebe197cbdd0a33167172f0 asked:second-review #5455: #4961 landed since the text before it: a reserved file always gets the second reviewer (highrisk.py). #5455 itself only lets an owner's change to a job or the goals be reviewed"
+  - "107ce1e2e6c1488d5c4b77da46341727caff592d same #5660: a forge-shipped pull request can be reviewed at its own head; for all others the scope is bound as before"
+  - "6c772633d17e5ad84839a9913bd38c8e2466b3b9 same gate-attempt-lines: the lab model is asked at most 24,000 output tokens, past what its fastest answer writes in 600 s; a cut answer is unavailable as before; one measuring line per request"
+  - "5bddb10bfc19703588430786c8015bb1460ced27 same gate-thinking-budget: off by default (review.lab_thinking_budget 0), the lab model is asked as before; set, it is asked through Chat Completions with that thinking budget, same prompt, schema and output cap"
+  - "50720717b4e8783c6788d50c716c0073836da2bd same filed-tests: a ticket the system filed, whose run left an existing test file with less, gets the second reviewer here too; until now no such ticket opened one by itself"
+  - "f210dace6f67b5848d50c7e60f88a144103ff8f3 asked:second-review two-approve-code: a builder's change of a closed file or a workflow takes the two reviews of a gated one, and its reviewers are told nobody reads it after them; they were stricter on code that handles a credential before"
+  - "850b175de9453364645a65fe8549f38cc5a03ea4 same outputs-told: recorded outputs VECTOR opened for a ticket as one list are named to the reviewer here too, who says of each whether its change follows from the code; none was opened before this, so every other change is asked as before"
+  - "aef6467d358ea4635d057a30967a03c04fa5cf2e same first-pass-after-its-pilot: the lab's first pass, whose word was printed and dropped, is not asked until its pilot report passes; every gate is asked the same questions and its answer read the same way"
+
+verdict.py:
+  - "f379c30876c7c583ee1f6b929f3ad958b5ba8e61 anew #2922: the oldest text listed: what was approved before it is void"
+  - "09f0f965b947bdb5ad260c8e8c7899fb06d1c02f same #4904: the table of model families moved to approvals.py unchanged; the ledger's line names the writer"
+  - "ac4832e5acc7e4f0a15418ef0ed8a281fb5ed91d same #5353: a review by a company that wrote part of the change says so; who judges is review.py's"
+  - "7ed621bdcc717e0bc62d76227f12987d4525ead4 same #5188: the address of a run on the lab's forge, and one sentence that names the second reviewer"
+  - "24e5b1ac0a96208801550165c0bbef178431420c same #5420: lines on who was asked and when, for the ledger's reader; `evaluate` is untouched"
+  - "3ccb661a40ede7563366a62f436e30e5b26fa9ce same #5547: an unavailable review says when a spent plan was the reason; it is no approval either way"
+  - "33f4d825b05959f0b69129fa3ea2f61e4d107633 same gate-attempt-lines: the Asked lines say the first word, thinking tokens and how a request ended; evaluate is untouched"
+  - "12a254f36ea0b8d660c2e6ee499681ac06ee85cb same #5121: a heading for work sent back before any review because it copies private code; that check is off, and evaluate is untouched"
+
+reviewcap.py:
+  - "c332209f48ee4b991581d4d6bd945991dc36eb1f anew #4922: fix rounds go on while the findings shrink"
+  - "95c70084f8bfde4f48b24668d7e0f39e84c432ee same #6151: a send-back the system itself caused (the missing guards check, 2026-12-24) counts for nothing; what is asked and who judges are unchanged"
+  - "ee8f26bc11af231e78d531094c7466be231be390 same base-unread-rounds: a send-back the system itself caused (the guards check could not read the base of kept work carried on, 2026-12-26 06:00 to 16:11 UTC) counts for nothing; what is asked and who judges are unchanged"
+
+addressed.py:
+  - "19ad5f163420530419455dd5604a8d0fe0b2cb0c anew #634: a pull request's receipt is shown as the system's, not as its author's"
+
+visionjudge.py:
+  - "2509974f7a767a8028cc876c3384bc9a65b0e3d6 anew #4028: the oldest text listed: what was approved before it is void"
+  - "280a3ba5ff03827571f56aa99f8ee77ff3f7508f same #5175: how many pictures a record from another step may name is capped; the rubric and the judges stay"
+  - "24ffa41b0dc38ea266352247f105a99c24371c4a same #5547: a judge on a spent plan hands on to the next one; what a judge must answer to pass stays"

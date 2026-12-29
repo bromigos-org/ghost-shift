@@ -1,5 +1,5 @@
-"""What a run spent, call by call, to the lab's trace store (the related change,
-the related change; infrastructure docs/traces.md).
+"""What a run spent, call by call, to the lab's trace store (ticket 638,
+ticket 640; lab-infra docs/traces.md).
 
 One root span per ticket attempt or job run, and under it what the run's
 model used, so a ticket's, a ghost's or a model's cost is a sum in the
@@ -144,7 +144,7 @@ def call_env(trace: "Trace", endpoint: str) -> dict:
     (its OpenTelemetry traces, beta) under the run's root span, to the same
     collector. The run's tags go as resource attributes (`run.*`): the
     collector sets them on every span of the source, and turns Claude
-    Code's token counts into the ones Langfuse prices (infrastructure
+    Code's token counts into the ones Langfuse prices (lab-infra
     helm/traces collector-config.yaml, `transform/run`). Prompts, tool input
     and tool content stay off (Claude Code's defaults; never set here); no
     metrics or logs leave."""

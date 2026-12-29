@@ -42,15 +42,24 @@ import re
 
 from . import markers
 
-__all__ = ["TITLE", "BODY", "MONTHS", "RESEND_HOURS", "MAX_PER_TICK", "item", "comment", "lines", "target", "block", "requests", "schedule_key",
-           "assignee_for", "lead_key"]
+__all__ = ["TITLE", "BODY", "MONTHS", "RESEND_HOURS", "WAITING_MARK_HOURS", "capped", "waiting_comment", "waiting_marks", "MAX_PER_TICK", "item", "comment", "lines", "target", "block", "requests", "schedule_key",
+           "assignee_for", "lead_key",
+           "comment_block", "comment_requests", "checked_comments", "comment_key", "SIZES", "size_label", "sized"]
 
 TITLE = "Tracker"
 BODY = ("The tick's ledger of the items it creates in the company's tracker (docs/tickets.md, \"Creating items\"). One line per item, written "
         "before the item is sent to the tracker; written by the tick only. Do not edit.")
 MONTHS = 2
 RESEND_HOURS = 48
+# An item the broker's daily cap still refuses is never given up: once its line is WAITING_MARK_HOURS old the tick
+# writes that it waits (`waiting_comment`), and from then it counts as written anew. 2026-12-18: 341 items were
+# written in a day against a cap of 120, and each would have been dropped for good after RESEND_HOURS.
+WAITING_MARK_HOURS = 24
+MAX_WAITING_KEYS = 200
 MAX_PER_TICK = 10                  # the broker's MAX_CREATE_ITEMS
+# A request whose items have no identity of their own is written whole, on one line, in one issue: `_BLOCK` reads at
+# most 60,000 characters of it, and GitHub takes 65,536 in an issue. Items with an identity go on in further parts.
+MAX_REQUEST_CHARS = 50_000
 MAX_TITLE_CHARS = 200
 MAX_TEXT_CHARS = 8000
 # The system's own labels (the broker makes them when missing), and the names
@@ -60,7 +69,9 @@ MAX_TEXT_CHARS = 8000
 _LANES = r"|queued|needs-owner|for:(?:lead|coordinator)|moved"
 LABEL_RE = re.compile(r"meeting:[0-9]{4}-[0-9]{2}-[0-9]{2}|board:(todo|research)|roadmap|from:[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?"
                       r"|[A-Za-z0-9][A-Za-z0-9 :._/+-]{0,49}")
-_SYSTEM_RE = re.compile(r"meeting:[0-9]{4}-[0-9]{2}-[0-9]{2}|board:(todo|research)|roadmap|from:[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?" + _LANES)
+# What the system suggests a ticket's priority is (agentlib/workorder.py).
+_SUGGESTED = r"|suggested:(?:urgent|high|medium|low)"
+_SYSTEM_RE = re.compile(r"meeting:[0-9]{4}-[0-9]{2}-[0-9]{2}|board:(todo|research)|roadmap|from:[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?" + _LANES + _SUGGESTED)
 MAX_LABELS = 7
 FIELD_KEYS = ("module", "cycle", "estimate", "parent", "due", "priority")
 _FIELD_RES = {"priority": re.compile(r"urgent|high|medium|low|none"), "cycle": re.compile(r"current|next"), "estimate": re.compile(r"[A-Za-z0-9.]{1,10}"), "parent": re.compile(r"[A-Z0-9]{1,12}-[1-9][0-9]{0,8}"),
@@ -69,18 +80,23 @@ KEY_RE = re.compile(r"[a-z]{1,12}(/[A-Za-z0-9._-]{1,100}){1,4}")
 # A meeting item's identity (agentlib/wrapup.py): the call and the line of its
 # record it was said on. Its key in place of the run's, so a rerun of the
 # wrap-up never files the same ask twice.
-IDENTITY_RE = re.compile(r"meeting/20[0-9]{2}-[0-9]{2}-[0-9]{2}/L[0-9]{4,6}|security/[0-9a-f]{16}")
+IDENTITY_RE = re.compile(r"meeting/20[0-9]{2}-[0-9]{2}-[0-9]{2}/L[0-9]{4,6}|security/[0-9a-f]{16}|finding/[0-9a-f]{16}/20[0-9]{6}")
 # A security finding's identity (agentlib/security.py `key_of`): the finding
 # itself, so whichever run or job finds it again files it no second time.
 # Which kind of job may use which identity is the planner's to check.
 IDENTITY_PREFIX = {"wrapup": "meeting/", "security": "security/"}
+# A finding's identity (agentlib/schedroute.py `identity`): its fingerprint
+# and the day it was first filed, from any job's run, so a repeat by the same
+# job or another is never a second ticket while one is open.
+FINDING_PREFIX = "finding/"
 PROJECT_RE = re.compile(r"[A-Z0-9]{1,12}")
-ASSIGNEE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
+ASSIGNEE_RE = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9 ._·-]{0,63}")
 GHOST_RE = re.compile(r"[a-z][a-z0-9_]{0,40}")
 LINK_RE = re.compile(r"https://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?/[A-Za-z0-9._~/%#?=&+-]{0,400}")
 _SOURCE_RE = re.compile(r"[a-z][a-z0-9:_-]{0,79}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_LINE = re.compile(r"\A<!-- agent-tracker-item key=(\S{1,420}) kind=(plane|linear) source=(\S{1,80}) run=([0-9]{1,15}) -->\n```json\n(\{[^\n]{1,20000}\})\n```")
+MAX_LINE_JSON = 20000
+_LINE = re.compile(r"\A<!-- agent-tracker-item key=(\S{1,420}) kind=(plane|linear) source=(\S{1,80}) run=([0-9]{1,15}) -->\n```json\n(\{[^\n]{1,%d}\})\n```" % MAX_LINE_JSON)
 _EDIT_SLACK_SECONDS = 2
 _BLOCK = re.compile(r"<!-- agent-tracker-request schedule=([a-z0-9][a-z0-9-]{0,48}) run=([0-9]{1,15})\n(\[[^\n]{0,60000}\])\nagent-tracker-request -->")
 
@@ -98,8 +114,52 @@ def system_label(label: str) -> bool:
 def fields_of(ticket: dict) -> dict:
     """A ticket's optional tracker fields (agentlib/ticketshape.py, after
     apply_catalog held them to the tracker's catalog), as the create route
-    takes them: only the ones set."""
+    takes them: only the ones set. Never `priority`: the tracker's own field
+    is a person's word; a ticket's suggestion goes as a label
+    (workorder.suggested_label)."""
     return {key: ticket[key] for key in FIELD_KEYS if key != "priority" and isinstance(ticket.get(key), str) and ticket[key]}
+
+
+# A ticket's size (ticket 367; tracker.md, "Size"): the one scale, S, M, L, XL. Plane 1.5.1's public API
+# serves no estimates (broker.py `_estimates`: a create's `estimate` is answered `unsupported` and dropped),
+# so for Plane the size travels as the label `size:<size>`, which the broker makes when missing (its fact
+# labels, `_FACT_LABEL_RE`). Linear keeps its own `estimate` field: its teams have a real scale.
+SIZES = ("S", "M", "L", "XL")
+_SIZE_LABEL_RE = re.compile(r"size:(?:S|M|L|XL)", re.I)
+# Room for it: item() holds an item to MAX_LABELS, and the broker's create route takes one more
+# (broker.py MAX_CREATE_LABELS, 8), so an item full of labels still gets its size.
+SIZED_MAX_LABELS = MAX_LABELS + 1
+
+
+def size_label(estimate) -> str:
+    """`size:<S|M|L|XL>` for a value of the scale (any case), else ''."""
+    said = estimate.strip().upper() if isinstance(estimate, str) else ""
+    return f"size:{said}" if said in SIZES else ""
+
+
+def sized(made: dict, kind: str) -> dict:
+    """The item as it goes to `kind`'s create route. For Plane, a `fields`
+    `estimate` of the scale becomes the label `size:<size>` and leaves
+    `fields` (Plane would drop it as unsupported); an item that already has
+    a `size:` label keeps that one and only loses the field; one with
+    MAX_LABELS labels (all item() makes) takes it as the one more the broker
+    allows. Anything else (Linear, an estimate off the scale, an item past
+    what item() makes) is returned as it was, never guessed."""
+    fields = made.get("fields") if isinstance(made.get("fields"), dict) else {}
+    label = size_label(fields.get("estimate"))
+    if kind != "plane" or not label:
+        return made
+    labels = [name for name in made.get("labels") or [] if isinstance(name, str)]
+    has = any(_SIZE_LABEL_RE.fullmatch(name) for name in labels)
+    if not has and len(labels) >= SIZED_MAX_LABELS:
+        return made
+    out = {**made, "labels": labels if has else [*labels, label]}
+    rest = {key: value for key, value in fields.items() if key != "estimate"}
+    if rest:
+        out["fields"] = rest
+    else:
+        out.pop("fields", None)
+    return out
 
 
 def _ready(label: str) -> bool:
@@ -142,7 +202,7 @@ def item(key: str, project: str, title: str, text: str, labels=(), assignee: str
         return None
     if (len(labels) > MAX_LABELS or len(set(labels)) != len(labels) or not all(isinstance(label, str) and LABEL_RE.fullmatch(label) for label in labels)
             or any(_ready(label) or label == "agent-filed" for label in labels)
-            or any(label.startswith(("meeting:", "board:", "from:", "for:")) and not _SYSTEM_RE.fullmatch(label) for label in labels)):
+            or any(label.startswith(("meeting:", "board:", "from:", "for:", "suggested:")) and not _SYSTEM_RE.fullmatch(label) for label in labels)):
         return None
     fields = dict(fields or {})
     if not set(fields) <= set(FIELD_KEYS) or not all(isinstance(v, str) and v and (key == "module" and len(v) <= 200 and "\n" not in v
@@ -205,11 +265,16 @@ def comment(kind: str, source: str, run: int, made: dict, note: str) -> str:
 # planner's checked parts carry this key, and grooming takes such an item as
 # an ordinary one, so no other source may ever write one down.
 PART_PREFIX, PART_SOURCE = "parts/", "lead:parts"
+# The size check's parts of a ticket that is a tracker item's copy
+# (agentlib/sizeplan.py, GS-909): sub-items of that item too, in order.
+SIZE_PART_SOURCE = "size:parts"
+PART_SOURCES = (PART_SOURCE, SIZE_PART_SOURCE)
 
 
 def part_source_ok(key: str, source: str) -> bool:
-    """A `parts/` key comes from the lead's checked parts and nothing else."""
-    return not str(key).startswith(PART_PREFIX) or source == PART_SOURCE
+    """A `parts/` key comes from the lead's or the size check's checked
+    parts and nothing else."""
+    return not str(key).startswith(PART_PREFIX) or source in PART_SOURCES
 
 
 def _edited(entry: dict) -> bool:
@@ -252,6 +317,43 @@ def lines(comments: list[dict], author: str) -> list[dict]:
     return [line for line in out if line.pop("first", False)]
 
 
+_WAITING = re.compile(r"\A<!-- agent-tracker-waiting run=([0-9]{1,15}) -->\n```json\n(\[[^\n]{0,90000}\])\n```")
+
+
+def capped(results: list, marks) -> list[str]:
+    """The keys of `marks` (the lines old enough for a mark) that only the
+    broker's daily cap refused this tick."""
+    marks = list(marks)
+    refused = {r.get("key") for r in results or [] if isinstance(r, dict) and r.get("result") == "refused" and r.get("why") == "daily_cap"}
+    return [key for key in marks if key in refused][:MAX_WAITING_KEYS]
+
+
+def waiting_comment(keys: list, run: int) -> str:
+    """The ledger line that says these items still wait on the daily cap."""
+    if not keys or len(keys) > MAX_WAITING_KEYS or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in keys):
+        raise ValueError("bad Tracker ledger line")
+    return (f"<!-- agent-tracker-waiting run={int(run)} -->\n```json\n{json.dumps(list(keys), separators=(',', ':'))}\n```\n"
+            f"{len(keys)} item(s) still wait on the tracker's daily cap of new items; the tick goes on sending them.")
+
+
+def waiting_marks(comments: list[dict], author: str) -> list[dict]:
+    """Every well-formed waiting line written by `author` and never edited:
+    {keys, run, at}. Whether its run checks out is the caller's to ask."""
+    out = []
+    for entry in comments:
+        if (entry.get("user") or {}).get("login") != author or _edited(entry):
+            continue
+        match = _WAITING.match(str(entry.get("body") or "").replace("\r\n", "\n"))
+        try:
+            keys = json.loads(match.group(2)) if match else None
+            at = markers.parse_time(entry["created_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isinstance(keys, list) and len(keys) <= MAX_WAITING_KEYS and all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in keys):
+            out.append({"keys": keys, "run": int(match.group(1)), "at": at})
+    return out
+
+
 # --------------------------------------------------------- a schedule's ask
 
 def lead_key(request_id: str) -> str:
@@ -260,6 +362,11 @@ def lead_key(request_id: str) -> str:
 
 def schedule_key(schedule_id: str, run: int, number: int) -> str:
     return f"schedule/{schedule_id}/{int(run)}/{int(number)}"
+
+
+def fits(items: list[dict], entry: dict) -> bool:
+    """Whether `entry` still fits the one request `items` go in."""
+    return len(json.dumps([*items, entry], separators=(",", ":"), ensure_ascii=True)) <= MAX_REQUEST_CHARS
 
 
 def block(schedule_id: str, run: int, wanted: list[dict]) -> str:
@@ -283,7 +390,9 @@ def requests(body: str) -> list[tuple[str, int, list[dict]]]:
         if not isinstance(data, list):
             continue
         wanted = []
-        for entry in data[:10]:
+        # Every entry: a job that asks for more than the broker creates at
+        # once waits for the tick to page through them (MAX_PER_TICK a tick).
+        for entry in data:
             if (isinstance(entry, dict) and {"title", "text", "labels", "assignee"} <= set(entry) <= {"title", "text", "labels", "assignee", "fields", "identity", "doc"}
                     and item("schedule/x", "X", entry["title"], entry["text"], entry["labels"], entry["assignee"], None, entry.get("fields"),
                              doc=entry.get("doc")) is not None
@@ -291,3 +400,57 @@ def requests(body: str) -> list[tuple[str, int, list[dict]]]:
                 wanted.append(entry)
         out.append((match.group(1), int(match.group(2)), wanted))
     return out
+
+
+# A wrap-up's comments on items already in the tracker (agentlib/wrapup.py
+# `repeats`): an ask said in a call that someone had filed by other words.
+# The file job only asks, in its digest, as for new items; the tick sends each
+# as a comment on the item by its number (`ref:<PROJ-n>`), keyed by the call,
+# its line and the item, so it is written once however often it is sent.
+#
+#     <!-- agent-tracker-comment schedule=<id> run=<schedule run>
+#     [{"ref": "ABC-12", "text": "Also raised in the 2026-12-07 call: ...", "identity": "meeting/2026-12-07/L0123"}]
+#     agent-tracker-comment -->
+_COMMENT_BLOCK = re.compile(r"<!-- agent-tracker-comment schedule=([a-z0-9][a-z0-9-]{0,48}) run=([0-9]{1,15})\n(\[[^\n]{0,60000}\])\nagent-tracker-comment -->")
+COMMENT_REF_RE = re.compile(r"[A-Z0-9]{1,12}-[1-9][0-9]{0,8}")
+MAX_COMMENTS = 10               # of a block; a digest has as many blocks as its comments need
+MAX_COMMENT_CHARS = 1000
+
+
+def checked_comments(entries) -> list[dict]:
+    """The comments of the shape the tick takes: {ref, text, identity},
+    each of its kind and size; anything else is left out."""
+    out = []
+    for entry in entries if isinstance(entries, list) else []:
+        if (isinstance(entry, dict) and set(entry) == {"ref", "text", "identity"} and isinstance(entry["ref"], str) and COMMENT_REF_RE.fullmatch(entry["ref"])
+                and _line_text(entry["text"], 1, MAX_COMMENT_CHARS) and isinstance(entry["identity"], str)
+                and IDENTITY_RE.fullmatch(entry["identity"]) and entry["identity"].startswith("meeting/")):
+            out.append(entry)
+    return out
+
+
+def comment_block(schedule_id: str, run: int, comments: list[dict]) -> str:
+    """The digest's comments, in as many blocks as they need (one block of the first 10 until 2026-12-24)."""
+    from . import whole             # not for the desk, which loads this module and writes no digest
+    out = []
+    for part in whole.batches(checked_comments(comments), MAX_COMMENTS, 58_000) or [[]]:         # _COMMENT_BLOCK reads up to 60,000
+        payload = json.dumps(part, separators=(",", ":"), ensure_ascii=True).replace("--", "-\\u002d")
+        out.append(f"<!-- agent-tracker-comment schedule={schedule_id} run={int(run)}\n{payload}\nagent-tracker-comment -->")
+    return "\n".join(out)
+
+
+def comment_requests(body: str) -> list[tuple[str, int, list[dict]]]:
+    """Every comment block in a digest's body: [(schedule id, run, comments)]."""
+    out = []
+    for match in _COMMENT_BLOCK.finditer((body or "").replace("\r\n", "\n")):
+        try:
+            data = json.loads(match.group(3))
+        except ValueError:
+            continue
+        out.append((match.group(1), int(match.group(2)), checked_comments(data[:MAX_COMMENTS] if isinstance(data, list) else data)))
+    return out
+
+
+def comment_key(entry: dict) -> str:
+    """The update's key: the call, its line and the item (`repeat/<date>/L0123/ABC-12`)."""
+    return f"repeat/{entry['identity'].split('/', 1)[1]}/{entry['ref']}"

@@ -23,7 +23,10 @@ job handed on is hostile data: held to its exact shape here, or dropped.
 
 Reads: GH_TOKEN (issues write), DESK_VIEW_URL (optional), DESK_RESULT_TAR (the desk job's archive;
 missing when the desk never ran), CALL_ISSUE, CALL_DATE, GITHUB_RUN_ID,
-GITHUB_RUN_ATTEMPT.
+GITHUB_RUN_ATTEMPT, DESK_STORED (desk-finish.yml: where the broker says the
+always-on desk's call stored its files; only those are listed), and on the
+lab's forge DESK_FINISHED (the broker's id of what the desk left: a run that
+failed is started again there, so what an earlier one wrote is not written twice).
 """
 
 from __future__ import annotations
@@ -36,8 +39,10 @@ import tarfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agentlib import config, desk, ghosttickets, markers, receipt, runtime, ticketshape  # noqa: E402
+from agentlib import brokerclient, config, desk, deskplace, ghosttickets, ledgerwrite, markers, projects, receipt, runtime, ticketshape  # noqa: E402
+from agentlib.github import GitHubError  # noqa: E402
 
+REVIEWS_BODY = "The ledger of reviews and stored files (docs/how-it-works.md)."
 MAX_FILE_BYTES = 256 * 1024
 
 
@@ -82,10 +87,55 @@ def desk_summary(raw: str) -> dict:
     return {"decisions": decisions, "titles": titles, "kinds": kinds}
 
 
+def page_writer(gh, cfg, issue: int):
+    """What writes a comment on the call's page. On the lab's forge one that is there already, from a run that failed
+    after it, is not written again: the same but for its first line, which names the run."""
+    said = set()
+    text = lambda body: str(body or "").replace("\r\n", "\n").partition("\n")[2].strip()
+    if brokerclient.on_forge():
+        said = {text(c.get("body")) for c in gh.comments(cfg.org, cfg.control_repo, issue) if isinstance(c, dict)}
+
+    def write(body: str) -> None:
+        if text(body) not in said:
+            gh.comment(cfg.org, cfg.control_repo, issue, body)
+    return write
+
+
+def tied(gh, cfg, issue: int, date: str, tickets: list, registry) -> tuple[list, str]:
+    """The desk's tickets tied to the call (ticket 117; agentlib/desk.py
+    `call_tie`, `tie_tickets`): the call's `meeting:<date>` label and a link
+    to its page, for the tickets of a repository projects.yml (`registry`)
+    lists as private; one it does not list counts as public. The page is
+    found as the prepare job finds it (the desk's label, `find_call_issue`)
+    and must be CALL_ISSUE. Returns (the tickets, a note when they went
+    untied because the page could not be read or is not the desk's: never
+    tied on a guess)."""
+    try:
+        page = desk.find_call_issue(runtime.labelled_issues(gh, cfg.org, cfg.control_repo, desk.LABEL, "all"), date)
+    except GitHubError as error:
+        return tickets, f"not tied to the call: its page could not be read ({error})"[:300]
+    tie = desk.call_tie(page) if page is not None and int(page.get("number") or 0) == int(issue) else None
+    if tie is None:
+        return tickets, f"not tied to the call: #{issue} is not the desk's page for the call of {date}"
+    listed = {ticket["repo"]: registry.get(ticket["repo"]) if registry is not None else None for ticket in tickets}
+    private = {repo for repo, project in listed.items() if project is not None and not project.public}
+    return desk.tie_tickets(tickets, tie, private), ""
+
+
+def ledger_line(gh, cfg, what: str, line: str) -> None:
+    """A line of the Reviews ledger; on the lab's forge once for what the desk left, whichever of its runs writes it."""
+    finished = runtime.env("DESK_FINISHED") if brokerclient.on_forge() else ""
+    try:
+        ledgerwrite.append(gh, cfg, "Reviews", line, REVIEWS_BODY, once=f"{finished} {what}" if finished else "")
+    except ledgerwrite.NotWritten as error:
+        if not finished or "did not take it: differs" not in str(error.message):
+            raise                   # else an earlier run's line is there: the same but for the run it names
+
+
 def main() -> int:
     cfg = config.load()
     runtime.require_control_repo(cfg)
-    gh = runtime.github_from_env("GH_TOKEN")
+    gh = deskplace.client(cfg)
     issue = runtime.need_int(runtime.env("CALL_ISSUE"), "CALL_ISSUE")
     date = runtime.env("CALL_DATE")
     try:
@@ -94,12 +144,16 @@ def main() -> int:
         runtime.fail("CALL_DATE is not a call date")
     run, attempt = runtime.run_id(), int(runtime.env("GITHUB_RUN_ATTEMPT", "1") or 1)
     result = unpack(runtime.env("DESK_RESULT_TAR"))
-    bucket, items = receipt.parse_media(result.get("media.json", ""), str(run))
+    stored = runtime.env("DESK_STORED")
+    if stored and not desk.STORED_RE.fullmatch(stored):
+        runtime.fail("DESK_STORED is not a place of the always-on desk's")
+    bucket, items = receipt.parse_media(result.get("media.json", ""), stored.split("-")[0] or str(run))
+    if stored:
+        items = [item for item in items if item["key"].split("/")[1] == stored]
     summary = desk_summary(result.get("desk.json", ""))
-    lines = []
+    lines, write = [], page_writer(gh, cfg, issue)
     if items:
-        ledger = runtime.state_issue(gh, cfg, "Reviews", "The ledger of reviews and stored files (docs/how-it-works.md).")
-        gh.comment(cfg.org, cfg.control_repo, ledger["number"], markers.media_comment(cfg.control_repo, issue, run, attempt, bucket, items))
+        ledger_line(gh, cfg, "media", markers.media_comment(cfg.control_repo, issue, run, attempt, bucket, items, stored))
         lines.append(f"{len(items)} artifact(s) recorded on the call's session")
     # The live view's address (the repository variable AGENT_DESK_VIEW): each
     # artifact on the call's page links to <view>/made/<key>, which opens it
@@ -110,23 +164,25 @@ def main() -> int:
     rows = [{**item, "title": summary["titles"].get(item["name"]) or item.get("caption") or item["name"],
              "kind": summary["kinds"].get(item["name"]) if summary["kinds"].get(item["name"]) else item.get("kind", "file"),
              **({"url": f"{view_url}/made/{item['key']}"} if view_url else {})} for item in items]
-    gh.comment(cfg.org, cfg.control_repo, issue, desk.artifacts_comment(date, run, attempt, bucket or "none", rows, summary["decisions"]))
+    write(desk.artifacts_comment(date, run, attempt, bucket or "none", rows, summary["decisions"], stored))
     notes = result.get(desk.NOTES_FILE, "")
     if notes.strip():
         ended = runtime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
-        gh.comment(cfg.org, cfg.control_repo, issue, desk.notes_comment(date, run, attempt, ended, notes))
+        write(desk.notes_comment(date, run, attempt, ended, notes))
         lines.append(f"the call's notes ({len(notes)} characters) on its page, its record when Meet has none")
     try:
         heard = desk.live_items(json.loads(result.get(desk.LIVE_FILE) or "{}"))
     except ValueError:
         heard = []
     if heard:
-        gh.comment(cfg.org, cfg.control_repo, issue, desk.live_comment(date, run, attempt, heard))
+        write(desk.live_comment(date, run, attempt, heard))
         lines.append(f"{len(heard)} item(s) heard live on its page, for the wrap-up to check against the record")
     tickets, problems = ghosttickets.parse_file(result.get(ghosttickets.FILE, ""), ticketshape.goal_ids())
     if tickets:
-        ledger = runtime.state_issue(gh, cfg, "Reviews", "The ledger of reviews and stored files (docs/how-it-works.md).")
-        gh.comment(cfg.org, cfg.control_repo, ledger["number"], ghosttickets.request_comment(cfg.control_repo, issue, 0, run, "desk", tickets))
+        tickets, note = tied(gh, cfg, issue, date, tickets, projects.load())
+        if note:
+            lines.append(note)
+        ledger_line(gh, cfg, "tickets", ghosttickets.request_comment(cfg.control_repo, issue, 0, run, "desk", tickets))
         lines.append(f"{len(tickets)} ticket(s) handed to the tick to file")
     runtime.summary(f"VECTOR's desk, call of {date} (#{issue}): " + ("; ".join(lines) if lines else "nothing stored, nothing to file")
                     + f"; {len(summary['decisions'])} decision(s) on the call's page."

@@ -65,12 +65,18 @@ import html.parser
 import re
 from dataclasses import dataclass
 
-from . import markers, prompts, protected, task as tasks, thread
+from . import handover, markers, prompts, protected, task as tasks, thread, workorder, worth
 from .leadtickets import _plain
 
-__all__ = ["Source", "PLANE", "LINEAR", "SOURCES", "by_kind", "vouched", "trusted_vouch", "trusted_line", "trusted_call", "VOUCH_RE", "MONTHS", "MEMBER_ROLE", "MAX_TEXT_CHARS", "REPO_PREFIX", "html_text",
-           "markdown_text", "ticket_title", "fingerprint", "repo_choice", "receipt_summary", "update", "web_of"]
+__all__ = ["Source", "PLANE", "LINEAR", "SOURCES", "by_kind", "vouched", "trusted_vouch", "trusted_filed", "filed_as", "trusted_line", "trusted_call", "VOUCH_RE", "FILED_RE", "MONTHS", "MEMBER_ROLE", "MAX_TEXT_CHARS", "REPO_PREFIX", "html_text",
+           "markdown_text", "ticket_title", "fingerprint", "repo_choice", "receipt_summary", "update", "handover_update", "web_of"]
 
+# The most a tracker's items may be: what the fetch step takes from the broker (scripts/tickets_tick.py), and
+# what the plan step takes from its file, a little more for what the fetch adds. One pair, side by side: from
+# 2026-12-16 the fetch took 8 MiB and the plan still 4, and when the list grew past that on 2026-12-22 every
+# tick fetched it, called that a success and planned without a single item.
+MAX_ITEMS_BYTES = 8 * 1024 * 1024
+MAX_ITEMS_FILE_BYTES = MAX_ITEMS_BYTES + 64 * 1024
 MONTHS = 6
 # A workspace member's role, the way Plane numbers it: 20 admin, 15 member,
 # 5 guest. The broker gives Linear's users the same numbers (an admin 20, a
@@ -160,20 +166,46 @@ class Source:
         description is a member or an admin (`vouched`)."""
         return f"<!-- agent-{self.kind}-opens -->"
 
+    @property
+    def fills_line(self) -> str:
+        """A line of a ledger comment whose item is the system's own proposal
+        that nobody accepted, promoted because a writer stood free: it starts
+        after every accepted ticket (agentlib/workorder.py)."""
+        return f"<!-- agent-{self.kind}-fills -->"
+
+    @property
+    def own_line(self) -> str:
+        """The last line of a ledger comment whose item VECTOR filed itself, in
+        fields that code put together, and whose text no other account ever
+        wrote (the planner's `systems_words`): its "Done when" may open the
+        existing tests (agentlib/filedtests.py)."""
+        return f"<!-- agent-{self.kind}-own -->"
+
+    def follows_line(self, repo: str, issue: int) -> str:
+        """A line of a ledger comment: the ticket this issue continues, whose
+        kept commits its first start picks up (agentlib/beforework.py)."""
+        return f"<!-- agent-{self.kind}-follows {repo}#{int(issue)} -->"
+
+    def _follows(self, rows: list) -> tuple | None:
+        found = next((m for row in rows if (m := re.fullmatch(rf"<!-- agent-{self.kind}-follows ({_NAME})#([1-9][0-9]{{0,8}}) -->", row))), None)
+        return (found.group(1), int(found.group(2))) if found else None
+
     def comment(self, repo: str, issue: int, item: str, project: str, ref: str, run: int, by: str = "", ghost: dict | None = None,
-                vouched: bool = False, call: str = "") -> str:
+                vouched: bool = False, call: str = "", fills: bool = False, follows: tuple | None = None, own: bool = False) -> str:
         """The ledger comment. `call`: the founders' call and line the item
         came from (agentlib/thread.py), on a line of its own after the vouch
-        line, where a reader of the first line never looks."""
+        line, where a reader of the first line never looks. `fills`: the same
+        for `fills_line`, after it. `follows`: the same for `follows_line`, after that. `own`: `own_line`, last."""
         return (f"{self.marker(repo, issue, item, project, ref, run, by, ghost)}\n" + (f"{self.vouch_line}\n" if vouched else "")
-                + (f"{thread.ledger_line(call)}\n" if call else "")
+                + (f"{thread.ledger_line(call)}\n" if call else "") + (f"{self.fills_line}\n" if fills else "")
+                + (f"{self.follows_line(*follows)}\n" if follows else "") + (f"{self.own_line}\n" if own else "")
                 + f"{repo}#{int(issue)}: mirrored from {self.name} {ref} for a ghost" + (" (its `agent-may-edit` lines count)" if vouched else ""))
 
     def lines(self, comments: list[dict], author: str) -> list[dict]:
         """Every well-formed line of this source's ledger written by
         `author` and never edited, oldest first: {repo, issue, item,
-        project, ref, run, at, vouched, call}. `call`: the founders' call
-        and line the item came from, or None. `vouched`: the line's second line
+        project, ref, run, at, vouched, call, fills, follows, own}. `own`: it has `own_line`. `follows`: (repo, issue) or None. `call`: the founders' call
+        and line the item came from, or None. `fills`: it has `fills_line`. `vouched`: the line's second line
         is `vouch_line` (the issue keeps the item's `agent-may-edit:`
         lines). Whether the run that wrote a line checks out is the
         caller's to ask."""
@@ -193,7 +225,9 @@ class Source:
             out.append({"repo": match.group(1), "issue": int(match.group(2)), "item": match.group(3), "project": match.group(4), "ref": match.group(5),
                         "run": int(match.group(6)), "at": at, "by": match.group(7) or "",
                         "ghost": {"id": match.group(8), "assigned_by": match.group(9)} if match.group(8) else None,
-                        "vouched": len(rows) > 1 and rows[1] == self.vouch_line, "call": thread.from_ledger(body)})
+                        "vouched": len(rows) > 1 and rows[1] == self.vouch_line, "call": thread.from_ledger(body),
+                        "fills": self.fills_line in rows[1:4], "follows": self._follows(rows[1:5]),
+                        "own": self.own_line in rows[1:6]})
         out.sort(key=lambda e: e["at"])
         return out
 
@@ -222,20 +256,38 @@ class Source:
             "---",
             self.footer_start,
             (f"{self.name} item: [{item['ref']}]({url}) ({item['id']})" if url else f"{self.name} item: {item['ref']} ({item['id']})"),
-            f"The task is the item's title and description as they were when this issue was filed: later edits in {self.name} do not reach it. "
-            "What happens here is written back to the item.",
+            self.task_line,
         ]
+        if item.get("order"):
+            # What it was marked when it was filed (agentlib/workorder.py `line`).
+            footer.append(item["order"])
         if vouched and protected.opt_ins(text):
             footer.append(f"Its `{protected.OPT_IN}` lines count: everyone who wrote the item's description is a member of the {self.name} workspace.")
         body = text + "\n\n" + "\n".join(footer)
         return body, tasks.hidden_text(ticket_title(item), body, system_text=True)
 
+    @property
+    def task_line(self) -> str:
+        """What the footer says of the task, and where a word to the ghost at work goes (docs/sessions.md, "Comments that steer")."""
+        return (f"{self.task_line_before.removesuffix('. What happens here is written back to the item.')}, and neither does a comment there. "
+                "A comment on this issue does, by someone who may start the ghosts' work: once, at the ghost's next step or run. "
+                "What happens here is written back to the item.")
+
+    @property
+    def task_line_before(self) -> str:
+        """The same line as every ticket filed until 2026-12-27 has it."""
+        return (f"The task is the item's title and description as they were when this issue was filed: later edits in {self.name} do not reach it. "
+                "What happens here is written back to the item.")
+
     def same_ticket(self, issue: dict, item: dict, url: str, vouched: bool = False) -> bool:
         """Is this open issue the one an earlier tick filed for this item and
         then died before writing it down? Its body must be exactly what
-        `ticket_body` writes for the item now. Who opened it and its labels
-        are the caller's to check."""
-        return str(issue.get("body") or "").replace("\r\n", "\n") == self.ticket_body(item, url, vouched)[0]
+        `ticket_body` writes for the item now, but for the line of what it was
+        marked: a mark changed since makes it no other ticket, and nor does
+        the footer's line as it was before (`task_line_before`). Who opened
+        it and its labels are the caller's to check."""
+        bare = lambda body: workorder.without_line(body.replace("\r\n", "\n").replace(self.task_line_before, self.task_line))  # noqa: E731
+        return bare(str(issue.get("body") or "")) == bare(self.ticket_body(item, url, vouched)[0])
 
     def mirrors(self, issue: dict, item_id: str) -> bool:
         """Does this issue's body name this item in the footer the system
@@ -252,11 +304,13 @@ class Source:
         its shape, for the configured projects or teams only: ([item],
         [warning]). Each item: {id, project_id, project, ref, sequence_id,
         name, text, truncated, labels, state, ready_by, assignees,
-        assigned_by, written_by, fingerprint}. `ready_by` and `assigned_by`
+        assigned_by, state_by, written_by, fingerprint}. `ready_by` and `assigned_by`
         (who handed it over by the ready label, or by assigning it to a
         ghost's account): {id, name, role, bot, at} (and `ghost` for
         `assigned_by`: the roster id, or `ghosts` for the shared account), or
-        None. `written_by` is who wrote the description, each with their role
+        None. `state_by`: who last moved the item's state, and when, in the
+        same shape ({id, name, role, bot, at}), or None (Plane only; the
+        broker reads it from the item's activity log). `written_by` is who wrote the description, each with their role
         ([{id, role}]), or None when the broker could not tell.
         Nothing in it is trusted: the names and the description are text
         workspace members wrote."""
@@ -317,7 +371,8 @@ class Source:
                     "id": item_id, "project_id": project["id"], "project": identifier, "ref": f"{identifier}-{sequence}", "sequence_id": sequence,
                     "name": name, "text": self.text(description), "truncated": raw.get("truncated") is not False, "labels": labels,
                     "state": {"name": _text(state.get("name"), 100) or "", "group": state["group"]}, "ready_by": by,
-                    "assignees": assignees[:10], "assigned_by": assigned_by, "written_by": written,
+                    "key": _text(raw.get("key"), 220) or "", "assignees": assignees[:10], "assigned_by": assigned_by, "state_by": _who(raw.get("state_by")), "written_by": written,
+                    "linked": linked_ids(raw),
                     "fingerprint": fingerprint(name, description, labels),
                 })
         return items, warnings
@@ -340,6 +395,41 @@ SOURCES = (PLANE, LINEAR)
 
 def by_kind(kind: str) -> Source | None:
     return next((source for source in SOURCES if source.kind == kind), None)
+
+
+def linked_ids(raw: dict) -> dict:
+    """{source kind: the item's id there} of a tracker item that is another
+    tracker's, copied by the account broker (broker/linearsync.py)."""
+    linked = raw.get("linked")
+    return {kind: ident for kind, ident in linked.items() if by_kind(kind) is not None and isinstance(ident, str) and _UUID_RE.match(ident)} \
+        if isinstance(linked, dict) else {}
+
+
+def synced_twice(docs: dict, cfg) -> tuple[dict, list[str]]:
+    """(the documents, what to say): where the broker copies a team's issues
+    from Linear into a Plane project and business.yml takes work from both,
+    each issue would be filed twice. So nothing new is taken from either,
+    the project and the team are left out of the documents, until one is off;
+    what ghosts already took is followed as always."""
+    out, said = dict(docs), []
+    for project in (docs.get("plane") or {}).get("projects") or []:
+        synced = project.get("synced_from") if isinstance(project, dict) else None
+        for kind, teams in (synced.items() if isinstance(synced, dict) else ()):
+            other, plane = by_kind(kind), PLANE.settings(cfg)
+            theirs = other.settings(cfg) if other is not None and other is not PLANE else None
+            if theirs is None or plane is None or not isinstance(teams, list) or plane.project(project.get("identifier")) is None:
+                continue
+            both = [team for team in teams if isinstance(team, str) and theirs.project(team) is not None]
+            if not both:
+                continue
+            names = ", ".join(both)
+            for key, gone in (("plane", {project["identifier"]}), (kind, set(both))):
+                if isinstance(out.get(key), dict):
+                    out[key] = {**out[key], "projects": [p for p in out[key].get("projects") or [] if not (isinstance(p, dict) and p.get("identifier") in gone)]}
+            said.append(f"no new work is taken from {other.name} {other.container} {names} or Plane project {project['identifier']}: the account broker copies "
+                        f"{names} into {project['identifier']}, so each issue would be filed twice. Turn one off: `tickets.{kind}` for {names} in business.yml "
+                        f"to work from Plane, or the broker's `{kind}.sync` to go on working from {other.name}")
+    return out, said
 
 
 def _who(raw) -> dict | None:
@@ -367,6 +457,8 @@ def vouched(item: dict, by: dict | None = None) -> bool:
 
 
 VOUCH_RE = re.compile(rf"\A(?:plane|linear):{_UUID}\Z")
+OWN = ":own"
+FILED_RE = re.compile(rf"\Afiled:(?:plane|linear):{_UUID}(?:{OWN})?\Z")
 
 
 def trusted_line(gh, cfg, repo: str, issue: int, now=None) -> dict | None:
@@ -389,11 +481,19 @@ def trusted_line(gh, cfg, repo: str, issue: int, now=None) -> dict | None:
             if line["repo"] != repo or line["issue"] != int(issue):
                 continue
             if branch is None:
-                branch = gh.repo(cfg.org, cfg.control_repo).get("default_branch") or "main"
+                branch = starts.own_branch(gh, cfg.org, cfg.control_repo)
             if starts.checked_run(gh, cfg.org, cfg.control_repo, line["run"],
                                   gh.workflow_run(cfg.org, cfg.control_repo, line["run"]), (starts.TICK,), branch, at=line["at"]):
                 return dict(line, kind=source.kind)
     return None
+
+
+def trusted_follows(gh, cfg, repo: str, issue: int, now=None) -> list:
+    """For the work run: the tickets this issue continues, the nearest first
+    (agentlib/beforework.py); [] when it continues none. Each step comes from
+    that ticket's own line that counts (`trusted_line`)."""
+    from . import beforework
+    return beforework.chain(lambda name, number: (trusted_line(gh, cfg, name, number, now) or {}).get("follows"), repo, issue)
 
 
 def trusted_vouch(gh, cfg, repo: str, issue: int, now=None) -> str:
@@ -403,6 +503,31 @@ def trusted_vouch(gh, cfg, repo: str, issue: int, now=None) -> str:
     lines of an issue the bot opened count (agentlib/task.py)."""
     line = trusted_line(gh, cfg, repo, issue, now)
     return f"{line['kind']}:{line['item']}" if line and line["vouched"] else ""
+
+
+def trusted_filed(gh, cfg, repo: str, issue: int, now=None) -> str:
+    """For the work run: `trusted_vouch`'s answer, or `filed:<kind>:<item>` when the line that counts says the system filed
+    this issue but not that its `agent-may-edit:` lines count. Those stay shut; its "Done when" may open the existing tests
+    (agentlib/filedtests.py)."""
+    line = trusted_line(gh, cfg, repo, issue, now)
+    return f"{line['kind']}:{line['item']}" if line and line["vouched"] else filed_as(line) if line else ""
+
+
+def filed_as(line: dict) -> str:
+    """`filed:<kind>:<item>` of a line whose item nobody handed over: a job's finding in the job's words, or what the lead
+    promoted, which only the workspace's members and the system's own account ever wrote (groom.py `writers`). '' for one
+    that a person or a bot made ready: who wrote that is not known here. With `:own` at its end when the line says VECTOR
+    filed the item itself (`own_line`)."""
+    return "" if line["by"] else f"filed:{line['kind']}:{line['item']}{OWN if line.get('own') else ''}"
+
+
+def trusted_subject(gh, cfg, repo: str, issue: int, now=None) -> str:
+    """For the work run: the work's identity in the tracker, `plane:<REF>`
+    (agentlib/planeitem.py `subject`), when the line that counts for this
+    issue (`trusted_line`) is a Plane line; '' otherwise. The pull request
+    names the item by it (docs/plane.md, "Starting from the item")."""
+    line = trusted_line(gh, cfg, repo, issue, now)
+    return f"plane:{line['ref']}" if line and line["kind"] == "plane" else ""
 
 
 def trusted_call(gh, cfg, repo: str, issue: int, now=None) -> str:
@@ -525,16 +650,6 @@ def html_text(value: str) -> str:
     return parser.text()
 
 
-def html_text(value: str) -> str:
-    parser = _Text()
-    try:
-        parser.feed(str(value or ""))
-        parser.close()
-    except Exception:  # noqa: BLE001  (a parser that gives up gives no text)
-        return ""
-    return parser.text()
-
-
 _IMAGE = re.compile(r"!\[[^\]\n]{0,500}\]\([^)\n]{0,2000}\)")
 
 
@@ -603,8 +718,23 @@ UPDATE_LANES = ("none", "needs-owner", "queued", "for:lead", "for:coordinator")
 SHIPPING_LABELS = ("pin", "roll", "publish", "check", "none")
 
 
+# The labels an update may add by name (broker.py `_HANDOFF_LABEL_RE`): a
+# handoff record's `handoff` and `stop:<reason>` (planeitem.py `handoff_labels`).
+HANDOFF_LABEL_RE = re.compile(r"handoff|stop:(?:done|needs-answer|blocked|ci|quota|model|environment|turn_limit|out-of-scope|failed)")
+
+
+# The families of the system's comments an update may edit in place (broker
+# linear.py `REPLACE_FAMILIES`): `asked`, the lead's question on its item.
+REPLACE_FAMILIES = ("asked",)
+
+# The broker's parse_plane_updates enforces this limit for both trackers.
+_UPDATE_TEXT_LIMIT = 4000
+
+
 def update(item: dict | str, project: str, key: str, text: str, links=(), state: str = "", assignee: str = "", ghost: str = "", lane: str = "",
-           intake_copy: str = "", intake: str = "", repo: str = "", done_when: str = "", blocked_by=(), shipping: str = "") -> dict:
+           intake_copy: str = "", intake: str = "", repo: str = "", done_when: str = "", blocked_by=(), shipping: str = "", ready: str = "", drop=(),
+           replace: str = "", unlabel=(), title: str = "", module: str = "", labels=(), order: str = "", facts=(), due: str = "", rescope=None,
+           if_unchanged: str = "", if_wanted: str = "", reopen: str = "") -> dict:
     """One update for the broker (broker.py `parse_plane_updates`, which the
     Linear routes take too). `assignee`: "" (no change), a tracker user's
     id (Plane: the item's bot assignees are replaced by that member; Linear:
@@ -618,10 +748,33 @@ def update(item: dict | str, project: str, key: str, text: str, links=(), state:
     (Plane): the step a merged change waits for (`pin`, `roll`, `publish`,
     `check`), as the item's one `shipping:<step>` label, or `none` to take
     it off (docs/plane.md, "Shipping"); sent only to a broker whose items
-    say `shipping: true`. Each is left out of the update when empty, for a
-    broker from before it."""
+    say `shipping: true`. `ready`: the business's ready label, put on after
+    a new comment only (a founder's "go", docs/lead.md "Questions for the
+    founders"; on Linear `repo` then adds the repository's label too). `replace`: a family of
+    the system's comments (`asked`, the lead's question; the key starts with it): the item's
+    earlier comment of that family is edited in place to this one's words, and only when it has
+    none is a new one made (docs/lead.md, "Asking again"). `unlabel`: labels taken off by name once the
+    comment is on the item (the `reask` label, with a `replace` only). `title`: the item's title set to
+    this once the comment is on the item (posted or already there), the lead's title rewritten for its
+    figures (docs/lead.md, "The item's title"). `module` (Plane): the item added to that catalog module
+    when it is in none (its line of work); sent only to a broker whose items say `modules: true`.
+    `labels` (Plane): a handoff record's labels added by name once the comment is on the item, `handoff`
+    and one `stop:<reason>` (planeitem.py `handoff_labels`; it replaces the item's other `stop:` label);
+    sent only to a broker whose items say `add_labels: true`. `order` (Plane): when the item goes, a
+    person's word (workorder.py `WORDS`): `this-first`, `not-now`, `clear`, or a priority; sent only to a
+    broker whose items say `order: true`. `facts` (Plane): what the item is worth, one label each of its
+    goal, impact and size (worth.py `FACT_RE`), and `due`, a day set while it has none; both sent only to
+    a broker whose items say `facts: true`. `rescope` (Plane): VECTOR's narrower
+    words for the same item, {from, title, why, done_when}, put above its text (docs/lead.md, "Moving
+    stopped work on"); sent only to a broker whose items say `rescopes: true`. `if_unchanged`
+    (Plane): the item's `updated_at` as this tick read it: the broker leaves an item changed since as it
+    is, and the next tick decides anew; only from a broker that says `given_at` (agentlib/idleghost.py). `if_wanted` (Plane): another
+    item's reference; the broker leaves the update out when that one is cancelled or gone by then. `reopen`
+    (Plane): this takes a closed item back: `system` only when no person closed it, by Plane's own log, or
+    `anyone`; sent only to a broker whose items say `reopens: true`.
+    Each is left out of the update when empty, for a broker from before it."""
     item_id = item["id"] if isinstance(item, dict) else item
-    out = {"project": project, "item": item_id, "key": key, "text": text[:4000], "links": [dict(link) for link in links][:3], "state": state}
+    out = {"project": project, "item": item_id, "key": key, "text": text[:_UPDATE_TEXT_LIMIT], "links": [dict(link) for link in links][:3], "state": state}
     if assignee:
         out["assignee"] = assignee
     if ghost and re.fullmatch(_GHOST, ghost):
@@ -639,6 +792,76 @@ def update(item: dict | str, project: str, key: str, text: str, links=(), state:
         out["blocked_by"] = refs           # Plane's own blocked-by relations (docs/lead.md, "What a ticket waits on"), sent in a batch of their own
     if shipping in SHIPPING_LABELS:
         out["shipping"] = shipping
+    if ready and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}", ready):
+        out["ready"] = ready
+        # ... and the labels that made it a question (`needs-founder`), taken off in the same change.
+        names = [d for d in dict.fromkeys(drop or ()) if isinstance(d, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}", d)][:5]
+        if names:
+            out["drop"] = names
+    if replace in REPLACE_FAMILIES and key.startswith(replace + "/"):
+        out["replace"] = replace
+        names = [n for n in dict.fromkeys(unlabel or ()) if isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}", n)][:5]
+        if names:
+            out["unlabel"] = names
+    names = [n for n in dict.fromkeys(labels or ()) if isinstance(n, str) and HANDOFF_LABEL_RE.fullmatch(n)][:2]
+    if names and sum(1 for n in names if n.startswith("stop:")) <= 1:
+        out["labels"] = names
+    if order in workorder.WORDS:
+        out["order"] = order
+    names = [n for n in facts or () if isinstance(n, str) and worth.FACT_RE.fullmatch(n)]
+    if names and len({n.partition(":")[0] for n in names}) == len(names):
+        out["facts"] = names
+    if due and workorder.day_of(due):
+        out["due"] = due
+    if title and len(title) <= 255 and "\n" not in title:
+        out["title"] = title
+    if if_unchanged:
+        out["if_unchanged"] = if_unchanged
+    if if_wanted:
+        out["if_wanted"] = if_wanted
+    if reopen:
+        out["reopen"] = reopen
+    if rescope:
+        out["rescope"] = {name: " ".join(str(rescope[name]).split()) for name in ("from", "title", "why", "done_when")}
+    if module and len(module) <= 200 and "\n" not in module and module.strip():
+        out["module"] = module
     if done_when:
         out["done_when"] = " ".join(done_when.split())[:400]      # appended to the item while it has no "Done when" (the lead's grooming)       # a person's accept or decline of a proposal in the intake (docs/sessions.md, "Choices")
     return out
+
+
+def handover_update(kind: str, item: str, project: str, record: dict, *, assignee: str = "") -> dict:
+    """Build one broker update for a native Plane item or Linear issue id.
+
+    The caller resolves the tracker assignee. Pass a member UUID, Linear's
+    app delegate, or an empty string to leave assignment alone. On Plane a
+    ghost recipient is the comment author, as in the ladder hand-over.
+    """
+    if kind not in ("plane", "linear"):
+        raise handover.Invalid("tracker: expected plane or linear")
+    if not isinstance(item, str) or not _UUID_RE.fullmatch(item):
+        raise handover.Invalid("item: expected a tracker UUID")
+    if not isinstance(project, str) or not (
+        _UUID_RE.fullmatch(project) or (kind == "linear" and re.fullmatch(r"[A-Z0-9]{1,12}", project))
+    ):
+        raise handover.Invalid("project: expected a UUID or a Linear team key")
+    if not isinstance(assignee, str) or not (
+        assignee == "" or _UUID_RE.fullmatch(assignee) or (kind == "linear" and assignee == "app")
+    ):
+        raise handover.Invalid("assignee: expected a member UUID, Linear app, or empty string")
+
+    text = handover.render(record)
+    if len(text) > _UPDATE_TEXT_LIMIT:
+        raise handover.Invalid(f"hand-over comment: at most {_UPDATE_TEXT_LIMIT} characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise handover.Invalid("hand-over comment: expected valid Unicode") from None
+
+    # The broker deduplicates on (item, key). Each task sequence gets its own
+    # comment, and the same record can be submitted again with the same key.
+    task_path = record["task"].replace("#", "/")
+    key = f"handover/{task_path}/{record['seq']}"
+    recipient = record["to"]
+    ghost = recipient["id"] if kind == "plane" and recipient["kind"] == "ghost" else ""
+    return update(item, project, key, text, assignee=assignee, ghost=ghost)

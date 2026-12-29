@@ -70,6 +70,41 @@ class Keep(unittest.TestCase):
         self.assertEqual([c["ref"] for c in project["keep"]["closed"]], ["ACME-4"])
         self.assertNotIn("backlog", project, "the backlog only when asked")
 
+    def test_an_intake_proposal_says_whether_a_member_filed_it_in_the_app(self):
+        def proposal(n, **extra):
+            detail = {"id": g.wid(n), "sequence_id": n, "name": f"Proposal {n}", "labels": [], "created_at": g.RECENT, "updated_at": g.RECENT}
+            entry = {"status": -2, "issue_detail": detail}
+            for key, value in extra.items():
+                (detail if key == "created_by" else entry)[key] = value
+            return entry
+        self.plane.intake = [proposal(11, created_by=g.MEMBER), proposal(12, created_by=g.VECTOR, source="IN_APP"),
+                             proposal(13, created_by=g.MEMBER, source="FORMS"), proposal(14, created_by=g.MEMBER, source="EMAIL"),
+                             proposal(15, created_by="99999999-9999-4999-8999-999999999999"), proposal(16)]
+        (project,) = self.items(keep=True)["projects"]
+        found = {c["ref"]: c["by_member"] for c in project["keep"]["cards"]}
+        self.assertEqual(found, {"ACME-11": True, "ACME-12": True, "ACME-13": False, "ACME-14": False, "ACME-15": False, "ACME-16": False},
+                         "a member or a ghost in the app; never a form, a mail, a stranger or no one named")
+
+    def test_a_closed_item_the_system_made_carries_its_key(self):
+        """A security rotate card the owner cancelled is recorded by its key (docs/security-ghost.md)."""
+        self.plane.add(4, state=g.DONE, updated=g.RECENT, system=True, key="security/" + "a" * 16)
+        self.plane.add(5, state=g.DONE, updated=g.RECENT)
+        (project,) = self.items(keep=True)["projects"]
+        rows = {c["ref"]: c for c in project["keep"]["closed"]}
+        self.assertEqual(rows["ACME-4"]["key"], "security/" + "a" * 16)
+        self.assertNotIn("key", rows["ACME-5"], "a person's item has no key")
+
+    def test_an_open_card_the_system_made_carries_its_key(self):
+        """An old one-finding security card the owner declined is closed by its key (docs/security-ghost.md)."""
+        self.plane.add(1, labels=[OWNER_LANE], system=True, key="security/" + "b" * 16)
+        self.plane.add(2, labels=[OWNER_LANE])
+        self.plane.intake = [{"status": -2, "issue_detail": {"id": g.wid(6), "sequence_id": 6, "name": "Old", "labels": [], "external_source": "ghosts",
+                                                              "external_id": "security/" + "c" * 16, "created_at": g.RECENT, "updated_at": g.RECENT}}]
+        (project,) = self.items(keep=True)["projects"]
+        cards = {c["ref"]: c for c in project["keep"]["cards"]}
+        self.assertEqual((cards["ACME-1"]["key"], cards["ACME-6"]["key"]), ("security/" + "b" * 16, "security/" + "c" * 16))
+        self.assertNotIn("key", cards["ACME-2"], "a person's item has no key")
+
     def test_without_keep_nothing_changes(self):
         self.plane.add(1, labels=[OWNER_LANE])
         (project,) = self.items()["projects"]
@@ -82,8 +117,11 @@ class Keep(unittest.TestCase):
                    "evidence": "app#4", "lane": ""}
         self.assertIsNotNone(broker.parse_lead_request(json.dumps(request).encode(), "example"))
         self.assertIsNotNone(broker.parse_lead_request(json.dumps({**request, "decision": "agent", "evidence": "", "lane": "coordinator"}).encode(), "example"))
+        # The lead's best model decided after the two differed, and which of the two it took.
+        self.assertIsNotNone(broker.parse_lead_request(json.dumps({**request, "agreement": "split", "sided": "own"}).encode(), "example"))
+        self.assertIsNotNone(broker.parse_lead_request(json.dumps({**request, "agreement": "split", "read": "a" * 16}).encode(), "example"))
         for bad in ({"evidence": ""}, {"decision": "owner"}, {"decision": "agent", "evidence": ""}, {"lane": "lead"}, {"repo": "app"},
-                    {"key": "keep/ACME-1/today"}, {"agreement": "split"}):
+                    {"key": "keep/ACME-1/today"}, {"agreement": "other"}, {"sided": "own"}, {"read": "a" * 16}, {"agreement": "split", "read": "x"}, {"decision": "split", "evidence": ""}, {"agreement": "one-reading"}):
             self.assertIsNone(broker.parse_lead_request(json.dumps({**request, **bad}).encode(), "example"), bad)
 
 

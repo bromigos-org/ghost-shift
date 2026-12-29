@@ -13,6 +13,8 @@ image; standard library only, and nothing of sessions.py.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 
 import overview  # beside this file
@@ -83,6 +85,20 @@ def _acts_more(current: dict, to: dict) -> list:
     return out
 
 
+def template_acts(meta: dict) -> list:
+    """What a job from this template does by itself, in the words the owner confirms."""
+    return _acts_more({"auto_start": False, "may_file": 0, "file_to": "github"}, {k: meta[k] for k in ("auto_start", "may_file", "file_to") if meta.get(k)})
+
+
+def _confirmed(detail: dict, words: list) -> dict:
+    """The change with the words the owner confirmed for it, if there were any, and the SHA-256 that ties them to exactly this change. The
+    forge's merge lane works that out again (scripts/agentlib/jobtext.py `confirmation`; tests/test_schedact.py holds the two to each other)."""
+    if not words:
+        return detail
+    whole = json.dumps([detail, words], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {**detail, "confirmed": {"words": words, "sha256": hashlib.sha256(whole.encode()).hexdigest()}}
+
+
 def check(kind: str, job_id: str, data: dict, rows: list) -> dict:
     """The change as the tick carries it out: {job, from, to} (and for a
     duplicate `new_id`, `name`), or Refused with the reason."""
@@ -128,7 +144,8 @@ def check(kind: str, job_id: str, data: dict, rows: list) -> dict:
         more = _acts_more(current, to)
         if more and data.get("confirm") is not True:
             raise Refused(400, "confirm_needed", " ".join(more) + " Send confirm: true to switch it on.")
-        return {"job": job_id, "from": {k: current[k] for k in to}, "to": to}
+        before = {k: current[k] for k in to}
+        return _confirmed({"job": job_id, "from": before, "to": to}, more)
     if kind == "duplicate_job":
         taken = {r[0] for r in rows}
         new_id = data.get("new_id")
@@ -183,7 +200,9 @@ def check_add(data: dict, rows: list, templates: dict) -> dict:
         if data["model"] not in MODELS:
             raise Refused(400, "bad_request", "The model is local, gateway or frontier.")
         to["model"] = data["model"]
-    return {"job": template_id, "template": template_id, "new_id": new_id, "name": name, "from": {}, "to": to}
+    detail = {"job": template_id, "template": template_id, "new_id": new_id, "name": name, "from": {}, "to": to}
+    # Not asked for yet: without it a job that acts by itself is added as before at GitHub, and on the forge it is a person's to merge.
+    return _confirmed(detail, template_acts(meta) if data.get("confirm") is True else [])
 
 
 def with_words(schedule, tz_fallback: str | None = None, now=None):
@@ -231,6 +250,19 @@ def words_of(kind: str, detail: dict, tz: str | None) -> str:
     return line[:1].upper() + line[1:]
 
 
+def seat_words(detail: dict) -> str | None:
+    """Who made a change from VECTOR's account, in words (sessions.by_words):
+    "A session using VECTOR's account", with who it says asked, or "VECTOR
+    for <name>" for a person's own VECTOR."""
+    if detail.get("via") == "vector":
+        # A person's own VECTOR, by delegation (docs/sessions.md, "A person's VECTOR (delegation)").
+        name = detail.get("for_name")
+        return f"VECTOR for {name}" if isinstance(name, str) and name else "VECTOR for a person"
+    who = {"coordinator": "A session using VECTOR's account", "vector": "VECTOR"}.get(detail.get("by"))
+    name = detail.get("asked_by_name")
+    return f"{who}, asked by {name}" if who and isinstance(name, str) and name else who
+
+
 def change_row(slug: str, row, sub: str | None, tz: str | None) -> dict:
     """One change as the screens follow it: pending, applied (with the
     pull request), or refused (with the reason)."""
@@ -247,4 +279,32 @@ def change_row(slug: str, row, sub: str | None, tz: str | None) -> dict:
             "from": detail.get("from"), "to": detail.get("to"), "new_id": detail.get("new_id"),
             "words": words_of(kind, detail, tz) if kind in KINDS else None,
             "line": line, "pr": {"number": number, "url": url} if url else None,
-            "by": "you" if sub and by == sub else "an owner", "at": overview.iso(created), "updated_at": overview.iso(updated)}
+            "by": ("VECTOR for you" if detail.get("via") == "vector" else "you") if sub and by == sub else (seat_words(detail) or "an owner"), "at": overview.iso(created), "updated_at": overview.iso(updated)}
+
+
+# The branch of the pull request that makes a change where the control repository lives on the lab's forge: scripts/agentlib/jobtext.py
+# `branch_of` names it after the choice (docs/schedules.md, "When the control repository lives on the forge").
+CHOSEN = re.compile(r"schedule-edit/([a-z0-9][a-z0-9-]{0,48})-([0-9a-hjkmnp-tv-z]{8})")
+
+
+def owners_change(conn, tenant_id: str, branch: str) -> dict | None:
+    """The one choice this branch is named after, for the forge's merge lane, or None: what was chosen, whether an owner chose it (they are one
+    still) and by their own hand (never VECTOR's account, or a session's, in their name), whether it waits, and whether it is the newest for its
+    job. It decides nothing: the lane does (scripts/agentlib/approvals.py `_not_an_owners`)."""
+    named = CHOSEN.fullmatch(branch)
+    if named is None:
+        return None
+    rows = conn.execute(
+        "SELECT c.id, c.kind, c.detail, c.state, c.created_at, m.role, e.actor, "
+        "NOT EXISTS (SELECT 1 FROM choice l WHERE l.tenant_id = c.tenant_id AND l.kind = ANY(%s) AND l.tenant_seq > c.tenant_seq "
+        "AND (l.detail->>'job' = c.detail->>'job' OR l.target = c.target)) "
+        "FROM choice c LEFT JOIN member m ON m.tenant_id = c.tenant_id AND m.sub = c.sub "
+        "LEFT JOIN event e ON e.tenant_id = c.tenant_id AND e.session_id = c.session_id AND e.seq = c.seq "
+        "WHERE c.tenant_id = %s AND c.kind = ANY(%s) AND c.detail->>'job' = %s AND substr(c.id, 5, 8) = %s LIMIT 2",
+        (list(KINDS), tenant_id, list(KINDS), named.group(1), named.group(2))).fetchall()
+    if len(rows) != 1:
+        return None                     # none, or two whose ids begin alike: neither is known to be meant
+    choice_id, kind, detail, state, at, role, actor, newest = rows[0]
+    own_hand = isinstance(actor, dict) and actor.get("kind") == "person" and "via" not in actor and not {"by", "via"} & set(detail)
+    return {"id": choice_id, "kind": kind, "detail": detail, "state": state, "at": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "owner": role == "owner",
+            "own_hand": own_hand, "newest": newest}

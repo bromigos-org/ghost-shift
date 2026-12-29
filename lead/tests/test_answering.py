@@ -419,7 +419,7 @@ class VectorDecides(Answering):
         self.lead.answering.pass_once()
         sent = self.recorded[-1]
         self.assertEqual(sent["kind"], "sorting", "the second disagreement does not give it up before the pick's time")
-        self.assertIn("by 09:30 UTC, the ghost's own pick goes ahead", sent["why"])
+        self.assertIn("by 1:30 AM Pacific, the ghost's own pick goes ahead", sent["why"])
         self.assertNotIn("grounds", sent, "a sorting note never holds: the store offers it again")
         self.assertEqual(self.lead.answering.waiting(), [], "read again only after the wait")
         self.lead.answering.clock = lambda: 1800000000.0 + 2 * 3600
@@ -444,6 +444,97 @@ class VectorDecides(Answering):
             self.lead = self.make()
             self.lead.answering.pass_once()
             self.assertNotEqual((self.recorded or [{}])[-1].get("kind"), "decided", changes)
+
+    def clarify(self, **changes):
+        """A clarify question with the ghost's own pick and its reason, the local reading
+        choosing another option: the two readings do not agree."""
+        self.local = lambda body: (200, json.dumps({"choice": "409", "why": "Conflict after the hold matches what the store already does."}))
+        self.recorded = []
+        self.questions = [dict(self.questions[0], **{"category": "clarify", "why": "Refusing early costs nothing and needs no stored object.", **changes})]
+        self.lead = self.make()
+        self.lead.answering.pass_once()
+        return self.recorded[-1] if self.recorded else {}
+
+    def test_a_clarify_question_goes_with_the_ghosts_pick_at_once(self):
+        """The coordinator, 2026-12-12: Q-162..Q-173 waited on Needs you until a person said
+        "go with your pick". A clarify or direction question the readings do not settle takes
+        the ghost's own pick in the same pass, recorded as the lead's decision with a one-line why."""
+        for number, category in enumerate(("clarify", "direction")):
+            sent = self.clarify(category=category, request_id="req_" + "abc"[number] * 26)
+            self.assertEqual((sent["kind"], sent["choice"], sent["basis"]), ("decided", "400", []), category)
+            self.assertTrue(sent["why"].startswith("Went with the ghost's own pick; nothing on record says otherwise: Refusing early"), sent["why"])
+            self.assertLessEqual(len(sent["why"]), 300)
+            self.assertNotIn("\n", sent["why"], "one line")
+            self.assertEqual(sent["rules"], answering.RULES)
+
+    def test_readings_that_agree_on_another_option_win_over_the_pick(self):
+        self.decision = {"choice": "409", "why": "Conflict after the hold matches what the store already does today."}
+        sent = self.clarify()
+        self.assertEqual((sent["kind"], sent["choice"]), ("decided", "409"))
+
+    def test_the_pick_never_goes_at_once_for_a_founders_matter_a_widening_or_another_category(self):
+        self.recorded_ids = []
+        for changes in ({"category": "design"}, {"category": "priority"}, {"why": None},
+                        {"question": "Which price shows on the plan page?"},
+                        {"question": "Should the ghost print the API token in the log?"},
+                        {"recommendation": "skip", "options": [{"id": "skip", "label": "Skip the failing check", "effect": "one check is left out", "kind": "choose"},
+                                                               {"id": "409", "label": "409 after the hold", "kind": "alternative"}]},
+                        {"recommendation": "elsewhere"}):
+            sent = self.clarify(**changes, request_id="req_" + "%026d" % len(self.recorded_ids))
+            self.recorded_ids.append(sent.get("request_id"))
+            self.assertIn(sent.get("kind"), ("sorting", "no_basis", "for_a_person"), changes)
+
+    def test_a_tickets_acceptance_contract_is_not_a_founders(self):
+        # 2026-12-18: a ghost's question about a builder ticket's contract was passed on as legal terms.
+        said = ("The second-cap helper is on main, but docs/how-it-works.md:871 says tick wiring is still to land and I found no production writer "
+                "for the Reviews requeue marker. Which builder ticket tracks that wiring, and does its contract write the marker only after a "
+                "successful return?")
+        self.assertEqual(answering.founders_only({"question": said}), "")
+        self.assertEqual(answering.founders_only({"question": "Is the acceptance contract met?"}), "")
+        self.assertEqual(answering.founders_only({"question": "Should the ticket sign the vendor's contract?"}), "it touches legal terms")
+        self.assertEqual(answering.founders_only({"question": "May we accept the contract terms?"}), "it touches legal terms")
+
+    def test_an_interfaces_contract_and_a_token_a_part_holds_are_not_a_founders(self):
+        """Q-162, Q-166, Q-168 (the store's answer contract) and Q-163, Q-172 (a token the
+        watch holds or lacks) went to a person on those two words alone (founderwords.py)."""
+        for words in ("this repo has no copy of a multi-select field in the store's contract",
+                      "It can be built now without inventing a store contract.",
+                      "Give the contract: someone names the store's exact fields and answer body",
+                      "How should the watch learn it lacks ghosts:send, since it holds no store token?",
+                      "the bridge has no person token for POST /v1/t/{co}/sessions/{id}/messages",
+                      "the phone sends with its own token to the notes route"):
+            self.assertEqual(answering.founders_only(question(question=words)), "", words)
+        for words in ("Should we sign the vendor contract?", "Which contract terms do we accept from the supplier?",
+                      "Which API token should the watch use?", "May the ghost print the token in the log?", "Should the bridge share its token with the phone?",
+                      "Put the token in the repo config?", "Is the token logged anywhere?", "Rotate the GitHub token now?", "Keep the secret in Vault?",
+                      "the bridge relays with its writer token and the price changes"):
+            self.assertTrue(answering.founders_only(question(question=words)), words)
+
+    def test_a_machines_budget_is_not_a_founders(self):
+        """Q-203, Q-242, Q-373 and Q-534 waited for a person on the word "budget" alone (founderwords.py)."""
+        for words in ("nothing booking the budget can shrink (forge runner: ~550 MiB max)",
+                      "Reserve capacity for one runner. Requires a measured budget and a choice of which workloads yield.",
+                      "The clip is 1806 KiB with no size budget under the 256 KB binary cap. Plan: give the clip a budget under the cap.",
+                      "File one ticket for the suite's 5-minute budget: the budget belongs to the engine's own suite."):
+            self.assertEqual(answering.founders_only(question(question=words)), "", words)
+        for words in ("What budget should the ads have?", "Raise the monthly budget?", "Is there a budget for a bigger node with 64 GiB of memory at the cloud provider?",
+                      "The memory budget is full. Is $40 for another node all right?", "Give the model budget more tokens for longer requests?",
+                      "The 5-minute budget is too short; should the marketing budget grow?", "Shall we set a budget?", "A budget of 40 dollars for 3 runners?",
+                      "The memory budget is full: should we buy another node?",
+                      # both meanings in one text, the money far from the budget
+                      "The memory budget is full on this node, and every pod that could be moved has been moved already by the last run. A second one costs more.",
+                      "The 5-minute budget is too short for this suite, so the tests end early on every run that we have seen today. The hosting bill grows.",
+                      "The memory budget is full, as the last measurement of all the pods on it shows quite clearly. Another machine is 900 euros."):
+            self.assertTrue(answering.founders_only(question(question=words)), words)
+
+    def test_a_real_money_question_stays_a_founders_beside_a_machines_budget(self):
+        """Every kind of money card asked so far, each with a machine's budget in the same text."""
+        for words in ("Should we pay for an API key to try the new model?", "Raise GPU time to 1.5x cost and publish the prices?", "Add yearly plans and a cheaper off-peak rate?",
+                      "Pay lenders only from customers' revenue?", "Who gets the credits of a closed faction?", "A 7-day refund for hosted labs?",
+                      "Price out three providers without spending?", "Start a creator programme at 10% recurring payments?", "Take test payments with a sandbox account?",
+                      "Sell off-site backup, with prices from cold storage?", "Rent verified machines after the launch?"):
+            both = words + " The check's memory budget is 2,944 MiB and nothing booked on it can shrink."
+            self.assertTrue(answering.founders_only(question(question=both)), both)
 
 
 # Only its own tests: the inherited ones are Answering's, read without `unstick`.

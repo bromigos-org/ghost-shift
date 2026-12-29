@@ -37,23 +37,25 @@ repository: its text does not say it is a builder's (`builder_why`), and its
 "Done when" runs no command another repository owns (`other_repo_commands`;
 one whose script is here is filed with the script, `rewrite_commands`).
 
-Best first: what other open items wait on (most first), then the owner's
-priority (urgent, high, ...), then the oldest.
+Best first in the one order of agentlib/workorder.py, which the start line
+shares; `order_key` and `goal_rank` are the order of before 2026-12-17
+(business.yml `work_order: before`).
 
 Standard library only.
 """
 
 from __future__ import annotations
 
+import functools
 import html
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from . import clitools, controlpaths, task as tasks, ticketstyle, trackeritems, triage
+from . import clitools, controlpaths, ghosts, guardwords, protected, task as tasks, ticketstyle, trackeritems, triage
 
-__all__ = ["CYCLE_RANK", "blockers", "words_entry", "done_shape", "fleet_work", "draft_comment", "draft_lines", "BUILDERS_KINDS", "builders", "builders_kind", "private_subject", "done_line", "paths_named", "REASON_WORDS", "SYSTEM_LANES", "parse_text", "waiting", "reasons", "guess_repo", "claims", "parts", "done_by", "in_review_by", "part_by", "stale_step", "order_key", "waited_on",
-           "summary", "waits_on", "acceptance", "other_repo_commands", "other_repo_words", "rewrite_commands", "wiring_item", "wiring_key", "builder_why", "WAITS_KINDS", "report_line", "owner_asked", "restructure", "plane_line", "WHO", "SHORT", "words_line", "WORDS_RULES", "decision_why", "public_body", "private_marks", "sized", "card_words"]
+__all__ = ["CYCLE_RANK", "builder_handoff", "module_for", "blockers", "words_entry", "done_shape", "fleet_work", "draft_comment", "draft_lines", "BUILDERS_KINDS", "RepositoryRoles", "builders", "builders_kind", "private_subject", "done_line", "paths_named", "REASON_WORDS", "SYSTEM_LANES", "parse_text", "waiting", "reasons", "guess_repo", "claims", "parts", "done_by", "in_review_by", "part_by", "stale_step", "moment", "order_key", "waited_on",
+           "summary", "waits_on", "goal_vocabulary", "goal_rank", "acceptance", "other_repo_commands", "other_repo_words", "rewrite_commands", "wiring_item", "wiring_key", "builder_why", "file_wait", "owners_step", "back_order", "held_lines", "FILE_WAITS", "WAITS_KINDS", "report_line", "pipeline_heads", "owner_asked", "SEAT_KEY", "restructure", "plane_line", "WHO", "SHORT", "words_line", "WORDS_RULES", "decision_why", "public_body", "private_marks", "sized", "card_words"]
 
 _HEADINGS = {
     "what this is": "what", "why it matters": "why", "if you accept": "if_accepted", "if we do it": "if_accepted",
@@ -63,6 +65,16 @@ _HEADINGS = {
 _REF = re.compile(r"\b[A-Z][A-Z0-9]{1,11}-[1-9][0-9]{0,8}\b")
 _DEPENDS = re.compile(r"\b(?:depends on|blocked by|waits? (?:on|for)|needs? .{0,20}?first)\b[^.\n]{0,120}", re.I)
 _REPOSITORY = re.compile(r"\bRepository:\s*`?([A-Za-z0-9._-]{0,99}[A-Za-z0-9_-])`?", re.I)
+# The other ways people write it, which until 2026-12-23 nothing read (ticket 345, 509, 734): "Repository. example-co/app (desktop)",
+# "repo: example-co/app", "Repos: app (the screen), site (the form)". Each name may have its owner before it and a remark
+# in brackets after it; the list ends at the first word that is no repository of ours (`declared_repos`).
+# A full stop counts only at a line's or an entry's start: "in one repo. Agents then ..." names none.
+_REPOS_LINE = re.compile(r"(?:\b(?:repositor(?:y|ies)|repos?)[ \t]*:|(?:^|\u00b7)[ \t]*(?:repositor(?:y|ies)|repos?)\.)[ \t]*(?=[`A-Za-z0-9])", re.I | re.M)
+_REPOS_NAME = re.compile(r"`?(?:[A-Za-z0-9._-]+/)?([A-Za-z0-9._-]*[A-Za-z0-9_-])`?(?:\s*\([^()\n]{0,300}\))?(\s*(?:,\s*and\b|,|\band\b|&|\+)\s*)?")
+# Where a part's own text ends and the ticket it is a part of begins, word for word (splitparts.items): what the checks
+# below read of a part ("Done when", "Not yet", a command another repository owns) is the part's alone.
+WHOLE = "The whole ticket, as filed"
+LEFT = "Asked for too, and in no part yet"            # the same, for words of the ticket the lead found no part covers
 _KIND = re.compile(r"\bKind:\s*([a-z][a-z0-9-]{0,30})\b")
 _DONE = re.compile(r"\bdone when\b", re.I)
 _NOT_GHOST = re.compile(r"\bnot a ghost ticket\b", re.I)
@@ -75,6 +87,15 @@ _NOT_YET = re.compile(r"\bwho can start it\s*[:.\u2014-]\s*not yet\b", re.I)
 # reaches the lab's GPUs, so it waits on the lab, never a ghost.
 _LAB_ART = re.compile(r"\blab_only\s*=\s*true\b|\bmade on the lab only\b|\bpainted on the lab(?:'s own)?(?: image)? models\b"
                       r"|\b(?:on|through) the lab's comfyui\b", re.I)
+
+
+def _names_a_lab(text: str, lab_repos, prefix: str = "") -> bool:
+    """Does the text name one of the business's lab repositories (its doctor
+    schedules' `lab_repo`; `comfyui:<name>` with that prefix)? None is
+    named by default: the engine knows no lab by name."""
+    return any(re.search(rf"\b{re.escape(prefix)}{re.escape(name)}\b", text, re.I) for name in lab_repos if name)
+
+
 # ... and only when art is the item's subject (its title says so):
 # a feature that says in passing "emoji and art are made on the lab only" is
 # code a ghost writes (1 Dec 2026).
@@ -95,10 +116,19 @@ REASON_WORDS = {
     "system": "is the system's own proposal (it follows its own path)",
     "system-guard": "is the system's own proposal about a founder's matter or the engine's own guards (a builder's or a person's)",
     "system-cap": "is an accepted proposal of the system's own, and the day's allowance for those is used",
-    "lane": "waits on the lead, the coordinator or the owner",
+    "lane": "waits on the lead or the owner",
+    "alarm-unknown": "is an alert's fix the bus cannot yet say fires (its broker just started and has not read what fires): the next tick decides",
+    "alarm-tried": "is an alert's fix that was tried as often as a ticket is, and its alert fires again: the lead says what is next",
+    "not-now": "a person marked it \"not now\"",
     "assigned": "someone has it (a person, the lead or a named ghost)",
+    "idle-ghost": "still names a ghost that no longer works on it (no run, no open copy, no pull request)",
     "started": "is in progress already",
+    "moved": "its GitHub copy was closed as moved: it waits for the items its work moved to, and closes when they are closed",
+    "copy-closed": "its GitHub copy was closed without a merge, and it went back to the backlog: on the lead's list",
     "no-text": "its text was not read this tick",
+    # The broker read its text but not what blocks it in the tracker (its `blockers_read`): never promoted on a guess that
+    # nothing does; the next tick reads them first.
+    "blockers-unread": "what blocks it in the tracker was not read this tick",
     "no-repo": "does not say which repository",
     "repo-ambiguous": "names more than one repository",
     "repo-not-ghosts": "its repository is not one ghosts work in",
@@ -107,12 +137,15 @@ REASON_WORDS = {
     "style": "falls short of the ticket standard",
     "no-done": "does not say when it is done",
     "owner": "is the owner's to decide",
-    "coordinator": "is the coordinator's to decide",
+    "yes-first": "is a kind of work policy.yml never starts by itself (a release, a migration): the lead or a person says yes first",
     "not-ghost": "says it is not a ghost ticket",
     "waits-on": "waits on something its waits-on lines name that does not hold yet",
-    "control-repo": "is engine work in the repository that runs the ghosts: a builder's",
+    "permission": "names a workflow file, which needs a GitHub permission the ghosts' app doesn't have",
+    "closed-file": "names a file only a person opens to a ghost (it goes by itself once a line of theirs does)",
+    "handoff-over": "is a hand-off whose ticket is closed, so it closes too",
     "open-parts": "has open sub-items (its parts are done first)",
-    "parts-wait": "names more than one repository and waits for the lead's parts, one per repository",
+    "pipeline": "waits for an earlier item of its project, which is worked in order (the lowest-numbered open item first)",
+    "parts-wait": "names no repository, or several, and the lead is asked to name it or split it, one part per repository",
     "split": "was split into parts, one per repository (its parts are filed)",
     "writers": "was written or edited by someone who is not a workspace member",
     "depends": "waits on another open item",
@@ -124,11 +157,14 @@ REASON_WORDS = {
     "public-private-term": "its repository is public, and its text holds something private",
     "waits-for-room": "is decision-ready and waits for a free place (next)",
     "private-subject": "its subject is itself private, so it never goes to a public repository",
+    "private-reading": "its repository is public, and the run that filed it had read the lab or the company's records",
     "not-yet": "its own text says it cannot start yet (\"Who can start it: Not yet\")",
+    "public-words": "its result is a promise, a price or legal words on a public page, which the lead reads first (the owner, where it is not sure)",
     "lab-art": "it is art made on the lab's own models, which no ghost run can reach: it waits on the lab",
+    "fill-cap": "is the system's own proposal the lead would promote while writers stand free, and this tick's free places are filled",
     "public-proposed": "its public issue is drafted and waits for the coordinator's read (public_mode: propose)",
     "other-repo": "its \"Done when\" runs another repository's command, which no ghost here can change or run (sent back to its filer)",
-    "builder": "needs a builder: its own text says no ghost can take it, or it names a closed path",
+    "builder": "its own text says no ghost can take it: the lead reads whether that still holds",
 }
 
 
@@ -145,7 +181,8 @@ def parse_text(title: str, text: str, lab_repos: tuple[str, ...] = ()) -> dict:
     headings (docs/ticket-style.md), the worker's details, and what they
     say: the repository (`Repository:`), the kind (`Kind:`), whether it says
     when it is done, the items it waits on, whether it says it is not a
-    ghost ticket. A field it lacks is ''."""
+    ghost ticket. A field it lacks is ''. `lab_repos`: the business's lab
+    repositories (its doctor schedules' `lab_repo`), for `comfyui:<name>`."""
     plain = _plain(text).replace("**", "")
     fields: dict = {"title": " ".join(str(title or "").split())}
     current = None
@@ -164,48 +201,91 @@ def parse_text(title: str, text: str, lab_repos: tuple[str, ...] = ()) -> dict:
             fields[current] = (fields.get(current, "") + " " + stripped).strip()
     details = fields.get("details", "") or plain
     repository, kind = _REPOSITORY.search(details), _KIND.search(details)
-    depends = [ref for match in _DEPENDS.finditer(plain) for ref in _REF.findall(match.group(0))]
-    fields.update(repository=repository.group(1) if repository else "", kind=kind.group(1) if kind else "", done=bool(_DONE.search(plain)),
-                  depends=sorted(set(depends)), not_ghost=bool(_NOT_GHOST.search(plain)),
-                  not_yet=bool(_NOT_YET.search(plain)),
-                  lab_art=bool(_LAB_ART.search(plain) or any(re.search(rf"\bcomfyui:{re.escape(name)}(?![\w.-])", plain, re.I)
-                               for name in lab_repos)) and bool(_ART_SUBJECT.search(fields.get("title") or "")),
+    own = own_part(plain)
+    depends = [ref for match in _DEPENDS.finditer(own) for ref in _REF.findall(match.group(0))]
+    fields.update(repository=repository.group(1) if repository else "", kind=kind.group(1) if kind else "", done=bool(_DONE.search(own)),
+                  depends=sorted(set(depends)), not_ghost=bool(_NOT_GHOST.search(own)),
+                  not_yet=bool(_NOT_YET.search(own)),
+                  lab_art=bool(_LAB_ART.search(own) or _names_a_lab(own, lab_repos, "comfyui:")) and bool(_ART_SUBJECT.search(fields.get("title") or "")),
                   plain=plain)
     return fields
 
 
-# What the system's own accepted proposal may never start by itself:
-# the engine's own guards stay a builder's or a person's.
-_GUARDS = re.compile(r"(?i)\b(the reviewer|gate reviewer|second review(?:er)?|review cap|max_reviews|start caps?|daily caps?|rate caps?|per_day|per_tick|"
-                     r"open_at_once|gated[- ]paths?|controlpaths|high[- ]risk paths?|the broker|account broker|policy\.yml|business\.yml|kill switch|"
-                     r"LEAD_AUTOSTART|AGENTS_ENABLED|allowed_actors|egress|sandbox limits?)\b")
-# What customers pay or see: a founder's, however it is worded.
-_CUSTOMERS = re.compile(r"(?i)\b(what customers (?:pay|see)|customers? (?:pay|see|are charged)|pricing page|checkout|sign[- ]?ins?|log[- ]?ins?|passwords?)\b")
+# Why a file is not open to ghosts, as the engine itself writes it on a builder's hand-off (preflight.guarded today;
+# the first is how those filed before 2026-12-22 say it). Whole and word for word: other words in their place are the item's.
+_HANDOFF_WHY = re.compile("|".join(re.escape(words).replace(r"\ ", r"\s+") for words in (
+    "it is on the control repository's closed list (a workflow, a file that instructs agents, or code that handles a credential), which no line opens",
+    "it is a workflow file, and no ghost run ever changes one (they hold the repository's credentials)",
+    "it is in a folder workflows live in, which no line opens (they hold the repository's credentials)",
+    "it is a closed engine file (it decides who may approve, handles a credential or scores the work)")))
+
+
+# And which file it was, in the engine's sentence at the start of the card.
+_HANDOFF_NAMES = re.compile(r"\A\s*[A-Za-z0-9._-]+#[0-9]+ needs [\w./-]+(?:, [\w./-]+)* changed, and (?:no ghost may change it|a ghost cannot open it|its run could not)")
+
+
+def handoff_ask(text: str) -> str:
+    """A builder's hand-off without the engine's own words on why its file
+    was closed: "code that handles a credential" held 25 of the 38 the lead
+    had accepted by 2026-12-23, each as if it were about a secret. Nor the
+    file's name there: what the ticket would change in it is said below, or
+    by the ticket it was handed off from. The rest,
+    a ready patch's description with it, is `system_guard`'s to read."""
+    return _HANDOFF_NAMES.sub("", _HANDOFF_WHY.sub("", str(text or "")))
+
+
+# What VECTOR's narrowing writes below a ticket whose words quote another's "Done when": that ticket has none of its own.
+_NOT_ITS_DONE = re.compile(r'\s*That "Done when" is the narrowed ticket\'s, not this item\'s\.')
+
+
+def handoff_fields(card: dict, first: str, lab_repos: tuple[str, ...] = ()) -> dict:
+    """A builder's hand-off read with `first`, the text of the ticket it was
+    handed off from: that ticket says what is asked, and its own "Done when"
+    is taken word for word, a line written for the card giving way to it. The
+    card alone says which file it was and holds the ready patch: until
+    2026-12-23 the lead was asked to write its "Done when" from the title.
+    `filed` is both texts as they stand, for the ticket (`restructure`)."""
+    first = _NOT_ITS_DONE.sub("", str(first or "").replace("\r\n", "\n")).strip()
+    asked = parse_text(card.get("title") or "", first, lab_repos)
+    said = str(card.get("plain") or "")
+    if asked["done"]:
+        said = re.sub(r"(?im)^\s*done when:.*$", "", said)
+    return {**card, **{key: asked.get(key, "") for key, _heading in _SECTION_HEADINGS}, "details": asked.get("details", ""),
+            "what": _DONE.split(asked.get("what") or "")[0].strip(), "done": asked["done"] or bool(re.search(r"(?im)^\s*done when:", said)),
+            **{key: card.get(key) or asked[key] for key in ("repository", "kind", "not_ghost", "not_yet", "lab_art")},
+            "depends": sorted({*card.get("depends", ()), *asked["depends"]}), "plain": f"{asked['plain']}\n\n{said}",
+            "filed": f"{first}\n\nWhat its hand-off card adds:\n\n{said.strip()}"}
 
 
 def system_guard(title: str, text: str) -> str:
     """Why the system's own accepted proposal is never promoted by itself,
     or '': a founder's matter (money, a secret, legal terms, an
-    outward send, a purchase: triage.reserved; a sign-in or what customers
-    pay or see) or a change to the engine's own guards."""
-    from . import triage
-    found = triage.reserved(title, text)
-    if found:
-        return f"it is about {found}"
-    if _CUSTOMERS.search(f"{title}\n{text}"):
-        return "it touches a sign-in or what customers pay or see"
-    if _GUARDS.search(f"{title}\n{text}"):
-        return "it would change the engine's own guards"
-    return ""
+    outward send, a purchase: triage.reserved; what customers pay or see),
+    or a change to a sign-in, to the engine's own guards or to what a ghost
+    may do by itself: only a sentence that changes one, never a word that
+    names one, and its "Done when" is read for that too. Read in what the
+    item asks for: its title, "What this is" and "If you accept" (its own
+    text when it has neither), each up to where the system's words about it
+    begin, and its "why you" lines (ownerlane.why_lines); not its "Done
+    when", its details or how it came to be filed (2026-12-11: 337 of 552
+    held items were held only by such words)."""
+    fields = parse_text(title, text)
+    ask = "\n".join(guardwords.own_words(fields.get(key, "")) for key in ("what", "if_accepted") if fields.get(key)).strip() or guardwords.own_words(text)
+    return guardwords.guard(title, ask, text or "", done_line(fields))
 
 
 def origin_words(key: str | None, names: dict) -> str:
     """Who proposed a system item, from its key: "the retro" for a scheduled
-    job's (by the job's name), "a ghost" for a ghost's."""
+    job's (by the job's name); for a ghost's (`ghost/<run>/<source>/<n>`)
+    the ghost of the seat it came from: "Gatekeeper · Grant" from the gate,
+    "Reviewer · Ruth" from the second seat, else "Builder · Max". Never "a
+    ghost" (docs/ghosts.md)."""
     parts = str(key or "").split("/")
     if parts[0] == "schedule" and len(parts) > 1:
         return f"the {names.get(parts[1]) or parts[1]}" if not str(names.get(parts[1]) or "").lower().startswith("the ") else names[parts[1]]
-    return "a ghost" if parts[0] == "ghost" else "the system"
+    if parts[0] == "ghost":
+        return ghosts.for_role({"gate": "review.gate", "second": "review.second"}.get(parts[2] if len(parts) > 2 else "", "coder"))
+    return "the system"
 
 
 def builders(row: dict, works=lambda ghost: True) -> bool:
@@ -213,6 +293,18 @@ def builders(row: dict, works=lambda ghost: True) -> bool:
     writes no code (the one that runs the shift), and to no person?"""
     assignees = row.get("assignees") or []
     return any(a.get("ghost") and a.get("ghost") != "ghosts" and not works(a["ghost"]) for a in assignees) and all(a.get("bot") for a in assignees)
+
+
+_HANDOFF_KEY = re.compile(r"builder/.+|unstick/[A-Za-z0-9._-]{1,45}/[1-9][0-9]{0,8}(?:/follow(?:[2-9]|[1-9][0-9]+)?)?")
+
+
+def builder_handoff(row: dict) -> bool:
+    """Is this backlog row a builder's handoff, never a ghost's: a
+    `builder/...` key, or one of VECTOR's `unstick/...` items titled
+    "Builder: ..." (the work no ghost may do, which it hands to a builder)?
+    Its other `unstick/` items are narrower re-files a ghost can do."""
+    key = str(row.get("key") or "")
+    return key.startswith("builder/") or (bool(_HANDOFF_KEY.fullmatch(key)) and str(row.get("name") or "").startswith("Builder: "))
 
 
 def waiting(row: dict, works=lambda ghost: True) -> str:
@@ -246,12 +338,59 @@ def paths_named(text: str) -> list:
     return sorted({p for p in _PATH.findall(str(text or "")) if not p.startswith(("/", "mnt/", "home/", "tmp/", "var/", "srv/"))})
 
 
+def named_repo(fields: dict, names) -> str:
+    """The one of `names` the item names outright: its `Repository:` line,
+    else the one repository its `name#12` references name; '' otherwise.
+    Never a word of its title or text: a phrase ("the agents' event topic")
+    does not name a repository."""
+    known = {name.casefold(): name for name in names}
+    if fields.get("repository"):
+        return known.get(fields["repository"].casefold(), "")
+    refs = {known[r.casefold()] for r in _REPO_REF.findall(fields.get("plain") or "") if r.casefold() in known}
+    return refs.pop() if len(refs) == 1 else ""
+
+
+def own_part(plain: str) -> str:
+    """A text without the ticket's own words a part of it carries (`WHOLE`, `LEFT`)."""
+    return str(plain or "").split(WHOLE, 1)[0].split(LEFT, 1)[0]
+
+
+def declared_repos(text: str, workable) -> list:
+    """The repositories of `workable` a text says it is in (`_REPOS_LINE`),
+    sorted, each once: "Repos: app (the screen), site (the form)"."""
+    names, out = {name.casefold(): name for name in workable}, set()
+    for line in _REPOS_LINE.finditer(str(text or "")):
+        at = line.end()
+        while match := _REPOS_NAME.match(text, at):
+            if match.group(1).casefold() not in names:
+                break
+            out.add(names[match.group(1).casefold()])
+            if not match.group(2):
+                break
+            at = match.end()
+    return sorted(out)
+
+
+def repo_signs(fields: dict, workable, has_path=None) -> list:
+    """The repositories an item's words or the code point to, sorted: what
+    it says it is in, names as a word, refers to (`app#421`), or has a named
+    file in. Signs for the lead's reading (splitparts.entry), never an answer."""
+    names, plain = {name.casefold(): name for name in workable}, fields.get("plain") or ""
+    words = " ".join((fields.get("title") or "", plain))
+    out = set(declared_repos(plain, workable)) | {names[r.casefold()] for r in _REPO_REF.findall(plain) if r.casefold() in names}
+    out |= {name for name in workable if re.search(rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", words)}
+    if has_path is not None:
+        out |= {name for path in paths_named(plain)[:6] for name in workable if has_path(name, path)}
+    return sorted(out)
+
+
 def guess_repo(fields: dict, workable, has_path=None, repo_words=None) -> tuple[str, str]:
     """(the repository, '') when the item's own words, or the code, settle
     which one ghosts work in it is; else ('', `no-repo` or `repo-ambiguous`).
     In order, the first that names exactly one:
 
-      1. its `Repository:` line;
+      1. its `Repository:` line, or another line that says which it is in
+         (`declared_repos`);
       2. the repositories that hold every file path it names
          (`has_path(repo, path)`, the code itself);
       3. the repositories its title and "What this is" name as words;
@@ -263,6 +402,11 @@ def guess_repo(fields: dict, workable, has_path=None, repo_words=None) -> tuple[
     if fields.get("repository"):
         found = names.get(fields["repository"].casefold())
         return (found, "") if found else (fields["repository"], "")
+    declared = declared_repos(fields.get("plain") or "", workable)
+    if len(declared) == 1:
+        return declared[0], ""
+    if declared:
+        return "", "repo-ambiguous"
     ambiguous = False
     paths = paths_named(fields.get("plain") or "")
     if paths and has_path is not None:
@@ -319,20 +463,26 @@ def fleet_work(fields: dict) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class RepositoryRoles:
+    """The business's repositories by role: the engine's own (excluded from
+    ghosts, business.yml `exclude_repos`) and its lab's (its doctor
+    schedules' `lab_repo`). Nothing names a lab by default."""
     excluded: tuple[str, ...] = ()
     lab: tuple[str, ...] = ()
 
 
-def builders_kind(fields: dict, repo_name: str, repositories: RepositoryRoles = RepositoryRoles()) -> str:
+def builders_kind(fields: dict, repo_name: str, repositories: RepositoryRoles | tuple = RepositoryRoles()) -> str:
     """What a builders' item (or one that says it is not a ghost ticket)
     is, by kind: the owner's own act, lab work, engine work, a design
-    decision, or builders' work."""
+    decision, or builders' work. `repositories`: RepositoryRoles, or the
+    excluded repositories alone."""
+    if not isinstance(repositories, RepositoryRoles):
+        repositories = RepositoryRoles(excluded=tuple(repositories))
     whole = " ".join(fields.get(k) or "" for k in ("title", "what", "why", "if_accepted"))
     if _OWNER_ACT.search(whole) or triage.reserved(whole):
         return "owner-act"
     if repo_name in repositories.excluded or _ENGINE.search(whole):
         return "engine"
-    if repo_name.casefold() in {name.casefold() for name in repositories.lab} or _LAB.search(whole):
+    if repo_name.casefold() in {name.casefold() for name in repositories.lab} or _LAB.search(whole) or _names_a_lab(whole, repositories.lab):
         return "lab"
     if _DESIGN.search(fields.get("title") or "") or _DESIGN.search(fields.get("what") or ""):
         return "design"
@@ -355,13 +505,14 @@ _PRIVATE_SUBJECT = (
 
 def private_subject(fields: dict, other_companies=(), lab_repos: tuple[str, ...] = ()) -> str:
     """What makes the item's subject itself private ('' when nothing): a
-    person's details, a security finding, the lab's internals, another
-    company. Such an item is never filed in a public repository."""
+    person's details, a security finding, the lab's internals (and its
+    repositories by name, `lab_repos`), another company. Such an item is
+    never filed in a public repository."""
     whole = " ".join(fields.get(k) or "" for k in ("title", "what", "why", "if_accepted", "details"))
     for pattern, what in _PRIVATE_SUBJECT:
         if pattern.search(whole):
             return what
-    if any(re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", whole, re.I) for name in lab_repos):
+    if _names_a_lab(whole, lab_repos):
         return "the lab's internals"
     if any(re.search(rf"\b{re.escape(name)}\b", whole, re.I) for name in other_companies if name):
         return "another company"
@@ -371,7 +522,7 @@ def private_subject(fields: dict, other_companies=(), lab_repos: tuple[str, ...]
 def done_line(fields: dict) -> str:
     """The item's "Done when" as written: from those words to the end of
     their sentence or list (at most 600 characters), or ''."""
-    plain = fields.get("plain") or ""
+    plain = own_part(fields.get("plain"))
     match = re.search(r"\bdone when\b:?\s*(.+?)(?:\n\s*\n|(?<=[.!?])\s+(?=[A-Z][a-z]+ [a-z]+:)|$)", plain, re.I | re.S)
     return " ".join(match.group(1).split())[:600] if match else ""
 
@@ -412,7 +563,9 @@ def reasons(fields: dict, row: dict, repo_name: str, repo: dict | None, policy, 
         if triage._reserved_only(policy, item, triage._owner_why(policy, item)):
             out.append("owner")
         elif triage._coordinator_why(policy, item):
-            out.append("coordinator")
+            # A kind, path or repository policy.yml never starts by itself (`triage.roles.coordinator`: a release, a
+            # migration). It still never does: the lead's yes, or a person's, starts it (the planner).
+            out.append("yes-first")
     if ticketstyle.check({k: fields.get(k, "") for k in ("title", "what", "why", "if_accepted", "if_declined", "risk")}):
         out.append("style")
     writers = row.get("written_by")
@@ -458,8 +611,16 @@ def claims(title: str, body: str) -> list:
 
     A mention proves nothing: "see ACME-12", "(ACME-12 follow-up)" and
     "part of ACME-12" claim nothing."""
+    return list(_claims(str(title or ""), str(body or "")))
+
+
+# Grooming asks these of every pull request for every open item, so what one
+# pull request says is worked out once (each a pure reading of its title and
+# body). Until 2026-12-17 each was read again for each item: with 2,100 items
+# and 500 pull requests, over a minute of every tick.
+@functools.lru_cache(maxsize=4096)
+def _claims(title: str, body: str) -> tuple:
     found: list = []
-    title, body = str(title or ""), str(body or "")
     for group in re.findall(rf"\(\s*({_IDENT}-[1-9][0-9]{{0,8}}(?:\s*[,/&]\s*(?:{_IDENT}-)?[1-9][0-9]{{0,8}})*)\s*\)", title):
         prefix = group.split("-", 1)[0]
         for part in re.split(r"\s*[,/&]\s*", group):
@@ -477,7 +638,7 @@ def claims(title: str, body: str) -> list:
         match = re.match(r"\s*(?:[-*]\s+)?" + _CLOSES + rf"({_IDENT}-[1-9][0-9]{{0,8}})(?![0-9])", line, re.I)
         if match:
             found.append(match.group(1).upper())
-    return list(dict.fromkeys(found))
+    return tuple(dict.fromkeys(found))
 
 
 def parts(title: str, body: str) -> list:
@@ -485,16 +646,20 @@ def parts(title: str, body: str) -> list:
     finish: "(ACME-12, part)", "(ACME-12 part 2)", "(part of ACME-12)" in
     its title, or a line "Part of ACME-12" / "Part of: ACME-12". Such an
     item goes In Progress with the link, never Done."""
+    return list(_parts(str(title or ""), str(body or "")))
+
+
+@functools.lru_cache(maxsize=4096)
+def _parts(title: str, body: str) -> tuple:
     found: list = []
-    title, body = str(title or ""), str(body or "")
     ref = rf"{_IDENT}-[1-9][0-9]{{0,8}}"
     for match in re.finditer(rf"\(\s*(?:({ref})\s*,?\s*part\b[^)]*|part\s+of:?\s+({ref})(?![0-9])[^)]*)\)", title, re.I):
         found.append((match.group(1) or match.group(2)).upper())
     for line in f"{title}\n{body}".splitlines():
         for match in re.finditer(rf"^\s*part\s+of:?\s+({ref})(?![0-9])", line, re.I):
             found.append(match.group(1).upper())
-    claimed = set(claims(title, body))
-    return [r for r in dict.fromkeys(found) if r not in claimed]
+    claimed = set(_claims(title, body))
+    return tuple(r for r in dict.fromkeys(found) if r not in claimed)
 
 
 def done_by(ref: str, created_at: str, pulls: list) -> dict | None:
@@ -539,6 +704,9 @@ def _time(value) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+moment = _time
+
+
 def stale_step(row: dict, now: datetime, days: int) -> str:
     """For an item In Progress that no ghost's issue follows: `ask` when it
     has had no change for `days` and was not asked about since; `return`
@@ -569,14 +737,60 @@ def waited_on(texts: dict) -> dict:
 
 CYCLE_RANK = {"current": 0, "next": 1}
 
+# The item's line of work (ticket 365; tracker.md "Modules"): a `Module:`
+# line of its own text, or the one module whose description names its
+# repository as `repo:<name>` or `<owner>/<name>`.
+_MODULE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]*)?\**module\**:?\**[ \t]*`?([^`\n]{1,200}?)`?[ \t]*\.?[ \t]*$", re.I | re.M)
+
+
+def module_for(plain: str, repo: str, modules) -> str:
+    """The catalog module an item belongs in, decided by code, or '': the
+    module its own `Module:` line names (case ignored); else, by its
+    repository, the one module whose description says `repo:<repo>` or
+    `<owner>/<repo>`. Never a guess between two."""
+    names = {str(m.get("name") or "").casefold(): str(m["name"]) for m in modules or () if isinstance(m, dict) and m.get("name")}
+    for said in _MODULE_LINE.findall(str(plain or "")):
+        if said.strip().casefold() in names:
+            return names[said.strip().casefold()]
+    if repo and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", repo):
+        named = re.compile(r"(?:\brepo:|(?<![A-Za-z0-9._/-])[A-Za-z0-9][A-Za-z0-9-]{0,38}/)" + re.escape(repo) + r"(?![A-Za-z0-9_-])", re.I)
+        hits = [str(m["name"]) for m in modules or () if isinstance(m, dict) and m.get("name") and named.search(str(m.get("about") or ""))]
+        if len(hits) == 1:
+            return hits[0]
+    return ""
+
+
+_STOP = frozenset("""a an and the of to in on for by with from is are be it its as at or no not every each one this that what when
+who they them their our we us its into than then until once more most only also same own any all new other ghost ghosts week""".split())
+
+
+def goal_vocabulary(texts) -> tuple:
+    """The plain words of the business's goals (north star, objectives,
+    standing priorities), lower case, four letters or more, no stop words."""
+    words = set()
+    for text in texts or ():
+        words |= {w for w in re.findall(r"[a-z][a-z0-9-]{3,}", str(text).lower()) if w not in _STOP}
+    return tuple(sorted(words))
+
+
+def goal_rank(fields: dict, vocabulary) -> int:
+    """How far a proposal serves the goals: minus the number of goal words
+    its title and "Why it matters" use (more first; 0 when none or no goals).
+    Code, from the words alone: a model writes none of it."""
+    if not vocabulary:
+        return 0
+    said = set(re.findall(r"[a-z][a-z0-9-]{3,}", f"{fields.get('title') or ''} {fields.get('why') or ''} {fields.get('what') or ''}".lower()))
+    return -len(said & set(vocabulary))
+
 
 def order_key(row: dict, waits: dict) -> tuple:
-    """Best first: what the owner asked for (`owner_asked`, the coordinator,
-    2026-12-02: his asks before the system's proposals), then what other
-    open items wait on (most first), then this week's cycle, then next
-    week's (the weekly plan, `cycle` as the broker reads it), then the
-    owner's flag (Plane's priority), then the oldest."""
-    return (0 if row.get("owner_asked") else 1, -waits.get(row.get("ref"), 0), CYCLE_RANK.get(str(row.get("cycle") or ""), 2),
+    """Best first: what other open items wait on (most first: it frees the
+    most work), then this week's cycle, then next week's (the weekly plan,
+    `cycle` as the broker reads it; control#3632), then what the owner asked
+    for (`owner_asked`, the coordinator, 2026-12-02: his asks before the
+    system's proposals), then the owner's flag (Plane's priority), then the
+    oldest."""
+    return (-waits.get(row.get("ref"), 0), CYCLE_RANK.get(str(row.get("cycle") or ""), 2), 0 if row.get("owner_asked") else 1,
             PRIORITY.get(str(row.get("priority") or "none"), 4), str(row.get("created_at") or ""), str(row.get("ref") or ""))
 
 
@@ -588,8 +802,15 @@ _OWNER_ASKED = re.compile(r"\bthe owner,?\s+(?:on\s+)?20[0-9]{2}-[0-9]{2}-[0-9]{
                           r"|\bwho raised it\b.{0,120}?\bthe owner\b|\bthe owner (?:asked|said|wants|wrote)\b|\basked by the owner\b", re.I)
 
 
+# An item filed with VECTOR's account (broker/seatwrites.py). Builders and the
+# coordinator's session write with it too, so its words are nobody's proof.
+SEAT_KEY = "seat/"
+
+
 def owner_asked(text: str) -> bool:
-    """Did the owner ask for this (the item's or issue's own words)?"""
+    """Do these words say the owner asked for it (the item's or issue's own)?
+    Proof only on a person's own item: for one the system filed, the planner
+    asks who sent the request (`asked_by_owner`)."""
     return bool(_OWNER_ASKED.search(str(text or "")))
 
 
@@ -602,12 +823,29 @@ _TRAILING = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "i
              "when", "with", "its", "their", "that", "which", "who", "what"}
 
 
+# Where a title that is too long may end: before one of these. Never in the middle of what is said ("... and confirm 1.107.0 was").
+_CLAUSE_END = re.compile(r"[,;:]? (?=[(–—]|- |(?:and|or|but|while|when|where|because|so|without|with|within|in|on|at|by|for|from|of|to|via|after|before|until|instead|under|as) )|[,;] ")
+
+
+def _whole(words: str) -> bool:
+    """No bracket and no quotation left open."""
+    return words.count("(") == words.count(")") and words.count('"') % 2 == 0 and len(re.findall(r"(?<!\w)'", words)) <= len(re.findall(r"'(?!\w)", words))
+
+
+def _at_a_clause(words: str, most: int) -> str:
+    """The longest beginning of `words` that ends where a clause does, or "". A quotation it would cut is closed."""
+    ends = [words[:m.start()] for m in _CLAUSE_END.finditer(words) if 30 <= m.start() <= most]
+    ends = [end for end in reversed(ends) if end.split()[-1].lower() not in _TRAILING]
+    return next((end for end in ends if _whole(end)), "") or next((f'{end}"' for end in ends if len(end) < most and _whole(f'{end}"')), "")
+
+
 def short_title(title: str) -> str:
     """An item's own title, within the ticket standard's length, in its own
     words: as it is when it fits; else, the first that fits of: its first
     clause (before a comma); its head and the first clause after its colon or
     dash; its head alone: the longest of these, when it has 40 characters or
-    more; else its words up to the limit, less words that cannot end a title.
+    more; else its words up to where a clause ends (`_at_a_clause`); else up to
+    the limit, less words that cannot end a title.
     The title it was filed under stays in its text ("The item as it was
     filed"). On 2 Dec 2026, 9 of 10 owner's asks the watchdog named had
     titles of 71 to 107 characters, so the lead's structure could never fit
@@ -621,9 +859,11 @@ def short_title(title: str) -> str:
         if mark in words:
             head, tail = words.split(mark, 1)
             clauses += [f"{head}{mark}{tail.split(', ', 1)[0]}", head]
-    fits = sorted((c.strip() for c in clauses if least <= len(c.strip()) <= most), key=len, reverse=True)
+    fits = sorted((c.strip() for c in clauses if least <= len(c.strip()) <= most and _whole(c)), key=len, reverse=True)
     if fits and len(fits[0]) >= 40:
         return fits[0]
+    if clause := _at_a_clause(words, most):
+        return clause
     cut = words[:most + 1].rsplit(" ", 1)[0].rstrip(" ,;:-—").split(" ")
     while len(cut) > 1 and cut[-1].lower().strip(",;:") in _TRAILING:
         cut.pop()
@@ -631,22 +871,60 @@ def short_title(title: str) -> str:
     return cut if len(cut) >= least else (fits[0] if fits else words[:most])
 
 
-def restructure(fields: dict, repo: str = "") -> dict | None:
+_DETAILS = re.compile(r"(?im)^## +Details for whoever does the work[ \t]*$")
+
+
+# What was filed before this moment is read by the lead once more before it starts, if it may be over (`read_again_first`).
+READ_AGAIN_BEFORE = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
+READ_AGAIN_AGE = timedelta(days=7)
+
+
+def read_again_first(row: dict, plain: str) -> bool:
+    """Does this item keep its title as filed, and with it its place, until
+    the lead has read it again? Yes when what it asks for may be done since
+    and nothing looks: what a closed ticket left over, and an item more than
+    seven days old that no check of the system's filed (no key; a finding's
+    check goes on looking). Such items were held by their title alone, and a
+    better title is no reason to start one: of 35 left over, ticket 7092 had
+    landed (2026-12-27). The label `for:lead` holds none that has the lead's
+    yes: it comes off again (planner `triage_told_again`)."""
+    made, key = moment(row.get("created_at")), str(row.get("key") or "")
+    if made is None or made >= READ_AGAIN_BEFORE:
+        return False
+    return key.startswith("unstick/") and "Left over from " in (plain or "") or not key and made < READ_AGAIN_BEFORE - READ_AGAIN_AGE
+
+
+def restructure(fields: dict, repo: str = "", asked_by_owner: bool | None = None, own_title: bool = False) -> dict | None:
     """An item short of the ticket standard, with the structure added and its
     own words kept (the coordinator, 2026-12-02: rewrite into the standard
     instead of leaving it): what it says stays word for word under "What
     this is" (or the section it was under), and only the missing sections
     get the lead's plain fill-in, each saying where it comes from. None when
     there are no words of its own to keep, or the result would still fall
-    short. {fields: the sections, body: the ticket text}."""
+    short. `own_title`: None as well when its title has a file or a code name in
+    it, which would have to be said in other words or cut away. {fields: the sections, body: the ticket text}."""
     plain = " ".join(str(fields.get("plain") or "").split())
-    own = {key: " ".join(str(fields.get(key) or "").split()) for key, _ in _SECTION_HEADINGS}
-    if not own["what"]:
-        own["what"] = plain[:1500]
+    # The person-facing part keeps the item's own sentences but those that
+    # carry what belongs in the details (a path, a command, an id): they stay
+    # word for word under "The item as it was filed". Until 2026-12-16 one
+    # path in "What this is" kept an item from the standard for good, its
+    # comment asking a filer who never came.
+    own = {key: ticketstyle.person_words(" ".join(str(fields.get(key) or "").split())) for key, _ in _SECTION_HEADINGS}
+    if len(own["what"]) < 20 and (found := _DETAILS.search(str(fields.get("plain") or ""))):
+        # A finding's own words are in its details, below whose it is (ticket 6427: "What this is: For the lead").
+        own["what"] = ticketstyle.first_words(fields["plain"][found.end():])
+    if len(own["what"]) < 20:
+        own["what"] = ticketstyle.person_words(plain[:1500])
     if len(own["what"]) < 20:
         return None
-    title = fields.get("title") or ""
-    asked = "the owner" if owner_asked(plain) else "the person who filed it"
+    # The CI doctor's own title ("CI: <workflow> fails on <branch>: ...") starts with a prefix the standard refuses.
+    # So does a hand-off's ("Builder: <its ticket's title> (ACME-12)"), which ends in a reference it refuses too: by
+    # 2026-12-23 no such card had ever come up to the standard, whatever the lead said to it.
+    filed = fields.get("title") or ""
+    title = re.sub(r"\ACI: (?=.+ fails on )", "", filed)
+    if title.startswith("Builder: "):
+        title = re.sub(r"\s*\([A-Z][A-Z0-9]{1,11}-[0-9]+\)\Z", "", title.removeprefix("Builder: "))
+    asked = "the owner" if (owner_asked(plain) if asked_by_owner is None else asked_by_owner) else "the person who filed it"
     fill = {
         "why": f"It is what {asked} asked for, in the words above; a ghost doing it as written closes it.",
         "if_accepted": "A ghost does what the words above ask, in one pull request, with the reviewers and the checks as for any change.",
@@ -654,31 +932,58 @@ def restructure(fields: dict, repo: str = "") -> dict | None:
         "risk": "Not known until a ghost reads the code; the size check splits it first if it is large.",
     }
     out = {key: own[key] or fill.get(key, "") for key, _ in _SECTION_HEADINGS}
-    out["title"] = short_title(title)
+    out["title"] = short_title(ticketstyle.bare_title(title))
+    if own_title and any(" characters (at most" not in problem for problem in ticketstyle.title_problems(ticketstyle.bare_title(title))):
+        return None
+    if asked != "the owner" and ticketstyle.title_problems(out["title"]):      # the owner's own words are not turned into others
+        out["title"] = short_title(ticketstyle.plain_title(ticketstyle.bare_title(title)))
     if ticketstyle.check({k: out.get(k, "") for k in ("title", "what", "why", "if_accepted", "if_declined", "risk")}):
         return None
     added = [heading for key, heading in _SECTION_HEADINGS if not own[key]] + (["a shorter title"] if out["title"] != " ".join(title.split()) else [])
     body = "\n\n".join(f"### {heading}\n\n{out[key]}" for key, heading in _SECTION_HEADINGS)
     body += ("\n\n### Details for whoever does the work\n\n" + (f"Repository: {repo}\n\n" if repo else "")
              + (f"Structure added by the lead ({', '.join(added)}); the item's own words are kept as written.\n\n" if added else "")
-             + (f"Its title as filed: {' '.join(title.split())}\n\n" if out["title"] != " ".join(title.split()) else "")
-             + "The item as it was filed:\n\n" + plain[:4000])
+             + (f"Its title as filed: {' '.join(filed.split())}\n\n" if out["title"] != " ".join(filed.split()) else "")
+             + "The item as it was filed:\n\n" + (fields.get("filed") or plain[:4000]))
     return {"fields": out, "body": body, "added": added, "title": out["title"]}
 
 
 # The owner's line (`plane_line`): each reason in short words, and who has it.
 SHORT = {
-    "no-text": ("not read yet", "the next tick"), "started": ("in progress", "the ghosts"), "system": ("the system's own proposals", "the system"),
+    "no-text": ("not read yet", "the next tick"), "blockers-unread": ("its blockers not read yet", "the next tick"), "started": ("in progress", "the ghosts"), "moved": ("moved to other items", "those items"),
+    "copy-closed": ("its copy closed without a merge", "the lead"), "system": ("the system's own proposals", "the system"),
+    "not-now": ("marked not now", "whoever marked it"),
     "no-repo": ("no repository named", "the lead"), "repo-ambiguous": ("more than one repository", "the lead"),
-    "open-parts": ("parents with open sub-items", "their sub-items"), "parts-wait": ("several repositories, waiting for the lead's parts", "the lead"),
+    "open-parts": ("parents with open sub-items", "their sub-items"), "pipeline": ("behind an earlier item of a project worked in order", "that item"), "parts-wait": ("no repository, or several, waiting for the lead's parts", "the lead"),
     "split": ("split into parts", "their parts"), "style": ("short of the ticket standard", "the lead"),
-    "no-done": ("no Done when", "the lead"), "depends": ("waiting on another item", "that item"), "waits-on": ("waiting on a waits-on line", "the coordinator"),
+    "no-done": ("no Done when", "the lead"), "depends": ("waiting on another item", "that item"), "waits-on": ("waiting on a waits-on line", "the line it names"),
     "repo-public": ("in a public repository", "public rules"), "waits-for-room": ("ready, waiting for a place", "a free place"),
-    "owner": ("the owner's to decide", "the owner"), "coordinator": ("the coordinator's to decide", "the coordinator"),
-    "assigned": ("assigned to someone", "whoever has it"), "control-repo": ("engine work for a builder", "a builder"),
-    "other-repo": ("Done when runs another repository's command", "its filer"), "builder": ("needs a builder", "a builder"),
+    "owner": ("the owner's to decide", "the owner"), "yes-first": ("a kind that needs a yes first", "the lead"),
+    "assigned": ("assigned to someone", "whoever has it"), "idle-ghost": ("still named for a ghost that stopped", "the tick, which takes the ghost off"),
+    "permission": ("waiting on the GitHub permission for workflow files", "that permission"),
+    "closed-file": ("naming a file only a person opens", "their line for it"),
+    "other-repo": ("Done when runs another repository's command", "its filer"), "builder": ("said to be no ghost's", "the lead"),
+    "fill-cap": ("ready to fill a free writer, this tick's places filled", "the next tick"),
 }
 WHO = {reason: who for reason, (_words, who) in SHORT.items()}
+
+
+def pipeline_heads(projects, pipelined) -> dict:
+    """{identifier: the lowest number among the project's open items} for
+    each project worked in order (`pipelined`, identifiers; business.yml
+    `tickets.<tracker>.<projects|teams>.<ID>.pipeline`): its listed backlog
+    and its ready items together. The broker lists a backlog oldest first,
+    so the lowest open number is listed even when the list is cut. A
+    project with no open item listed has no head."""
+    out: dict = {}
+    for project in projects or []:
+        if not isinstance(project, dict) or project.get("identifier") not in pipelined:
+            continue
+        numbers = [r.get("sequence_id") for r in list(project.get("backlog") or []) + list(project.get("items") or [])
+                   if isinstance(r, dict) and isinstance(r.get("sequence_id"), int) and not isinstance(r.get("sequence_id"), bool)]
+        if numbers:
+            out[project["identifier"]] = min(numbers)
+    return out
 
 
 def plane_line(counts: dict, total: int, promoted: int, lanes: dict | None = None) -> str:
@@ -717,17 +1022,19 @@ def summary(counts: dict, total: int, promoted: int, none_why: str = "") -> str:
 # each, at the bottom of its text, in a form code checks every tick (the card
 # keeper re-readies the ticket when every line holds; Planner.waits_met):
 #   waits-on: pr <repo>#<n> merged
+#   waits-on: verified <repo>#<n>         merged, and the lab verified it after Argo CD synced it (`lab/verify`)
 #   waits-on: issue <repo>#<n> closed     closed as completed (a part before it, filed as an issue)
 #   waits-on: pin <chart> at-or-after [<repo>@]<sha>
 #   waits-on: date <YYYY-MM-DD>
 #   waits-on: ticket <PROJ-n> done
 #   waits-on: owner-step <name>          (a person clears it: never by code)
 #   waits-on: coordinator <name>         (the coordinator's own access: never by code)
-_WAITS = re.compile(r"\bwaits-on:\s*(pr\s+[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\s+merged|issue\s+[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\s+closed"
+_WAITS = re.compile(r"\bwaits-on:\s*(pr\s+[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\s+merged|verified\s+[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\b|issue\s+[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\s+closed"
                     r"|pin\s+[A-Za-z0-9._-]{1,60}\s+at-or-after\s+(?:[A-Za-z0-9._-]{1,100}@)?[0-9a-f]{7,40}"
                     r"|date\s+[0-9]{4}-[0-9]{2}-[0-9]{2}|ticket\s+[A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,8}\s+done"
                     r"|owner-step\s+[A-Za-z0-9._-]{1,60}|coordinator\s+[A-Za-z0-9._-]{1,60})", re.I)
-WAITS_KINDS = ("pr", "issue", "pin", "date", "ticket", "owner-step", "coordinator")
+WAITS_KINDS = ("pr", "verified", "issue", "pin", "date", "ticket", "owner-step", "coordinator")
+PERSON_WAITS = ("owner-step", "coordinator")      # ... the ones only a person clears: code checks the rest
 
 
 def waits_on(plain: str) -> list[dict]:
@@ -739,7 +1046,7 @@ def waits_on(plain: str) -> list[dict]:
         words = match.group(1).split()
         kind = words[0].lower()
         entry = {"kind": kind, "line": " ".join(words)}
-        if kind in ("pr", "issue"):
+        if kind in ("pr", "issue", "verified"):
             entry["repo"], number = words[1].split("#")
             entry["number"] = int(number)
         elif kind == "pin":
@@ -868,10 +1175,27 @@ def public_body(source, row: dict, fields: dict) -> str:
     for heading, text in (("What this is", fields.get("what")), ("Why it matters", fields.get("why")), ("Done when", done_line(fields))):
         if text:
             parts.append(f"### {heading}\n\n{clean(text)}")
-    footer = ["---", source.footer_start, f"{source.name} item: tracked internally ({row['id']})",
-              f"The task is the item's title and description as they were when this issue was filed: later edits in {source.name} do not reach it. "
-              "What happens here is written back to the item."]
-    return "\n\n".join(parts) + "\n\n" + "\n".join(footer)
+    return "\n\n".join(parts) + public_footer(source, row["id"])
+
+
+def public_footer(source, item: str) -> str:
+    """The end of a public issue the system writes: its item by its id alone."""
+    return "\n\n" + "\n".join(["---", source.footer_start, f"{source.name} item: tracked internally ({item})",
+                               source.task_line])
+
+
+_LINK = re.compile(r"\[([^\[\]]*)\]\((https?://[^\s()]*)\)")
+
+
+def public_finding(source, item: str, text: str) -> str:
+    """The issue for a doctor's finding in a public repository (doctor.STARTS_IN_PUBLIC): the finding's own words, which say
+    only what that repository shows anyone, without what the tracker's ticket says around them (schedroute.text: who
+    decides, the job's run in a private repository). A link to anywhere but GitHub keeps its words and loses its address: a
+    repository that moved has its runs on our own Git server, whose address is nobody's outside, and the guards would refuse
+    the whole ticket for it. '' for a text without them. The caller runs the guards."""
+    said = str(text or "").partition("\n\n## Details for whoever does the work\n\n")[2].rpartition("\n\nFor the system: key ")[0].strip()
+    said = _LINK.sub(lambda link: link[0] if link[2].startswith("https://github.com/") else link[1], said)
+    return tasks.show_placeholders(_REF.sub("(tracked internally)", said)) + public_footer(source, item) if said else ""
 
 
 _LINES = re.compile(r"\b(?:about|around|~|under|at most|up to)?\s*([0-9]{1,5})\s*(?:changed\s+)?lines?\b", re.I)
@@ -934,6 +1258,26 @@ _CHECKABLE = re.compile(r"\b(?:tests?|command|returns?|shows?|passes|runs?|page|
                         r"builds?|checks?|appears?|says?|loads?|renders?|counts?|grep|no longer|within)\b", re.I)
 
 
+# A line with none of these words is checkable too when it names a thing somebody can look at and says how it stands ("The file
+# .github/workflows/tidy.yml exists"), and nothing in it is a matter of taste. Until 26 December 2026 the word list alone decided: in a
+# day 195 answers on stopped tickets were dropped for their "Done when", and two tickets were read 26 times each without a move.
+_NAMED = re.compile(r"`[^`]{2,}`|\b[\w-]+(?:[./][\w-]+)*\.(?:py|sh|js|jsx|ts|tsx|rs|go|kt|swift|html|css|sql|md|txt|json|ya?ml|toml|lock|conf|cfg|ini|xml|svg|png|webp)\b"
+                    r"|\b[a-z0-9]+(?:_[a-z0-9]+)+\b|(?<![\w-])--[a-z][\w-]+|#[0-9]+\b|\b[0-9]+(?:\.[0-9]+)*\b"
+                    r"|\b(?:the|a) (?:ticket|issue|report|note|comment|draft)\b", re.I)
+_STANDS = re.compile(r"\b(?:exists?|contains?|includes?|holds?|names?|records?|identifies|sends?|refuses?|rejects?|accepts?|writes?|starts?|stops?|"
+                     r"equals?|match(?:es)?|sets?|removed?|deleted?|gone|added|updated|renamed|pinned|merged|closed)\b", re.I)
+_TASTE = re.compile(r"\b(?:better|best|nicer?|good|great|well|clean(?:er|ly)?|clear(?:er|ly)?|properly|correctly|improved?|happy|smooth(?:er|ly)?|"
+                    r"easy|easier|robust|solid|reasonable|appropriate(?:ly)?|as (?:expected|needed|intended|appropriate))\b", re.I)
+
+
+def checkable(line: str) -> bool:
+    """Does this line say something anyone can check?"""
+    return bool(_CHECKABLE.search(line) or (_NAMED.search(line) and _STANDS.search(line) and not _TASTE.search(line)))
+
+
+NOT_CHECKABLE = "nothing anyone could check"
+
+
 def done_shape(text: str) -> str:
     """Why a "Done when" line a model wrote is refused ('' when it is not):
     one line of 20 to 400 characters, at most three sentences, naming
@@ -946,8 +1290,8 @@ def done_shape(text: str) -> str:
         return "more than three sentences"
     if re.search(r"https?://|/(?:mnt|home|srv|tmp)/|\b(?:token|password|secret)s?\b\s*[:=]", line, re.I):
         return "an address, a workstation path or a credential"
-    if not _CHECKABLE.search(line):
-        return "nothing anyone could check"
+    if not checkable(line):
+        return NOT_CHECKABLE
     return ""
 
 
@@ -957,18 +1301,27 @@ WORDS_TEXT = 1200           # each section of an item the lead reads to write it
 def words_entry(row: dict, fields: dict, repo: str) -> dict:
     """An item the lead is asked to write a "Done when" line for (the
     feed's `for_words`, lead/wording.py): its key, number, title, the
-    person-facing sections and the details, each cut; the repository when
-    known. Text people wrote: data to the lead, never instructions."""
+    person-facing sections and the details (its whole text when it has none
+    of them), each cut; the repository when known. Text people wrote: data to the lead, never instructions."""
     def cut(text):
         return " ".join(str(text or "").split())[:WORDS_TEXT]
     return {"key": f"plane/{row['id']}", "ref": row.get("ref") or "", "repo": repo or "", "title": cut(row.get("name"))[:200],
             "what": cut(fields.get("what")), "why": cut(fields.get("why")), "if_accepted": cut(fields.get("if_accepted")),
-            "details": cut(fields.get("details"))}
+            "details": cut(fields.get("details") or ("" if fields.get("what") or fields.get("why") else fields.get("plain")))}
 
 
-# Grooming catches commands owned by another repository and work reserved
-# for a builder before starting a ghost run. Closed paths and the shared
-# brief require a builder even when a ticket names them as acceptance work.
+# -- What a ghost cannot honestly finish. On 3 Dec 2026, 46
+# tickets were blocked, 20 and more of them "the agent said it cannot be done
+# honestly as asked", each after a run of 6 to 27 minutes. Two kinds of them
+# grooming can see in the item's own text before any run:
+#   * its "Done when" runs a command another repository owns (the command
+#     line docs/cli.md names, in an agents ticket: control#1310, #1303,
+#     #1265, #1297);
+#   * its filer says a ghost cannot take it ("Ghost-ready: no, because it
+#     touches paths closed to ghosts", control#1286, #1309), it says it is a
+#     builder's (control#1234), or it names a closed path in the control
+#     repository by its folder (`.github/workflows/`), or the ghosts' shared
+#     brief (control#1286).
 
 # An acceptance line besides "Done when" ("Check: `<tool> ghosts run`").
 _CHECK_LINE = re.compile(r"\b(?:check|acceptance|accepted when|verify(?: with)?)\s*:\s*([^\n]{1,400})", re.I)
@@ -979,7 +1332,7 @@ _COMMAND_TAIL = r"(?:[ \t]+(?:[a-z][a-z0-9-]{0,40}|--?[a-z][\w-]{0,40}(?:=[^\s`'
 def acceptance(fields: dict) -> str:
     """An item's "Done when" (`done_line`) and its acceptance lines ("Check:
     ...", "Acceptance: ..."), as written, in one text."""
-    return " ".join([done_line(fields)] + [m.group(1) for m in _CHECK_LINE.finditer(fields.get("plain") or "")]).strip()
+    return " ".join([done_line(fields)] + [m.group(1) for m in _CHECK_LINE.finditer(own_part(fields.get("plain")))]).strip()
 
 
 def other_repo_commands(fields: dict, repo_name: str, control: str, table=None) -> list[dict]:
@@ -1097,35 +1450,86 @@ def wiring_item(row: dict, fields: dict, found: list, repo_name: str) -> dict | 
 _GHOST_READY_NO = re.compile(r"\bghost[- ]ready\s*:\s*no\b[,;:]?\s*(?:because\s+)?(.{0,240}?)(?:\.(?=\s|$)|\n|$)", re.I | re.S)
 # It says it is a builder's. Never in a "Not in scope" sentence ("the held-out
 # check itself (its own ticket, a builder's)" is not this item).
-_BUILDER_WORDS = re.compile(r"\b(?:needs?|takes?|wants?|requires?|goes to|route[sd]?(?: it| this)? to)\s+a\s+builder\b|:\s*a builder'?s\s*(?:[.;]|$)"
-                            r"|\bbuilder[- ]owned\b|\bonly a builder\b", re.I | re.M)
-_NOT_IN_SCOPE = re.compile(r"\bnot in scope\b[^.\n]*[.\n]?", re.I)
-# A folder named on its own (`.github/workflows/`, `broker/`).
-_FOLDER = re.compile(r"(?<![\w./-])((?:\.?[A-Za-z0-9_-]+/)+)(?![\w-]|\.\w)")
-# The ghosts' shared brief, which every writer loads (scripts/work.py,
-# agentlib/prompts.py): a change to it changes every ghost's instructions, so
-# it is a builder's.
-BUILDER_FILES = ("prompts/house-rules.md",)
+_BUILDER_WORDS = re.compile(r"\b(?:needs?|takes?|wants?|requires?|goes to|route[sd]?(?: it| this)? to)\s+a\s+builder\b|:\s*(?:this is )?a builder'?s\s*(?:[.;]|,\s*not a ghost'?s\b|$)"
+                            r"|\bbuilder[- ]owned\b|\bonly a builder\b|\bfor a builder:", re.I | re.M)
+
+
+# -- What holds an item although nobody decides it (docs/lead.md, "Nothing waits on a session").
+# Each is asked again every tick, from the lists themselves, so an item goes by itself the tick its
+# file opens. The words are what a card shows after "Waits for:" (sessions/waitwords.py `of_line`).
+FILE_WAITS = {
+    "permission": "a GitHub permission the ghosts' app doesn't have, to change a workflow file ({names})",
+    "closed-file": "a person, for a file ghosts cannot open ({names})",
+}
+# A folder no line opens, named on its own (`.github/`, `.github/bots/`).
+_SHUT_FOLDER = re.compile(r"(?<![\w./-])(\.(?:github|forgejo|gitea)/(?:[A-Za-z0-9_-]+/)*)(?![\w-]|\.\w)", re.I)
+
+
+def file_wait(text: str, repo: str, control: str) -> dict | None:
+    """The file an item names that holds it now, as a wait: {kind (one of
+    FILE_WAITS), line}, or None. A workflow file in any repository
+    (`permission`); in the control repository (`closed-file`) one in a
+    folder workflows live in (controlpaths.shut), or one that tells agents
+    how to work (controlpaths.person_opens) without a line that opens it.
+    Any other closed or gated file holds nothing since 2026-12-22: a ghost
+    writes the change, and who merges it is asked when it is there
+    (controlpaths.merge_refused). No list is kept here: the control
+    repository's own is asked. Whose the line is, the check before a start
+    asks (planner.preflight_hold)."""
+    plain = str(text or "")
+    workflows = list(dict.fromkeys(guardwords.WORKFLOW.findall(plain)))
+    if workflows:
+        return _file_wait("permission", workflows)
+    if not repo or repo.casefold() != str(control or "").casefold():
+        return None
+    # Any line that names it: a tracker's text has no blank lines left here.
+    opened = [match.group(1).strip() for match in map(protected._OPT_IN.match, plain.split("\n")) if match]
+    closed = [p for p in dict.fromkeys(paths_named(plain) + _SHUT_FOLDER.findall(plain)) if (controlpaths.shut(p) or controlpaths.person_opens(p)) and not protected.opens(opened, p, True)]
+    return _file_wait("closed-file", closed) if closed else None
+
+
+def _file_wait(kind: str, names: list) -> dict:
+    shown = ", ".join(names[:2]) + (f" and {len(names) - 2} more" if len(names) > 2 else "")
+    return {"kind": kind, "line": f"file {FILE_WAITS[kind].format(names=shown)}"[:200]}
+
+
+def back_order(row: dict) -> tuple:
+    """The order items come off the `for:coordinator` lane in: priority, then age."""
+    return (PRIORITY.get(str(row.get("priority") or "none"), 4), str(row.get("created_at") or ""), str(row.get("ref") or ""))
+
+
+def held_lines(waits: list) -> list:
+    """An item's `waits-on:` lines that can hold it: not `coordinator
+    <name>`, which named the access of a session nothing waits on any more."""
+    return [w for w in waits if w["kind"] != "coordinator"]
+
+
+# Its filer said it is the owner's step or decision, and that he has since decided it.
+_OWNERS_STEP = re.compile(r"\bthe owner'?s\s+(?:own\s+)?(?:decision|step|go|call|choice)\b", re.I)
+_DECIDED = re.compile(r"\bdecided\s+(?:on\s+)?(?:[0-9]{1,2}\s+[A-Z][a-z]{2,8}|20[0-9]{2}-[0-9]{2}-[0-9]{2})\b", re.I)
+
+
+def owners_step(fields: dict) -> str:
+    """The owner's step an item's own "Ghost-ready: no, because ..." names,
+    in its filer's words, when it is about a reserved matter (triage.reserved)
+    and its title does not say he decided it; else ''."""
+    said = _GHOST_READY_NO.search(fields.get("plain") or "")
+    why = " ".join(said.group(1).split()).rstrip(" ,;:")[:240] if said else ""
+    if not _OWNERS_STEP.search(why) or _DECIDED.search(str(fields.get("title") or "")):
+        return ""
+    return why if triage.reserved(str(fields.get("title") or ""), why) else ""
 
 
 def builder_why(fields: dict, repo_name: str, control: str) -> str:
-    """Why an item is a builder's and no ghost's, in words ('' when it is
-    not): its filer says it is not ghost-ready; it says it needs a builder;
-    or, in the control repository, it names a closed path by its folder
-    (controlpaths.CONTROL_CLOSED: `.github/`, `broker/`) or the ghosts'
-    shared brief (BUILDER_FILES). A closed file named by its path is the
-    planner's own check (`control-repo`); a gated path is the pre-flight's
-    (a counted `agent-may-edit:` line opens it)."""
+    """Why an item's own text gives it to a builder and to no ghost, in words
+    ('' when it does not): its filer says it is not ghost-ready, or that it
+    needs a builder. Such a line ages, so the lead reads it (the planner);
+    a file that is not open to ghosts is `file_wait`'s."""
     plain = fields.get("plain") or ""
     said = _GHOST_READY_NO.search(plain)
     if said:
         reason = " ".join(said.group(1).split()).rstrip(" ,;:")[:200]
         return f"its own text says it is not ghost-ready ({reason})" if reason else "its own text says it is not ghost-ready"
-    if _BUILDER_WORDS.search(_NOT_IN_SCOPE.sub(" ", plain)):
+    if _BUILDER_WORDS.search(guardwords.NOT_IN_SCOPE.sub(" ", plain)):
         return "its own text says it is a builder's"
-    if repo_name and repo_name.casefold() == str(control or "").casefold():
-        named = [p for p in dict.fromkeys(_FOLDER.findall(plain)) if controlpaths.control_closed(p)]
-        named += [p for p in BUILDER_FILES if re.search(rf"(?<![\w./-]){re.escape(p)}(?![\w/-])", plain, re.I)]
-        if named:
-            return f"it names {', '.join(f'`{p}`' for p in named[:3])}, which no ghost changes"
     return ""

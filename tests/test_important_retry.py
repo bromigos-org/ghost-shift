@@ -121,19 +121,31 @@ class SecondTryOnGPT(unittest.TestCase):
         self.assertEqual((work["attempt"], work["family"]), (2, "claude"), "no work_gpt: as before")
         self.assertNotIn("GPT (Codex)", work["why"])
 
-    def test_gpt_at_its_plans_limit_waits_for_gpt(self):
+    def test_gpt_at_its_plans_limit_hands_it_to_claude_with_room(self):
+        """The other family is a preference, never a wait while a plan has
+        room (2026-12-10: 16 second tries held for a resting ChatGPT plan
+        while three Claude accounts had room)."""
         self.failed_once()
         line = markers.account_line(0, NOW - timedelta(minutes=5), "work app#6", fx.work_run("app", 6), until=NOW + timedelta(minutes=50))
         self.gh.state_issue("Accounts", 1, [fx.comment(line, user=fx.ACTIONS_BOT, at=fx.ago(minutes=4))])
-        p = self.plan()
-        self.assertEqual(self.works(p), [], "not handed to Claude instead")
+        (work,) = self.works(self.plan())
+        self.assertEqual((work["attempt"], work["family"]), (2, "claude"))
+        self.assertIn("its second try would go to GPT, but GPT has no room until", work["why"])
+        self.assertNotIn("this one is on GPT (Codex), once", work["why"])
+
+    def test_gpt_at_its_plans_limit_and_no_claude_account_waits_for_gpt(self):
+        self.failed_once()
+        line = markers.account_line(0, NOW - timedelta(minutes=5), "work app#6", fx.work_run("app", 6), until=NOW + timedelta(minutes=50))
+        self.gh.state_issue("Accounts", 1, [fx.comment(line, user=fx.ACTIONS_BOT, at=fx.ago(minutes=4))])
+        p = self.plan(accounts=0)
+        self.assertEqual(self.works(p), [])
         self.assertIn("GPT has no room until", json.dumps(p["waiting"]))
         self.assertIn("this one is on GPT (Codex), once", json.dumps(p["waiting"]))
 
     def test_kept_work_carried_on_stays_with_its_writer(self):
         """Converging kept work goes on in its own writer's session."""
         self.failed_once()
-        kept = {"attempt": 1, "run": 4242, "archive": 99, "sha256": "a" * 64, "head": SHA, "base": "b" * 40, "contract": "c" * 64}
+        kept = {"attempt": 1, "run": 4242, "archive": 99, "sha256": "a" * 64, "head": SHA, "base": "b" * 40, "contract": "c" * 64, "converging": True}
         with mock.patch.object(planner._Planner, "kept_for", lambda *_a: kept):
             (work,) = self.works(self.plan())
         self.assertEqual((work["reason"], work["family"]), ("resume", "claude"))
@@ -175,6 +187,47 @@ class SecondTryOnGPT(unittest.TestCase):
         self.gh.control_issues[:] = [i for i in self.gh.control_issues if not i["title"].startswith("Runs ")]
         self.gh.run_ledger(first, fix, gpt_start(mode="restart"))
         self.assertEqual([w for w in self.works(self.plan()) if w["mode"] == "new" and w["family"] == "gpt"], [])
+        (work,) = self.works(self.plan())
+        self.assertEqual((work["mode"], work["reason"], work["pr"], work["attempt"], work["family"]), ("fix", "checks", 12, 4, "gpt"),
+                         "the whole work list: one fix round on GPT's restart, no new attempt on either family")
+        # With both red-check fix rounds spent before GPT's restart, that
+        # restart was the last start (docs/how-it-works.md: "after 4 starts
+        # (the first run, two fix rounds, one clean restart) the issue or its
+        # pull request goes to a person"): no work at all, on any family, and
+        # the pull request stops for a person.
+        self.gh.control_issues[:] = [i for i in self.gh.control_issues if not i["title"].startswith("Runs ")]
+        self.gh.run_ledger(first, fix, gpt_start(mode="fix"), gpt_start(mode="restart"))
+        p = self.plan()
+        self.assertEqual(self.works(p), [])
+        (stuck,) = [a for a in p["actions"] if a["type"] == "stuck"]
+        self.assertEqual((stuck["repo"], stuck["number"]), ("app", 12))
+        self.assertIn("agents have been started on it 4 times (the limit is 4)", stuck["why"])
+
+    def test_after_gpts_restart_the_last_start_is_the_usual_choice(self):
+        """The rule VECTOR decided (Q-452 on control#5748): when
+        GPT's clean restart also failed and a start is left (Claude's first
+        run, one fix round, GPT's restart that published nothing: 3 of the
+        4 starts), the next attempt is the usual choice, here Claude with
+        room, under both `writers.second_try` modes. Exactly one start:
+        neither GPT again nor no start at all (docs/how-it-works.md, "Which
+        model writes")."""
+        self.gh.add_issue("app", 7, labels=("agent-ready", "important"))
+        self.gh.events[("app", 7)] = [fx.labeled("agent-ready")]
+        first, fix = fx.started("app", 7, task="f" * 32), fx.started("app", 7, mode="fix")
+        self.gh.run_ledger(first, fix, gpt_start(mode="restart"))
+        other_family = dataclasses.replace(fx.cfg(), work_gpt_model="gpt-6.2-sol")
+        self.assertEqual(other_family.writers_second_try, "other_family", "the default since 2026-12-02")
+        for cfg in (gpt_cfg(), other_family):
+            p = self.plan(cfg)
+            self.assertEqual([(w["type"], w["repo"], w["issue"], w["mode"], w["attempt"], w["family"]) for w in self.works(p)],
+                             [("work", "app", 7, "new", 4, "claude")], cfg.writers_second_try)
+            self.assertEqual([a for a in p["actions"] if a["type"] == "stuck"], [], "a start is left: not a person's yet")
+        # The restart's pull request closed without merging (its checks red):
+        # the same one start on the usual choice.
+        self.gh.add_pull("app", 12, 7)
+        for cfg in (gpt_cfg(), other_family):
+            self.assertEqual([(w["mode"], w["attempt"], w["family"]) for w in self.works(self.plan(cfg))], [("new", 4, "claude")],
+                             cfg.writers_second_try)
 
     def test_the_review_of_its_change_is_by_another_family(self):
         """Its change is GPT's like any other. The run ledger's start line is

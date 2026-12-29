@@ -40,6 +40,11 @@ class TemplatesTest(unittest.TestCase):
         self.assertEqual(card["next"][0], "2026-12-07T17:05:00Z")
         self.assertEqual(A.with_words({"action": "pause", "id": "x"}), {"action": "pause", "id": "x"})
 
+    def test_a_job_without_a_count_says_so(self):
+        meta = M.front_matter("---\nname: X\ntools: [web]\nmay_file: all\nfile_to: tracker\n---\nThe prompt.\n")
+        self.assertEqual(M.schedboard.may_file_words(meta), "Everything new it finds, as tracker items, for a person to start")
+        self.assertEqual(M.schedboard.may_file_words({"may_file": 3, "file_to": "tracker"}), "Up to 3 tracker items a run, for a person to start")
+
     def test_routes(self):
         self.assertIn(["schedule-templates"], S.OVERVIEW_ROUTES)
         self.assertEqual(S._route_method(["t", "example-co", "schedules", "add"]), "POST")
@@ -94,6 +99,17 @@ class AddingTest(StatsCase):
         (mine,) = [c for c in queued["choices"] if c["choice_id"] == answer["change_id"]]
         self.assertEqual((mine["choice"], mine["target"], mine["detail"]["template"], mine["detail"]["name"]),
                          ("add_job", "stale-tickets", "stale-tickets", "Stale tickets"))
+        # One that acts by itself: its words are listed, and the choice has them once they are confirmed.
+        from agentlib import jobtext
+        words = {t["id"]: t["confirm"] for t in self.get(f"/v1/schedule-templates?tz={PT}&companies=example-co")[1]["templates"]}
+        self.assertEqual((words["stale-tickets"], len(words["goal-keeper"])), ([], 2))
+        for n, more in enumerate(({}, {"confirm": True})):
+            status, answer = self.post("/v1/t/example-co/schedules/add", {"from_template": "goal-keeper", "new_id": f"keeper-{n}", "when": {"days": ["sun"], "times": [f"03:{17 + n}"]}, **more})
+            self.assertEqual(status, 202, answer)
+            with self.store.pool.connection() as conn, conn.transaction():
+                S.as_tenant(conn, self.config.tenants["example-co"].id)
+                detail = conn.execute("SELECT detail FROM choice WHERE id = %s", (answer["change_id"],)).fetchone()[0]
+            self.assertEqual(detail.get("confirmed"), {"words": words["goal-keeper"], "sha256": jobtext.confirmation(detail, words["goal-keeper"])} if more else None)
         # The template's own time is taken by a job here: say so.
         status, answer = self.post("/v1/t/example-co/schedules/add", {"from_template": "competitor-watch"})
         self.assertEqual((status, answer["error"]["message"]), (409, "Competitor watch starts at 08:20 too: pick another time for it."))

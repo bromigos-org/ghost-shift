@@ -1,0 +1,245 @@
+{
+ "source": "https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml",
+ "spec_version": "2.3.0",
+ "read": "2026-12-27",
+ "what": "An extract of OpenAI's published OpenAPI description of POST /chat/completions (components.schemas.CreateChatCompletionRequest, ChatCompletionRequestMessage and its six role schemas (System, User, Developer, Assistant, Tool, Function: their `required` and `content` types), CreateChatCompletionResponse, ErrorResponse): what the model gateway's OpenAI-compatible route takes and refuses. Also each role's content-part schemas (ChatCompletionRequest*MessageContentPart, ChatCompletionRequestMessageContentPart{Text,Image,Audio,File,Refusal}: allowed `type`s, `required`, minItems 1) and the declared types of the request fields the skeptic sends (model, stream, user, max_tokens, temperature), and each choice's required fields. And the nested objects of the image, audio and file parts (ChatCompletionRequestMessageContentPartImage.image_url, ChatCompletionRequestMessageContentPartAudio.input_audio, ChatCompletionRequestMessageContentPartFile.file: their `required`, property types and enums).",
+ "path": "/v1/chat/completions",
+ "method": "POST",
+ "request_properties": [
+  "audio",
+  "frequency_penalty",
+  "function_call",
+  "functions",
+  "logit_bias",
+  "logprobs",
+  "max_completion_tokens",
+  "max_tokens",
+  "messages",
+  "metadata",
+  "modalities",
+  "model",
+  "moderation",
+  "n",
+  "parallel_tool_calls",
+  "prediction",
+  "presence_penalty",
+  "prompt_cache_key",
+  "prompt_cache_options",
+  "prompt_cache_retention",
+  "reasoning_effort",
+  "response_format",
+  "safety_identifier",
+  "seed",
+  "service_tier",
+  "stop",
+  "store",
+  "stream",
+  "stream_options",
+  "temperature",
+  "tool_choice",
+  "tools",
+  "top_logprobs",
+  "top_p",
+  "user",
+  "verbosity",
+  "web_search_options"
+ ],
+ "request_required": [
+  "messages",
+  "model"
+ ],
+ "messages_min_items": 1,
+ "message_roles": [
+  "assistant",
+  "developer",
+  "function",
+  "system",
+  "tool",
+  "user"
+ ],
+ "message_required": {
+  "assistant": [
+   "role"
+  ],
+  "developer": [
+   "content",
+   "role"
+  ],
+  "function": [
+   "content",
+   "name",
+   "role"
+  ],
+  "system": [
+   "content",
+   "role"
+  ],
+  "tool": [
+   "content",
+   "role",
+   "tool_call_id"
+  ],
+  "user": [
+   "content",
+   "role"
+  ]
+ },
+ "temperature": {
+  "minimum": 0,
+  "maximum": 2
+ },
+ "responses": [
+  "200",
+  "400",
+  "401",
+  "403",
+  "404",
+  "429",
+  "500",
+  "503"
+ ],
+ "finish_reasons": [
+  "stop",
+  "length",
+  "tool_calls",
+  "content_filter",
+  "function_call"
+ ],
+ "message_content_types": {
+  "assistant": [
+   "string",
+   "array",
+   "null"
+  ],
+  "developer": [
+   "string",
+   "array"
+  ],
+  "function": [
+   "string",
+   "null"
+  ],
+  "system": [
+   "string",
+   "array"
+  ],
+  "tool": [
+   "string",
+   "array"
+  ],
+  "user": [
+   "string",
+   "array"
+  ]
+ },
+ "content_array_min_items": 1,
+ "content_part_types": {
+  "assistant": [
+   "refusal",
+   "text"
+  ],
+  "developer": [
+   "text"
+  ],
+  "system": [
+   "text"
+  ],
+  "tool": [
+   "text"
+  ],
+  "user": [
+   "file",
+   "image_url",
+   "input_audio",
+   "text"
+  ]
+ },
+ "content_part_fields": {
+  "text": {
+   "text": "string"
+  },
+  "refusal": {
+   "refusal": "string"
+  },
+  "image_url": {
+   "image_url": "object"
+  },
+  "input_audio": {
+   "input_audio": "object"
+  },
+  "file": {
+   "file": "object"
+  }
+ },
+ "request_field_types": {
+  "max_tokens": [
+   "integer",
+   "null"
+  ],
+  "model": [
+   "string"
+  ],
+  "stream": [
+   "boolean",
+   "null"
+  ],
+  "temperature": [
+   "number",
+   "null"
+  ],
+  "user": [
+   "string",
+   "null"
+  ]
+ },
+ "choice_required": [
+  "finish_reason",
+  "index",
+  "logprobs",
+  "message"
+ ],
+ "content_part_nested": {
+  "image_url": {
+   "required": [
+    "url"
+   ],
+   "types": {
+    "url": "string",
+    "detail": "string"
+   },
+   "enums": {
+    "detail": [
+     "auto",
+     "low",
+     "high",
+     "original"
+    ]
+   }
+  },
+  "input_audio": {
+   "required": [
+    "data",
+    "format"
+   ],
+   "types": {
+    "data": "string",
+    "format": "string"
+   },
+   "enums": {
+    "format": [
+     "wav",
+     "mp3"
+    ]
+   }
+  },
+  "file": {
+   "required": [],
+   "types": {
+    "filename": "string",
+    "file_data": "string",
+    "file_id": "string"
+   },
+   "enums": {}
+  }
+ }
+}

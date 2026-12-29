@@ -1,0 +1,27 @@
+{
+  "recorded": "Reviews ledger, agent-handoff lines as the finish job wrote them; read on 2026-12-27 for control#6205. Only the engine's fields are kept: the ghost's own part is left out.",
+  "notes": [
+    {"repo": "agents", "issue": 3153, "at": "2026-12-15T17:49:10Z",
+     "note": {"schema": 1, "run": 49604478660, "at": "2026-12-15T17:49:00Z",
+              "goal": "control#3153: Test a shift-doctor correction from the point of failure",
+              "ended": "no pull request (the agent's commits were not published: the branch brings in commits that do not descend from the commit the run started from)",
+              "work": "0 commit(s) pushed to at f0ca1caff673, not reviewed: the next attempt starts from them, and its checks and review cover the whole change",
+              "source": "handoff", "withheld": "",
+              "ghost": {"done": [], "partial": [], "not_started": [], "decisions": [], "dead_ends": [], "verify_first": [], "pointers": []},
+              "forge": "agent/issue-3153", "head": "f0ca1caff673d7491790943151b1be78508d91ab", "start": "a2e60c71cb7b31199019b1767169a24d65df9ffd",
+              "starts": ["22f841920c53491f03e6d43d1c6e22c6bfdfc30f", "82321ebeb125902748b9cc4e0897987641fe752c", "8e273753b3897099488ee18b087b98d988b9ed99",
+                         "95064fbeb1b9f132d783a04550129430b4bd6b76", "9cfb99c77f307c27545ebaa3516773fb3e668b8b", "9ebde66ea4562c8c0ad1b268df0a438ef59be973",
+                         "a2e60c71cb7b31199019b1767169a24d65df9ffd", "b596caccc7fac26dfdd3bd114d9f40aadf0bc9cd"],
+              "stop": "checks", "state": "failed", "started_from": "handed-on", "attempt": 1}},
+    {"repo": "agents", "issue": 3317, "at": "2026-12-15T21:36:49Z",
+     "note": {"schema": 1, "run": 49649337263, "at": "2026-12-15T21:36:39Z",
+              "goal": "control#3317: Add recipient-only inbox storage for founder briefs",
+              "ended": "no pull request (the agent's commits were not published: the branch brings in commits that do not descend from the commit the run started from)",
+              "work": "0 commit(s) pushed to at f1ebd0ccb16c, not reviewed: the next attempt starts from them, and its checks and review cover the whole change",
+              "source": "handoff", "withheld": "",
+              "ghost": {"done": [], "partial": [], "not_started": [], "decisions": [], "dead_ends": [], "verify_first": [], "pointers": []},
+              "forge": "agent/issue-3317", "head": "f1ebd0ccb16cd45d8ec39fde0699d6cb1240f807", "start": "59f91f7728a4cede060f97a5a707242f6d149116",
+              "starts": ["59f91f7728a4cede060f97a5a707242f6d149116", "e41dcfa4fc6fbbfe8b1a2ed6bf5f714f37dc53fa"],
+              "stop": "checks", "state": "failed", "started_from": "default", "attempt": 1}}
+  ]
+}

@@ -5,7 +5,8 @@ this, so both use the same releases, each file checked against its SHA-256 befor
 
 d2 (MPL-2.0, github.com/d2lang/d2): lays D2 out with ELK, one static Go binary. mmdflux (MIT,
 github.com/kevinswiber/mmdflux): reads Mermaid into its MMDS layout, which diagram.py writes as D2. To bump one:
-take the release's tarball and the SHA-256 from its own checksums file, and check the file you downloaded matches.
+take the release's tarball and the SHA-256 from its own checksums file, check the file you downloaded matches, and
+change its address in sessions/Dockerfile too. D2_FROM and MMDFLUX_FROM name another place to take it from, checked the same.
 Standard library only.
 """
 from __future__ import annotations
@@ -28,7 +29,7 @@ ENGINES = {
 def fetch(folder: str) -> None:
     os.makedirs(folder, exist_ok=True)
     for name, (url, sha256, member) in ENGINES.items():
-        with urllib.request.urlopen(url, timeout=120) as answer:  # noqa: S310 - a pinned https release, checked below
+        with urllib.request.urlopen(os.environ.get(f"{name.upper()}_FROM") or url, timeout=120) as answer:  # noqa: S310 - a pinned https release, checked below
             data = answer.read()
         got = hashlib.sha256(data).hexdigest()
         if got != sha256:

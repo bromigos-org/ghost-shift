@@ -35,8 +35,11 @@ def _term(term: str) -> re.Pattern:
 
 
 def _ref(org: str, name: str) -> re.Pattern:
-    """A reference to a private repository: `name#12`, `org/name`."""
-    return re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}#\d+|(?<![A-Za-z0-9_.-]){re.escape(org)}/{re.escape(name)}(?![A-Za-z0-9_.-])", re.IGNORECASE)
+    """A reference to a private repository: `name#12`, `org/name`, or a
+    file in it as a read source names one, `name:path` (agentlib/task.py
+    `agent-may-read:`)."""
+    return re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}#\d+|(?<![A-Za-z0-9_.-]){re.escape(org)}/{re.escape(name)}(?![A-Za-z0-9_.-])"
+                      rf"|(?<![A-Za-z0-9_./-]){re.escape(name)}:(?=[A-Za-z0-9_.][A-Za-z0-9_.+-]*/|[A-Za-z0-9_+-]+\.[A-Za-z0-9]+\b)", re.IGNORECASE)
 
 
 def find(cfg, *texts: str, private_repos=()) -> str:

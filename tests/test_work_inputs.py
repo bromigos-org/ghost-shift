@@ -46,7 +46,7 @@ def a_run(**over) -> dict:
     inputs = {"repo": "app", "issue": 7, "mode": "new", "pr": "", "attempt": 2, "reason": "resume", "runner": "acme-lab", "account": 1, "tries": 1,
               "timeout_minutes": 90, "review_runner": "acme-lab", "epoch": "20261202T002857Z", "task_hash": "a" * 32, "session_anchor": "github:1#7",
               "google_accounts": "admin", "create_acts": 2, "round": 2, "prior": "1.2.3.4.5.6", "family": "lab", "arch": "any", "sandbox": "large",
-              "shell": "acme-shell-arm"}
+              "shell": "acme-shell-arm", "model": "hive", "effort": "high"}
     inputs.update(over)
     return inputs
 
@@ -68,7 +68,7 @@ class OneList(unittest.TestCase):
             if key in ("account", "tries"):
                 continue
             with self.subTest(key=key):
-                self.assertEqual(handed.get(key), run[key], f"{key} is carried")
+                self.assertEqual(handed.get(key), run.get(key), f"{key} is carried")
         self.assertEqual((handed["account"], handed["tries"]), (2, 2))
 
     def test_each_family_survives_and_claude_is_written_as_nothing(self):
@@ -106,7 +106,10 @@ class OneList(unittest.TestCase):
             with self.subTest(family=family):
                 round_inputs, why, handed, written = self.dispatches(family)
                 self.assertEqual(why, "")
-                self.assertEqual((round_inputs["family"], round_inputs["sandbox"], round_inputs["arch"], round_inputs["round"]), (family, "large", "any", 2))
+                self.assertEqual((round_inputs["family"], round_inputs["sandbox"], round_inputs["arch"]), (family, "large", "any"))
+                # The round is no input of its own (25 is GitHub's most): it follows from `prior` (work.py `round_of`).
+                self.assertNotIn("round", round_inputs)
+                self.assertEqual(work.round_of("", round_inputs["prior"]), 2)
                 self.assertEqual((handed[1]["family"], handed[1]["sandbox"], handed[1]["arch"]), (family, "large", "any"))
                 round_line, handover_line = written
                 self.assertIn(f" family={family} ", round_line.split("\n")[0])

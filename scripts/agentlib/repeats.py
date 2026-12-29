@@ -30,10 +30,15 @@ _HEADING = re.compile(r"^([A-Z][^:.;`\n]{3,69}):\s")
 _PASSED = re.compile(r"^\s*(?:[-*]\s*)?\[(ok|pass|fixed)\]", re.I)
 
 
+def passed(reason: str) -> bool:
+    """Does this reason say something checks out (`[ok]`, `[pass]`, `[fixed]`)? It is no finding then."""
+    return bool(_PASSED.match(str(reason or "")))
+
+
 def heading(reason: str) -> str:
     """The heading a reason starts with, after its tag, or ''. A reason that
     says something checks out (`[ok]`, `[pass]`, `[fixed]`) is no finding."""
-    if _PASSED.match(str(reason or "")):
+    if passed(reason):
         return ""
     text = _TAG.sub("", str(reason or ""), count=1)
     found = _HEADING.match(text)

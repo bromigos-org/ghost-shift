@@ -30,6 +30,8 @@ import time
 import urllib.error
 import urllib.request
 
+import passtime  # beside this file, here and in the image
+
 POLL_SECONDS = 120.0
 PER_PASS = 5
 MAX_TRIES = 2
@@ -118,7 +120,10 @@ class Learning:
         found = parse_prediction(answer, self.h["strict_object"], self.h["text_ok"], choices) if answer is not None else None
         if found is None:
             return "no_answer"
-        status, body = self._store("POST", "/v1/learn/predictions", {"card_key": key, **found})
+        payload = {"card_key": key, **found}
+        if card.get("lesson_ids"):
+            payload["lesson_ids"] = card["lesson_ids"]
+        status, body = self._store("POST", "/v1/learn/predictions", payload)
         if status == 200:
             return (body or {}).get("status") or "recorded"
         return "gone" if status == 409 else "refused"
@@ -148,7 +153,7 @@ class Learning:
             tag = secrets.token_hex(8)
             data = {k: item.get(k) for k in ("kind", "label", "predicted", "chosen", "words")}
             user = self.h["block"]("CORRECTION", self.h["redact"](json.dumps(data, ensure_ascii=True)), tag) + "\nNow answer with the one JSON object.\n"
-            answer = self.lead.gateway.chat(self.lead.settings.local_model, self.lesson_prompt, user)
+            answer = self.lead.gateway.chat(self.lead.settings.local_model, self.lesson_prompt, user, caller="lead-learn", seconds=passtime.lab_seconds(self.lead.settings))
             meaning = parse_meaning(answer, self.h["strict_object"], self.h["text_ok"]) if answer is not None else None
             if meaning is None:
                 continue

@@ -2,7 +2,7 @@
 """The first step of the first job of work.yml, review.yml and schedule.yml,
 right after the checkout: was this run started by the planner?
 
-    python3 scripts/start_check.py work|review|schedule [--record-hand]
+    python3 scripts/start_check.py work|review|schedule
 
 A dispatch made with any workflow's own token (`actions: write`) arrives as a
 run started by `github-actions[bot]`, with whatever inputs the sender chose.
@@ -19,8 +19,7 @@ for this step's output.
 
 A run a person in `allowed_actors` started by hand goes on without a line,
 as it always did. The summary says who started it; the run ledger gets a
-line that says so too (written here with `--record-hand`, where this job may
-write issues; else by the run's last job).
+line that says so too (from the job that holds the run's ledger pass: `finish`, `report` or `file`).
 
 If GitHub does not answer, the step fails as well: a start that cannot be
 checked is not taken on trust.
@@ -108,12 +107,10 @@ def main(argv=None, sleep=time.sleep) -> int:
 
 def _main(argv=None, sleep=time.sleep) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    record_hand = "--record-hand" in argv
-    names = [word for word in argv if word != "--record-hand"]
-    if len(names) != 1 or names[0] not in starts.WORKFLOWS:
-        print("usage: start_check.py work|review|schedule [--record-hand]")
+    if len(argv) != 1 or argv[0] not in starts.WORKFLOWS:
+        print("usage: start_check.py work|review|schedule")
         return 2
-    workflow = names[0]
+    workflow = argv[0]
     try:
         # Without the time zone check: this step comes before the runner is
         # looked at, and needs none.
@@ -128,9 +125,9 @@ def _main(argv=None, sleep=time.sleep) -> int:
     inputs = read_inputs()
     gh = runtime.github_from_env("CONTROL_TOKEN")
     # The Runs ledger store-first, from the file this run's own `ledgers` job
-    # handed this job (the related change, slice 4); without it, GitHub's, each issue
+    # handed this job; without it, GitHub's, each issue
     # read whole once and then only its new lines, so looking again for a
-    # line not there yet costs a call, not the ledger (the related change).
+    # line not there yet costs a call, not the ledger.
     ledgerread.remember(runtime.env("LEDGERS_FILE"), runtime.run_id())
     actor, rerunner = runtime.env("GITHUB_ACTOR"), runtime.env("GITHUB_TRIGGERING_ACTOR")
     run_id, now = runtime.run_id(), runtime.now()
@@ -142,11 +139,6 @@ def _main(argv=None, sleep=time.sleep) -> int:
         # By hand. No line of the planner's is asked for; it is said, here
         # and in the ledger, that there is none.
         said = f"Started by hand by {login}, not by the planner."
-        if record_hand:
-            try:
-                starts.record_hand(gh, cfg, workflow, run_title(workflow, inputs), login, run_id, now)
-            except GitHubError as error:
-                print(f"::warning::the run ledger was not told that {login} started this run by hand ({error.status})")
         runtime.summary(f"### Start\n\n{said}\n")
         print(said)
         runtime.set_output("start", "hand")

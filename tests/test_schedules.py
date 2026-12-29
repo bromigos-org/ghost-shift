@@ -138,7 +138,10 @@ class Doctor(unittest.TestCase):
 
     def test_hourly_due_and_slot(self):
         s = schedules.parse("shift-doctor", DOCTOR.format(extra=""))
-        self.assertFalse(schedules.is_due(s, utc("2026-11-27 20:19"), LA))
+        self.assertTrue(schedules.is_due(s, utc("2026-11-27 20:19"), LA), "the slot before is still open")
+        self.assertEqual(schedules.slot_start_utc(s, utc("2026-11-27 20:19"), LA), utc("2026-11-27 19:20"))
+        self.assertFalse(schedules.is_due(s, utc("2026-11-27 08:19"), LA), "never carried over midnight")
+        self.assertTrue(schedules.is_due(s, utc("2026-11-27 08:20"), LA))
         self.assertTrue(schedules.is_due(s, utc("2026-11-27 20:20"), LA))
         self.assertTrue(schedules.is_due(s, utc("2026-11-27 20:59"), LA))
         self.assertTrue(schedules.is_due(s, utc("2026-11-29 03:45"), LA), "any day, any hour")

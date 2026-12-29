@@ -19,7 +19,7 @@ import re
 
 __all__ = ["links_of", "MAX_LINKS"]
 
-MAX_LINKS = 100
+MAX_LINKS = 100           # a call (the store's limit); a tick's go in as many calls as they need
 _REPO = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _TRACKER = re.compile(r"[A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,8}")
 
@@ -29,7 +29,7 @@ def _number(value) -> int | None:
 
 
 def links_of(events: list) -> list:
-    """This tick's links, each once, at most MAX_LINKS (the store's limit a call)."""
+    """This tick's links, each once, every one of them (cut at the first 100 until 2026-12-24: the oldest, again each tick)."""
     out = []
     for event in events or ():
         payload = event.get("payload") if isinstance(event, dict) else None
@@ -46,5 +46,4 @@ def links_of(events: list) -> list:
             ref = payload.get("ref")
             if isinstance(ref, str) and _TRACKER.fullmatch(ref):
                 out.append({"from": ticket, "to": f"tracker:{ref}", "kind": "implements"})
-    unique = list({(l["from"], l["to"], l["kind"]): l for l in out}.values())
-    return unique[:MAX_LINKS]
+    return list({(l["from"], l["to"], l["kind"]): l for l in out}.values())

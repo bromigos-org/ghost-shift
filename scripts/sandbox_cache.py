@@ -11,7 +11,8 @@
            Downloads exactly what the lock files name, from the public
            registries, into an empty store: Go with its pinned toolchain
            from go.dev (checked against Go's own SHA-256), pnpm at
-           package.json's exact pin with scripts off. Packs it
+           package.json's exact pin with scripts off, the engine's MCP kit
+           (`pip`) as the wheels its hashes pin, from PyPI. Packs it
            (cache-out.tar). Nothing of the repository runs: only its lock
            files are here.
   scan     (the lane; no credential) Reads the build's hand-over as hostile
@@ -32,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -45,12 +47,15 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agentlib import brokerclient, depcache, projects  # noqa: E402
+# Only depcache travels to the build and scan jobs (CONTROL_FILES); the
+# lane's steps import the rest where they use it.
+from agentlib import depcache, sandboxsnap  # noqa: E402
 
 GITHUB_API = "https://api.github.com"
 GO_RELEASES = "https://go.dev/dl/?mode=json&include=all"
 GO_DOWNLOADS = "https://dl.google.com/go/"
-CONTROL_FILES = ("scripts/sandbox_cache.py", "scripts/agentlib/__init__.py", "scripts/agentlib/depcache.py")
+CONTROL_FILES = ("scripts/sandbox_cache.py", "scripts/agentlib/depcache.py", "scripts/agentlib/sandboxsnap.py")
+PIP_TIMEOUT = 1200
 
 
 def fail(message: str) -> int:
@@ -88,6 +93,8 @@ def github(path: str, token: str, raw: bool = False, limit: int = depcache.MAX_L
 
 
 def _plan_from_environment() -> tuple:
+    from agentlib import projects
+
     repo, ecosystem, folder, arch = (os.environ.get(k, "") for k in ("TARGET_REPO", "ECOSYSTEM", "LOCK_DIR", "CACHE_ARCH"))
     folder = folder or "."
     with open("projects.yml", encoding="utf-8") as handle:
@@ -102,9 +109,79 @@ def _plan_from_environment() -> tuple:
     return project.name, ecosystem, folder, arch
 
 
+def _prepare_pip(owner: str) -> tuple:
+    """The engine's own MCP kit: its files from this checkout (never a
+    target repository's), for one architecture and Python version. The
+    repository is this one; the commit is the one this run checked out."""
+    repo, folder, arch, python = (os.environ.get(k, "") for k in ("TARGET_REPO", "LOCK_DIR", "CACHE_ARCH", "CACHE_PYTHON"))
+    own = os.environ.get("GITHUB_REPOSITORY", "").rsplit("/", 1)[-1]
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not own or repo != own:
+        raise depcache.Refused(f"the MCP kit is this repository's own: repo {own!r}")
+    if (folder or depcache.PIP_DIR) not in (depcache.PIP_DIR, f"{depcache.PIP_DIR}/"):
+        raise depcache.Refused(f"the MCP kit's files are in {depcache.PIP_DIR}/")
+    if arch not in depcache.ARCHES:
+        raise depcache.Refused(f"arch {arch!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise depcache.Refused("no commit")
+    files = {}
+    for name in depcache.LOCK_FILES["pip"]:
+        with open(os.path.join(depcache.PIP_DIR, name), "rb") as handle:
+            files[name] = handle.read(depcache.MAX_LOCK_BYTES + 1)
+    depcache.check_lock("pip", files, [owner])
+    plan = {"repo": repo, "ecosystem": "pip", "dir": depcache.PIP_DIR, "arch": arch, "commit": commit, "toolchain": depcache.pip_toolchain(python),
+            "python": python, "key": depcache.pip_key(files, python, arch)}
+    return plan, files
+
+
+def _prepare_sandbox() -> tuple:
+    """The company's sandbox snapshot (agentlib/sandboxsnap.py):
+    this checkout's sandbox.yml (the control repository's own, never a
+    target repository's), for one architecture and this week."""
+    repo, arch = os.environ.get("TARGET_REPO", ""), os.environ.get("CACHE_ARCH", "")
+    own = os.environ.get("GITHUB_REPOSITORY", "").rsplit("/", 1)[-1]
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not own or repo != own:
+        raise depcache.Refused(f"the sandbox snapshot is this repository's own: repo {own!r}")
+    if arch not in depcache.ARCHES:
+        raise depcache.Refused(f"arch {arch!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise depcache.Refused("no commit")
+    with open(sandboxsnap.FILE, "rb") as handle:
+        data = handle.read(depcache.MAX_LOCK_BYTES + 1)
+    try:
+        description = sandboxsnap.parse(data.decode("utf-8"))
+    except (sandboxsnap.Refused, UnicodeDecodeError) as refused:
+        raise depcache.Refused(str(refused)) from None
+    if not sandboxsnap.for_arch(description, arch)["tools"] and not description["setup"] and not description["env"]:
+        raise depcache.Refused(f"{sandboxsnap.FILE} describes nothing to build for {arch}")
+    when = sandboxsnap.week()
+    plan = {"repo": repo, "ecosystem": sandboxsnap.ECOSYSTEM, "dir": ".", "arch": arch, "commit": commit, "toolchain": sandboxsnap.toolchain(when),
+            "week": when, "description": description, "key": sandboxsnap.key(description, arch, when)}
+    return plan, {sandboxsnap.FILE: data}
+
+
 def prepare() -> int:
     """The lane's step: see the module's docstring."""
     token, owner = os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_REPOSITORY_OWNER", "")
+    if os.environ.get("ECOSYSTEM") == sandboxsnap.ECOSYSTEM:
+        try:
+            plan, files = _prepare_sandbox()
+        except depcache.Refused as refused:
+            return fail(f"no snapshot: {refused}")
+        except OSError as error:
+            return fail(f"could not read {sandboxsnap.FILE} ({type(error).__name__})")
+        return _hand_over(plan, files)
+    if os.environ.get("ECOSYSTEM") == "pip":
+        if not owner:
+            return fail("prepare needs GITHUB_REPOSITORY_OWNER")
+        try:
+            plan, files = _prepare_pip(owner)
+        except depcache.Refused as refused:
+            return fail(f"no cache: {refused}")
+        except OSError as error:
+            return fail(f"could not read the kit's files ({type(error).__name__})")
+        return _hand_over(plan, files)
     if not token or not owner:
         return fail("prepare needs GH_TOKEN and GITHUB_REPOSITORY_OWNER")
     try:
@@ -124,6 +201,12 @@ def prepare() -> int:
     except (OSError, ValueError, KeyError) as error:
         return fail(f"could not read the repository's lock files ({type(error).__name__})")
     plan = {"repo": repo, "ecosystem": ecosystem, "dir": folder, "arch": arch, "commit": commit, "toolchain": toolchain, "key": key}
+    return _hand_over(plan, files)
+
+
+def _hand_over(plan: dict, files: dict) -> int:
+    """cache-in.tar: the plan, the lock files and the control scripts."""
+    key = plan["key"]
     path = os.path.join(os.environ.get("RUNNER_TEMP", "."), "cache-in.tar")
     with tarfile.open(path, "w") as archive:
         def add(name: str, data: bytes) -> None:
@@ -177,6 +260,45 @@ def _go(toolchain: str, arch: str, into: str) -> str:
     return os.path.join(into, "go", "bin")
 
 
+def pip_download_command(pip_wheel: str, python: str, arch: str, requirements: str, into: str) -> list:
+    """pip, run from its own wheel by this machine's python3, downloading the
+    wheels `requirements` pins for CPython `python` on Linux `arch`: from
+    PyPI alone, binaries alone, each checked against its hash, nothing of
+    them run, no dependency resolved beyond the file."""
+    command = ["python3", f"{pip_wheel}/pip", "download", "--no-deps", "--only-binary=:all:", "--require-hashes", "--no-cache-dir",
+               "--disable-pip-version-check", "--no-input", "--index-url", f"{depcache.PYPI}simple/", "--python-version", python,
+               "--implementation", "cp", "--abi", f"cp{python.replace('.', '')}"]
+    for platform in depcache.pip_platforms(arch):
+        command += ["--platform", platform]
+    return command + ["-r", requirements, "-d", into]
+
+
+def _pip_wheel(pin: bytes, into: str) -> str:
+    """pip's own wheel at mcp-pip.txt's pin, from PyPI, checked against its
+    hash; its path (agentlib/depcache.py `pip_wheel`, which CI's test venv
+    takes too where python3 has no ensurepip)."""
+    return depcache.pip_wheel(pin, into, _get)
+
+
+def _pip_kit(plan: dict, files: dict, area: str, wheels: str, env: dict) -> None:
+    """The MCP kit: pip's wheel and the wheels mcp-requirements.txt and
+    media-requirements.txt pin for the plan's Python and architecture, into
+    `wheels`."""
+    pip_wheel = _pip_wheel(files["mcp-pip.txt"], wheels)
+    selected = [entry for name in ("mcp-requirements.txt", "media-requirements.txt")
+                for entry in depcache.pip_selected(files[name], plan["python"], plan["arch"])]
+    requirements = os.path.join(area, "selected.txt")
+    with open(requirements, "w", encoding="utf-8") as handle:
+        for entry in selected:
+            handle.write(f"{entry['name']}=={entry['version']} " + " ".join(f"--hash=sha256:{h}" for h in entry["hashes"]) + "\n")
+    env = dict(env, PIP_CONFIG_FILE=os.devnull, PYTHONNOUSERSITE="1")
+    subprocess.run(pip_download_command(pip_wheel, plan["python"], plan["arch"], requirements, wheels), cwd=area, env=env, check=True,
+                   timeout=PIP_TIMEOUT)
+    got = [name for name in os.listdir(wheels) if name.endswith(".whl")]
+    if len(got) != len(selected) + 1:
+        raise depcache.Refused(f"{len(got) - 1} wheels for {len(selected)} pinned requirements")
+
+
 def _size(root: str) -> int:
     return sum(os.path.getsize(os.path.join(d, f)) for d, _s, names in os.walk(root) for f in names if not os.path.islink(os.path.join(d, f)))
 
@@ -189,7 +311,7 @@ def build() -> int:
     home = os.path.join(temp, "cache-area", "home")
     os.makedirs(store)
     os.makedirs(home)
-    plan, _files = _unpack_in(area)
+    plan, files = _unpack_in(area)
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy",
                                                        "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "LANG")}
     env["HOME"] = home
@@ -202,6 +324,18 @@ def build() -> int:
                        GONOPROXY="", GOTOOLCHAIN="local", GOENV="off", CGO_ENABLED="0")
             subprocess.run(["go", "mod", "download"], cwd=area, env=env, check=True, timeout=3000)
             root, subtree = store, "cache/download"
+        elif plan["ecosystem"] == sandboxsnap.ECOSYSTEM:
+            # The description as the prepare job read it, checked again here.
+            description = sandboxsnap.check(plan["description"])
+            if sandboxsnap.key(description, plan["arch"], plan["week"]) != plan["key"]:
+                raise depcache.Refused("the plan's key is not its description's")
+            sandboxsnap.build(description, plan["arch"], plan["week"], store, env=env)
+            root, subtree = store, sandboxsnap.TOP
+        elif plan["ecosystem"] == "pip":
+            wheels = os.path.join(store, "wheels")
+            os.makedirs(wheels)
+            _pip_kit(plan, files, area, wheels, env)
+            root, subtree = store, "wheels"
         else:
             version = plan["toolchain"].split("@", 1)[1]
             env.update(npm_config_registry=depcache.NPM_REGISTRY, npm_config_ignore_scripts="true", npm_config_update_notifier="false",
@@ -209,17 +343,20 @@ def build() -> int:
             subprocess.run(["npm", "exec", "--yes", f"--package=pnpm@{version}", "--", "pnpm", "fetch", "--store-dir", store,
                             f"--registry={depcache.NPM_REGISTRY}", "--config.ignore-scripts=true"], cwd=area, env=env, check=True, timeout=3000)
             root, subtree = store, "."
-    except depcache.Refused as refused:
+    except (depcache.Refused, sandboxsnap.Refused) as refused:
         return fail(f"no cache: {refused}")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as error:
         return fail(f"the download failed ({type(error).__name__}); nothing is published")
     cold_seconds = int(time.monotonic() - started)
     cold_bytes = _size(store)
     archive = os.path.join(temp, "cache-area", "store.tar.zst")
-    pack = subprocess.run(f"tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=pax -C {_quote(root)} -cf - {_quote(subtree)}"
-                          f" | zstd -q -19 -T0 -o {_quote(archive)}", shell=True, check=False, env={"PATH": env["PATH"]})
-    if pack.returncode:
-        return fail("packing the store failed")
+    # Stored, not compressed (depcache.pack_stored): the runner image has no
+    # zstd, and a sandbox unpacks it with the standard library alone.
+    try:
+        with open(archive, "wb") as target:
+            depcache.pack_stored(root, subtree, target)
+    except (depcache.Refused, OSError) as error:
+        return fail(f"packing the store failed ({error})")
     out = os.path.join(temp, "cache-out.tar")
     with tarfile.open(out, "w") as bundle:
         bundle.add(archive, "store.tar.zst")
@@ -230,10 +367,6 @@ def build() -> int:
     output(out_sha256=file_sha256(out))
     print(f"{plan['repo']} {plan['ecosystem']}: {cold_bytes // 1_000_000} MB in {cold_seconds} s, packed to {os.path.getsize(archive) // 1_000_000} MB")
     return 0
-
-
-def _quote(text: str) -> str:
-    return "'" + text.replace("'", "'\\''") + "'"
 
 
 def _upload(url: str, path: str, size: int) -> int:
@@ -255,7 +388,11 @@ def scan() -> int:
     publish job the archive and the manifest it may publish (cache-ok.tar)."""
     temp, owner = os.environ["RUNNER_TEMP"], os.environ.get("GITHUB_REPOSITORY_OWNER", "")
     area = tempfile.mkdtemp(prefix="cache-scan-", dir=temp)
-    plan, _files = _unpack_in(os.path.join(area, "lock"))
+    plan, files = _unpack_in(os.path.join(area, "lock"))
+    try:
+        allowed = depcache.pip_hashes(files) if plan["ecosystem"] == "pip" else None
+    except depcache.Refused as refused:
+        return fail(f"not published: {refused}")
     with tarfile.open(os.path.join(temp, "cache-out.tar")) as bundle:
         names = {m.name: m for m in bundle.getmembers()}
         if set(names) != {"store.tar.zst", "stats.json"} or not all(m.isfile() for m in names.values()) or names["stats.json"].size > 4096:
@@ -264,19 +401,21 @@ def scan() -> int:
         archive = os.path.join(area, "store.tar.zst")
         with bundle.extractfile("store.tar.zst") as source, open(archive, "wb") as target:
             shutil.copyfileobj(source, target)
-    if os.path.getsize(archive) > depcache.MAX_UNPACKED_BYTES:
+    if os.path.getsize(archive) > depcache.MAX_ARCHIVE_BYTES:
         return fail("not published: the archive is too large")
-    unzstd = subprocess.Popen(["zstd", "-q", "-dc", archive], stdout=subprocess.PIPE)
+    # Every cache is stored (depcache.pack_stored): read with the standard
+    # library, and refused if it is anything else.
     try:
-        counts = depcache.scan(unzstd.stdout, plan["ecosystem"], [owner])
-    except (depcache.Refused, tarfile.TarError) as refused:
-        unzstd.kill()
+        with open(archive, "rb") as raw:
+            counts = depcache.scan(depcache.zstd_stored_reader(raw), plan["ecosystem"], [owner], allowed=allowed)
+        if plan["ecosystem"] == sandboxsnap.ECOSYSTEM:
+            # The snapshot says what it is: its key, PATH inside it, settings the description may set.
+            with open(archive, "rb") as raw, tarfile.open(fileobj=depcache.zstd_stored_reader(raw), mode="r|") as members:
+                said = next((json.loads(members.extractfile(m).read(depcache.MAX_SCANNED_BYTES)) for m in members
+                             if m.isfile() and m.name == f"{sandboxsnap.TOP}/{sandboxsnap.MANIFEST}"), None)
+            sandboxsnap.check_built(said, plan["key"])
+    except (depcache.Refused, sandboxsnap.Refused, tarfile.TarError, ValueError) as refused:
         return fail(f"not published: {refused}")
-    finally:
-        unzstd.stdout.close()
-        unzstd.wait()
-    if unzstd.returncode:
-        return fail("not published: the archive does not decompress")
     def whole(name):
         value = stats.get(name, 0) if isinstance(stats, dict) else 0
         return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 64 * 1024 ** 3 else 0
@@ -300,6 +439,8 @@ def publish() -> int:
     """The lane's last step, with this job's identity token: the archive and
     manifest the scan job handed on (its hash checked by the workflow), as
     opaque bytes; a signed upload of that one object, then its manifest."""
+    from agentlib import brokerclient
+
     temp = os.environ["RUNNER_TEMP"]
     broker = os.environ.get("AGENT_BROKER_URL", "").rstrip("/")
     area = tempfile.mkdtemp(prefix="cache-publish-", dir=temp)
@@ -314,8 +455,9 @@ def publish() -> int:
     where = {k: manifest[k] for k in ("repo", "ecosystem", "arch", "key")}
 
     def ask(path: str, body: dict) -> tuple:
-        # A fresh identity token for each request: the broker takes each once.
-        return brokerclient.post(broker, path, brokerclient.identity_token(broker), body)
+        # A fresh identity token for each request, and for each try of one:
+        # the broker takes each once.
+        return brokerclient.post(broker, path, lambda: brokerclient.identity_token(broker), body)
     try:
         status, answer = ask("/v1/cache/upload", {**where, "sha256": manifest["sha256"], "bytes": size})
         if status == 409:

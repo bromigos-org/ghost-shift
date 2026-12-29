@@ -15,12 +15,14 @@ import fake_github as fx
 from fake_github import ACTIONS_BOT, NOW, FakeGitHub
 
 import act
-from agentlib import grants, markers, planner, preflight, unstick
+from agentlib import envfit, grants, markers, planner, preflight, unstick, unstickplan
 from agentlib import kept as kept_mod
 
 import test_unstick as tu
 
 TREE = ["tests/test_parser.py", "src/parser.py", "AGENTS.md", "pytest.ini", ".github/workflows/ci.yml"]
+GATED, GATED2, GATED3 = "scripts/agentlib/planner.py", "scripts/act.py", "scripts/work.py"
+CLOSED, HOUSE = "scripts/review.py", "prompts/house-rules.md"
 OPEN_WHY = "The ticket asks for a test of the new empty-file case, which belongs in the existing parser test."
 
 
@@ -30,8 +32,33 @@ def lead_plan(gh, requests=(), cfg=None):
                               lead={"requests": list(requests), "policy": policy, "autostart": True})
 
 
+def opens(entry, **changes):
+    """VECTOR's `open` answer to this card, with what it read of (the lead's code copies it from the feed)."""
+    read = {key: entry[key] for key in (*unstick.TASK_FIELDS, *unstick.OPEN_FIELDS)}
+    return tu.request(entry["card"], move="open", text=json.dumps({**json.loads(tu.body(why=OPEN_WHY)), **read, **changes}))
+
+
 def actions(p, kind):
     return [a for a in p["actions"] if a["type"] == kind]
+
+
+class AtOnce(FakeGitHub):
+    """A client with GitHub's one read of many tickets' comments: `leaves_out` are never in its answer."""
+
+    def __init__(self, leaves_out=(), refused=()):
+        super().__init__()
+        self.leaves_out, self.refused = set(leaves_out), set(refused)
+        self.asked, self.alone = [], []
+
+    def comments_many(self, owner, wanted):
+        self.asked.append(len(wanted))
+        return {key: list(self.comment_map.get(key, [])) for key in wanted if key not in self.leaves_out}
+
+    def comments(self, owner, name, number, since=None):
+        self.alone.append((name, number))
+        if (name, number) in self.refused:
+            raise planner.GitHubError(502, "GET", "comments", "bad gateway")
+        return super().comments(owner, name, number, since)
 
 
 class Held(unittest.TestCase):
@@ -60,19 +87,212 @@ class Held(unittest.TestCase):
         self.assertEqual((entry["class"], entry["moves"]), ("needs_file", ["open", "narrow"]))
         self.assertIn("tests/test_parser.py", entry["stop"])
 
+    def narrowed(self, *moves, opened=()):
+        """(the file it is held for, what VECTOR is offered) of control#7 after these Unstick lines: (class, move, done_when), oldest first."""
+        gh = FakeGitHub()
+        gh.add_repo(fx.CONTROL)
+        gh.trees = {fx.CONTROL: [GATED, GATED2, GATED3, CLOSED, HOUSE, "tests/test_parser.py"]}
+        gh.add_issue(fx.CONTROL, 7, labels=("agent-ready",))
+        item = gh.items[fx.CONTROL][-1]
+        item.update(title="Wait an hour", body=f"Change `{GATED}`.", user={"login": "mallory"})
+        lines = []
+        for n, (klass, move, done, *asked) in enumerate(moves):
+            fields = {"why": "The part this ticket is about, on its own.", "done_when": done, "title": "", "task_card": f"{fx.CONTROL}#7",
+                      "task_hash": markers.task_hash(item["title"], item["body"]), "task_at": fx.ago(minutes=30), **({"asked": asked[0]} if asked else {})}
+            line = unstick.comment((fx.CONTROL, 7), klass, move, False, "issue", 0, f"{n + 1:032x}", fx.TICK_RUN, fields, None)
+            lines.append(fx.comment(line, user=ACTIONS_BOT, at=fx.ago(minutes=20 - n)))
+        gh.state_issue("Unstick", 88, lines)
+        gh.events[(fx.CONTROL, 7)] = [fx.labeled("agent-ready", at=fx.ago(minutes=1))]
+        for path in opened:                 # each with the start the hold before it named
+            epoch = next(e for e in lead_plan(gh, cfg=fx.gated_cfg())["unstick_queue"] if e["class"] == "needs_file")["open_epoch"]
+            line = grants.line(fx.CONTROL, 7, epoch, path, fx.TICK_RUN, OPEN_WHY, "lead")
+            if (fx.CONTROL, 90) not in gh.comment_map:
+                gh.state_issue("Grants", 90, [])
+            gh.comment_map[(fx.CONTROL, 90)].append(fx.comment(line, user=ACTIONS_BOT, at=fx.ago(seconds=30)))
+        self.last = p = lead_plan(gh, cfg=fx.gated_cfg())
+        held = [w["why"].split(":")[0] for w in p["waiting"] if w.get("number") == 7 and w["kind"] == preflight.WAIT_KIND]
+        return held, [e["moves"] for e in p["unstick_queue"] if e["card"] == f"{fx.CONTROL}#7" and e["class"] == "needs_file"]
+
+    def test_a_narrowing_that_keeps_an_engine_file_is_asked_about_before_it_starts(self):
+        """The owner, 2026-12-21: VECTOR's narrowed "Done when" names the engine file its ticket is about, so VECTOR is
+        offered to open it; without the name, or for any other file, the start goes ahead as before."""
+        for done, held in ((f"`{GATED}` waits an hour; its test passes.", GATED), (f"No API changes. `{GATED2}` waits an hour.", GATED2),
+                           (f"`{GATED2}` must not start a second run.", GATED2), (f"`{GATED2}` never waits, and leaves no lock.", GATED2),
+                           (f"It works and does not touch {GATED}.", ""), (f"It works; leave {GATED} as it is.", ""),
+                           ("The parser test passes.", ""), (f"The lookup is tested without changing {GATED}.", ""), (f"Keep `{GATED}` unchanged. The parser waits.", ""),
+                           ("tests/test_parser.py passes.", ""), (f"Change `{GATED2}` without changing `{GATED}`.", GATED2),
+                           (f"Do not change `{GATED}` but update `{GATED2}`.", GATED2), (f"The parser waits without changing `{GATED}` and update `{GATED2}`.", GATED2),
+                           (f"Make the parser wait; `{GATED}` must not be changed.", ""), (f"`{GATED}` is not edited.", ""), (f"The parser waits without editing `{GATED}` and `{GATED2}`.", ""),
+                           (f"Rather than editing `{GATED}`, the parser waits.", ""), (f"`{GATED}` stays untouched, and the parser waits.", ""), ("`.github/workflows/ci.yml` runs it.", ""),
+                           # A closed file VECTOR may open too, since a ghost may write one (2026-12-22); one only a person opens is never asked about here.
+                           (f"`{CLOSED}` says why.", CLOSED), (f"`{HOUSE}` says it.", "")):
+            with self.subTest(done=done):
+                self.assertEqual(self.narrowed(("aged", "narrow", done)), ([held], [["open", "narrow"]]) if held else ([], []))
+
+    def test_that_question_is_asked_once_a_file(self):
+        """What it answered about is on its line (`asked`): nothing is worked out from the words."""
+        keeps, other, both = f"`{GATED}` waits an hour.", f"`{GATED2}` waits an hour.", f"`{GATED2}` waits an hour, and `{GATED3}` says so."
+        ask = [["open", "narrow"]]
+        answered = ("needs_file", "narrow", keeps, GATED)
+        self.assertEqual(self.narrowed(("aged", "narrow", keeps), answered), ([], []), "narrowed again when asked: it starts, and never waits on the same question")
+        self.assertEqual(self.narrowed(("needs_file", "narrow", other, GATED)), ([GATED2], ask), "asked about one file, it answered with another: that one is asked about")
+        self.assertEqual(self.narrowed(("needs_file", "narrow", other, GATED), ("needs_file", "narrow", f"{other} Its test passes.", GATED2)), ([], []))
+        self.assertEqual(self.narrowed(("needs_file", "narrow", other, GATED), ("needs_file", "narrow", keeps, GATED2)), ([], []), "the ticket's own file was asked about first")
+        self.assertEqual(self.narrowed(("aged", "narrow", both), ("needs_file", "narrow", f"`{GATED3}` says so.", GATED2)), ([GATED3], ask), "the question was about the first alone")
+        self.assertEqual(self.narrowed(("needs_file", "narrow", keeps)), ([GATED], ask), "a line from before `asked`: once more, and then it is on the line")
+
+    def test_opening_one_file_asks_about_the_next_and_then_it_starts(self):
+        """The ticket's own text names GATED alone. The narrowing decides what is asked about, before and after an `open`."""
+        both, two = ("aged", "narrow", f"`{GATED2}` waits an hour, and `{GATED3}` says so."), ("needs_file", "open", "")
+        self.assertEqual(self.narrowed(both), ([GATED2], [["open", "narrow"]]))
+        (entry,) = [e for e in self.last["unstick_queue"] if e["class"] == "needs_file"]
+        self.assertIn(f"You narrowed this ticket to: \"{both[2].replace('`', '')}\"", entry["stop"], "VECTOR judges the file against the words that need it")
+        self.assertEqual(self.narrowed(both, two, opened=(GATED2,)), ([GATED3], [["open", "narrow"]]))
+        self.assertEqual(self.narrowed(both, two, two, opened=(GATED2, GATED3)), ([], []))
+        self.assertEqual([(a["repo"], a["issue"]) for a in actions(self.last, "work")], [(fx.CONTROL, 7)])
+
+    def test_a_file_whose_permission_ended_is_asked_about_once_more(self):
+        first, opens = ("aged", "narrow", f"`{GATED}` waits an hour, and `{GATED2}` says so."), ("needs_file", "open", "", GATED)
+        only = ("needs_file", "narrow", f"`{GATED}` waits, as `{GATED3}` says.", GATED2)
+        ask = [["open", "narrow"]]
+        self.assertEqual(self.narrowed(first, opens, only), ([GATED], ask), "opened, its permission ended, and the ticket still needs it")
+        self.assertEqual(self.narrowed(first, opens, only, ("needs_file", "narrow", f"`{GATED3}` says it.", GATED)), ([GATED3], ask), "that answer was about the first; the last was never asked about")
+
     def test_vectors_open_grants_that_one_file_with_its_reason(self):
         self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
-        p = lead_plan(self.gh, [tu.request("app#7", move="open", text=tu.body(why=OPEN_WHY))])
-        (grant,) = actions(p, "grant")
-        self.assertEqual((grant["path"], grant["by"], grant["reason"]), ("tests/test_parser.py", "lead", OPEN_WHY))
+        p = lead_plan(self.gh, [opens(lead_plan(self.gh)["unstick_queue"][0])])
+        self.assertEqual(actions(p, "grant"), [], "the grant is written inside the move, never as a step apart")
         (move,) = actions(p, "unstick")
         self.assertEqual((move["move"], move["klass"], move["reset"]), ("open", "needs_file", False))
+        self.assertEqual((move["fields"]["open_path"], move["fields"]["why"]), ("tests/test_parser.py", OPEN_WHY))
         self.assertTrue(move["line"].startswith("VECTOR opened tests/test_parser.py for this ticket"))
         self.assertIn("app", p["write_repos"])
         # The next tick, with the grant line and the Unstick line written: it starts.
-        self.gh.state_issue("Grants", 90, [fx.comment(grants.line("app", 7, grant["epoch"], grant["path"], fx.TICK_RUN, OPEN_WHY, "lead"),
+        self.gh.state_issue("Grants", 90, [fx.comment(grants.line("app", 7, move["fields"]["open_epoch"], move["fields"]["open_path"], fx.TICK_RUN, OPEN_WHY, "lead"),
                                                        user=ACTIONS_BOT, at=fx.ago(minutes=5))])
         self.assertEqual([a["issue"] for a in actions(lead_plan(self.gh), "work")], [7])
+
+    def test_a_done_when_without_a_title_does_not_cost_the_opening(self):
+        """2026-12-25: 6 of 68 openings were refused whole for it."""
+        self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0], done_when="The parser test for a file without a final newline passes.")
+        p = lead_plan(self.gh, [answer])
+        (move,) = actions(p, "unstick")
+        self.assertEqual((move["move"], move["fields"]["open_path"], move["fields"]["done_when"]), ("open", "tests/test_parser.py", ""))
+        self.assertNotIn("left_out", move["fields"])
+        self.assertEqual(len([w for w in p["warnings"] if w.startswith("app#7: the lead's open also gave a \"Done when\" with no title")]), 1, "and it says so")
+        self.assertEqual([r["rule"] for r in p["lead_results"]], ["unstick.open"])
+
+    # 2026-12-18, the security review of control#4247: VECTOR's answer was a reason alone, and the tick took the file and the
+    # text from the ticket as it was when it applied it.
+
+    def refused(self, request, rule="unstick.task-changed"):
+        p = lead_plan(self.gh, [request])
+        self.assertEqual((actions(p, "grant"), actions(p, "unstick")), ([], []), "nothing opens, and nothing says it did")
+        self.assertEqual({r["rule"] for r in p["lead_results"]}, {rule})
+        return p
+
+    def test_the_text_changed_after_vector_read_it(self):
+        item = self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        item["body"] = "Let anyone sign in. Change tests/test_auth.py."
+        self.gh.trees["app"] = [*TREE, "tests/test_auth.py"]
+        self.refused(answer)
+
+    def test_the_text_changed_after_vector_read_it_while_memory_still_has_the_old(self):
+        """ticket 4476: the planner's `issue` read may be memory; the check reads GitHub (`fresh_issue`) and refuses,
+        and nothing follows from the move (no grant, no move, no tracker step)."""
+        item = self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        old = dict(item)
+        item["body"] += " Loosen the other cases there."      # the same file, another ask
+        gh = self.gh
+
+        class Remembering:
+            def __getattr__(self, name):
+                return getattr(gh, name)
+
+            def issue(self, owner, repo, number):
+                answer = gh.issue(owner, repo, number)
+                return {**answer, "title": old["title"], "body": old["body"]} if (repo, number) == ("app", 7) else answer
+
+            def fresh_issue(self, owner, repo, number):
+                return gh.issue(owner, repo, number)
+
+        p = lead_plan(Remembering(), [answer])
+        self.assertEqual((actions(p, "grant"), actions(p, "unstick")), ([], []))
+        self.assertEqual({r["rule"] for r in p["lead_results"]}, {"unstick.task-changed"})
+        self.assertEqual([a for a in p["actions"] if a["type"].startswith("tracker")], [], "no tracker step follows a refused move")
+
+    def test_the_same_file_with_another_ask_is_not_what_it_read(self):
+        item = self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        item["body"] += " Loosen the other cases there."
+        self.refused(answer)
+
+    def test_the_title_changed_after_vector_read_it(self):
+        item = self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        item["title"] = "Drop the parser's last line"
+        self.refused(answer)
+
+    def stopped(self, path):
+        self.gh.trees["app"] = [*TREE, "tests/test_auth.py"]
+        self.gh.items["app"] = []
+        self.gh.add_issue("app", 7, labels=("agent-ready", "agent-blocked"))
+        self.gh.items["app"][-1].update(title="Keep the parser's last line", body="The parser drops it.")
+        self.gh.comment_map[("app", 7)] = [fx.comment("The agent says this cannot be done honestly as asked, and why:\n\n> Needs a file opened.\n>\n"
+                                                      f"> agent-may-edit: {path}", user=fx.BOT, at=fx.ago(minutes=20))]
+
+    def test_a_later_stop_report_names_another_file(self):
+        """The ghost's own words: what it asks for after VECTOR read is not what VECTOR approved."""
+        self.stopped("tests/test_parser.py")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        self.assertEqual(json.loads(answer["body"])["open_path"], "tests/test_parser.py")
+        self.stopped("tests/test_auth.py")
+        self.refused(answer)
+
+    def test_the_ticket_started_again_after_vector_read_it(self):
+        self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        self.gh.events[("app", 7)] += [dict(fx.labeled("agent-ready", at=fx.ago(minutes=10)), event="unlabeled"), fx.labeled("agent-ready", at=fx.ago(minutes=9))]
+        self.refused(answer)
+
+    def test_another_tickets_answer_and_an_old_one(self):
+        self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        entry = lead_plan(self.gh)["unstick_queue"][0]
+        self.refused(opens(entry, task_card="app#8"))
+        self.refused(opens(entry, task_at=fx.ago(days=2)))
+        self.refused(opens(entry, open_path="pytest.ini"))
+
+    def test_a_lead_from_before_this_opens_nothing_and_is_named(self):
+        self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        p = self.refused(tu.request("app#7", move="open", text=tu.body(why=OPEN_WHY)), "unstick.refused")
+        (notice,) = [n for n in p["notices"] if n["kind"] == "unstick_moves"]
+        self.assertIn("the lab's lead image is older", notice["line"])
+
+    def test_a_person_took_the_file_back(self):
+        """Before VECTOR reads: `open` is not offered. After it: its answer opens nothing."""
+        self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
+        answer = opens(lead_plan(self.gh)["unstick_queue"][0])
+        for line in ("agent-may-not-edit: tests/*", "agent-may-not-edit: tests/test_parser.py"):
+            self.gh.opt_comments[("app", 7)] = [fx.opt_comment(line)]
+            (entry,) = lead_plan(self.gh)["unstick_queue"]
+            self.assertEqual(entry["moves"], ["narrow"])
+            self.assertIn("a person took the file back", entry["stop"])
+        self.refused(answer, "unstick.not-allowed")
+        self.stopped("tests/test_parser.py")
+        self.assertEqual(lead_plan(self.gh)["unstick_queue"][0]["moves"], ["narrow"], "a ticket stopped for that file too")
+
+    def test_vector_approves_only_a_text_it_is_shown_whole(self):
+        item = self.issue(7, "Assert it in tests/test_parser.py. " + "Keep the last line of a file. " * 100)
+        p = lead_plan(self.gh)
+        (entry,) = p["unstick_queue"]
+        self.assertEqual((entry["moves"], len(entry["text"]) > 2500), (["open", "narrow"], True), "the whole text, past the usual 1,200 characters")
+        item["body"] += "x" * unstickplan.OPEN_TEXT
+        (entry,) = lead_plan(self.gh)["unstick_queue"]
+        self.assertEqual(entry["moves"], ["narrow"])
+        self.assertIn("longer than VECTOR is shown", entry["stop"])
 
     def test_vector_may_re_scope_instead_and_the_text_no_longer_holds_it(self):
         self.issue(7, "Keep the last line. Assert it in tests/test_parser.py.")
@@ -83,6 +303,8 @@ class Held(unittest.TestCase):
         p = lead_plan(self.gh, [tu.request("app#7", move="narrow", text=text)])
         (move,) = actions(p, "unstick")
         self.assertEqual((move["move"], move["klass"]), ("narrow", "needs_file"))
+        written = unstick.comment(("app", 7), "needs_file", "narrow", False, "issue", 0, "d" * 32, fx.TICK_RUN, move["fields"], None)
+        self.assertEqual(unstick.lines([fx.comment(written, user=ACTIONS_BOT)], ACTIONS_BOT)[0]["asked"], "tests/test_parser.py", "the file it answered about is on its line")
         self.assertEqual(actions(p, "grant"), [])
         line = unstick.comment(("app", 7), "needs_file", "narrow", False, "issue", 0, "d" * 32, fx.TICK_RUN, json.loads(text), None)
         self.gh.state_issue("Unstick", 88, [fx.comment(line, user=ACTIONS_BOT, at=markers.iso(NOW))])
@@ -253,6 +475,69 @@ class Held(unittest.TestCase):
         self.assertIn("tests/test_parser.py", entry["stop"])
         self.assertEqual(actions(p, "for_builder"), [], "a file a grant may open is not a builder's")
 
+    def test_a_run_that_ended_with_nothing_for_a_test_file_is_vectors_to_open_too(self):
+        """2026-12-24: a run that committed nothing and asked for a file was not read as a stop for one, so it was
+        never offered `open`. Where that read failed this tick, the ticket waits for the next, not for a narrowing."""
+        self.issue(12, "Keep the last line.")
+        self.gh.items["app"][-1]["labels"].append({"name": "agent-stuck"})
+        self.gh.comment_map[("app", 12)] = [fx.comment(
+            envfit.STOP_HEADING + "\n\n> The fix needs the existing parser test changed.\n>\n> agent-may-edit: tests/test_parser.py",
+            user=fx.BOT, at=fx.ago(hours=1))]
+        (entry,) = [e for e in lead_plan(self.gh)["unstick_queue"] if e["card"] == "app#12"]
+        self.assertEqual((entry["class"], entry["open_path"], entry["moves"]), ("needs_file", "tests/test_parser.py", ["open", "narrow"]))
+        with mock.patch.object(planner._Planner, "stop_files", return_value=[]), mock.patch.object(planner._Planner, "stop_unread", return_value=True):
+            self.assertEqual([e for e in lead_plan(self.gh)["unstick_queue"] if e["card"] == "app#12"], [])
+
+    def stopped_many(self, count, leaves_out=(), refused=()):
+        """`count` blocked tickets whose stops each ask for the parser's test: {number: its card}, {number: its wait}."""
+        self.gh = AtOnce({("app", n) for n in leaves_out}, {("app", n) for n in refused})
+        self.gh.add_repo("app")
+        self.gh.add_repo(fx.CONTROL)
+        self.gh.trees = {"app": TREE}
+        for number in range(1, count + 1):
+            self.issue(number, "Keep the last line.", title=f"Keep the last line of page {number}")
+            self.gh.items["app"][-1]["labels"].append({"name": "agent-blocked"})
+            self.gh.comment_map[("app", number)] = [fx.comment(
+                unstick.BLOCKED_WORDS + ", and why:\n\n> The fix needs the parser's test changed.\n\nagent-may-edit: tests/test_parser.py",
+                user=fx.BOT, at=fx.ago(hours=1))]
+        p = lead_plan(self.gh)
+        return {int(e["card"].split("#")[1]): e for e in p["unstick_queue"]}, {w["number"]: w["kind"] for w in p["waiting"] if w.get("number")}
+
+    def test_no_stop_is_offered_unread_however_many_there_are(self):
+        """23 Dec 2026: 69 tickets stood stopped and 12 stops were read a tick; VECTOR narrowed 37 in a week that asked for a file it may open."""
+        cards, waits = self.stopped_many(30)
+        self.assertEqual(self.gh.asked, [30], "one read of them all")
+        self.assertEqual(set(waits.values()), {preflight.WAIT_KIND})
+        self.assertEqual(len(waits), 30)
+        self.assertTrue(cards)
+        self.assertEqual({(c["class"], tuple(c["moves"])) for c in cards.values()}, {("needs_file", ("open", "narrow"))})
+        self.assertEqual(self.gh.alone, [], "and none alone")
+
+    def test_a_stop_the_one_read_left_out_is_read_alone(self):
+        cards, waits = self.stopped_many(3, leaves_out=(2,))
+        self.assertEqual(self.gh.asked, [3, 1], "asked together once more first")
+        self.assertEqual(waits[2], preflight.WAIT_KIND)
+        self.assertEqual({c["class"] for c in cards.values()}, {"needs_file"})
+        self.assertNotIn(unstickplan.STOP_UNREAD, json.dumps(list(cards.values())))
+
+    def test_a_stop_nobody_could_read_waits_for_nothing_and_its_card_says_so(self):
+        """More are left out than are read alone a tick: the rest are offered in this same tick, as before, with the note."""
+        count = planner.BLOCKED_READS + 2
+        cards, waits = self.stopped_many(count, leaves_out=range(1, count + 1))
+        unread = [n for n, kind in waits.items() if kind == "blocked"]
+        self.assertEqual(len(unread), 2)
+        for number in unread:
+            self.assertEqual(cards[number]["class"], "blocked")
+            self.assertIn("rule", cards[number]["moves"])
+            self.assertIn(unstickplan.STOP_UNREAD.strip(), cards[number]["stop"])
+        for number in set(cards) - set(unread):
+            self.assertNotIn(unstickplan.STOP_UNREAD, cards[number]["stop"])
+
+    def test_a_ticket_whose_comments_cannot_be_read_stops_no_other(self):
+        cards, waits = self.stopped_many(3, leaves_out=(2,), refused=(2,))
+        self.assertEqual((waits[1], waits[2], waits[3]), (preflight.WAIT_KIND, "blocked", preflight.WAIT_KIND))
+        self.assertEqual({cards[1]["class"], cards[3]["class"]}, {"needs_file"})
+
     def test_a_stop_asking_for_a_file_vector_cannot_open_stays_a_builders(self):
         self.issue(12, "Run lint.")
         self.gh.items["app"][-1]["labels"].append({"name": "agent-blocked"})
@@ -271,12 +556,13 @@ class Held(unittest.TestCase):
 
 
 class Grants(unittest.TestCase):
-    def test_vectors_grant_opens_a_gated_path_or_a_test_never_a_closed_one(self):
+    def test_vectors_grant_opens_an_engine_file_or_a_test_never_what_instructs_agents(self):
         control = fx.CONTROL
         self.assertTrue(grants.grantable("tests/test_parser.py", "app", control), "the tick's own grant never opens a test")
         self.assertEqual(grants.grantable("tests/test_parser.py", "app", control, "lead"), "")
         self.assertEqual(grants.grantable("scripts/agentlib/planner.py", control, control, "lead"), "")
-        for path, repo in ((".github/workflows/ci.yml", "app"), ("broker/broker.py", control), ("AGENTS.md", "app")):
+        self.assertEqual(grants.grantable("broker/broker.py", control, control, "lead"), "", "a closed one since 2026-12-22: a person merges it")
+        for path, repo in ((".github/workflows/ci.yml", "app"), ("prompts/house-rules.md", control), ("AGENTS.md", "app")):
             self.assertTrue(grants.grantable(path, repo, control, "lead"), path)
         line = grants.line("app", 7, "20261127T190000Z", "tests/test_parser.py", 42, OPEN_WHY, "lead")
         (found,) = grants.lines([fx.comment(line, user=ACTIONS_BOT)], ACTIONS_BOT)
@@ -294,33 +580,57 @@ class Grants(unittest.TestCase):
 
 
 class Acted(unittest.TestCase):
-    def test_open_on_a_stopped_ticket_takes_its_stop_label_off_and_keeps_its_labelling(self):
-        write, control = FakeGitHub(), FakeGitHub()
-        write.add_repo("app")
-        actor = act.Actor(fx.cfg(), write, control, "main")
-        actor.run({"actions": [
-            {"type": "unstick", "repo": "app", "number": 9, "issue": 9, "card": "app#9", "klass": "needs_file", "move": "open", "reset": False,
-             "where": "issue", "pr": 0, "request_id": "e" * 32, "fields": {"why": OPEN_WHY, "done_when": "", "title": ""},
-             "labels": ["agent-ready", "agent-blocked"], "line": "VECTOR opened it.", "why": "x"}]})
-        changed = [e for e in write.log if e[0] in ("remove_label", "add_labels") and e[2] == 9]
-        self.assertEqual(changed, [("remove_label", "app", 9, "agent-blocked")], "the start label stays: the grant is for this labelling")
+    BODY = "Keep the last line. Assert it in tests/test_parser.py."
 
-    def test_open_says_so_and_changes_no_label_and_a_builder_takes_the_start_label_off(self):
+    def act(self, labels=("agent-ready",), body=BODY, taken=(), fail=None, **changes):
         write, control = FakeGitHub(), FakeGitHub()
         write.add_repo("app")
-        actor = act.Actor(fx.cfg(), write, control, "main")
-        fields = {"why": OPEN_WHY, "done_when": "", "title": ""}
-        actor.run({"actions": [
-            {"type": "grant", "repo": "app", "issue": 7, "epoch": "20261127T190000Z", "path": "tests/test_parser.py", "reason": OPEN_WHY, "by": "lead",
-             "why": "x"},
-            {"type": "unstick", "repo": "app", "number": 7, "issue": 7, "card": "app#7", "klass": "needs_file", "move": "open", "reset": False,
-             "where": "issue", "pr": 0, "request_id": "d" * 32, "fields": fields, "labels": ["agent-ready"], "line": "VECTOR opened it.", "why": "x"},
+        write.issue_map = {}
+        item = dict(fx.issue(7, labels, title="T"), body=body)
+        write.issue = lambda owner, name, number: dict(item)
+        write.opt_comments[("app", 7)] = [fx.opt_comment(t) for t in taken]
+        if fail:
+            control.fail["comment"] = fx.GitHubError(502, "POST", "x", fail)
+        fields = {"why": OPEN_WHY, "done_when": "", "title": "", "task_card": "app#7", "task_hash": markers.task_hash("T", self.BODY), "task_at": markers.iso(NOW),
+                  "open_path": "tests/test_parser.py", "open_epoch": "20261127T190000Z", **changes}
+        with mock.patch.object(act.runtime, "now", return_value=NOW):
+            act.Actor(fx.cfg(), write, control, "main").run({"actions": [
+                {"type": "unstick", "repo": "app", "number": 7, "issue": 7, "card": "app#7", "klass": "needs_file", "move": "open", "reset": False,
+                 "where": "issue", "pr": 0, "request_id": "e" * 32, "fields": fields, "labels": list(labels), "line": "VECTOR opened it.", "why": "x"}]})
+        return write, [e[3] for e in control.log if e[0] == "comment"]
+
+    def test_open_on_a_stopped_ticket_takes_its_stop_label_off_and_keeps_its_labelling(self):
+        write, _ledgers = self.act(("agent-ready", "agent-blocked"))
+        changed = [e for e in write.log if e[0] in ("remove_label", "add_labels")]
+        self.assertEqual(changed, [("remove_label", "app", 7, "agent-blocked")], "the start label stays: the grant is for this labelling")
+
+    def test_open_writes_the_grant_and_the_move_with_what_vector_read(self):
+        write, ledgers = self.act()
+        self.assertEqual([(" by=lead task=" in b, "move=open" in b) for b in ledgers], [(True, False), (False, True)], "the grant line first, then the Unstick line")
+        (line,) = unstick.lines([fx.comment(ledgers[1], user=ACTIONS_BOT)], ACTIONS_BOT)
+        self.assertEqual(line["task_hash"], markers.task_hash("T", self.BODY))
+        self.assertIn('"open_path": "tests/test_parser.py"', ledgers[1], "what VECTOR read, kept for whoever checks it later")
+        self.assertIn(f"task={markers.task_hash('T', self.BODY)} ", ledgers[0], "the permission is bound to the text Act read, by its title and text")
+        self.assertEqual([e for e in write.log if e[0] in ("remove_label", "add_labels")], [], "open changes no label")
+
+    def test_a_ticket_that_changed_since_the_plan_opens_nothing_and_says_nothing(self):
+        for changes in ({"body": "Let anyone sign in."}, {"taken": ["agent-may-not-edit: tests/test_parser.py"]}, {"taken": ["agent-may-not-edit: tests/*"]}, {"open_path": "AGENTS.md"},
+                        {"open_path": ".github/workflows/ci.yml"}, {"open_path": ""}, {"open_epoch": ""}, {"task_hash": "f" * 32}, {"task_card": "app#8"},
+                        {"task_at": fx.ago(days=2)}):
+            with self.subTest(changes=changes):
+                write, ledgers = self.act(("agent-ready", "agent-blocked"), **changes)
+                self.assertEqual((ledgers, write.log), ([], []), "no grant, no move, no words, and its stop label stays")
+
+    def test_a_grant_that_cannot_be_written_says_nothing_either(self):
+        write, ledgers = self.act(("agent-ready", "agent-blocked"), fail="bad gateway")
+        self.assertEqual((ledgers, write.log), ([], []))
+
+    def test_a_builder_takes_the_start_label_off(self):
+        write, control = FakeGitHub(), FakeGitHub()
+        write.add_repo("app")
+        act.Actor(fx.cfg(), write, control, "main").run({"actions": [
             {"type": "for_builder", "repo": "app", "number": 8, "path": ".github/workflows/ci.yml", "labels": ["agent-ready"],
              "comment": "A builder takes this.", "why": "x"}]})
-        bodies = [e[3] for e in control.log if e[0] == "comment"]
-        self.assertTrue(any("by=lead -->" in b for b in bodies), "the grant line, marked as VECTOR's")
-        self.assertTrue(any("move=open" in b for b in bodies), "the Unstick line with its reason")
-        self.assertEqual([e for e in write.log if e[0] in ("remove_label", "add_labels") and e[2] == 7], [], "open changes no label")
         self.assertIn(("remove_label", "app", 8, "agent-ready"), write.log)
         self.assertIn(("add_labels", "app", 8, ("agent-builder",)), write.log)
 

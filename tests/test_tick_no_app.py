@@ -19,12 +19,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TICK = os.path.join(ROOT, ".github", "workflows", "tick.yml")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+from test_way_back import as_a_tick  # noqa: E402
 import account_source  # noqa: E402  (scripts/account_source.py: a business's own files)
 
 
 def tick() -> str:
+    """The tick, as it is without the input `way_back` (tests/test_way_back.py has that)."""
     with open(TICK, encoding="utf-8") as handle:
-        return handle.read()
+        return as_a_tick(handle.read())
 
 
 def step(text: str, name: str) -> str:
@@ -49,7 +51,7 @@ class NoApp(unittest.TestCase):
         text = tick()
         read, write = step(text, "Mint a read-only token for the organisation"), step(text, "Mint a write token for the repositories in the plan")
         self.assertIn("        if: vars.AGENT_APP != 'none'\n", read)
-        self.assertIn("        if: steps.plan.outputs.write_repos != '' && vars.AGENT_APP != 'none'\n", write)
+        self.assertIn("        if: steps.plan.outputs.write_repos != '' && steps.turn.outputs.turn == 'yes' && vars.AGENT_APP != 'none'\n", write)
 
     def test_plan_and_act_use_the_workflows_own_token_then_and_only_then(self):
         text = tick()
@@ -70,7 +72,7 @@ class NoApp(unittest.TestCase):
 
 class Clock(unittest.TestCase):
     def condition(self) -> str:
-        return re.search(r"(?m)^    if: (vars\.AGENTS_ENABLED.*)$", tick()).group(1)
+        return re.search(r"(?m)^    if: (?:false && )?(vars\.AGENTS_ENABLED.*)$", tick()).group(1)
 
     def test_the_clock_is_skipped_only_when_the_business_says_off(self):
         c = self.condition()

@@ -1,4 +1,4 @@
-"""What a card asks someone to look at (docs/sessions.md, "What to look at"; EXAMPLE-1220): a request carries up to six
+"""What a card asks someone to look at (docs/sessions.md, "What to look at"): a request carries up to six
 pictures, clips or pages, each with its caption and the option it shows; the read gives each one as a surface draws it
 inside the card (a stored file by its id once recorded, a page by its title when the reader may open it), and the card
 carries them above its choices. Needs a Postgres (SESSIONS_TEST_DSN) beyond the shape's checks."""

@@ -10,6 +10,7 @@ import dataclasses
 import os
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import fake_github as fx
 from fake_github import NOW, FakeGitHub
@@ -33,9 +34,18 @@ def cfg(lanes=LANES, **over):
 
 
 class Base(unittest.TestCase):
+    # These tests are of the lanes and the lab's own rules, not of its route
+    # table (agentlib/labroute.py, tests/test_lab_route.py): every route is
+    # the lab's here unless a class says otherwise.
+    lab_routes_open = True
+
     def setUp(self):
         self.gh = FakeGitHub()
         self.gh.add_repo("app")
+        if self.lab_routes_open:
+            patch = mock.patch.object(planner._Planner, "lab_route_ok", lambda _self, _repo, _issue, plans_out=False: (True, ""))
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def add(self, number, title="Do the thing", labels=("agent-ready",), body=""):
         item = fx.issue(number, labels, title=title)
@@ -177,7 +187,7 @@ class Prompts(unittest.TestCase):
         self.assertIn("1. Write `OUT/acceptance.md`", work.family_preamble("lab"))
 
     def test_the_gpt_prompt_takes_the_same_values_and_names_the_same_outputs(self):
-        values = {k: "x" for k in ("BOT", "BUSINESS", "ORG", "REPO", "ISSUE", "BRANCH", "DEFAULT_BRANCH", "MAX_TURNS", "TIMEOUT", "DEPTH", "TAG",
+        values = {k: "x" for k in ("BOT", "BUSINESS", "ORG", "REPO", "ISSUE", "BRANCH", "DEFAULT_BRANCH", "DEPTH", "TAG", "BUDGET",
                                    "OPENED", "LEFTOVER")}
         claude = prompts.render(prompts.load_template("work-new.md"), values)
         gpt = prompts.render(prompts.load_template("work-new.gpt.md"), values)

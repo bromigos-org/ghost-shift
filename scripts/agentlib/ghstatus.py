@@ -17,7 +17,7 @@ runs as before).
 
 `incidents` reads the same page's incident history (its last 50 incidents),
 for the shift doctor's weekly count of what GitHub cost us (agentlib/
-ghcost.py, the related change): each incident trimmed to its name, impact, times and
+ghcost.py): each incident trimmed to its name, impact, times and
 the parts of GitHub it named. Standard library only.
 """
 

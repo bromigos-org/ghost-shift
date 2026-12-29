@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import sessions as S  # noqa: E402,F401  (first: it puts agentlib on the path)
 import schedboard as B  # noqa: E402
+from agentlib import forgejobs  # noqa: E402
 
 
 def run(outcome, at="2026-12-01T15:00:00Z", **more):
@@ -73,6 +74,22 @@ class Missed(unittest.TestCase):
         c = company([(SLOT + timedelta(minutes=5), "due, but it waits: 3 scheduled runs already hold lane pods (at most 3 at once; the ghosts' work and the tick go first)")])
         self.assertEqual(why(c), ("held_load", None))
         self.assertIn("other scheduled runs came first", B.MISSED_REASONS["held_load"])
+
+    def test_held_on_the_labs_forge_is_never_called_stopped(self):
+        note = forgejobs.HELD[:1].upper() + forgejobs.HELD[1:]
+        self.assertEqual(why(company([(SLOT + timedelta(minutes=5), note)])), ("held_forge", None), "the planner's own words")
+        strip = [run("missed", f"2026-12-0{day}T15:00:00Z", missed_reason="held_forge", summary=B.MISSED_REASONS["held_forge"]) for day in (1, 2, 3, 4)]
+        state, words = B._state(JOB, True, SLOT, strip, {"runs": 0, "days": 0}, SLOT, HOLD)
+        self.assertEqual((state, words), ("missed", "Held: it has no version for the lab's forge yet"))
+        self.assertEqual(B._state(JOB, True, SLOT, [run("failed", "2026-11-30T15:00:00Z"), *strip], {"runs": 0, "days": 0}, SLOT, HOLD)[0], "missed", "a failure from before")
+        # An hourly job has no missed slots: its note alone says it.
+        hourly = {**JOB, "when": "hourly :20", "note": note}
+        self.assertEqual(B._state(hourly, True, SLOT, [run("failed")], {"runs": 0, "days": 0}, SLOT, HOLD), (state, words))
+        self.assertFalse(B.look_of(state, words, [run("failed")])["needs"])
+        self.assertEqual(B._state(hourly, True, SLOT - timedelta(days=36), [], {"runs": 0, "days": 0}, SLOT, HOLD), (state, words), "it never ran")
+        for doctor in (B.DOCTOR_UNREAD, None):
+            look = B.look_of(state, words, strip, doctor=doctor)
+            self.assertEqual((look["needs"], look["who"]), (False, "nobody"))
 
     def test_held_back_while_the_labs_model_was_busy(self):
         c = company([(SLOT + timedelta(minutes=5), "due, but it waits: 2 runs already call the lab's model (at most 2 at once, so nothing slows it for everyone else)")])

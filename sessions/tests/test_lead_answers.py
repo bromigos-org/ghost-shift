@@ -1,7 +1,7 @@
 """The lead answers a ghost's question (docs/sessions.md, "The lead
 answers"): the store's own bound on which questions are the lead's (a
-ghost's, direction or clarify, no cost, no person named, no follow-up work,
-not an order), an answer kept only with a basis it names (else an
+ghost's, direction or clarify, no cost, no person named, not an order; one
+that asks for follow-up work too, since 2026-12-16), an answer kept only with a basis it names (else an
 assumption, never VECTOR's decision), what would widen a ticket always a
 person's, and the ghost told through its inbox either way.
 
@@ -9,16 +9,19 @@ Needs a Postgres (SESSIONS_TEST_DSN)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
 import unittest
+from datetime import timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import sessions as S  # noqa: E402  (first: it puts agentlib on the path)
-from test_requests import RequestCase, ask, tenant_of  # noqa: E402
+from agentlib import sessionids as ids  # noqa: E402
+from test_requests import RESERVED_OPTIONS, RequestCase, ask, tenant_of  # noqa: E402
 from test_sessions import MEMBER  # noqa: E402
 from test_sessions import fleet_event  # noqa: E402
 
@@ -52,7 +55,7 @@ class LeadAnswers(RequestCase):
         for key, kw in (("money", {"category": "money", "options": [{"id": "o", "label": "I'll do it", "kind": "owner_does_it"},
                                                                    {"id": "s", "label": "Skip", "kind": "decline"}]}),
                         ("cost", {"cost": {"amount_minor": 100, "currency": "USD"}}),
-                        ("named", {"eligible": {"roles": ["owner"], "subs": ["uid-owner-0001"]}}), ("followup", {"continue": True})):
+                        ("named", {"eligible": {"roles": ["owner"], "subs": ["uid-owner-0001"]}})):
             other = self.asked(key, anchor=f"github:42#{5110 + len(key)}", **kw)
             self.assertIsNone(self.question(other["request_id"]), key)
             status, answer = self.lead("POST", "/v1/questions/answer", {"schema": 1, "request_id": other["request_id"], "version": 1, "kind": "answer",
@@ -60,6 +63,19 @@ class LeadAnswers(RequestCase):
             self.assertEqual((status, answer["error"]["code"]), (409, "not_the_leads"), key)
         headers = {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"}
         self.assertEqual(self.writer.handle("GET", "/v1/questions", headers, "x", b"")[0], 403, "the lead's writer only")
+
+    def test_a_question_that_asks_for_follow_up_work_is_the_leads_too(self):
+        # 2026-12-16: Q-231, Q-236, Q-239 and Q-242 (`continue: true`) waited in Needs you
+        # until they expired while the same ghost's `continue: false` Q-237 was answered in
+        # seconds. The store now offers them to the lead and takes its answer.
+        mine = self.asked("lead-followup", anchor="github:42#5171", **{"continue": True})
+        self.assertIsNotNone(self.question(mine["request_id"]), "offered to the lead")
+        status, answer = self.lead("POST", "/v1/questions/answer", {"schema": 1, "request_id": mine["request_id"], "version": 1, "kind": "answer",
+                                                                   "choice": "house", "basis": BASIS, "why": "The ticket's done-when names the house track."})
+        self.assertEqual((status, answer["status"]), (200, "applied"), answer)
+        self.assertEqual(answer["resolution"]["role"], "lead")
+        self.assertEqual([(r["state"], r["choice"]) for r in self.ghost_inbox("github:42#5171")["resolutions"]], [("answered", "house")])
+        self.assertIsNone(self.question(mine["request_id"]), "answered: not asked again")
 
     def test_a_question_names_its_tickets_issue_for_the_basis(self):
         anchor = "github:42#5150"
@@ -134,18 +150,47 @@ class LeadAnswers(RequestCase):
         self.lead("POST", "/v1/questions/answer", {"schema": 1, "request_id": noted["request_id"], "version": 1, "kind": "no_basis", "why": "No basis."})
         headers = {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"}
         status, page = self.writer.handle("POST", "/v1/questions/state", headers, "x", json.dumps({"days": 15}).encode())[:2]
+        self.assertEqual((status, "open" in {q["state"] for q in page["questions"]}, [q for q in page["questions"] if "owners" in q]), (200, False, []), "an older tick's answer is as it was")
+        status, page = self.writer.handle("POST", "/v1/questions/state", headers, "x", json.dumps({"days": 15, "open": True}).encode())[:2]
         self.assertEqual(status, 200, page)
         states = {q["short_id"]: q for q in page["questions"]}
         self.assertEqual((states[person["short_id"]]["state"], states[person["short_id"]]["by"], states[person["short_id"]]["choice"],
                           states[person["short_id"]]["run"]), ("answered", "person", "house", 46779503951))
         self.assertEqual(states[by_lead["short_id"]]["by"], "lead", "the lead's own answer is not a person's")
-        self.assertNotIn(noted["short_id"], states, "an assumption note leaves it open: it stays parked")
-        self.assertNotIn(still["short_id"], states, "open: not settled")
+        self.assertEqual(states[noted["short_id"]]["state"], "open", "an assumption note leaves it open: it stays parked")
+        self.assertEqual((states[still["short_id"]]["state"], states[still["short_id"]]["owners"], states[still["short_id"]]["by"], states[still["short_id"]]["choice"]),
+                         ("open", False, None, None))
         self.assertNotIn(unnamed["short_id"], states, "not asked by a run")
+        # A done ticket's question frees nothing: it takes no place of the 200 from one that waits.
+        with contextlib.closing(self.connect()) as conn, conn.transaction():
+            S.as_tenant(conn, ids.tenant_id("bromigos"))
+            conn.execute("UPDATE session SET snapshot = jsonb_set(snapshot, '{lane}', '\"done\"') WHERE tenant_id = %s AND id = "
+                         "(SELECT session_id FROM request WHERE tenant_id = %s AND id = %s)", (ids.tenant_id("bromigos"), ids.tenant_id("bromigos"), person["request_id"]))
+        for ask_for, kept in (({"days": 15, "open": True}, False), ({"days": 15}, True)):
+            page = self.writer.handle("POST", "/v1/questions/state", headers, "x", json.dumps(ask_for).encode())[1]
+            self.assertEqual(person["short_id"] in {q["short_id"] for q in page["questions"]}, kept, ask_for)
         self.assertNotIn("soundtrack", json.dumps(page), "never a word of the question")
-        for bad in ({"days": 0}, {"days": 16}, {"days": "3"}, {"request_ids": ["Q-1"]}):
+        for bad in ({"days": 0}, {"days": 16}, {"days": "3"}, {"days": 3, "open": False}, {"request_ids": ["Q-1"]}):
             self.assertEqual(self.writer.handle("POST", "/v1/questions/state", headers, "x", json.dumps(bad).encode())[0], 400, bad)
         self.assertEqual(self.lead("POST", "/v1/questions/state", {"days": 15})[0], 403, "the relay's writer only")
+
+    def test_a_runs_question_only_the_owner_answers_does_not_run_out_and_the_tick_is_told_whose_it_is(self):
+        # 2026-12-07, Q-87 (a licence): it ran out after a day, and its ticket was closed over it.
+        def by_run(key, number, category):
+            event = ask(key=key, anchor=f"github:42#{number}", category=category, **{"continue": False}, **({"options": RESERVED_OPTIONS, "recommendation": None} if category == "legal" else {}))
+            event["actor"]["id"] = f"run-{46779504000 + number}.1"
+            return self.ghost_post([event], anchor=f"github:42#{number}")[1]["receipts"][0]
+        owners, leads = by_run("runs-out-legal", 5181, "legal"), by_run("runs-out-plain", 5182, "direction")
+        with contextlib.closing(self.connect()) as conn, conn.transaction():
+            S.as_tenant(conn, ids.tenant_id("bromigos"))
+            for asked in (owners, leads):
+                conn.execute("UPDATE request SET expires_at = now() - interval '1 second' WHERE tenant_id = %s AND id = %s", (ids.tenant_id("bromigos"), asked["request_id"]))
+        S.Clock(self.store, self.connect, log=lambda **f: None).tick()
+        headers = {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"}
+        page = self.writer.handle("POST", "/v1/questions/state", headers, "x", json.dumps({"days": 15, "open": True}).encode())[1]
+        states = {q["short_id"]: (q["state"], q["owners"]) for q in page["questions"]}
+        self.assertEqual((states[owners["short_id"]], states[leads["short_id"]]), (("open", True), ("expired", False)))
+        self.assertEqual(self.answer(owners["request_id"], choice=RESERVED_OPTIONS[0]["id"])[0], 200, "the owner can still answer it")
 
     def steer(self, anchor, cid, text, author="nick"):
         headers = {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"}
@@ -317,6 +362,27 @@ class LeadAnswers(RequestCase):
         self.assertIsNone(self.question(off["request_id"]), "and the lead is not offered it")
         S.Clock(self.store, self.connect, log=lambda **f: None).tick()
         self.assertEqual(len([e for e in self.events_of(off["session_id"]) if e["type"] == "request.withdrawn"]), 1, "once")
+
+    def test_a_question_whose_ticket_went_on_another_way_is_withdrawn(self):
+        """lab-infra#1462, 2026-12-18: its ticket was narrowed, started again and split, and ten hours later a person
+        still found the first run's question open and answered it. Nothing read the answer."""
+        split = self.asked("went-split", anchor="github:42#5190")
+        again = self.asked("went-again", anchor="github:42#5191")
+        waits = self.asked("still-parked", anchor="github:42#5192")
+        with self.store.pool.connection() as conn:
+            conn.execute("UPDATE session SET snapshot = jsonb_build_object('lane', 'waiting', 'held', jsonb_build_object('class', 'split')) WHERE id = %s",
+                         (split["session_id"],))
+        for n, (asked, at) in enumerate(((again, 3600), (waits, -3600))):
+            with self.store.pool.connection() as conn, conn.transaction():
+                tenant = self.store.config.tenants["bromigos"]
+                S.as_tenant(conn, tenant.id)
+                created = conn.execute("SELECT created_at FROM request WHERE id = %s", (asked["request_id"],)).fetchone()[0]
+                self.store._store_event(conn, tenant, asked["session_id"], self.store._next_seq(conn, tenant, asked["session_id"]), "attempt.started",
+                                        f"test-start/{n}", {"repo": "app", "issue": 5191 + n, "workflow": "work"}, created + timedelta(seconds=at))
+        S.Clock(self.store, self.connect, log=lambda **f: None).tick()
+        with self.store.pool.connection() as conn:
+            states = dict(conn.execute("SELECT id, state FROM request WHERE id = ANY(%s)", ([r["request_id"] for r in (split, again, waits)],)).fetchall())
+        self.assertEqual([states[r["request_id"]] for r in (split, again, waits)], ["withdrawn", "withdrawn", "open"])
 
     def test_shapes_refused(self):
         mine = self.asked("lead-bad", anchor="github:42#5140")

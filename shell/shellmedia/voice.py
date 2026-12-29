@@ -114,7 +114,7 @@ class BrokerVoice(Voice):
 
 
 class DirectVoice(Voice):
-    """The voice service's own API (helm/voice in the infrastructure repo):
+    """The voice service's own API (helm/voice in the lab-infra repo):
     POST /v1/tts/stream -> raw s16le PCM with X-Sample-Rate; POST /v1/stt."""
     name = "direct"
 

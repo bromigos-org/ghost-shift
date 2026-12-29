@@ -160,6 +160,9 @@ class Retry(Exception):
 class Answers:
     # The lead's wake from the store (storewake.StoreWake), when it has one.
     wake = None
+    # The founders' answers to the lead's questions about tracker items
+    # (asking.Asking.follow), when the lead asks them.
+    questions = None
 
     """The poll. `poll` reads one page and handles each answer on it in
     order; `run` polls until `stop`, backing off while the store or the
@@ -264,7 +267,7 @@ class Answers:
             try:
                 self.handle(item)
             except Retry as why:
-                self.log.say(event="resolutions", result="kept", reason=str(why)[:40], tenant_seq=seq)
+                self.log.say(event="resolutions", result="kept", reason=self.log.word(why.args[0] if why.args else ""), tenant_seq=seq)
                 return "kept"
             self.cursor.save(seq)
             after = seq
@@ -323,7 +326,7 @@ class Answers:
             entry.update(start_request=start["request_id"], repo=start["repo"], kind=start["kind"], provenance=start["source"]["provenance"],
                          broker=status)
         self.log.append(**entry)
-        self.log.say(event="answer", outcome=outcome, why=why, short_id=one_line(resolution.get("short_id") or "", 12),
+        self.log.say(event="answer", outcome=outcome, why=why, short_id=self.log.word(resolution.get("short_id"), 12),
                      start_request=start["request_id"] if start else None)
         self.done.add(key)
 
@@ -338,6 +341,16 @@ class Answers:
                 or not _whole(version, 1) or not isinstance(choice, str) or not _OPTION_RE.fullmatch(choice) or role not in ("owner", "member")
                 or not isinstance(item.get("sig"), str)):
             return "not_ours", "unreadable", None
+        if isinstance(request.get("ticket"), dict):
+            # A founder's answer to the lead's question about a tracker item
+            # (asking.py; docs/lead.md, "Questions for the founders"): a request
+            # of its own kind, whatever was chosen; the tick decides what it does.
+            if self.questions is None:
+                return "nothing", "no_questions", None
+            if self.fresh_before is not None and (when(resolution.get("answered_at")) or 0) < self.fresh_before:
+                return "too_old", "answered_before_this_lead_read_answers", None
+            return self.questions(item, resolution, request, {"request_id": start_request_id(business, request_id, version),
+                                                              "intake_id": answer_intake_id(business, request_id)})
         if kind not in FOLLOWS:
             return "nothing", (str(kind)[:20] if isinstance(kind, str) else "unreadable"), None
         if request.get("continue") is not True:
@@ -374,7 +387,7 @@ class Answers:
         if len(title) < MIN_TITLE:
             title = one_line(f"Follow-up: {title}", MAX_TITLE)
         note = item.get("note")
-        note = one_line(self.redact(note), 300) if isinstance(note, str) and note.strip() else ""
+        note = one_line(self.redact(note), 500) if isinstance(note, str) and note.strip() else ""
         start = {
             "request_id": start_request_id(business, request_id, version), "business": business, "kind": fields["kind"], "repo": fields["repo"],
             "title": title, "body": self.body(what, quote, resolution, request, category, label, note, fields), "paths": fields["paths"],
@@ -425,6 +438,6 @@ def _record(entry: dict) -> dict | None:
     request_id, kind, repo, paths, size, title, agreement = (entry.get(k) for k in ("request_id", "kind", "repo", "paths", "size", "title", "agreement"))
     if (not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id) or not isinstance(kind, str) or not isinstance(repo, str)
             or not isinstance(paths, list) or not all(isinstance(p, str) for p in paths) or not _whole(size, 1) or not isinstance(title, str)
-            or not title.strip() or agreement not in ("agreed", "split")):
+            or not title.strip() or agreement not in ("agreed", "split", "one-reading")):
         return None
     return {"kind": kind, "repo": repo, "paths": paths, "size": size, "title": one_line(title, MAX_TITLE), "agreement": agreement}

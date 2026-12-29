@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -57,12 +58,12 @@ class Checks(unittest.TestCase):
         checked = S.check_ledger_lines(batch([line(), line(102, HAND)], CHECK))
         self.assertEqual([l["key"] for l in checked["lines"]], ["gh-101", "gh-102"])
         self.assertEqual(checked["lines"][0]["marker"], "agent-run")
-        self.assertEqual(checked["writer"], WRITER)
+        self.assertEqual(checked["writer"], {**WRITER, "place": "github"})
         self.assertEqual(checked["check"], CHECK)
         self.assertIsNotNone(S.check_ledger_lines(batch([], CHECK)), "a comparison alone")
 
     def test_a_bad_batch_is_refused_whole(self):
-        for bad in (batch([line()], writer={"workflow": "work.yml", "run": 1}), batch([line()], writer={"workflow": "tick.yml"}),
+        for bad in (batch([line()], writer={"workflow": "lead.yml", "run": 1}), batch([line()], writer={"workflow": "tick.yml"}),
                     dict(batch([line()]), ledger="Waits"), dict(batch([line()]), schema=2), dict(batch([line()]), extra=1), batch([]),
                     batch([dict(line(), key="gh-999")]), batch([dict(line(), key="101")]), batch([dict(line(), other=1)]),
                     batch([line()] * (S.MAX_LEDGER_LINES + 1)), batch([line()], dict(CHECK, failed=-1)), batch([line()], dict(CHECK, months=[])),
@@ -87,6 +88,12 @@ class Checks(unittest.TestCase):
         for bad in ("Plan cost", "plan-cost", "9runs", "x" * 41):
             self.assertIsNone(S.check_ledger_lines(dict(batch([line()]), ledger=bad)), bad)
 
+    def test_a_page_cut(self):
+        self.assertEqual(S.page_cut([5, 5, 5, 5], lambda n: n, budget=12), 2)
+        self.assertEqual(S.page_cut([50, 5], lambda n: n, budget=12), 1, "one item over the budget alone still moves the reader on")
+        self.assertEqual(S.page_cut([], lambda n: n, budget=12), 0)
+        self.assertEqual(S.page_cut([1, 2], lambda n: n, budget=12), 2)
+
     def test_a_read(self):
         self.assertEqual(S.check_ledger_read({"schema": 1, "ledger": "runs", "months": ["2026-12", "2026-11"]}),
                          {"ledger": "runs", "months": ["2026-11", "2026-12"], "after": 0, "limit": 1000, "keys_only": False, "since": None})
@@ -98,6 +105,27 @@ class Checks(unittest.TestCase):
                     {"schema": 1, "ledger": "runs", "months": ["2026-12"], "after": -1}):
             with self.subTest(bad=bad):
                 self.assertIsNone(S.check_ledger_read(bad))
+
+    def test_a_direct_line(self):
+        # Migration 087: a line the tick wrote to the store itself, with no comment.
+        tick = {"workflow": "tick.yml", "run": 999102}
+        direct = {"key": "st-" + "a" * 32, "month": "2026-12", "body": START, "author": "github-actions[bot]", "at": "2026-12-01T10:00:05Z"}
+        checked = S.check_ledger_lines(batch([direct, line()], writer=tick))
+        self.assertEqual([(l["key"], l.get("error", "")) for l in checked["lines"]], [("st-" + "a" * 32, ""), ("gh-101", "")])
+        self.assertIsNone(checked["lines"][0]["mirror_issue"])
+        # Only the tick writes one; each reads as the engine's bot; it names no comment and no issue.
+        self.assertEqual(S.check_ledger_lines(batch([direct]))["lines"][0]["error"], "not_a_direct_writer", "the session store's run copies comments")
+        self.assertEqual(S.check_ledger_lines(batch([dict(direct, author="someone")], writer=tick))["lines"][0]["error"], "not_direct")
+        self.assertEqual(S.check_ledger_lines(batch([dict(direct, mirror_issue=40)], writer=tick))["lines"][0]["error"], "not_direct")
+        for bad in (dict(direct, comment_id=101), dict(direct, comment_id=None), dict(direct, key="st-" + "A" * 32), dict(direct, key="st-abc")):
+            with self.subTest(bad=bad):
+                self.assertIsNone(S.check_ledger_lines(batch([bad], writer=tick)), "a direct line names no comment; its key is 32 hex")
+        self.assertEqual(S.ledger_line_id("gh-101", 7), 101)
+        self.assertEqual(S.ledger_line_id("st-" + "a" * 32, 7), S.DIRECT_ID_BASE + 7)
+        # A read leaves them out unless it asks.
+        self.assertNotIn("direct", S.check_ledger_read({"schema": 1, "ledger": "runs", "months": ["2026-12"]}))
+        self.assertEqual(S.check_ledger_read({"schema": 1, "ledger": "runs", "months": ["2026-12"], "direct": "only"})["direct"], "only")
+        self.assertIsNone(S.check_ledger_read({"schema": 1, "ledger": "runs", "months": ["2026-12"], "direct": True}))
 
     def test_since_when_the_lines_have_matched(self):
         def row(at, failed=0, extra=0, differs=0, watermark=900):
@@ -174,6 +202,52 @@ class LedgerTest(T.DatabaseCase):
         self.assertEqual(status, 200, read)
         self.assertEqual([l["key"] for l in read["lines"]], ["gh-402"], "only the lines written since then")
         self.assertEqual(self.read(months=["2025-04"])[1]["lines"], [], "each ledger its own lines")
+
+    def test_direct_lines_are_read_only_when_asked(self):
+        march = "2025-03"
+        tick = {"workflow": "tick.yml", "run": 999103}
+        direct = {"key": "st-" + "b" * 32, "month": march, "body": START, "author": "github-actions[bot]", "at": "2025-03-01T10:00:05Z"}
+        answer = self.send(batch([line(501, month=march, at="2025-03-01T10:00:04Z"), direct], writer=tick))[1]
+        self.assertEqual([r["result"] for r in answer["results"]], ["kept", "kept"])
+        self.assertEqual(self.send(batch([direct], writer=tick))[1]["results"][0]["result"], "duplicate", "kept once by its key")
+        plain = self.read(months=[march])[1]
+        self.assertEqual([l["key"] for l in plain["lines"]], ["gh-501"], "a reader from before direct lines never sees one")
+        self.assertEqual([l["key"] for l in self.read(months=[march], keys_only=True)[1]["lines"]], ["gh-501"], "nor does the copy's comparison")
+        only = self.read(months=[march], direct="only")[1]["lines"]
+        self.assertEqual([(l["key"], l["direct"], l["author"], l["mirror_issue"], l["writer"]) for l in only],
+                         [("st-" + "b" * 32, True, "github-actions[bot]", None, tick)])
+        self.assertEqual(only[0]["comment_id"], S.DIRECT_ID_BASE + only[0]["seq"])
+        both = self.read(months=[march], direct="include")[1]["lines"]
+        self.assertEqual([l["key"] for l in both], ["gh-501", "st-" + "b" * 32])
+
+    def test_a_page_stays_under_its_bytes_whatever_the_limit(self):
+        """control#2870: on 2026-12-16 a work run's first page of the Tracker
+        ledger (1,000 lines) was over the broker's 1 MB and refused twice. The
+        store cuts a page at STORE_PAGE_BYTES instead, with `more`."""
+        august = "2025-08"
+        big = [line(600 + n, body=f"<!-- agent-run kind=start repo=app issue={n} run=46{n:02d} -->\n" + "y" * 1000, month=august) for n in range(1, 8)]
+        self.assertEqual({r["result"] for r in self.send(batch(big))[1]["results"]}, {"kept"})
+        saved = S.STORE_PAGE_BYTES
+        S.STORE_PAGE_BYTES = 3000           # about two lines of 1.3 KB a page
+        try:
+            keys, after = [], 0
+            for _ in range(8):
+                status, page = self.read(months=[august], after=after, limit=1000)
+                self.assertEqual(status, 200, page)
+                self.assertLessEqual(len(json.dumps(page["lines"])), 3000 + 1500, "a page is cut near its bytes, never at the limit asked")
+                keys += [l["key"] for l in page["lines"]]
+                after = page["next"]
+                if not page["more"]:
+                    break
+            self.assertEqual(keys, [f"gh-{600 + n}" for n in range(1, 8)], "every line once, in order")
+        finally:
+            S.STORE_PAGE_BYTES = saved
+
+    def test_a_read_with_no_turn_in_time_is_answered_503(self):
+        # The store-wide line for whole-ledger reads (FairGate) is full: 503 at once, as the broker relays.
+        with mock.patch.object(self.store.ledger_gate, "turn", side_effect=S.Busy()):
+            self.assertEqual(self.read(months=["2026-12"])[0], 503)
+        self.assertEqual(self.read(months=["2026-12"])[0], 200, "and served once there is room")
 
     def test_only_the_relay_writes_and_reads_them(self):
         self.assertEqual(self.send(batch([line(301)]), token="writer_lead_bromigos")[0], 403)

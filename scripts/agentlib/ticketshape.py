@@ -24,6 +24,9 @@ table for people.
     due         date                 no        YYYY-MM-DD
     cycle       one of               no        current, next
     assignee    word                 no        a ghost's callsign, a role, or `ghosts` (any ghost): a suggestion
+    priority    one of               no        low, medium, high, urgent: a suggestion (agentlib/workorder.py), only with
+                                               `priority_why`; high and urgent count as medium
+    priority_why one line            no        10 to 200: what makes it so, with the fact behind it
 
   For the person who decides (docs/ticket-style.md), each plain text; a
   ticket filed without the first four is given them by the rewrite pass
@@ -55,7 +58,7 @@ from __future__ import annotations
 
 import re
 
-from . import policy as policies
+from . import clarity, policy as policies, workorder
 
 __all__ = ["REQUIRED", "OPTIONAL", "PERSON", "DECISION", "WORKER", "TEXT_FIELDS", "FIELDS", "ESTIMATES", "CYCLES", "MAX_EVIDENCE", "check", "apply_catalog", "normal", "goal_ids"]
 
@@ -83,9 +86,14 @@ DECISION = ("question", "options", "recommendation")
 WORKER = ("start", "not_in_scope")
 TEXT_FIELDS = PERSON + DECISION + WORKER
 RISK_LEVELS = ("low", "medium", "high")
-FIELDS = REQUIRED + OPTIONAL + TEXT_FIELDS + ("risk_level", "rewritten")
+PRIORITY_WHY = (10, 200)
+# `priority` without its reason: how soon, only on an alert's ticket, whose words
+# are the broker's own (planner.py sends it to the tracker for those alone). One a
+# ghost writes without a reason is carried and never sent, nor suggested.
+PRIORITIES = ("urgent", "high")
+FIELDS = REQUIRED + OPTIONAL + TEXT_FIELDS + ("risk_level", "priority", "priority_why", "rewritten")
 TEXT_LIMITS = {"what": (20, 600), "if_accepted": (20, 600), "if_declined": (20, 600), "risk": (10, 400), "question": (10, 200),
-               "recommendation": (1, 300), "start": (1, 500), "not_in_scope": (1, 500)}
+               "recommendation": (1, 300), "start": (1, 1500), "not_in_scope": (1, 500)}
 MAX_OPTIONS, MAX_CHOICE, MAX_LEADS_TO = 3, 80, 300
 
 _NAME = r"[A-Za-z0-9._-]{1,100}"
@@ -157,7 +165,7 @@ def _options(value) -> list | None:
     return out if len({o["choice"] for o in out}) == len(out) else None
 
 
-def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[str]]:
+def check(entry, repo: str = "", goal_ids=None, *, allow_empty_acceptance: bool = False) -> tuple[dict | None, str, list[str]]:
     """(the ticket with every field, or None; why it is refused, or ''; a
     note for each optional field that was left out).
 
@@ -165,13 +173,17 @@ def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[
     optional field is left out with a note, so a good ticket is not lost for
     one bad extra. `repo`: the repository a reviewer's finding is for (it
     then carries no `repo` of its own). `goal_ids`: the ids goals.md has, or
-    None when it does not load (then any well-formed id passes)."""
+    None when it does not load (then any well-formed id passes).
+    `allow_empty_acceptance` lets planner intake normalize missing or blank
+    acceptance to an empty string so it can record those tickets as proposals."""
     if not isinstance(entry, dict):
         return None, "not an object", []
     keys = set(entry) | ({"repo"} if repo else set())
     unknown = sorted(keys - set(FIELDS))
     if unknown:
         return None, f"unknown key(s): {', '.join(unknown)}", []
+    if allow_empty_acceptance:
+        keys.add("acceptance")
     missing = [key for key in REQUIRED if key not in keys]
     if missing:
         return None, f"missing: {', '.join(missing)}", []
@@ -180,7 +192,8 @@ def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[
     title = _text(entry["title"], MIN_TITLE, MAX_TITLE, one_line=True)
     if title is None:
         return None, f"`title` is not one line of {MIN_TITLE} to {MAX_TITLE} characters", []
-    why, acceptance = _text(entry["why"], 1, MAX_WHY), _text(entry["acceptance"], 1, MAX_ACCEPTANCE)
+    why = _text(entry["why"], 1, MAX_WHY)
+    acceptance = _text(entry.get("acceptance", ""), 0 if allow_empty_acceptance else 1, MAX_ACCEPTANCE)
     if why is None or acceptance is None:
         return None, f"`why` (at most {MAX_WHY}) and `acceptance` (at most {MAX_ACCEPTANCE}) are plain text", []
     if not isinstance(entry["kind"], str) or not _KIND.match(entry["kind"]):
@@ -196,6 +209,8 @@ def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[
     if not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE or not all(_citation(c) for c in evidence) or len(set(evidence)) != len(evidence):
         return None, f"`evidence` is 1 to {MAX_EVIDENCE} citations: path:line, an https:// URL, <repo>#<n> or a tracker ref", []
     made = {"title": title, "why": why, "acceptance": acceptance, "kind": entry["kind"], "repo": target, "size": size, "evidence": list(evidence), **normal()}
+    if allow_empty_acceptance and clarity.missing_done_when(made):
+        made["acceptance"] = ""
     notes: list[str] = []
 
     def optional(key: str, ok, value):
@@ -217,6 +232,11 @@ def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[
     if "labels" in entry:
         labels = _words(entry["labels"], MAX_LABELS, MAX_LABEL)
         optional("labels", labels is not None, labels)
+        for label in [label for label in made["labels"] if workorder.reserved(label)]:
+            # "This first" is a person's word and `suggested:...` is code's (agentlib/workorder.py): a filing never says either of itself.
+            made["labels"].remove(label)
+            notes.append(f"`labels` `{label}` was left out: " + ("only a person says what goes first" if label.casefold() == workorder.FIRST
+                                                                    else "suggest one with `priority` and `priority_why`"))
     if "estimate" in entry:
         optional("estimate", entry["estimate"] in ESTIMATES, entry["estimate"])
     if "parent" in entry:
@@ -236,6 +256,18 @@ def check(entry, repo: str = "", goal_ids=None) -> tuple[dict | None, str, list[
             made["risk_level"] = entry["risk_level"]
         else:
             notes.append(f"`risk_level` was left out: one of {', '.join(RISK_LEVELS)}")
+    if "priority" in entry:
+        # A suggestion, with its reason, and medium at most: a ghost's words alone never make urgent or high.
+        reason = _text(entry.get("priority_why"), *PRIORITY_WHY, one_line=True)
+        asked, counts = entry["priority"], workorder.capped(entry["priority"])
+        if counts and reason:
+            made["priority"], made["priority_why"] = counts, reason
+            if counts != asked:
+                notes.append(f"`priority` {asked} counts as {counts}: only a person, or a severity code read, makes it {asked}")
+        elif asked in PRIORITIES and "priority_why" not in entry:
+            made["priority"] = asked
+        else:
+            notes.append(f"`priority` was left out: low, medium, high or urgent, with `priority_why` (one line of {PRIORITY_WHY[0]} to {PRIORITY_WHY[1]} characters)")
     if entry.get("rewritten") is True:
         made["rewritten"] = True          # the rewrite pass wrote its person-facing fields (agentlib/ticketstyle.py)
     for key in TEXT_FIELDS:

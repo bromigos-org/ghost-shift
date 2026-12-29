@@ -204,7 +204,7 @@
     "reason": "The agents' budgets live in the lab's broker."
    }
   ],
-  "url": "https://admin.exampleco.ai/reports?window=30#money"
+  "url": "https://admin.northwind.ai/reports?window=30#money"
  },
  "stale": {
   "as_of": null,
@@ -255,7 +255,7 @@
   },
   "currency": "USD",
   "estimates": [],
-  "url": "https://admin.exampleco.ai/reports?window=30#money",
+  "url": "https://admin.northwind.ai/reports?window=30#money",
   "unavailable": [
    {
     "section": "money_30d",

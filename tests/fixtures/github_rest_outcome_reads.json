@@ -1,0 +1,34 @@
+{
+ "source": "GitHub's published REST description (github/rest-api-description), API version 2022-11-28, as generated into the PyPI package githubkit-schemas-2022-11-28 26.12.12 (githubkit_schemas/v2022_11_28/rest/repos.py, rest/pulls.py and models/group_0336.py, 0339, 0340, 0341, 0489, 0491). Read 2026-12-24. docs.github.com and the description's repository could not be reached from the run's sandbox; the package was.",
+ "endpoints": {
+  "get_branch": {
+   "doc": "https://docs.github.com/rest/branches/branches#get-a-branch",
+   "route": "GET /repos/{owner}/{repo}/branches/{branch}",
+   "errors": [404],
+   "required": ["name", "commit.sha"]
+  },
+  "list_commits": {
+   "doc": "https://docs.github.com/rest/commits/commits#list-commits",
+   "route": "GET /repos/{owner}/{repo}/commits",
+   "params": ["sha", "path", "author", "committer", "since", "until", "per_page", "page"],
+   "errors": [400, 404, 409, 422, 429, 500],
+   "required": ["sha", "commit.message", "commit.committer", "parents[].sha", "parents[].url"],
+   "nullable": ["commit.committer"],
+   "optional": ["commit.committer.date"]
+  },
+  "get_pull": {
+   "doc": "https://docs.github.com/rest/pulls/pulls#get-a-pull-request",
+   "route": "GET /repos/{owner}/{repo}/pulls/{pull_number}",
+   "errors": [404, 406, 422, 500, 503],
+   "required": ["number", "merged_at", "merge_commit_sha", "base.ref"],
+   "nullable": ["merged_at", "merge_commit_sha"],
+   "merge_commit_sha": "Once merged: the merge commit (merge), the squashed commit on the base branch (squash), or the commit the base branch was updated to (rebase). Before the merge it is the test merge commit, so it means nothing until merged_at is set."
+  },
+  "compare": {
+   "doc": "https://docs.github.com/rest/commits/commits#compare-two-commits",
+   "route": "GET /repos/{owner}/{repo}/compare/{basehead}",
+   "media_type": "application/vnd.github.diff",
+   "errors": [404, 422, 500, 503]
+  }
+ }
+}

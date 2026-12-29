@@ -1,0 +1,17 @@
+
+PLAY [Installer and smoke check on the disposable VM] **************************
+
+TASK [Run the installer] *******************************************************
+[ERROR]: Task failed: Failed to connect to the host via ssh: ssh: connect to host 127.0.0.1 port 1: Connection refused
+Origin: /tmp/rec/pb.yml:5:7
+
+3   gather_facts: false
+4   tasks:
+5     - name: Run the installer
+        ^ column 7
+
+fatal: [disposable]: UNREACHABLE! => {"changed": false, "msg": "Task failed: Failed to connect to the host via ssh: ssh: connect to host 127.0.0.1 port 1: Connection refused", "unreachable": true}
+
+PLAY RECAP *********************************************************************
+disposable                 : ok=0    changed=0    unreachable=1    failed=0    skipped=0    rescued=0    ignored=0
+

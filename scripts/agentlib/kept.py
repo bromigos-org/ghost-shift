@@ -24,8 +24,7 @@ only:
   (`compare/<sha>...<sha>`), in any repository of the organisation, only
   its status, counts and commits' SHAs.
 
-Nothing of another repository's text is kept (the coordinator, 2026-12-03,
-the related change): a target repository's issues and comments are always read in
+Nothing of another repository's text is kept (the coordinator, 2026-12-03): a target repository's issues and comments are always read in
 full, and a comparison never keeps a file's name, a patch or a commit's
 words. A kept file that holds a target repository's issue or comments is
 refused whole (`load`).
@@ -42,7 +41,7 @@ asking when something read this tick says it cannot have changed
 
 * a page of comments (`_usable`): one read a repository of its comments
   written or edited since its kept pages were last known good (`changes`,
-  scripts/plan.py `comment_changes`; one call, three at most) and an issue
+  scripts/plan.py `comment_changes`; a call for each 100, up to 1,500 of them) and an issue
   list read this tick that gives the issue. A page is used as it was kept
   only when the list gives the issue as many comments as its kept pages
   hold and the changes add (none deleted), none of the page's comments was
@@ -60,6 +59,27 @@ no list gave, or gave otherwise) is a full read, as before. A page or an
 issue is read afresh at least once a day all the same (between
 REFRESH_HOURS / 2 and REFRESH_HOURS since GitHub last gave it). Plan
 changes nothing, so one asked again the same tick is the same kept answer.
+
+Two more things carry from tick to tick, for when the session store cannot
+be read (2026-12-12: the broker crash-looped, the store's runs answered 503,
+and each Plan asked about 1,700 runs of GitHub, 2,200 calls, past its job's
+15 minutes):
+
+* the store's own completed runs this Plan held (`store_runs`, the compact
+  records of agentlib/ledgerread.py `runs_of`), at most STORE_RUNS_MOST and
+  STORE_RUNS_BYTES, the newest first. A tick whose fetch of them failed
+  answers its run checks from these (`carried_runs`), the same records the
+  store gave the tick before; a tick that got them from the store keeps the
+  store's;
+* a file over MAX_BYTES sheds its biggest answers first until it fits
+  (`shed`), instead of keeping nothing: a tick that kept nothing made the
+  next one read everything again, and that one was too big to keep in turn.
+  Each answer saves one call however big it is, so the biggest go first: a
+  page of a ledger's comments is about 560 KB, a finished run a few. Until
+  2026-12-16 only finished runs were shed; the ledgers' comment pages grew
+  past 42 MB, shedding every run could not make room, nothing was kept from
+  04:15 UTC on, and each Plan asked about 100 more runs of GitHub and took a
+  third longer (tick wall time 18 -> 30 minutes).
 
 Between ticks they live in the tick's own artifact `plan-kept`, kept a day
 (tick.yml), left only by a full Plan (scripts/plan.py `KEPT_AFTER`). The
@@ -86,6 +106,11 @@ __all__ = ["Kept", "SCHEMA", "MAX_BYTES", "REFRESH_HOURS"]
 SCHEMA = 2
 # The most the kept answers may hold, as JSON.
 MAX_BYTES = 48 * 1024 * 1024
+# The most questions kept for the next Plan to ask ahead (agentlib/readahead.py MAX_QUESTIONS).
+QUESTIONS_MOST = 5000
+# Answers within this many bytes of each other count as the same size when
+# shedding (`shed`): the longest-read of them goes first.
+SHED_STEP = 64 * 1024
 _RUN = re.compile(r"/repos/(?P<org>[^/]+)/(?P<repo>[^/]+)/actions/runs/(?P<id>[0-9]{1,15})\Z")
 # A listing of this repository's runs (all, or one workflow's): what
 # `load_runs` reads first, newest first, which says whether a kept run is
@@ -115,6 +140,10 @@ COMPARE_BYTES = 4 * 1024 * 1024
 CHANGES_MARGIN = 15 * 60
 # The most pages a ledger has (two months of the Runs ledger: 13 on 2026-12-03).
 MOST_PAGES = 100
+# The most of the store's runs carried to the next tick, and the most bytes
+# of them (2026-12-12: 1,584 runs of about 400 bytes each).
+STORE_RUNS_MOST = 6000
+STORE_RUNS_BYTES = 8 * 1024 * 1024
 
 
 def digest(body: bytes) -> str:
@@ -159,6 +188,22 @@ class Kept:
         self._listed: dict = {}
         self._usable_pages: dict = {}
         self._chains: dict | None = None
+        # The store's completed runs of this repository: the ones this Plan
+        # held, to carry (set by scripts/plan.py before `dump`), and the ones
+        # the tick before carried (`load`), for when the store cannot be read.
+        # run id -> record (agentlib/ledgerread.py `runs_of`).
+        self.store_runs: dict = {}
+        self.carried_runs: dict = {}
+        # Answers dropped to fit MAX_BYTES (`shed`): finished runs, and the rest.
+        self.runs_shed = 0
+        self.others_shed = 0
+        # The incremental Plan's issues (agentlib/incremental.py `Objects`):
+        # the tick before's section as it came (`load`), and this tick's,
+        # set by scripts/plan.py, written by `dump`. Digests only.
+        self.carried_objects = None
+        # The plain reads of the Plan that kept these answers, in its order (agentlib/readahead.py `AskAhead`).
+        self.questions: list = []
+        self.objects = None
 
     # ------------------------------------------------------------ which reads
 
@@ -276,6 +321,12 @@ class Kept:
             return usable
         kept, pages = {}, []
         for url in chain:
+            # The chain is worked out once a tick, but a page of it read from
+            # GitHub since (`answered`) is no longer kept: the issue's pages
+            # are then read in full (2026-12-07: control#705's first page,
+            # every tick failed with a KeyError for two hours).
+            if url not in self._old:
+                return usable
             try:
                 comments = json.loads(self._old[url]["body"] or b"null")
             except ValueError:
@@ -307,7 +358,7 @@ class Kept:
         if self._chains is not None:
             return self._chains
         self._chains = {}
-        for first in self._old:
+        for first in list(self._old):               # a copy, as in `observe_runs`
             parts = urllib.parse.urlsplit(first)
             found = _COMMENTS.search(parts.path)
             if not (found and found["rid"] is None and self._ours(found["org"], found["repo"]) and urllib.parse.parse_qs(parts.query) == {"per_page": ["100"]}):
@@ -333,7 +384,7 @@ class Kept:
             return self._changes[repo]
         self._changes[repo] = None
         known = [self._old[url].get("checked_at") or self._old[url]["read_at"]
-                 for (name, _n), chain in self._old_chains().items() if name == repo for url in chain]
+                 for (name, _n), chain in self._old_chains().items() if name == repo for url in chain if url in self._old]
         if not known or self.changes is None:
             return None
         since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0.0, min(known) - CHANGES_MARGIN)))
@@ -402,7 +453,7 @@ class Kept:
             if isinstance(run, dict) and isinstance(run.get("id"), int):
                 listed[run["id"]] = (run.get("updated_at"), run.get("run_attempt"), run.get("status"))
         for store in (self._old, self._new):
-            for url in [u for u in store if self.kind(u) == "run"]:
+            for url in [u for u in list(store) if self.kind(u) == "run"]:           # a copy: questions asked ahead are kept meanwhile
                 found = _RUN.search(urllib.parse.urlsplit(url).path)
                 seen = listed.get(int(found["id"])) if found else None
                 if seen is None:
@@ -482,8 +533,56 @@ class Kept:
             body = entry["body"]
             entries.append({"url": url, "etag": entry["etag"], "link": entry["link"], "sha256": digest(body), "body": body.decode("utf-8"),
                             "read_at": int(entry.get("read_at") or 0), "checked_at": int(entry.get("checked_at") or entry.get("read_at") or 0)})
-        return {"schema": SCHEMA, "run_id": int(run_id), "org": self.org, "control": self.control, "entries": entries,
-                "stop_cursor": self.stops.dump()}
+        out = {"schema": SCHEMA, "run_id": int(run_id), "org": self.org, "control": self.control, "entries": entries,
+               "stop_cursor": self.stops.dump()}
+        if self.objects is not None:
+            out["objects"] = self.objects.dump()
+        # This Plan's plain reads in its order, for the next full Plan to ask ahead (agentlib/readahead.py).
+        if self.questions:
+            out["questions"] = [q for q in self.questions if isinstance(q, str)][:QUESTIONS_MOST]
+        records = _store_records(self.store_runs)
+        if records:
+            text = json.dumps(records, sort_keys=True, separators=(",", ":"))
+            out["store_runs"] = {"records": records, "sha256": digest(text.encode("utf-8"))}
+        return out
+
+    def shed(self, most_bytes: int) -> int:
+        """Drop kept answers, the biggest first (each saves one call, whatever
+        its size), until their bodies are at least `most_bytes` fewer. How
+        many it dropped. An answer dropped is read afresh next tick, as with
+        no file: nothing else changes. Comparisons (kept apart, `_dumped`)
+        are never dropped here."""
+        # By size in steps of SHED_STEP (a ledger page before any run), then
+        # the longest-read first, as runs alone were before.
+        ranked = sorted((url for url in self._new if self.kind(url) != "compare"),
+                        key=lambda url: (-(len(self._new[url].get("body") or "") // SHED_STEP), self._new[url].get("read_at") or 0, url))
+        dropped = freed = 0
+        for url in ranked:
+            if freed >= most_bytes:
+                break
+            run = self.kind(url) == "run"
+            freed += len(self._new.pop(url).get("body") or "") + len(url) + 200
+            dropped += 1
+            if run:
+                self.runs_shed += 1
+            else:
+                self.others_shed += 1
+        return dropped
+
+    def shed_runs(self, most_bytes: int) -> int:
+        """Drop kept finished runs, the longest-read first, until their
+        bodies are at least `most_bytes` fewer. How many it dropped. A run
+        dropped is read afresh next tick, as with no file: nothing else
+        changes."""
+        runs = sorted((url for url in self._new if self.kind(url) == "run"), key=lambda url: (self._new[url].get("read_at") or 0, url))
+        dropped = freed = 0
+        for url in runs:
+            if freed >= most_bytes:
+                break
+            freed += len(self._new.pop(url)["body"]) + len(url) + 200
+            dropped += 1
+        self.runs_shed += dropped
+        return dropped
 
     def _dumped(self) -> dict:
         """This Plan's answers, and the comparisons kept before it did not
@@ -532,6 +631,13 @@ class Kept:
                 return empty, "an answer out of shape"
             entries[url] = {"etag": etag, "body": body, "link": link, "read_at": float(read_at), "checked_at": float(checked_at)}
         kept = cls(org, control, state_label, bot, entries)
+        kept.carried_runs = _carried(document.get("store_runs"))
+        kept.carried_objects = document.get("objects")
+        # The last Plan's plain reads (agentlib/readahead.py): addresses only; anything else in the list makes the
+        # list empty, never the answers. Only this client's own API's are ever asked ahead (`AskAhead`).
+        questions = document.get("questions") or []
+        kept.questions = ([q for q in questions[:QUESTIONS_MOST]] if isinstance(questions, list)
+                          and all(isinstance(q, str) and q.startswith(("https://", "http://")) and len(q) < 2048 for q in questions[:QUESTIONS_MOST]) else [])
         stops = stopturn.restore(document.get("stop_cursor"))
         if stops is None:
             return empty, "a stop cursor out of shape"
@@ -546,6 +652,43 @@ class Kept:
             if _COMPARE.search(urllib.parse.urlsplit(url).path) and _compare_kept(entry["body"]) != entry["body"]:
                 return empty, "a comparison out of shape"
         return kept, ""
+
+
+def _store_record(record) -> bool:
+    """A record of the store's completed run, as agentlib/ledgerread.py
+    `runs_of` takes one."""
+    return (isinstance(record, dict) and _an_id(record.get("id")) and record.get("status") == "completed"
+            and isinstance(record.get("path"), str) and isinstance(record.get("created_at"), str))
+
+
+def _store_records(runs: dict) -> list:
+    """The store's runs to carry: completed ones only, the newest (largest
+    id) first, at most STORE_RUNS_MOST and STORE_RUNS_BYTES; by id."""
+    out, size = [], 0
+    for run_id in sorted((i for i in runs if _an_id(i)), reverse=True)[:STORE_RUNS_MOST]:
+        record = runs[run_id]
+        if not _store_record(record) or record["id"] != run_id:
+            continue
+        size += len(json.dumps(record, separators=(",", ":")))
+        if size > STORE_RUNS_BYTES:
+            break
+        out.append(record)
+    return sorted(out, key=lambda r: r["id"])
+
+
+def _carried(part) -> dict:
+    """The store's runs the tick before carried, {run id: record}, or none
+    at all when anything of them is out of place (its digest, a record):
+    then the run checks ask GitHub, as before."""
+    if not isinstance(part, dict) or not isinstance(part.get("records"), list):
+        return {}
+    records = part["records"]
+    text = json.dumps(records, sort_keys=True, separators=(",", ":"))
+    if digest(text.encode("utf-8")) != part.get("sha256") or len(records) > STORE_RUNS_MOST:
+        return {}
+    if not all(_store_record(r) for r in records):
+        return {}
+    return {r["id"]: r for r in records}
 
 
 def _refresh_seconds(url: str) -> float:

@@ -25,6 +25,8 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+import waitwords
+
 STAGES = (10, 25, 50, 75, 90, 100)
 # The kinds of session that are work toward a result, so have a purpose line.
 PURPOSE_KINDS = ("fleet_task", "review", "machine_job", "interactive")
@@ -81,8 +83,12 @@ def times_seen(conn, tenant_id: str, session_id: str, upto_seq: int, key: str) -
 
 def waits_on_own_child(conn, tenant_id: str, session_id: str) -> bool:
     """A parent that only waits on a session it started is not stuck: the
-    child's own result is what anyone hears about."""
-    return conn.execute("SELECT 1 FROM session WHERE tenant_id = %s AND parent_session_id = %s AND closed_at IS NULL LIMIT 1",
+    child's own result is what anyone hears about. A take of its wheel is
+    not such a child (docs/sessions.md, "The wheel", "Lineage"): a person
+    opened it, the ghost does not wait on it, and its stops still reach the
+    owners as before."""
+    return conn.execute("SELECT 1 FROM session WHERE tenant_id = %s AND parent_session_id = %s AND closed_at IS NULL "
+                        "AND (anchor IS NULL OR anchor NOT LIKE 'wheel:%%') LIMIT 1",
                         (tenant_id, session_id)).fetchone() is not None
 
 
@@ -139,7 +145,10 @@ def fact_state(snapshot: dict, facts: dict) -> str:
     if lane in STOP_LANES:
         if lane == "needs_you" and snapshot.get("owner_level") is not False:
             return "Waiting for your decision."
-        return "VECTOR is sorting this out." if snapshot.get("triage_lane") == "lead" else "Waiting for the coordinator."
+        if snapshot.get("triage_lane") == "lead":
+            held = waitwords.held(snapshot)
+            return f"{held[0]}." if held else "VECTOR is sorting this out."
+        return "Waiting for the coordinator."
     if lane == "proposed":
         return "Proposed, waiting for a yes."
     if waiting == "free_slot":
@@ -203,11 +212,15 @@ def refresh(conn, tenant_id: str, session_id: str, event_type: str, seq: int, no
     conn.execute("UPDATE session SET purpose = %s WHERE tenant_id = %s AND id = %s", (jsonb(purpose), tenant_id, session_id))
 
 
-def public(purpose) -> dict | None:
+def public(purpose, lead: str = "VECTOR") -> dict | None:
     """The purpose line as every screen reads it."""
     if not isinstance(purpose, dict) or not purpose.get("goal"):
         return None
-    return {"goal": purpose.get("goal"), "state": purpose.get("state"), "stage": purpose.get("stage"), "by": purpose.get("by"),
+    state = purpose.get("state")
+    if lead != "VECTOR" and purpose.get("by") == "facts" and isinstance(state, str) and state.startswith("VECTOR is sorting"):
+        # The facts' fixed words were stored with the cast's name; read them with this tenant's lead (P1-7).
+        state = lead + state[len("VECTOR"):]
+    return {"goal": purpose.get("goal"), "state": state, "stage": purpose.get("stage"), "by": purpose.get("by"),
             "updated_at": purpose.get("updated_at")}
 
 
@@ -288,7 +301,7 @@ def checked_line(facts: dict) -> str | None:
     return text[0].upper() + text[1:] + "."
 
 
-def card_for_request(row: dict) -> dict:
+def card_for_request(row: dict, lead: str = "VECTOR") -> dict:
     """A request as one card: What it is, Why you, What was checked, My pick
     (with its reason), then the choices. Other people's words stay data."""
     category = row.get("category")
@@ -305,29 +318,37 @@ def card_for_request(row: dict) -> dict:
         # Whose pick it is (decided 2026-12-02): the ghost that asked, never VECTOR's unless VECTOR decided.
         pick = {"choice": chosen.get("id"), "label": chosen.get("label"), "why": _clip(row.get("pick_why"), 200), "by": "ghost",
                 "by_words": "The ghost's own pick"}
-    return {"what": _clip(row.get("scope"), 200) or _clip(row.get("question"), 200), "why_you": why_you, "checked": _clip(row.get("checked"), 300),
+        if row.get("ticket"):
+            # A founder question is the lead's: its recommendation is VECTOR's, never an answer.
+            pick.update(by="vector", by_words=f"{lead} recommends")
+    card = {"what": _clip(row.get("scope"), 200) or _clip(row.get("question"), 200), "why_you": why_you, "checked": _clip(row.get("checked"), 300),
             "pick": pick, "choices": [{"id": o.get("id"), "label": o.get("label"), "does": o.get("effect"), "kind": o.get("kind")} for o in options],
             # What to look at before answering, drawn inside the card above the choices (docs/sessions.md, "What to look at").
             "look": row.get("look") or []}
+    if row.get("ticket"):
+        # A founder question about a tracker item (docs/lead.md, "Questions for the founders"): several choices may
+        # be ticked when `multi`; "Other" takes the person's own words; the item it is about, with its link.
+        card.update(multi=bool(row.get("multi")), ticket=row["ticket"])
+    return card
 
 
 _WHY_YOU = "Whether to spend more tries on it, hand it over or drop it is your call."
 
 
-def decided_card(question: str, options: list, choice: str, why: str | None) -> dict:
+def decided_card(question: str, options: list, choice: str, why: str | None, lead: str = "VECTOR") -> dict:
     """VECTOR's own decision on a ghost's question, as a card an owner can
     overrule (docs/sessions.md, "The lead answers"): what it decided and
     why, and the other options as the choices."""
     chosen = next((o for o in options or [] if isinstance(o, dict) and o.get("id") == choice), {})
-    return {"what": _clip(question, 200), "why_you": "VECTOR decided this one; you can overrule it.",
+    return {"what": _clip(question, 200), "why_you": f"{lead} decided this one; you can overrule it.",
             "decided": {"choice": choice, "label": chosen.get("label"), "why": _clip(why, 280), "by": "vector",
-                        "line": _clip(f"VECTOR decided: {chosen.get('label') or choice}, because {why or 'it keeps the ticket smallest'}", 300)},
+                        "line": _clip(f"{lead} decided: {chosen.get('label') or choice}, because {why or 'it keeps the ticket smallest'}", 300)},
             "checked": None, "pick": None,
             "choices": [{"id": o.get("id"), "label": o.get("label"), "does": o.get("effect"), "kind": "overrule"}
                         for o in options or [] if isinstance(o, dict) and o.get("id") != choice]}
 
 
-def card_for_session(snapshot: dict, purpose: dict | None) -> dict | None:
+def card_for_session(snapshot: dict, purpose: dict | None, lead: str = "VECTOR") -> dict | None:
     """A session that asks a choice as one card, or None when it asks
     nothing. The pick is the writer's (`ask.pick`), never a model's guess."""
     snapshot = snapshot or {}
@@ -340,7 +361,9 @@ def card_for_session(snapshot: dict, purpose: dict | None) -> dict | None:
     chosen = next((c for c in choices if c.get("id") == wanted.get("choice")), None)
     if chosen is not None:
         pick = {"choice": chosen.get("id"), "label": chosen.get("label"), "why": _clip(wanted.get("why"), 200)}
-    why_you = (_WHY_YOU if snapshot.get("owner_level") is not False else "VECTOR is sorting this out; you see it for information."
+    held = waitwords.held(snapshot)
+    why_you = (_WHY_YOU if snapshot.get("owner_level") is not False else
+               f"{held[1].replace('VECTOR', lead) if held else f'{lead} is sorting this out'}; you see it for information."
                if snapshot.get("triage_lane") == "lead" else "The coordinator decides this one; you see it for information.")
     return {"what": _clip(snapshot.get("plain"), 200) or _clip(ask.get("question"), 200), "why_you": why_you,
             "checked": checked_line((purpose or {}).get("facts") or {}), "pick": pick,

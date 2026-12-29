@@ -4,6 +4,8 @@
 .page-head { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
 .page-head h1 { margin: 0; font: 650 26px/1.2 var(--sans); letter-spacing: -.01em; color: var(--ink); }
 .page-head .meta { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.page-meetings:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+.page-meetings h2 { margin: 0 4px 0 0; font: 600 13px/1.4 var(--sans); color: var(--ink2); }
 .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); grid-auto-rows: minmax(150px, auto); gap: 14px; }
 .w { position: relative; grid-column: span 4; display: flex; flex-direction: column; min-width: 0; padding: 14px 16px 12px; border-radius: var(--r-card);
   background: var(--s1); box-shadow: inset 0 0 0 1px var(--ring); }
@@ -235,6 +237,14 @@ button.ico.btn.has { width: auto; padding: 0 7px; display: inline-flex; align-it
 .clip-caption { flex: 1; min-width: 0; color: var(--ink); }
 .clip-score { padding: 2px 8px; border-radius: 999px; background: var(--accent-tint); color: var(--accent-text); font: 600 12px/1.4 var(--mono); }
 .clip-detail { width: 100%; color: var(--ink3); font-size: 12px; }
+/* Pictures (docs/pages.md, "Pictures"): each from company storage, its caption under it. */
+.pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; overflow: auto; max-height: 820px; }
+.picture { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.picture img { display: block; width: 100%; height: auto; object-fit: contain; background: #000; border-radius: var(--r-sm);
+  box-shadow: inset 0 0 0 1px var(--ring); }
+.picture-cap { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; color: var(--ink2); }
+.picture-caption { flex: 1; min-width: 0; color: var(--ink); }
+.picture-detail { width: 100%; color: var(--ink3); font-size: 12px; }
 /* Timelines (docs/pages.md, "Flows, heatmaps and timelines"): the newest first, a dot on a rail. */
 .timeline { list-style: none; margin: 0; padding: 0 0 0 14px; border-left: 2px solid var(--ring); display: flex; flex-direction: column; gap: 10px; }
 .moment { position: relative; display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
@@ -284,7 +294,7 @@ button.ico.btn.has { width: auto; padding: 0 7px; display: inline-flex; align-it
 .source-foot { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip.estimate { color: var(--amber-text); }
 .w.state-unavailable .why, .source-why { background: var(--s2); color: var(--ink2); }
-/* Present mode (docs/pages.md, "Present mode"; the related change): for a call's shared screen, read from across a room and through a
+/* Present mode (docs/pages.md, "Present mode"): for a call's shared screen, read from across a room and through a
    video call's compression: the title and one slide, large type, high contrast, nothing small that only the person at the
    keyboard needs. */
 body.present .page { max-width: none; padding: 22px 40px 18px; }

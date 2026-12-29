@@ -17,4 +17,4 @@ Say "agree" when the plan is sound, even if you would have worded it differently
 Answer with exactly one JSON object and nothing else: no prose, no second object. It has exactly these keys:
 
 - "verdict": "agree" or "disagree".
-- "reason": one or two short sentences in everyday words: why, and for "disagree" what should change. No code, paths or ids.
+- "reason": one or two short sentences in everyday words, at most 300 characters in all: why, and for "disagree" what should change. No code, paths or ids.

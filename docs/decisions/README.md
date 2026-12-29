@@ -12,7 +12,13 @@ Status: accepted (the owner, 2026-11-29)
 The decision in one or two plain sentences, in the decider's own words where we have them ("quoted").
 
 Where it lives: the file or setting that carries it out.
+
+Should flag: <owner>/<repo>#<PR number>
+
+Should pass: <owner>/<repo>#<PR number>
 ```
+
+For each new company decision, including one that supersedes an existing record, replace the two placeholders with references to distinct past merged pull requests. Choose one the proposed decision should flag and one it should pass. The [Experiments job](../schedules.md#the-experiments) must use both examples to replay the reviewer with and without the proposed decision before it takes effect.
 
 - **One decision per file.** The file is `<id>-<slug>.md`, and its first line is `# <id> — <the decision>`.
 - **The title is the decision itself, not the topic.** "Public repositories are in scope", not "Public repositories".
@@ -26,6 +32,16 @@ Where it lives: the file or setting that carries it out.
 - **Citations (optional).** `Cites: scripts/agentlib/ladder.py:40-80, docs/lead.md` on a line of its own after the status names the code the record is about: paths from the repository's root, each with an optional line or range, at most ten. A record about code is checked against that code: the linter refuses a cited file that is gone or a cited line past its end, and the shift doctor's `decision_records` check files a ticket on VECTOR's lane for each record in force whose cited code changed after the record was written (GitHub's day of the path's last commit against the record's date), to be read again and re-cited or superseded.
 
 `tests/test_decisions.py` holds every file here to this shape and lints the set (`decisions.lint`): the name, the heading, the status line, the routing and citation lines' shape, unique ids, every `superseded by` and `Depends on` naming a record that exists, no dependency cycle, no record over 4,000 characters, every cited file and line present in this repository, and no orphan: a record for this repository alone (no `repos`, or only this one) whose `paths` match no file here, so no run would load it. The shift doctor runs the same lint on the default branch every day (`decision_records`).
+
+## Clauses
+
+Each clause of a record has a stable id (control#1298, GS-473): the record's id, a dot and the clause's number in its body, `20261202-210000.3`. A clause is a numbered or bulleted item with the lines that continue it, or a paragraph; a heading, a `Supersedes:` line and a blank line are not clauses (`decisions.clauses`). Because a record is never rewritten, a clause's number never moves.
+
+- **Shown to every run.** The DECISION RECORDS blocks the writer and the gate read start each clause with its number, `[c3]`.
+- **Marked by the gate.** When a clause settled a point of a change, or led its author wrong, the gate writes `[<clause id> helped]` or `[<clause id> misled]` in the reason about that point (`prompts/review-decisions.md`). A mark never changes a verdict.
+- **Counted.** `decisions.tally` counts the marks in the Reviews ledger, one per verdict. The corrections job gets the week's counts in `_corrections.json` (`clauses`, the most misled first), so its proposed edit to a record names one clause.
+- **Changed one clause at a time.** `python3 scripts/decision_records.py delta <clause id> --text-file <new words> --id <new id> --who <who decided> --date <day>` writes the record that supersedes the old one with that clause alone changed and every other line as it was, and turns the old record's status line to `superseded by`. Code makes the edit; no one rewrites a whole record to change one clause.
+- **Seen with their counters.** `python3 scripts/decision_records.py page --counts _corrections.json --out records.html` writes the records in force as a page: each clause an element whose `id` is the clause's id, with how often the gate said it helped and misled beside it.
 
 ## Who reads them
 

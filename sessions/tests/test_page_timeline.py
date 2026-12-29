@@ -1,5 +1,4 @@
-"""A timeline written on the page (docs/pages.md, "A timeline"; EXAMPLE-615,
-part): moments a person, a ghost or VECTOR writes (a date or a UTC time, a
+"""A timeline written on the page (docs/pages.md, "A timeline"): moments a person, a ghost or VECTOR writes (a date or a UTC time, a
 title, a detail, a link), read as a timeline from a source is: oldest first.
 The shape tests need no database; the live read needs a Postgres
 (SESSIONS_TEST_DSN)."""

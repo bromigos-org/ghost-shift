@@ -1,5 +1,5 @@
 """A review's verdict that GitHub's rate limit kept from being written, kept
-for the next tick to write (the related change; docs/how-it-works.md, "GitHub's rate
+for the next tick to write (ticket 1230; docs/how-it-works.md, "GitHub's rate
 limit", and docs/security.md, "A verdict kept for the next tick").
 
 On 2 and 3 December 2026 review runs finished their review and then failed
@@ -34,13 +34,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import zipfile
 from dataclasses import asdict, dataclass
 
 from . import markers, sanitizer
 
-__all__ = ["ARTIFACT", "FILE", "FOLDER", "MAX_BYTES", "MOST_RUNS", "Binding", "Saved", "document", "pick", "read", "checked_binding", "checked_comment", "posted"]
+__all__ = ["none_here", "without_kept", "ARTIFACT", "FILE", "FOLDER", "MAX_BYTES", "MOST_RUNS", "Binding", "Saved", "document", "pick", "read", "checked_binding", "checked_comment", "posted"]
 
 # The artifact's name (and `-` and the attempt's 16-hex suffix, as every
 # artifact of review.yml: a re-run's upload never meets an earlier
@@ -60,6 +61,41 @@ MOST_RUNS = 3
 _REPO = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _MARKER = re.compile(r"\A(<!-- agent-review(?: [a-z]+=[A-Za-z0-9._-]+)+) -->")
+
+
+# Where this job runs: GitHub's Actions say their server; the lab forge's runner says
+# AGENT_RUN_PLACE=forge (agentlib/brokerclient.py `on_forge`) and its own server.
+GITHUB_SERVER = "https://github.com"
+RUN_PLACE = "AGENT_RUN_PLACE"
+
+
+def none_here(control_repo: str = "") -> bool:
+    """No kept verdicts unless this job runs at GitHub. They live in GitHub's
+    run artifacts and are checked against GitHub's runs, so what decides is
+    where the job runs, not where a repository lives (projects.yml `home`):
+    while a repository's home is already the forge and its runs still run at
+    GitHub, a verdict GitHub's rate limit refused is kept and the run's
+    artifacts are deleted, as before. On the forge (no artifacts, no hourly
+    limit), none: a review that cannot write its verdict fails and the next
+    tick reviews again, and a kept verdict, or a scope anchor of one, is never
+    made, read or trusted. GitHub only when its Actions say so (their server)
+    and our runner does not say forge (AGENT_RUN_PLACE): a job that says
+    neither, or whose environment was cleared, keeps and trusts none (a
+    model's pod on the forge says forge and has no list of the repositories).
+    `control_repo` is the caller's, kept for its callers; it decides nothing."""
+    del control_repo
+    if os.environ.get(RUN_PLACE, "").strip() == "forge":
+        return True
+    return os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/") != GITHUB_SERVER
+
+
+def without_kept(entries: list, control_repo: str) -> list:
+    """Review ledger entries as the engine may trust them: on the forge
+    (`none_here`), never a kept verdict's line (`posted=`), whoever reads them:
+    the planner, the merge guards, the design judge's reuse, the review caps."""
+    if not entries or not none_here(control_repo):
+        return entries
+    return [entry for entry in entries if not getattr(entry, "posted", 0)]
 
 
 @dataclass(frozen=True, slots=True)

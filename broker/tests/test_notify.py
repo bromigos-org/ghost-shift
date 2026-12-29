@@ -279,6 +279,70 @@ class Sink(unittest.TestCase):
             self.assertNotIn(str(len(value)), said)
         self.assertIn({"event": "notify", "business": "bromigos", "connection": "notify_slack", "result": "failed", "reason": "not_a_webhook"}, self.lines)
 
+    def test_a_store_that_does_not_answer_is_told_to_the_company_channel_directly_then_its_return(self):
+        """2026-12-12: the store crash-looped two hours and nobody was told,
+        since the store makes every notice. Ten minutes without it, the sink
+        says so itself, once; then once more when it answers again."""
+        now = [1_000_000.0]
+        down = [True]
+        self.store.answer = lambda m, p, b: (503, {}) if down[0] else self.store_answer(m, p, b)
+        config = notify.parse_config(json.dumps({"businesses": {"bromigos": {"channel": "notify_slack", "people": {OWNER: "notify_discord_nick"}}},
+                                                 "test_hosts": [self.slack.host, self.discord.host]}), {"bromigos"})
+        sink = notify.NotifySink(config, self.dir.name, f"http://{self.store.host}/v1/append", lambda: "w" + "x" * 40,
+                                 lambda **f: self.lines.append(f), clock=lambda: now[0])
+        sink.once("bromigos")
+        now[0] += notify.STORE_DOWN_SECONDS - 1
+        sink.once("bromigos")
+        self.assertEqual(self.slack.seen, [], "not before ten minutes")
+        now[0] += 1
+        sink.once("bromigos")
+        (told,) = self.slack.seen
+        body = json.loads(told[3])
+        self.assertEqual(body["blocks"][0]["text"]["text"], "The session store is not answering")
+        self.assertIn("(10 min)", body["text"])
+        self.assertEqual(self.discord.seen, [], "the company's channel, not a founder's own")
+        now[0] += 60
+        sink.once("bromigos")
+        self.assertEqual(len(self.slack.seen), 1, "once per outage")
+        self.assertEqual([l["event"] for l in self.lines if l["event"].startswith("notify_store")], ["notify_store_down"])
+        down[0] = False
+        self.outbox = []
+        sink.once("bromigos")
+        self.assertEqual(json.loads(self.slack.seen[1][3])["blocks"][0]["text"]["text"], "The session store answers again")
+        self.assertIn("(11 min)", json.loads(self.slack.seen[1][3])["text"])
+        sink.once("bromigos")
+        self.assertEqual(len(self.slack.seen), 2)
+        self.assertNotIn("xyz", json.dumps(self.lines), "an address is never logged")
+
+    def test_a_store_down_notice_that_did_not_go_out_is_tried_again_and_a_short_blip_says_nothing(self):
+        now = [2_000_000.0]
+        self.slack.answer = lambda m, p, b: (500, b"no")
+        self.store.answer = lambda m, p, b: (502, {})
+        config = notify.parse_config(json.dumps({"businesses": {"bromigos": {"channel": "notify_slack"}}, "test_hosts": [self.slack.host]}), {"bromigos"})
+        sink = notify.NotifySink(config, self.dir.name, f"http://{self.store.host}/v1/append", lambda: "w" + "x" * 40,
+                                 lambda **f: self.lines.append(f), clock=lambda: now[0])
+        sink.once("bromigos")
+        now[0] += notify.STORE_DOWN_SECONDS
+        sink.once("bromigos")
+        now[0] += 10
+        sink.once("bromigos")
+        self.assertEqual(len(self.slack.seen), 1, "not again at once")
+        now[0] += notify.STORE_DOWN_RETRY_SECONDS
+        self.slack.answer = lambda m, p, b: (200, b"ok")
+        sink.once("bromigos")
+        self.assertEqual(len(self.slack.seen), 2)
+        # A store back within ten minutes was never told, so says nothing.
+        self.store.answer = self.store_answer
+        sink.once("bromigos")
+        self.slack.seen.clear()
+        self.store.answer = lambda m, p, b: (503, {})
+        sink.once("bromigos")
+        now[0] += 60
+        sink.once("bromigos")
+        self.store.answer = self.store_answer
+        sink.once("bromigos")
+        self.assertEqual(self.slack.seen, [])
+
     def test_the_bodies_carry_only_the_message(self):
         long = message(lines=[f"Line {n} <b>&</b>" for n in range(12)])
         slack = notify.slack_body(long)
@@ -286,6 +350,10 @@ class Sink(unittest.TestCase):
         discord = notify.discord_body(long)
         self.assertEqual(len(discord["embeds"]), 10)
         self.assertIn("and 2 more", discord["content"])
+        same = message(lines=["One", "Two"])
+        for item in same["items"]:
+            item["link"] = "https://lab.example/c/a/s/1"
+        self.assertEqual([e.get("url") for e in notify.discord_body(same)["embeds"]], ["https://lab.example/c/a/s/1", None], "Discord would show the first alone")
         noted = dict(long, note="Links open the Lab board on your private network.")
         self.assertEqual(notify.slack_body(noted)["blocks"][-1]["elements"][0]["text"], noted["note"])
         self.assertTrue(notify.discord_body(noted)["content"].endswith("\n" + noted["note"]))

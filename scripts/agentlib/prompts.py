@@ -17,7 +17,7 @@ import secrets
 from . import sanitizer
 from .config import repo_root
 
-__all__ = ["render", "load_template", "house_rules", "new_tag", "block", "clip", "neutralise", "one_line", "has_skip_token", "commit_title"]
+__all__ = ["render", "load_template", "house_rules", "company_rules", "new_tag", "block", "clip", "neutralise", "one_line", "has_skip_token", "commit_title"]
 
 _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
 
@@ -31,6 +31,24 @@ def house_rules() -> str:
     # count (agentlib/houserules.py), never for the reader.
     from . import houserules
     return houserules.prompt_text(load_template("house-rules.md"))
+
+
+def company_rules(audience: str = "ghosts") -> str:
+    """The company's rules for `audience` (company-rules.yml in the control
+    repository; docs/company-rules.md), as a prompt section: what the
+    company has decided and how its system works, which every ghost's work
+    run carries beside the house rules. '' when there is no file or none is
+    for the audience; a broken entry is left out (the tick's feed names it)."""
+    from . import companyrules, miniyaml
+    path = os.path.join(repo_root(), companyrules.FILE)
+    try:
+        if os.path.islink(path):
+            return ""
+        with open(path, encoding="utf-8") as handle:
+            data = miniyaml.loads(handle.read())
+    except (OSError, UnicodeDecodeError, miniyaml.YamlError):
+        return ""
+    return companyrules.prompt_text(companyrules.check(data)[0], audience)
 
 
 def load_template(name: str) -> str:

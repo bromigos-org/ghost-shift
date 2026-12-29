@@ -2,7 +2,9 @@
 
 Only a pre-work server_overloaded may advance the configured list. A model
 that has worked stays selected. The caller owns the CLI and its credentials;
-this module owns the deadline, candidate budget and no-work proof.
+this module owns the deadline, candidate budget and no-work proof. How many
+fallback models a writer may try is routing.yml's `gpt_fallback`
+(agentlib/routingrules.py).
 """
 
 from __future__ import annotations
@@ -18,7 +20,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, TypedDict
 
-MAX_FALLBACKS: Final = 2
+from . import routingrules
+
+MAX_FALLBACKS: Final = routingrules.RULES["gpt_fallback"]["max_fallbacks"]
 MAX_FILES: Final = 2000
 MAX_BYTES: Final = 16 * 1024 * 1024
 _OVERLOADED: Final = "Selected model is at capacity. Please try a different model."
@@ -141,6 +145,14 @@ def unchanged_state(budget: Budget, clock: Callable[[], float]) -> bytes | None:
         return None
 
 
+def refused(result: Result) -> bool:
+    """Codex did not take the session it was to go on from: it ended before
+    it began one of its own (`session_id`), so no model was asked. An
+    account or a model that refuses says so inside a session."""
+    return (result["subtype"] == "error" and not result.get("ok") and not result.get("limited") and not result.get("killed")
+            and not any(result.get(key) for key in ("session_id", "turns", "activity", "text", "error_code")))
+
+
 class Writer:
     """Mutable only for this attempt's selected model and spent candidates."""
 
@@ -151,7 +163,10 @@ class Writer:
         self.attempts: list[Attempt] = []
         self.terminal: Result | None = None
 
-    def run(self, call: Call, timeout: int | None = None) -> Result:
+    def run(self, call: Call, timeout: int | None = None, resumed: bool = False) -> Result:
+        """`resumed`: the call goes on from a kept session. When the CLI does
+        not take that one, nothing was tried of the model yet: it is no
+        attempt, and the cold start that follows is this writer's first."""
         if self.terminal is not None:
             return self.terminal
         deadline = min(self.budget.deadline, self.clock() + timeout) if timeout is not None else self.budget.deadline
@@ -167,6 +182,8 @@ class Writer:
                 return self.receipt(result)
             model = self.budget.models[self.index]
             result = call(model, seconds)
+            if resumed and not self.started and refused(result):
+                return {**result, "model": model, "model_attempts": list(self.attempts), "writer_unavailable": False, "refused": True}
             if not self.started:
                 self.attempts.append({"model": model, "error_code": result.get("error_code", ""), "subtype": result["subtype"]})
             safe = (not self.started and not result.get("ok") and result.get("retry_safe") is True

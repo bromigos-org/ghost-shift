@@ -173,6 +173,16 @@ class Catalogue(test_broker.Case):
         self.assertEqual((row["state"], row["fleet"]["driver"], row["fleet"]["engine"]), ("off", None, None))
         self.assertIn("Switched off", row["detail"])
 
+    def test_the_fleet_row_carries_the_reviews_waiting_for_a_reset(self):
+        """ticket 1541: the feed's `review_waits`, each ticket and when, only while there are any,
+        of the shape the store takes; anything else is left out."""
+        waits = [{"repo": "app", "issue": 7, "until": "2026-12-11T00:13:00Z"}, {"repo": "app", "issue": 8, "until": "tomorrow"},
+                 {"repo": "../x y", "issue": 9, "until": "2026-12-11T00:13:00Z"}, {"repo": "app", "issue": True, "until": "2026-12-11T00:13:00Z"}]
+        self.broker.feeds.store("example", json.dumps({"schema": 1, "enabled": True, "review_waits": waits}), self.now)
+        self.assertEqual(self.rows()["fleet"]["fleet"]["review_waits"], [{"repo": "app", "issue": 7, "until": "2026-12-11T00:13:00Z"}])
+        self.broker.feeds.store("example", json.dumps({"schema": 1, "enabled": True}), self.now + 60)
+        self.assertNotIn("review_waits", self.rows()["fleet"]["fleet"], "none waiting: no key a store from before it would refuse")
+
     def test_the_lab_facts_are_strict(self):
         for text in ('{"businesses": {"b": {"egress": "open"}}}', '{"businesses": {"b": {"timer": "yes"}}}'):
             with self.assertRaises(connections.ConnectionsConfigError, msg=text):
@@ -324,6 +334,51 @@ class StoreTakesTheTimes(test_broker.Case):
         self.session_store.check_event(event, config.tenants["example"], config.writers[0])   # raises the store's Invalid on any field it refuses
         self.assertEqual(self.session_store.connection_feed.check_payload(event["type"], event["payload"], event["session"]["anchor"],
                                                                   event["source"]["key"]), "")
+
+    def test_the_fullest_report_is_taken_on_the_stores_own_append_route(self):
+        """Every optional part at once, each full, as the bytes the reporter sends, through the store's real POST /v1/append: its
+        depth check, its event check and the catalogue's own. Live on 2026-12-23 one waiting review nested the report deeper
+        than the store took, and the whole list was refused as `not_json`."""
+        store, wait = self.session_store, {"repo": "app", "issue": 7, "until": "2026-12-11T00:13:00Z"}
+        feed = {"schema": 1, "enabled": True, "driver": "heartbeat", "engine": {"commit": "e" * 40},
+                "review_waits": [dict(wait, issue=n) for n in range(1, connections.MAX_REVIEW_WAITS + 1)]}
+        self.assertIsNone(self.broker.feeds.store("example", json.dumps(feed), self.now))
+        token_file = os.path.join(self.dir.name, "writer")
+        with open(token_file, "w", encoding="ascii") as handle:
+            handle.write("w" * 40)
+        config = store.parse_config(json.dumps({"tenants": {"example": {}, "empty": {}},
+                                                "writers": {"broker": {"profile": "relay", "token_file": token_file, "tenants": ["example", "empty"]}}}))
+        taken, logs = {}, []
+
+        class Checks:
+            """The store without its database: each event through the checks `Store.append` begins with."""
+            def append(self, tenant, writer, events, anchor=None):
+                for raw in events:
+                    event = store.check_event(raw, tenant, writer)     # raises the store's Invalid on any field it refuses
+                    reason = store.connection_feed.check_payload(event.type, event.payload, event.anchor, event.key)
+                    if reason:
+                        raise AssertionError(reason)
+                    taken[tenant.slug] = raw["payload"]["entries"]
+                return [{"status": "appended"} for _ in events]
+
+        port = store.WriterPort(Checks(), config, log=lambda **fields: logs.append(fields))
+
+        def send(url, headers, body, timeout):
+            answer = port.handle("POST", "/v1/append", {name.lower(): value for name, value in headers.items()}, body=body)
+            return answer[0], json.dumps(answer[1]).encode()
+
+        self.broker.sessions = broker.SessionsRelay("http://store:8091/v1/append", token_file, send)
+        facts = {"example": {"accounts_from": None, "egress": "enforce", "timer": True}}
+        self.assertEqual(connections.Reporter(self.broker, facts).send_once(), {"empty": "appended", "example": "appended"}, logs)
+        rows = taken["example"]
+        self.assertEqual(len(next(r for r in rows if r["id"] == "fleet")["fleet"]["review_waits"]), connections.MAX_REVIEW_WAITS)
+        # A part added to the store's list of what a row may hold has to be in the report above, or this says so.
+        for part, spec in store.connection_feed.ENTRY.items():
+            if spec[0] == "object":
+                sent = {key for row in rows if row.get(part) for key in row[part]}
+                self.assertEqual(sent, set(spec[1]), f"the report above fills every key of `{part}`")
+            elif spec[0] == "list":
+                self.assertTrue(any(row.get(part) for row in rows), f"the report above has a `{part}`")
 
     def test_every_time_in_a_row_is_utc_or_left_out(self):
         row = connections._times_in_utc({"since": "2026-11-30T10:00:00+01:00", "last_ok": "2026-11-30T09:00:00Z", "last_refused": "yesterday",

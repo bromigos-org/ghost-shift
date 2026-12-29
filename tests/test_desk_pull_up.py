@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -132,6 +133,7 @@ class PullUp(unittest.TestCase):
 
     def setUp(self):
         self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
         os.makedirs(os.path.join(self.home, "calls"))
         with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
             json.dump({"date": "2026-12-04", "repo": "org/agents", "issue": 12, "business": "Example", "records": [], "earlier": []}, handle)
@@ -140,6 +142,7 @@ class PullUp(unittest.TestCase):
         artifacts = deskd.Artifacts(os.path.join(self.home, "out"), None, self.board)
         self.desk = deskd.Desk(self.home, self.call, self.board, artifacts, self.grant, mock.Mock(width=10, height=10, env={}))
         self.desk.dash_thread = object()  # no refresh loop in a test
+        self.addCleanup(self.desk.close)  # nothing of the desk outlives its test (deskd.close_all)
         Store.seen.clear()
         Store.during.clear()
 
@@ -272,6 +275,80 @@ class PullUp(unittest.TestCase):
         self.assertEqual(set(tool["inputSchema"]["properties"]), {"page", "version", "q", "call", "since", "until"})
         self.assertIn("pull up", tool["description"])
         self.assertNotIn("required", tool["inputSchema"])
+
+
+BRIEF = [page("h", "Since last call", 4, "2026-12-11T17:00:00Z", about="What shipped since the last call", topics=("call", "demo"), pinned=True),
+         page("j", "Call agenda and brief", 6, "2026-12-11T17:05:00Z", about="The agenda", topics=("call", "agenda", "brief"), pinned=True),
+         page("k", "Before the call: what changed and what we can do", 2, "2026-12-11T17:10:00Z", about="The meeting agent's brief",
+              topics=("call", "brief", "context"), pinned=True),
+         page("m", "Since last call (owners)", 1, "2026-12-11T17:00:00Z", about="Owners", topics=("call",), audience="owners")]
+
+
+class Brief(unittest.TestCase):
+    """The call's brief pages (2026-12-11, NORTHWIND): the prepare job names them (call.json `brief`), deskd finds each in the
+    store by its exact title and reads it before the brain starts, and the greeting opens them by id: the demo, then the
+    agenda, then the rest."""
+
+    setUpClass = classmethod(PullUp.setUpClass.__func__)
+    tearDownClass = classmethod(PullUp.tearDownClass.__func__)
+    ask = PullUp.ask
+
+    def setUp(self):
+        PullUp.setUp(self)
+        patcher = mock.patch.object(sys.modules[__name__], "PAGES", PAGES + BRIEF)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
+            json.dump({"date": "2026-12-11", "records": [], "earlier": [], "brief": [
+                {"file": "call-demo", "title": "Since last call", "demo": True, "order": 1},
+                {"file": "call-prep", "title": "Call agenda and brief", "demo": False, "order": 2},
+                {"file": "call-context", "title": "Before the call: what changed and what we can do", "demo": False, "order": 3}]}, handle)
+        self.call = deskd.Call(os.path.join(self.home, "calls"))
+
+    def test_each_brief_page_is_found_and_read_before_the_call(self):
+        brief = deskd.load_brief(self.grant, self.call)
+        self.assertEqual([(b["title"], b["page_id"], b["demo"]) for b in brief],
+                         [("Since last call", "pg_" + "h" * 26, True), ("Call agenda and brief", "pg_" + "j" * 26, False),
+                          ("Before the call: what changed and what we can do", "pg_" + "k" * 26, False)])
+        self.assertEqual(brief[2]["about"], "The meeting agent's brief")
+        self.assertIn(("/v1/session/page/get", {"page": "pg_" + "k" * 26}), Store.seen, "each one read")
+        self.assertFalse([s for s in Store.seen if s[0] == "/v1/session/page/live"], "nothing shown before the greeting")
+
+    def test_the_greeting_opens_the_demo_then_the_agenda_then_the_context_by_id(self):
+        brief = deskd.load_brief(self.grant, self.call)
+        text = deskd.opening_turn(self.call, deskd.desklib.Settings(), "", None, brief)
+        demo, agenda, context = (text.index(f'`open_page` with page "pg_{c * 26}"') for c in "hjk")
+        self.assertLess(demo, agenda)
+        self.assertLess(agenda, context)
+        self.assertLess(text.index("`speak`"), demo, "greet first")
+        self.assertIn("Before the call: what changed and what we can do", text)
+        self.assertIn("do not read any of them aloud", text)
+
+    def test_a_page_not_in_the_store_is_opened_by_its_words(self):
+        with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
+            json.dump({"date": "2026-12-11", "brief": [{"title": "Since last call", "demo": True}, {"title": "Nowhere page"}]}, handle)
+        brief = deskd.load_brief(self.grant, deskd.Call(os.path.join(self.home, "calls")))
+        self.assertEqual([b["page_id"] for b in brief], ["pg_" + "h" * 26, ""])
+        lines = deskd.greeting(brief)
+        self.assertIn('`open_page` with q "Nowhere page"', " ".join(lines))
+
+    def test_no_brief_in_call_json_finds_the_two_default_pages(self):
+        with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
+            json.dump({"date": "2026-12-11"}, handle)
+        brief = deskd.load_brief(self.grant, deskd.Call(os.path.join(self.home, "calls")))
+        self.assertEqual([b["page_id"] for b in brief], ["pg_" + "h" * 26, "pg_" + "j" * 26])
+
+    def test_without_a_session_nothing_is_asked_and_the_greeting_uses_words(self):
+        brief = deskd.load_brief(None, self.call)
+        self.assertEqual(Store.seen, [])
+        self.assertIn('`open_page` with q "Since last call"', " ".join(deskd.greeting(brief)))
+
+    def test_opening_by_id_shows_nothing_while_someone_outside_is_on_the_call(self):
+        self.board.set_in_call({"Nick": True, "A guest": False}, True)
+        answer, shown = self.ask(page="pg_" + "h" * 26)
+        self.assertFalse(answer["ok"])
+        self.assertIn("A guest", answer["error"])
+        self.assertEqual(shown, [])
 
 
 if __name__ == "__main__":

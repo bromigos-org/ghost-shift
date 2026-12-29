@@ -28,8 +28,8 @@ import stats  # beside this file
 import tracker  # beside this file: the tracker's projects, for "files to"
 from agentlib import whenwords  # carried in the image (sessions/Dockerfile)
 
-__all__ = ["board", "runs", "job_page", "check_tz", "outcome_of", "model_of", "category_of", "MAX_RUN_DAYS", "STRIP", "OUTCOMES",
-           "MISSED_REASONS", "STATES"]
+__all__ = ["board", "runs", "job_page", "job_run", "check_tz", "outcome_of", "model_of", "category_of", "MAX_RUN_DAYS", "STRIP", "OUTCOMES",
+           "MISSED_REASONS", "MISSED_RETRY", "STATES", "slot_cause", "late_run_due"]
 
 UTC = timezone.utc
 STRIP = 14                     # runs on a roster row's strip
@@ -61,6 +61,7 @@ MISSED_REASONS = {
     "lab_busy": "Held back all through its window: the lab's model was busy with other runs",
     "github_down": "GitHub was down in its window, so the tick started nothing",
     "late_held": "Not started in its window, and its one late run was held back too",
+    "held_forge": "Held: it has no version for the lab's forge yet",
     "tick_said": "No run in its {hours}-hour window. The tick said: {note}",
     "no_record": "No run in its {hours}-hour window; the store kept no record of the tick then, so it cannot say why",
 }
@@ -69,13 +70,28 @@ SENT_LAG = timedelta(minutes=30)      # the catalog is stamped when the store's 
 # A job's state, most urgent first (the roster's "Needs a look" first).
 STATES = ("not_known", "failing", "silent", "missed", "gone_quiet", "never_ran", "late", "paused", "on")
 NEEDS_A_LOOK = ("not_known", "failing", "silent", "missed", "gone_quiet", "never_ran")
+# The states that may be a look; `look_of` decides each job's (a miss the
+# shift doctor is handling is not one).
 # A miss that is not a look on its own (decided 2026-12-02: 8 of the 9 jobs in
 # "Needs a look" had one missed slot on Monday or Tuesday): the system was off,
 # or the tick never started it, after runs that went well.
 # The system's own holds (its load, GitHub down, a late run held) clear the
 # same way; a note it does not know, the doctor reads.
 ONE_OFF_MISSES = ("system_off", "not_started", "overran", "held_load", "lab_busy", "github_down", "late_held", "no_record")
+# What the shift doctor's latest check of a job found for its miss
+# (control#2142): a run it can start again, a cause it can fix, or nothing it
+# can rerun or fix. A miss it can rerun or fix is the doctor's in hand, not a
+# look; only one it could not clear stands under "Needs a look", for a person.
+DOCTOR_FOUND = ("rerun", "fix", "nothing")
+# `look_of`'s `doctor` when the caller did not read the doctor's checks at all
+# (the roster today: the store does not receive them yet). Then the rule from
+# before them holds; once a caller reads them, a miss counts only on the
+# doctor's "nothing".
+DOCTOR_UNREAD = object()
 LOOK_WHO = ("vector", "doctor", "founder", "nobody")
+# What the system does about one missed slot (`slot_cause`): its one late run
+# is still to come, a retry or a run now came after it, or no retry comes.
+MISSED_RETRY = ("late", "tried", "none")
 CATEGORIES = ("brief", "doctor", "watcher", "keeper", "automation")
 # Parts of the day for the clocks of "what wakes the system" (the viewer's clock).
 PARTS = (("night", "Night · 11 PM to 5 AM", 23, 5), ("early", "Early · 5 to 7 AM", 5, 7), ("morning", "Morning · 7 to 10 AM", 7, 10),
@@ -146,7 +162,8 @@ def may_file_words(definition: dict) -> str:
     where = "tracker items" if (definition.get("file_to") or "") == "tracker" else ("tickets" if n != 1 else "ticket")
     if where == "tracker items" and n == 1:
         where = "tracker item"
-    return f"Up to {n} {where} a run" + (", and they start ghosts" if definition.get("auto_start") else ", for a person to start")
+    much = "Everything new it finds, as " + where if n >= overview.MAY_FILE_ALL else f"Up to {n} {where} a run"
+    return much + (", and they start ghosts" if definition.get("auto_start") else ", for a person to start")
 
 
 def outcome_of(result: str | None, words: str | None, tickets) -> str:
@@ -263,19 +280,40 @@ class Company:
         return notes[-1] if notes else None
 
     def since_when(self, session_id: str, definition: dict, registered: datetime) -> datetime:
-        """When the job's current `when` and time zone took effect: the first
-        catalog record that said them after the last one that said otherwise;
+        """When the job's current `when` and time zone took effect: the
+        planner's `effective_at` for them when the catalog carried it, else
+        the first catalog record that said them after the last one that said
+        otherwise (`timing_history`, as the roster counts slots from);
         `registered` when every record the store holds says them. A slot from
         before then belongs to a time the job no longer has."""
-        current, said = (definition.get("when"), definition.get("timezone")), registered
-        for at, payload in self.history.get(session_id, []):
+        periods = self.timing_history(session_id)
+        if len(periods) > 1 and periods[-1][1] == (definition.get("when"), definition.get("timezone")):
+            return max(registered, periods[-1][0])
+        return registered
+
+    def time_before(self, session_id: str, definition: dict):
+        """The `when` and time zone the catalog said last before the job's
+        current ones, as a definition; None when every record the store
+        holds says the current ones (never retimed, or too long ago)."""
+        current, before = (definition.get("when"), definition.get("timezone")), None
+        for _at, payload in self.history.get(session_id, []):
+            if "when" in payload and (payload.get("when"), payload.get("timezone")) != current:
+                before = payload
+        return {**definition, "when": before.get("when"), "timezone": before.get("timezone")} if before is not None else None
+
+    def timing_history(self, session_id: str) -> list:
+        """One entry per timing rule, with the planner's observation when available."""
+        periods = []
+        for recorded, payload in self.history.get(session_id, []):
             if "when" not in payload:
                 continue
-            if (payload.get("when"), payload.get("timezone")) != current:
-                said = None
-            elif said is None:
-                said = at
-        return max(registered, said) if said is not None else registered
+            timing = (payload.get("when"), payload.get("timezone"))
+            if periods and periods[-1][1] == timing:
+                continue
+            effective = overview.parse_time(payload.get("effective_at"))
+            known = effective is not None and effective <= recorded and (not periods or effective >= periods[-1][0])
+            periods.append((effective if known else recorded, timing, known))
+        return periods
 
     def tick_heard(self, start: datetime, end: datetime) -> bool | None:
         """Did a tick run in [start, end]? By the ticks' markers, when the
@@ -300,6 +338,11 @@ def _cleaned(note: str) -> str:
     if len(words) > NOTE_WORDS:
         words = words[:NOTE_WORDS].rsplit(" ", 1)[0].rstrip(" .,;:") + "…"
     return words[:1].upper() + words[1:]
+
+
+def held_on_forge(note) -> bool:
+    """Whether the tick's own note says the job is held on the lab's forge (scripts/agentlib/forgejobs.py `HELD`)."""
+    return str(note or "").lower().startswith("held: it has no version for the lab's forge")
 
 
 def missed_reason(company: Company, session_id: str, definition: dict, slot: datetime, hold: timedelta) -> tuple:
@@ -327,6 +370,8 @@ def missed_reason(company: Company, session_id: str, definition: dict, slot: dat
         return "overran", None
     if low.startswith("not started while"):
         return "github_down", None
+    if held_on_forge(low):
+        return "held_forge", None
     if note:
         return "tick_said", _cleaned(note)
     heard = company.tick_heard(slot, end)
@@ -342,6 +387,37 @@ def missed_reason(company: Company, session_id: str, definition: dict, slot: dat
     return ("no_record" if heard is None else "not_started"), None
 
 
+def late_run_due(definition: dict, slot: datetime, now: datetime, hold: timedelta, enabled: bool) -> bool:
+    """Whether the tick's one late run (docs/schedules.md, "A late run";
+    agentlib/schedules.py `missed_slot`, planner.py `late_run`) is still to
+    come for this missed slot: the job is on and not hourly, the slot is its
+    latest of the last 24 hours, and its next slot is more than its window
+    away. The same rule as the tick's, on the store's clock; a slot it
+    already made up is not missed at all (`job_runs`)."""
+    if not enabled or (whenwords.parse_file(definition.get("when") or "") or whenwords.When("none")).kind == "hourly":
+        return False
+    passed = _slots(definition, now - timedelta(hours=24), now)
+    if not passed or passed[-1] != slot:
+        return False
+    coming = _slots(definition, now + timedelta(seconds=1), now + timedelta(days=32))
+    return not (coming and coming[0] - now <= hold)
+
+
+def slot_cause(definition: dict, run: dict, now: datetime, hold: timedelta, enabled: bool) -> dict:
+    """One missed slot's cause record (docs/sessions.md, "A missed slot's
+    cause record"): the slot, why no run was started in its window
+    (`reason`, one of MISSED_REASONS, and its `words`), and what the system
+    does about it (`retry`, one of MISSED_RETRY): its one late run is still
+    to come (`late`), a retry or a run now came after it (`tried`), or no
+    retry comes (`none`: the job runs at its next time)."""
+    if run.get("followed_by"):
+        retry = "tried"
+    else:
+        slot = overview.parse_time(run.get("scheduled_for") or run["at"])
+        retry = "late" if late_run_due(definition, slot, now, hold, enabled) else "none"
+    return {"slot": run.get("scheduled_for") or run["at"], "reason": run.get("missed_reason"), "words": run.get("summary"), "retry": retry}
+
+
 def job_runs(company: Company, row, start: datetime, end: datetime, viewer_sub: str | None = None, planned: bool = True) -> list:
     """Every run of one job in [start, end), time-ordered: the runs the
     catalog saw, each slot whose window passed with none (missed, with the
@@ -350,19 +426,48 @@ def job_runs(company: Company, row, start: datetime, end: datetime, viewer_sub: 
     job, session_id, definition, enabled, _next, _last, registered = row[0], row[1], row[2] or {}, row[3], row[4], row[5], row[6]
     hold = timedelta(hours=definition.get("window_hours") or overview.DEFAULT_WINDOW_HOURS)
     hourly = (whenwords.parse_file(definition.get("when") or "") or whenwords.When("none")).kind == "hourly"
-    out, taken = [], []
+    out = []
     runs = company.runs.get(job, [])
     previous = None
     made_up = []
+    periods = company.timing_history(session_id)
+    current = (definition.get("when"), definition.get("timezone"))
+    changed, known = registered, False
+    if len(periods) > 1 and periods[-1][1] == current:
+        effective, _, known = periods[-1]
+        changed = max(registered, effective)
+    started = []
     for run in runs:
         at = run["at"]
-        slot = _slot_for(definition, at, hold)
-        if run["detail"].get("late") is True:
+        period = next((p for p in reversed(periods) if p[0] <= at), None)
+        rule = definition
+        if period and period[1] != current:
+            _, (when, zone), _ = period
+            rule = {**definition, "when": when, "timezone": zone}
+        slot = _slot_for(rule, at, hold)
+        if rule is not definition and not known and changed - SENT_LAG <= at < changed:
+            # Older catalog records carry no planner timestamp.
+            fresh = _slot_for(definition, at, hold)
+            if fresh is not None and (slot is None or abs(at - fresh) <= abs(at - slot)):
+                slot, rule = fresh, definition
+        if not known or at >= changed:
+            started.append(at)
+        is_late = run["detail"].get("late") is True
+        if is_late:
             # A late run makes up for the latest slot of the day before it: that slot is not missed.
-            before = _slots(definition, at - timedelta(hours=24), at)
+            before = _slots(rule, at - timedelta(hours=24), at)
             slot = before[-1] if before else None
-            if slot is not None:
-                made_up.append(slot)
+        if period and period[2] and slot is not None and slot < period[0]:
+            slot = None
+        elif is_late and period and period is not periods[0] and slot is not None and slot < period[0] - SENT_LAG:
+            # A late run makes up for nothing from before its time changed,
+            # even when the change's time is only the catalog's record (less
+            # its lag): the tick reads the job's file as it is now, so a job
+            # moved to a time that had passed that day gets a late run of a
+            # slot that was never in force.
+            slot = None
+        if is_late and slot is not None and (not known or (at >= changed and slot >= changed)):
+            made_up.append(slot)
         if not start <= at < end:
             previous = (slot, run)
             continue
@@ -387,18 +492,17 @@ def job_runs(company: Company, row, start: datetime, end: datetime, viewer_sub: 
                     "record": {"session_id": session_id, "seq": run.get("seq")},
                     "failed_step": detail.get("failed_step") if outcome == "failed" else None,
                     "failed_words": failed_words(detail.get("failed_step")) if outcome == "failed" else None,
-                    "filed": detail.get("filed") if isinstance(detail.get("filed"), list) else None, "plan": detail.get("plan"),
+                    # Why, one line the engine made (scripts/agentlib/runreason.py); None from an engine before it.
+                    "reason": detail.get("reason") if outcome == "failed" else None,
+                    "filed": overview.filed_output(detail.get("filed")), "plan": detail.get("plan"),
                     "at": iso(at), "scheduled_for": iso(slot) if started_by in ("clock", "retry", "late") else None, "outcome": outcome,
                     "started_by": started_by, "by": by, "summary": summary_of(outcome, run["words"], run["tickets"], detail, definition),
                     "words": run["words"], "url": run["url"], "digest_url": run["digest_url"], "tickets": run["tickets"],
                     "model": detail.get("model") or WROTE.get(detail.get("wrote")) or definition.get("model"), "duration_s": detail.get("duration_s"), "late_s": late})
-        if slot is not None:
-            taken.append(slot)
         previous = (slot, run)
     if not hourly:
-        started = [r["at"] for r in runs]
         # Only the slots of the job's current time: a job retimed today missed nothing at its old one.
-        for slot in _slots(definition, max(start, company.since_when(session_id, definition, registered)), min(end, company.now - hold)):
+        for slot in _slots(definition, max(start, changed), min(end, company.now - hold)):
             if any(slot - EARLY <= at <= slot + hold for at in started) or slot in made_up:
                 continue
             if not company.enabled_at(session_id, slot, bool(enabled)):
@@ -417,6 +521,8 @@ def job_runs(company: Company, row, start: datetime, end: datetime, viewer_sub: 
                       and (r.get("started_by") == "run_now" or r.get("scheduled_for") == run.get("scheduled_for"))), None)
         run["followed_by"] = ({"kind": after["started_by"], "at": after["at"], "by": after.get("by"), "words": after.get("summary"),
                                "outcome": after["outcome"]} if after else None)
+        if run["outcome"] == "missed":
+            run["cause"] = slot_cause(definition, run, company.now, hold, bool(enabled))
     if planned and enabled:
         running = any(r["result"] == "running" for r in runs)
         for slot in _slots(definition, max(start, company.now), end):
@@ -424,8 +530,8 @@ def job_runs(company: Company, row, start: datetime, end: datetime, viewer_sub: 
                 continue
             out.append({"at": iso(slot), "scheduled_for": iso(slot), "outcome": "planned", "started_by": "clock", "summary": "To come"})
         # The slot whose window is still open and has no run yet.
-        for slot in _slots(definition, max(start, company.now - hold), min(end, company.now)):
-            if not any(slot - EARLY <= r["at"] <= slot + hold for r in runs):
+        for slot in _slots(definition, max(start, changed, company.now - hold), min(end, company.now)):
+            if not any(slot - EARLY <= at <= slot + hold for at in started):
                 out.append({"at": iso(slot), "scheduled_for": iso(slot), "outcome": "planned", "started_by": "clock",
                             "summary": "Due now: its window is open"})
     out.sort(key=lambda r: r["at"])
@@ -445,14 +551,17 @@ def _silent_streak(runs: list, now: datetime) -> dict:
     return {"runs": len(since), "days": days, "last_found": iso(last_found), "known_from": iso(first), "longer": last_found is None}
 
 
-def _state(definition: dict, enabled: bool, registered: datetime, strip: list, streak: dict, now: datetime, hold: timedelta) -> tuple:
+def _state(definition: dict, enabled: bool, scheduled_since: datetime, strip: list, streak: dict, now: datetime, hold: timedelta) -> tuple:
     """(state, the words a row says), most urgent first."""
     if not enabled:
         return "paused", "Paused: it won't run until you resume it"
     done = [r for r in strip if r["outcome"] not in ("planned",)]
+    if held_on_forge(definition.get("note")) or (done and done[-1].get("missed_reason") == "held_forge"):
+        # Held on purpose: never "stopped", failing or "never ran", whatever came before.
+        return "missed", MISSED_REASONS["held_forge"]
     finished = [r for r in done if r["outcome"] in ("found", "nothing", "skipped", "failed", "ran")]
     if not done:
-        if now - registered > hold + timedelta(days=1) and _slots(definition, registered, now - hold):
+        if now - scheduled_since > hold + timedelta(days=1) and _slots(definition, scheduled_since, now - hold):
             return "never_ran", "Never ran since it was added"
         return "on", "Not run yet"
     last = done[-1]
@@ -467,37 +576,90 @@ def _state(definition: dict, enabled: bool, registered: datetime, strip: list, s
         return "missed", "Last run missed"
     if definition.get("kind") != "doctor" and streak["runs"] >= QUIET_RUNS and streak["days"] >= QUIET_DAYS:
         return "gone_quiet", f"Ran {streak['runs']}×, nothing new for {streak['days']} days"
-    if last.get("started_by") == "late":
-        # A late run of a slot no run was started for (docs/schedules.md, "A late run").
+    # A late run of a slot no run was started for (docs/schedules.md, "A late
+    # run"). `job_runs` says `scheduled_for: None` for a late run that made up
+    # no slot in force (its job was moved to a time that had passed that day):
+    # nothing was missed, so it is not said.
+    if last.get("started_by") == "late" and ("scheduled_for" not in last or last["scheduled_for"] is not None):
         return "late", "Last run ran late: its slot was missed, so it ran once when the system was back"
     if last.get("late_s"):
         return "late", f"Last run started {last['late_s'] // 60} min late"
     return "on", "On"
 
 
-def look_of(state: str, state_words: str, strip: list, registered=None) -> dict:
+def doctor_found(check, missed_at: str | None) -> str | None:
+    """What the shift doctor's latest check of a job found for its latest
+    miss: one of DOCTOR_FOUND, or None when there is no such check, it is
+    not of a shape the store knows, or it was taken before the miss (it
+    did not see this one)."""
+    if not isinstance(check, dict) or check.get("found") not in DOCTOR_FOUND:
+        return None
+    try:
+        at, missed = datetime.fromisoformat(check.get("at")), datetime.fromisoformat(missed_at)
+    except (TypeError, ValueError):
+        return None
+    if at.tzinfo is None or missed.tzinfo is None or at < missed:
+        return None
+    return check["found"]
+
+
+def look_of(state: str, state_words: str, strip: list, registered=None, doctor=DOCTOR_UNREAD) -> dict:
     """Whether a job needs a look, why in one plain line, who moves it next
     and since when (docs/sessions.md, "Schedules"): a failure, a job gone
     silent, one that never ran, or a miss the system cannot clear by itself
     (no account, both tries used) is a look, the shift doctor's; one miss
     while the system was off or the tick did not start it, after runs that
-    went well, is not: it runs at its next time."""
+    went well, is not: it runs at its next time. One miss whose late run is
+    still to come (its cause record's `retry: late`) is not a look either:
+    the system recovers it by itself. A job gone silent is a look even then.
+
+    `doctor`: the shift doctor's latest check of this job, `{"at", "found"}`
+    (DOCTOR_FOUND), or None when it has none. Once given, a miss counts only
+    when that check, taken at or after the miss, found nothing it can rerun
+    or fix: then it is a look, VECTOR's to move on (the doctor's word holds
+    over the one-off rule). Any other miss is the doctor's in hand and not a
+    look: a check that can rerun or fix it, and no check, one from before the
+    miss or one of a shape the store does not know (the doctor has not
+    judged this miss yet). Not given (DOCTOR_UNREAD: the caller did not read
+    the doctor's checks), the rule above holds."""
     done = [r for r in strip if r.get("outcome") not in ("planned",)]
     last = done[-1] if done else {}
     if state == "failing":
         failed = [r for r in done if r.get("outcome") == "failed"]
         return {"needs": True, "why": f"{state_words}: the shift doctor finds the cause and files the fix", "who": "doctor",
                 "since": failed[-1]["at"] if failed else None}
+    # The tick's one late run is still to come for the latest miss (its cause record, `slot_cause`).
+    late = (last.get("cause") or {}).get("retry") == "late"
     if state == "silent":
+        # A stop is a look even while a late run is to come: one late run makes up one slot, not why it stopped.
         misses = [r for r in done if r.get("outcome") == "missed"]
-        return {"needs": True, "why": f"{state_words}: the shift doctor finds why", "who": "doctor", "since": misses[-3]["at"] if len(misses) >= 3 else None}
+        coming = "; its one late run is still to come, but" if late else ":"
+        return {"needs": True, "why": f"{state_words}{coming} the shift doctor finds why", "who": "doctor",
+                "since": misses[-3]["at"] if len(misses) >= 3 else None}
     if state == "never_ran":
         return {"needs": True, "why": f"{state_words}: the shift doctor finds why", "who": "doctor", "since": iso(registered) if registered else None}
     if state == "not_known":
         return {"needs": True, "why": "Its record could not be read: the shift doctor looks", "who": "doctor", "since": None}
     if state == "missed":
         reason = last.get("missed_reason")
+        if reason == "held_forge" or state_words == MISSED_REASONS["held_forge"]:    # an hourly job has no missed slots
+            return {"needs": False, "why": f"{last.get('summary') or state_words}; it runs once when it has one", "who": "nobody", "since": last.get("at")}
         ran_before = any(r.get("outcome") in ("found", "nothing", "skipped", "ran") for r in done[:-1])
+        found = doctor_found(doctor, last.get("at"))
+        if found in ("rerun", "fix"):
+            doing = "it runs it again" if found == "rerun" else "it fixes the cause"
+            return {"needs": False, "why": f"{last.get('summary') or state_words}: the shift doctor is on it ({doing})", "who": "doctor",
+                    "since": last.get("at")}
+        if found == "nothing":
+            return {"needs": True, "why": f"{last.get('summary') or state_words}: the shift doctor found nothing it can rerun or fix",
+                    "who": "vector", "since": last.get("at")}
+        if doctor is not DOCTOR_UNREAD:
+            return {"needs": False, "why": f"{last.get('summary') or state_words}: the shift doctor is on it (its check of this miss is to come)",
+                    "who": "doctor", "since": last.get("at")}
+        if late:
+            # Pending automatic recovery: the tick makes this slot up by itself.
+            return {"needs": False, "why": f"{last.get('summary') or state_words}; its one late run is still to come", "who": "nobody",
+                    "since": last.get("at")}
         if reason in ONE_OFF_MISSES and ran_before:
             return {"needs": False, "why": f"{last.get('summary') or state_words}; it runs at its next time", "who": "nobody", "since": last.get("at")}
         return {"needs": True, "why": f"{last.get('summary') or state_words}: the shift doctor finds why", "who": "doctor", "since": last.get("at")}
@@ -533,6 +695,48 @@ def _cost(model: dict, runs_week: int, done: list) -> dict:
             "week_pct": None}
 
 
+def _moment_words(moment: datetime, tz: str | None) -> str:
+    """Thu 10 Dec at 6:35 PM, on the clock of `tz`."""
+    local = moment.astimezone(whenwords.zone(tz))
+    return f"{local:%a} {local.day} {local:%b} at {whenwords.time_words(local.hour, local.minute)}"
+
+
+def changed_at(company: Company, row) -> datetime | None:
+    """When the job's current time took effect (`since_when`); None when the
+    store holds no record of a time before it (never retimed, or too long
+    ago). The row's `time_changed_at`, whatever the week."""
+    session_id, definition, registered = row[1], row[2] or {}, row[6]
+    at = company.since_when(session_id, definition, registered)
+    if company.time_before(session_id, definition) is None or at <= registered:
+        return None
+    return at
+
+
+def time_changed(company: Company, row, now: datetime, viewer_tz: str | None, nexts: list, week_start: datetime) -> dict | None:
+    """The notice that a job's time changed in the last week (docs/sessions.md,
+    "A time that changed"): when, from what to what, and its next run, so a
+    run at its old time is not read as missed. None when its time did not
+    change in the week, or the store holds no record of the time before."""
+    session_id, definition = row[1], row[2] or {}
+    at = changed_at(company, row)
+    if at is None or at < week_start:
+        return None
+    before = company.time_before(session_id, definition)
+    clock = viewer_tz or definition.get("timezone")
+
+    def said(d):
+        # Both times on one clock, the next run's: a change of time zone alone still shows.
+        words = whenwords.words(d.get("when") or "", d.get("timezone"), clock, now) or d.get("when") or "its old time"
+        return words[:1].lower() + words[1:]
+
+    nxt = nexts[0] if nexts else None
+    then = f"Next run {_moment_words(nxt, clock)}." if nxt else "Paused: no run until it is resumed."
+    return {"at": iso(at), "from": before.get("when"), "to": definition.get("when"),
+            "from_timezone": before.get("timezone"), "to_timezone": definition.get("timezone"), "next": iso(nxt),
+            "words": f"Its time changed on {_moment_words(at, clock)}, from {said(before)} to {said(definition)}: "
+                     f"runs at its old time are not missed. {then}"}
+
+
 def _row(company: Company, row, now: datetime, viewer_tz: str | None, sub: str | None, role: str | None, week_start: datetime) -> dict:
     job, session_id, definition, enabled, _next, last, registered = row[0], row[1], row[2] or {}, bool(row[3]), row[4], row[5], row[6]
     slug = company.tenant.slug
@@ -546,7 +750,8 @@ def _row(company: Company, row, now: datetime, viewer_tz: str | None, sub: str |
     week = [r for r in done if r["at"] >= iso(week_start)]
     planned_week = sum(1 for r in week if r["outcome"] not in ("paused",) and r.get("started_by") in ("clock", "late", None))
     streak = _silent_streak(company.runs.get(job, []), now)
-    state, state_words = _state(definition, enabled, registered, strip, streak, now, hold)
+    changed = changed_at(company, row)
+    state, state_words = _state(definition, enabled, changed or registered, strip, streak, now, hold)
     model = model_of(definition)
     nexts = whenwords.next_runs(parsed, tz, now, NEXT) if (parsed and enabled) else []
     latest = next((r for r in reversed(done) if r["outcome"] not in ("paused",)), None)
@@ -575,12 +780,19 @@ def _row(company: Company, row, now: datetime, viewer_tz: str | None, sub: str |
         "note": definition.get("note"),
         # The job's own screen (docs/sessions.md, "Schedules"): its page, what it reads and
         # pays with, where it files, and whether it says what it is for. Names, never ids.
-        "page": {"name": definition.get("page_title") or f"{definition.get('title') or job}", "id": job} if definition.get("page") else None,
+        "page": {"name": "Dossier", "id": job} if definition.get("page") else None,
         "connections": [{"name": name, "kind": "reads"} for name in reads_of(definition)]
                        + [{"name": model["label"], "kind": "model"}] + ([{"name": (last or {}).get("plan"), "kind": "plan"}] if (last or {}).get("plan") else []),
         "files_to": {"where": "tracker" if definition.get("file_to") == "tracker" else "github" if definition.get("may_file") else "none",
                      "name": company.tracker_name if definition.get("file_to") == "tracker" else ("GitHub" if definition.get("may_file") else None)},
         "purpose_missing": not definition.get("purpose"),
+        # Its time changed this week: from what to what, and its next run.
+        "time_changed": time_changed(company, row, now, viewer_tz, nexts, week_start),
+        # The two labels of the Schedules screen, on every row:
+        # when its time last changed (null: no earlier time held) and its next
+        # run (null while paused).
+        "time_changed_at": iso(changed),
+        "next_run": iso(nexts[0]) if nexts else None,
     }
     # Whether it needs a look, why, who moves it and since when; `needs_a_look`
     # kept for older screens, from the same rule.
@@ -663,7 +875,8 @@ def _unknown_row(company: Company, row, now: datetime, viewer_tz: str | None, ro
         "health": {"ran": 0, "planned": 0, "found": 0, "found_rate": None, "missed": 0, "failed": 0, "silent": None, "line": "Not known"},
         "cost": {"cost": model["cost"], "words": model["cost_words"], "runs_week": None, "lane_minutes_week": None, "week_pct": None},
         "session_id": row[1], "open": f"/c/{slug}/s/{row[1]}", "can_change": role == "owner",
-        "copy_words": None, "ask": None,
+        "copy_words": None, "ask": None, "time_changed": None,
+        "time_changed_at": None, "next_run": nexts[0] if nexts else None,
     }
 
 
@@ -847,6 +1060,10 @@ def job_page(pool, tenant, role: str | None, job_id: str, now: datetime, viewer_
                              (tenant.id, job_id, list(schedact.KINDS) + ["pause_job", "resume_job", "run_again"])).fetchall()
         entry["changes"] = [schedact.change_row(tenant.slug, r, sub, viewer_tz or definition.get("timezone")) for r in asked]
         entry["file_changes"] = _changes(company, found)
+        if role == "owner":
+            # What it does outside the company, and the yes that covers it or that it needs (docs/sessions.md, "A yes that lasts").
+            import yeses  # beside this file
+            entry["outside"] = yeses.of(conn, tenant.id, f"schedule:{job_id}", now)
         if definition.get("audience") == "owners" and overview.owner_sees(role):
             # An owners-only job's digests: their text is here, not in its
             # issue, which holds a stub (docs/schedules.md, "Owners only").
@@ -871,3 +1088,98 @@ def owners_digests(conn, tenant_id: str, job_id: str, limit: int = OWNERS_DIGEST
             for r in conn.execute("SELECT run_id, run_attempt, title, body, digest_url, written_at, keep_until FROM schedule_digest WHERE tenant_id = %s "
                                   "AND schedule_id = %s AND (keep_until IS NULL OR keep_until > now()) ORDER BY written_at DESC, run_id DESC LIMIT %s",
                                   (tenant_id, job_id, limit)).fetchall()]
+
+
+# ---------------------------------------------------------------- one run by its GitHub run id
+
+GITHUB_RUN_RE = re.compile(r"[1-9][0-9]{0,17}")
+
+
+def dossier_of(conn, tenant_id: str, job_id: str, definition: dict, role: str | None, github_run: int) -> str | None:
+    """The id of the page this GitHub run of the job wrote (docs/pages.md,
+    "A job's own page") when it resolves in the store and `role` may open it
+    by the page's own audience; else None. Never the job's audience in its
+    stead, and never another page of the job's name: a page made for
+    owners, a page deleted, one the store never got, or one another run
+    wrote is no Dossier for this run's reader.
+
+    The run is known by the store's own record of the save: a ghost's save
+    goes through its run's grant, and the store marks each version with the
+    run the broker named (`page_version.checkpoint`, `run:<run>.<attempt>`,
+    sessions.py `_pages`), so no run can claim another's page. The page is
+    named after the job and homed in the run's session; for an owners-only
+    job that is also the `page_session` the catalog names, exactly."""
+    import pages  # beside this file
+    from agentlib import sessionids  # carried in the image (sessions/Dockerfile)
+
+    anchor = definition.get("page_session")
+    home = None
+    if anchor:
+        if not isinstance(anchor, str) or not overview.PAGE_SESSION_RE.fullmatch(anchor):
+            return None
+        home = sessionids.session_id(tenant_id, anchor)
+    row = conn.execute("SELECT p.id, p.audience FROM page p WHERE p.tenant_id = %s AND p.name = %s AND p.home_kind = 'session' "
+                       "AND (%s::text IS NULL OR p.home_ref = %s) AND p.deleted_at IS NULL AND p.made_by->>'kind' = 'ghost' "
+                       "AND EXISTS (SELECT 1 FROM page_version v WHERE v.tenant_id = p.tenant_id AND v.page_id = p.id "
+                       "AND v.by_who->>'kind' = 'ghost' AND v.checkpoint ~ %s) ORDER BY p.updated_at DESC, p.id LIMIT 1",
+                       (tenant_id, job_id, home, home, f"^run:{int(github_run)}\\.[0-9]{{1,4}}$")).fetchone()
+    if row is None or not pages.may_read(row[1], role):
+        return None
+    return row[0]
+
+
+def run_filed(filed, dossier: str | None) -> list | None:
+    """What a run filed, as a reader may see it: its tickets and digest as
+    they are, its page as "Dossier" with the page's id only when `dossier`
+    (dossier_of) resolved, else left out. Never the page's title."""
+    if not isinstance(filed, list):
+        return None
+    out = []
+    for item in filed:
+        if isinstance(item, dict) and item.get("kind") == "page":
+            if dossier:
+                out.append({"kind": "page", "title": "Dossier", "page_id": dossier})
+            continue
+        out.append(item)
+    return out
+
+
+def job_run(pool, tenant, role: str | None, job_id: str, github_run: int, now: datetime) -> dict | None:
+    """GET /v1/t/{t}/schedules/{id}/runs/{github_run}: every record the
+    store holds of one GitHub run of a job, at any age, oldest first. A
+    re-run of the same run is a new attempt with its own record; every
+    attempt but the newest is `superseded` by the newest. None when
+    the reader may not see the job or the store holds no such run."""
+    with pool.connection() as conn, conn.transaction():
+        overview.as_tenant(conn, tenant.id)
+        # An owners-only job for an owner alone, as on the job's page.
+        found = next((r for r in overview._schedule_rows(conn, tenant, role=role) if r[0] == job_id), None)
+        if found is None:
+            return None
+        definition = found[2] or {}
+        if definition.get("kind") == "automation":
+            return None
+        rows = conn.execute("SELECT at, result, words, url, digest_url, tickets, detail, seq FROM schedule_run WHERE tenant_id = %s "
+                            "AND schedule_id = %s AND github_run = %s ORDER BY at, seq", (tenant.id, job_id, github_run)).fetchall()
+        if not rows:
+            return None
+        filed_page = any(isinstance(item, dict) and item.get("kind") == "page"
+                         for row in rows if isinstance((row[6] or {}).get("filed"), list) for item in row[6]["filed"])
+        dossier = dossier_of(conn, tenant.id, job_id, definition, role, github_run) if filed_page else None
+    attempts = []
+    newest = rows[-1][0]
+    for n, (at, result, words, url, digest_url, tickets, detail, seq) in enumerate(rows):
+        detail = detail or {}
+        outcome = outcome_of(result, words, tickets)
+        # Every earlier attempt is superseded by the latest one, not by the one after it.
+        later = newest if n + 1 < len(rows) else None
+        attempts.append({
+            "attempt": n + 1, "at": iso(at), "outcome": outcome, "summary": summary_of(outcome, words, tickets, detail, definition),
+            "superseded": later is not None, "superseded_by": iso(later),
+            "record": {"session_id": found[1], "seq": seq},
+            "words": words, "url": url, "digest_url": digest_url, "tickets": tickets, "filed": run_filed(detail.get("filed"), dossier),
+            "failed_step": detail.get("failed_step") if outcome == "failed" else None,
+            "reason": detail.get("reason") if outcome == "failed" else None,
+            "model": detail.get("model") or WROTE.get(detail.get("wrote")) or definition.get("model"), "duration_s": detail.get("duration_s")})
+    return {"schema": 1, "company": tenant.slug, "job": job_id, "title": definition.get("title") or job_id, "github_run": github_run,
+            "latest": attempts[-1], "attempts": attempts}

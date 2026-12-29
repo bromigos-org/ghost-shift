@@ -75,6 +75,18 @@ class Ledger(unittest.TestCase):
         self.assertEqual(triage.combine(yes, no)[0], "ask")
         self.assertEqual(triage.combine(yes, ask), ("ask", "The lead isn't sure: Is this a product call?"))
         self.assertEqual(triage.combine(None, yes)[0], "ask")
+        self.assertEqual(triage.combine(yes, no, yes), ("accept", "Worth it."), "the third says one of the two")
+        self.assertEqual(triage.combine(yes, ask, no)[0], "ask", "no two say the same")
+        self.assertEqual(triage.combine(yes, yes, no)[0], "accept", "two that agree are not overruled")
+
+    def test_the_leads_image_has_the_same_rule(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lead"))
+        import triaging
+        readings = [None] + [{"decision": d, "reason": f"{d}.", "question": "Which?" if d == "ask" else ""} for d in ("accept", "decline", "ask")]
+        for a in readings:
+            for b in readings:
+                for c in readings:
+                    self.assertEqual(triage.combine(a, b, c), triaging.combine(a, b, c), (a, b, c))
 
     def test_the_trackers_words(self):
         self.assertTrue(triage.update_words("accept", "Worth it.", "LEAD").startswith("Accepted by LEAD: Worth it. It waits in the backlog"))
@@ -126,15 +138,25 @@ class Planning(unittest.TestCase):
         self.assertEqual([e["key"] for e in shown], [self.made], "the feed takes each field of its kind")
 
     def test_a_routine_decision_is_written_down_first(self):
-        p = self.plan(triage_request(self.made, "decline", "It repeats an open item."), ledger=[lead_line(self.made)])
+        p = self.plan(triage_request(self.made, "accept", "It is small and clear."), ledger=[lead_line(self.made)])
         (found,) = self.triaged(p)
-        self.assertEqual((found["key"], found["decision"], found["reason"], found["repo"]), (self.made, "decline", "It repeats an open item.", "app"))
+        self.assertEqual((found["key"], found["decision"], found["reason"], found["repo"]), (self.made, "accept", "It is small and clear.", "app"))
         self.assertEqual(p["lead_results"], [], "answered once it is written down")
         self.assertEqual(p["plane_updates"], [], "the tracker hears of it from the line, never before")
 
-    def test_ask_and_a_proposal_no_longer_routine_are_the_owners(self):
+    def test_a_declined_follow_up_goes_to_the_coordinator_with_the_leads_reason(self):
+        (found,) = self.triaged(self.plan(triage_request(self.made, "decline", "It repeats an open item."), ledger=[lead_line(self.made)]))
+        self.assertEqual(found["decision"], "coordinator")
+        self.assertIn("It repeats an open item.", found["reason"])
+
+    def test_unsure_is_the_coordinators_and_only_a_reserved_matter_the_owners(self):
+        """2026-12-17: a ghost's follow-up, a reviewer's and an alert's, each "not sure",
+        went to the owner's Needs you in one tick."""
         (found,) = self.triaged(self.plan(triage_request(self.made, "ask", "Is this a product call?"), ledger=[lead_line(self.made)]))
-        self.assertEqual(found["decision"], "owner")
+        self.assertEqual((found["decision"], found["reason"]), ("coordinator", "Is this a product call?"))
+        alone = policies.parse(tt.POLICY + "triage:\n  lead:\n    enabled: true\n")
+        (found,) = self.triaged(self.plan(triage_request(self.made, "ask", "Is this a product call?"), ledger=[lead_line(self.made)], pol=alone))
+        self.assertEqual(found["decision"], "owner", "nobody else is set up")
         stricter = policies.parse(tt.POLICY.replace("kinds: [feature-large, release, migration, follow-up]", "kinds: [feature-large, release, migration, follow-up, fix]")
                                   .replace("kinds: [fix, test, docs, chore, ci-fix, research]", "kinds: [test, docs, chore, ci-fix, research]")
                                   + tt.TRIAGE.format(lead="true"))
@@ -166,8 +188,10 @@ class Planning(unittest.TestCase):
     def test_the_tracker_is_told_from_the_line_as_the_lead(self):
         tracked = trackeritems.item(self.made, "OPS", "Speed up the parser's reads", "", ["for:lead"])
         tracker_line = fx.comment(trackeritems.comment("plane", "ghost", fx.TICK_RUN, tracked, "n"), user=ACTIONS_BOT, at=fx.ago(hours=3))
-        for decision, state, lane, words in (("accept", "", "none", "Accepted by"), ("decline", "group:cancelled", "none", "Declined by"),
-                                             ("owner", "", "needs-owner", "For the owner:")):
+        # What a ghost left out of its own ticket (`author`) may be a part of what the owner asked
+        # for: declined, it goes to the coordinator, never Cancelled (the owner, 2026-12-17).
+        for decision, state, lane, words in (("accept", "", "none", "Accepted by"), ("decline", "", "for:coordinator", "The lead would decline it"),
+                                             ("coordinator", "", "for:coordinator", "the lead is not sure")):
             p = self.plan(ledger=[lead_line(self.made)], triaged=[triage_line(self.made, decision)], tracked=[tracker_line])
             (update,) = [u for u in p["plane_updates"] if u["key"].startswith("triage/")]
             self.assertEqual((update["item"], update["key"], update["state"], update["lane"]), (f"key:{self.made}", f"triage/{decision}", state, lane))
@@ -175,6 +199,35 @@ class Planning(unittest.TestCase):
             self.assertNotIn("ready", json.dumps(update))
         old = self.plan(ledger=[lead_line(self.made)], triaged=[triage_line(self.made, at=fx.ago(hours=60))], tracked=[tracker_line])
         self.assertEqual([u for u in old["plane_updates"] if u["key"].startswith("triage/")], [], "two days, then it is done")
+
+    def test_a_not_sure_already_written_down_as_the_owners_leaves_his_list_by_itself(self):
+        """2026-12-17 03:07Z: three "not sure" answers were in the ledger as `owner` before the fix."""
+        tracked = trackeritems.item(self.made, "OPS", "Speed up the parser's reads", "", ["for:lead"])
+        tracker_line = fx.comment(trackeritems.comment("plane", "ghost", fx.TICK_RUN, tracked, "n"), user=ACTIONS_BOT, at=fx.ago(hours=3))
+        question = "The lead isn't sure: Is this a product call?"
+
+        def told(pol=None, labels=None, rows=None, more=0):
+            rows = [{"id": "e" * 8, "key": self.made, "labels": labels}] if labels is not None else rows
+            broker = tt.BROKER if rows is None else dict(tt.BROKER, projects=[{"identifier": "OPS", "id": "p", "backlog": rows, "backlog_more": more}])
+            with mock.patch.object(tt, "BROKER", broker):
+                p = self.plan(ledger=[lead_line(self.made)], triaged=[triage_line(self.made, "owner", question)], tracked=[tracker_line], pol=pol)
+            return [(u["key"], u.get("lane"), u["state"], question.rstrip("?") in u["text"]) for u in p["plane_updates"] if u["key"].startswith("triage/")]
+
+        moved = [("triage/owner-to-coordinator", "for:coordinator", "", True)]
+        self.assertEqual(told(), moved)
+        self.assertEqual(told(labels=["for:lead"]), moved, "his label was not put on yet")
+        self.assertEqual(told(labels=["needs-owner"]), moved, "told as his already: a key of its own, or the broker changes nothing")
+        for labels in (["for:coordinator"], [], ["agent-ready"]):
+            self.assertEqual(told(labels=labels), [], "someone took it since: nothing is said over them")
+        self.assertEqual(told(rows=[]), [], "closed since")
+        self.assertEqual(told(rows=[], more=5), moved, "the list is cut: not seeing it says nothing")
+        alone = policies.parse(tt.POLICY + "triage:\n  lead:\n    enabled: true\n")
+        his = [("triage/owner", "needs-owner", "", True)]
+        self.assertEqual(told(pol=alone), his, "nobody else is set up")
+        stricter = policies.parse(tt.POLICY.replace("kinds: [feature-large, release, migration, follow-up]", "kinds: [feature-large, release, migration, follow-up, fix]")
+                                  .replace("kinds: [fix, test, docs, chore, ci-fix, research]", "kinds: [test, docs, chore, ci-fix, research]")
+                                  + tt.TRIAGE.format(lead="true"))
+        self.assertEqual(told(pol=stricter, labels=["needs-owner"]), his, "a reserved matter stays his")
 
     def test_nothing_the_lead_decides_starts_work(self):
         tracked = trackeritems.item(self.made, "OPS", "Speed up the parser's reads", "", ["for:lead"])

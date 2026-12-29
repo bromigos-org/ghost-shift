@@ -33,9 +33,11 @@ from datetime import datetime, timezone
 from . import markers, watchdog
 
 __all__ = ["Clock", "NULL", "GROUPS", "GROUP_WORDS", "PLAN_COST_TITLE", "PLAN_COST_BODY", "ledger_line", "entries", "summary_lines", "snapshot",
-           "with_allowance", "RESOURCES", "MOST_ENDPOINTS"]
+           "with_allowance", "RESOURCES", "MOST_ENDPOINTS", "PURPOSES", "PURPOSE_WORDS", "purpose_of", "by_purpose"]
 
 PLAN_COST_TITLE = "Plan cost"
+# The shadow of starting from the Plane item, by its words (planeitem `COPY_WORDS`).
+PLANE_DIRECT_WORDS = ("same", "edited", "other")
 PLAN_COST_BODY = ("What the tick's Plan step cost, one comment per tick, written by the tick: its seconds and its GitHub calls (REST and "
                   "GraphQL), by phase (docs/how-it-works.md, \"What Plan cost\"). For measuring the tick; nothing decides from it.")
 
@@ -45,7 +47,7 @@ GROUPS = {
     # Reading the organisation before any decision: the control repository's
     # runs, the repositories in scope, the ledgers here, and every
     # repository's open issues and pull requests.
-    "read": ("pace", "load_runs", "load_repos", "load_ledgers", "open_items"),
+    "read": ("pace", "load_runs", "load_repos", "open_left", "load_ledgers", "open_items"),
     # The lead's grooming of the tracker's backlog and its "Done when" lines
     # (docs/lead.md, "Grooming the backlog").
     "groom": ("decide_words", "groom"),
@@ -61,8 +63,54 @@ _PHASE = re.compile(r"[a-z_]{1,40}")
 RESOURCES = {"core": "", "graphql": "graphql_"}
 # The most kinds of request the ledger line names, most calls first.
 MOST_ENDPOINTS = 20
-_ENDPOINT = re.compile(r"[A-Za-z0-9._/-]{1,60}")
-_OUTCOMES = ("ok", "failed", "crashed", "no_allowance", "yielded")
+# A request's kind (agentlib/github.py `endpoint`), or a GraphQL query named by
+# the method that asked it, `graphql:issue_edits` (agents #1356). Refusing the
+# colon left every Plan cost line unwritten from 2026-12-03, so the pace never
+# saw the allowance and every woken tick ran a full Plan.
+_ENDPOINT = re.compile(r"(?:graphql:[a-z_]{1,50}|[A-Za-z0-9._/-]{1,60})")
+# What each kind of request is for, so a tick says how much of its GitHub
+# allowance goes to what GitHub must do and how much to what could be read
+# elsewhere (the architecture "Less GitHub", 2026-12-12): `tickets` is ticket
+# state, ledgers and comments kept in GitHub issues (could live in Plane and
+# the session store), `prs` is pull requests, their checks and branches
+# (GitHub's own), `code` is reading code and history (a local mirror could
+# answer), `actions` is GitHub Actions runs and artifacts (an in-cluster
+# controller could own them). Anything else is `other`. Checked in order,
+# first match wins, on agentlib/github.py `endpoint` names. A measurement:
+# nothing decides from it.
+PURPOSES = (
+    ("code", re.compile(r"(?:repositories/N/)?(?:pulls/N/(?:files|commits)|git/(?:trees|blobs|commits)(?:/.*)?|contents(?:/.*)?|compare(?:/.*)?"
+                        r"|commits(?:/(?:S|[A-Za-z0-9._-]+))?|releases(?:/.*)?|tags|readme)")),
+    ("prs", re.compile(r"(?:repositories/N/)?(?:pulls(?:/.*)?|commits/[^/]+/(?:check-runs|check-suites|status|statuses)|check-runs(?:/.*)?"
+                       r"|check-suites(?:/.*)?|statuses/.*|branches(?:/.*)?|rules/.*|merges|git/refs?(?:/.*)?)")),
+    ("actions", re.compile(r"(?:repositories/N/)?actions(?:/.*)?")),
+    ("tickets", re.compile(r"(?:repositories/N/)?(?:issues(?:/.*)?|labels(?:/.*)?|milestones(?:/.*)?)|search/issues"
+                           r"|graphql:(?:issue_\w+|labelled_\w+|closed_issues_many|closed_items|comments_many)")),
+)
+PURPOSE_WORDS = {"tickets": "ticket state in issues", "prs": "pull requests and checks", "code": "code", "actions": "Actions runs",
+                 "other": "other"}
+
+
+def purpose_of(name: str) -> str:
+    """What a kind of request (agentlib/github.py `endpoint`) is for: one of
+    PURPOSE_WORDS' keys."""
+    for purpose, pattern in PURPOSES:
+        if pattern.fullmatch(name or ""):
+            return purpose
+    return "other"
+
+
+def by_purpose(endpoints: dict) -> dict:
+    """The calls by what they are for, in PURPOSE_WORDS' order, only those
+    with calls: {purpose: calls}."""
+    out = dict.fromkeys(PURPOSE_WORDS, 0)
+    for name, count in (endpoints or {}).items():
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            out[purpose_of(str(name))] += count
+    return {k: v for k, v in out.items() if v}
+
+
+_OUTCOMES = ("ok", "failed", "crashed", "no_allowance", "yielded", "out_of_time")
 # Why a tick ran no full Plan (agentlib/pace.py; scripts/plan.py `no_allowance`).
 YIELDS = ("behind_pace", "too_soon", "no_allowance")
 
@@ -82,6 +130,9 @@ class _NullClock:
     def phase(self, name: str):
         return self._NOTHING
 
+    def decided(self) -> None:
+        """Nobody asks a plan without a clock when its decisions were complete."""
+
 
 NULL = _NullClock()
 
@@ -97,9 +148,13 @@ class Clock:
     """Seconds and GitHub calls per phase. `with clock.phase("name"):` around
     a phase; nested phases count apart from the phase around them."""
 
-    def __init__(self, gh=None, now=time.monotonic):
+    def __init__(self, gh=None, now=time.monotonic, resident=None, tracer=None):
         self.gh, self._now = gh, now
         self.started = now()
+        # The process's memory at each phase's end (agentlib/memtrace.py `resident`): name -> [MiB, high water MiB].
+        self._resident, self.tracer = resident, tracer
+        self.memory: dict[str, list] = {}
+        self.memory_start = resident() if resident else None
         self.start_counts = _counts(gh)
         # name -> [seconds, calls, graphql calls, seconds waiting for GitHub]
         self.phases: dict[str, list] = {}
@@ -107,6 +162,13 @@ class Clock:
         self._raised: tuple = (None, "")
         # The error that failed the plan, when plan.py caught it.
         self.failure = None
+        # Every decision was made with nothing refused (`decided`): from here on Plan only shows what it decided.
+        self.decisions_whole = False
+
+    def decided(self) -> None:
+        """The planner has made its last decision. Whole only when GitHub refused nothing until now: past the deadline
+        (github.py `OutOfTime`) or with the allowance spent, a phase goes on without what it could not read."""
+        self.decisions_whole = getattr(self.gh, "exhausted", None) is None
 
     def _flush(self) -> None:
         name, since, counts = self._stack[-1]
@@ -121,6 +183,10 @@ class Clock:
     def phase(self, name: str):
         return _Phase(self, name)
 
+    def elapsed(self) -> float:
+        """Seconds since this clock started (Plan's start)."""
+        return self._now() - self.started
+
     def _enter(self, name: str) -> None:
         if self._stack:
             self._flush()
@@ -129,6 +195,12 @@ class Clock:
     def _exit(self, name: str, error) -> None:
         self._flush()
         self._stack.pop()
+        found = self._resident() if self._resident else None
+        if found:
+            row = self.memory.setdefault(name, [0, 0])
+            row[0], row[1] = max(row[0], found[0]), found[1]
+        if self.tracer is not None and not self._stack:
+            self.tracer.done(name)
         if self._stack:
             self._stack[-1][1:] = [self._now(), _counts(self.gh)]
         if error is not None and self._raised[0] is not error:
@@ -178,6 +250,48 @@ def snapshot(outcome: str, total: float, calls: int, graphql: int, waited: float
             "groups": groups, "phases": phases}
 
 
+# A frame as the ledger line holds it: the line's values take [A-Za-z0-9._:/,-] only (`_LINE`), so a code
+# object's own name in angle brackets (<genexpr>, <lambda>, <module>, <listcomp>) is written without them.
+_HOT = re.compile(r"[A-Za-z0-9_./-]{1,120}\.py:[A-Za-z_][A-Za-z0-9_]{0,80}")
+
+
+def with_memory(cost: dict, clock, end=None) -> dict:
+    """`cost` with the process's memory (agentlib/memtrace.py `resident`):
+    at the clock's start, at the end of each phase (the most at any of its
+    ends, and the high water then), and at `end`, in MiB. Unchanged when
+    none was read."""
+    phases = getattr(clock, "memory", None) or {}
+    start = getattr(clock, "memory_start", None)
+    if not phases and not start and not end:
+        return cost
+    out = {"phases": {name: list(row) for name, row in phases.items()}}
+    if start:
+        out["start"] = list(start)
+    if end:
+        out["end"] = list(end)
+    return {**cost, "memory": out}
+
+
+def with_hot(cost: dict, hot: dict | None) -> dict:
+    """`cost` with where Plan's own compute went (agentlib/sampler.py): the
+    sampler's result, or unchanged without one."""
+    if not isinstance(hot, dict) or not hot.get("samples"):
+        return cost
+    return {**cost, "hot": hot}
+
+
+def hot_words(hot: dict) -> str:
+    """`hot=<file>:<function>:<percent>,...` for the ledger line: the top
+    frames of Plan's own compute, each checked for its shape."""
+    out = []
+    for name, percent in hot.get("top") or []:
+        name = name.replace("<", "").replace(">", "") if isinstance(name, str) else name
+        if not isinstance(name, str) or not _HOT.fullmatch(name):
+            raise ValueError("a hot frame is out of shape")
+        out.append(f"{name}:{_number(percent):.1f}")
+    return ",".join(out)
+
+
 def with_allowance(cost: dict, gh) -> dict:
     """`cost` with what is left of the token's allowance: {core: {remaining,
     limit, reset (Unix time)}, graphql: ...}, for the resources GitHub's
@@ -189,6 +303,10 @@ def with_allowance(cost: dict, gh) -> dict:
         endpoints = {str(k): int(v) for k, v in (getattr(gh, "endpoint_calls", None) or {}).items() if isinstance(v, int) and v > 0}
     except Exception:  # noqa: BLE001 - a measurement never fails the plan
         endpoints = {}
+    try:
+        sites = {str(k): int(v) for k, v in (getattr(gh, "site_calls", None) or {}).items() if isinstance(v, int) and v > 0}
+    except Exception:  # noqa: BLE001 - a measurement never fails the plan
+        sites = {}
     rate = {}
     try:
         found = gh.rate_allowance() if hasattr(gh, "rate_allowance") else {}
@@ -216,7 +334,7 @@ def with_allowance(cost: dict, gh) -> dict:
         lagged = len(getattr(gh, "lagged_found", None) or ())
     except Exception:  # noqa: BLE001 - a measurement never fails the plan
         lagged = 0
-    return {**cost, "rate": rate, "endpoints": endpoints, "not_modified": free, "kept_runs": used, "kept_pages": pages, "kept_issues": issues,
+    return {**cost, "rate": rate, "endpoints": endpoints, **({"sites": sites} if sites else {}), "not_modified": free, "kept_runs": used, "kept_pages": pages, "kept_issues": issues,
             "kept_compares": compares, **({"lagged": lagged} if lagged else {})}
 
 
@@ -227,6 +345,22 @@ def _count(value) -> int:
 def with_yield(cost: dict, why: str) -> dict:
     """`cost` with why this tick ran no full Plan (YIELDS), when it did not."""
     return {**cost, "yielded": why} if why in YIELDS else cost
+
+
+def with_short(cost: dict, short: bool) -> dict:
+    """`cost` with that this Plan missed a ledger only the session store holds (agentlib/ledgerread.py `away_line`), so
+    what needs it is still waiting (agentlib/pace.py). Of a full Plan alone."""
+    return {**cost, "short": True} if short and cost.get("outcome") == "ok" else cost
+
+
+# What may have woken a tick, on its line (`woke`), so a later tick can tell a wake it yielded (a run ended, a
+# review, the doorbell) from a heartbeat's (agentlib/pace.py `moved`; scripts/plan.py moved_since).
+WOKE = ("work", "review", "bell")
+
+
+def with_woke(cost: dict, woke: str) -> dict:
+    """`cost` with what woke this tick, when it was one of WOKE."""
+    return {**cost, "woke": woke} if woke in WOKE else cost
 
 
 def _free_words(cost: dict) -> str:
@@ -266,7 +400,7 @@ _WHY = re.compile(r"[a-z_]{1,20}")
 
 
 # The ledgers Plan may read from the session store, by name, and the prefix of
-# their fields on the cost line (the related change).
+# their fields on the cost line.
 LEDGER_READS = {"runs": "Runs", "reviews": "Reviews", "accounts": "Accounts"}
 _LEDGER_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
@@ -302,9 +436,67 @@ def with_runs_kept(cost: dict, counts: dict | None) -> dict:
     return cost
 
 
+def _named(part: dict, key: str, words: str) -> str:
+    """` <words>: a, b.` for the shadow's named reads (names only: a repository, a number or a commit's first seven, a
+    kind, field names; never an answer), at most five, each one line; '' without any."""
+    names = [" ".join(str(n).split())[:200] for n in (part.get(key) or []) if isinstance(n, str)][:5]
+    return f" {words}: " + "; ".join(names) + "." if names else ""
+
+
+def with_incremental(cost: dict, objects, how: str) -> dict:
+    """`cost` with the incremental Plan's shadow (agentlib/incremental.py):
+    in `shadow` or `on`, how many per-issue reads of issues whose
+    `updated_at` did not move answered as the tick before (`same`) and
+    differently (`differ`), by kind. Unchanged in `off`: a measurement."""
+    try:
+        if how in ("shadow", "on") and objects is not None:
+            return {**cost, "incremental": objects.fields(how)}
+    except Exception:  # noqa: BLE001 - a measurement
+        pass
+    return cost
+
+
+# The unused share asking ahead keeps under (agentlib/readahead.py ASK_SHARE), as the line says it.
+ASK_SHARE_WORDS = 0.12
+
+
+def with_ahead(cost: dict, counts: dict | None) -> dict:
+    """`cost` with what the round asked ahead of the last full Plan's
+    questions (agentlib/readahead.py `AskAhead`): how many it asked, how many
+    the code took, and the unused ones, which are calls a round without it
+    would not have made. Unchanged without any."""
+    try:
+        if isinstance(counts, dict) and int(counts.get("asked") or 0) > 0:
+            return {**cost, "ahead": {k: int(counts.get(k) or 0) for k in ("questions", "asked", "used", "unused", "new", "moves")} | {"stopped": str(counts.get("stopped") or "")[:160]}}
+    except (TypeError, ValueError):
+        pass
+    return cost
+
+
+def with_plane_direct(cost: dict, counts: dict | None) -> dict:
+    """`cost` with the shadow of starting from the Plane item (planeitem
+    `compare_copy`; docs/plane.md, "The shadow, now"): of the ready items
+    with an open copy this tick, how many the item's task would have read
+    the same as the copy, edited in Plane since, or with another issue.
+    Unchanged without any: a measurement, for the shift doctor's
+    `plane_direct` check."""
+    try:
+        found = {word: int((counts or {}).get(word) or 0) for word in PLANE_DIRECT_WORDS}
+        if any(found.values()):
+            return {**cost, "plane_direct": found}
+    except (TypeError, ValueError):
+        pass
+    return cost
+
+
+def with_forge_room(cost: dict, room) -> dict:
+    """`cost` with how many places the lab said its room for models has, or "unsaid" (forgestarts.py `room`), for the
+    shift doctor's `forge_room` check. Unchanged when no model works there."""
+    return {**cost, "forge_room": room} if room == "unsaid" or type(room) is int and room >= 0 else cost
+
+
 def with_ledgers(cost: dict, reads: dict | None) -> dict:
-    """`cost` with where each ledger was read from (agentlib/ledgerread.py;
-    the related change), by ledger: {from: store|github, lines, tail, tail_calls,
+    """`cost` with where each ledger was read from (agentlib/ledgerread.py), by ledger: {from: store|github, lines, tail, tail_calls,
     saved: the calls a whole read from GitHub would have cost, less the
     tail's}, with `why` and `why_code` when it was GitHub's. Unchanged
     without them: a measurement."""
@@ -353,10 +545,68 @@ def summary_lines(cost: dict) -> list[str]:
             f"{cost['github_seconds']:.1f} s waiting for GitHub{_free_words(cost)}). {parts[:1].upper()}{parts[1:]}.{_allowance_words(cost.get('rate'))}")
     phases = sorted(cost["phases"].items(), key=lambda kv: -kv[1]["seconds"])
     lines = [head, "Plan phases: " + ", ".join(f"{name} {row['seconds']:.1f} s/{row['calls']}" for name, row in phases)]
+    memory = cost.get("memory")
+    if isinstance(memory, dict) and (memory.get("phases") or memory.get("end")):
+        # In the order the phases first ended (an inner one before the one around it): where the process grew, and its high water then.
+        def mib(row) -> str:
+            return f"{row[0]}" + (f" (high {row[1]})" if row[1] > row[0] else "")
+        parts = ([f"start {mib(memory['start'])}"] if memory.get("start") else []) + [f"{name} {mib(row)}" for name, row in memory.get("phases", {}).items()] \
+            + ([f"end {mib(memory['end'])}"] if memory.get("end") else [])
+        lines.append("Plan memory by phase (MiB resident at the phase's end): " + ", ".join(parts))
+    hot = cost.get("hot")
+    if isinstance(hot, dict) and hot.get("top"):
+        lines.append(f"Plan's own compute, where it ran ({hot['samples']} samples, {hot['github']} of them waiting for GitHub and left out; "
+                     f"the sampler's own cost {hot.get('overhead_pct', 0):.2f}%): " + ", ".join(f"{name} {pct:.1f}%" for name, pct in hot["top"]))
     if cost.get("endpoints"):
         lines.append("Plan calls by request: " + ", ".join(f"{name} {n}" for name, n in _top(cost["endpoints"])))
+        lines.append("Plan calls by what they are for: " + ", ".join(f"{PURPOSE_WORDS[k]} {n}" for k, n in by_purpose(cost["endpoints"]).items()))
+    if cost.get("sites"):
+        # Which code asked (agentlib/github.py `call_site`), the most first: where to cut.
+        lines.append("Plan calls by who asked: " + ", ".join(f"{name} {n}" for name, n in _top(cost["sites"], MOST_SITES)))
+    ahead = cost.get("ahead")
+    if isinstance(ahead, dict):
+        share = 100 * ahead["unused"] / max(int(cost.get("calls") or 0), 1)
+        lines.append(f"Asked ahead from the last full Plan's {ahead['questions']} reads: {ahead['asked']} asked, {ahead['used']} used, "
+                     f"{ahead['unused']} unused ({share:.1f}% of the round's calls; at most {int(100 * ASK_SHARE_WORDS)}%)"
+                     + (f"; {ahead['new']} question(s) of this round were not among them, and it went on from another place {ahead['moves']} time(s)" if "new" in ahead else "")
+                     + (f"; paused for {ahead['stopped']}" if ahead.get("stopped") else "") + ".")
     if "lead_basis_calls" in cost:
         lines.append(f"The lead's basis reads since the broker began: {cost['lead_basis_calls']} GitHub calls (the egress App's, not Plan's).")
+    incr = cost.get("incremental")
+    if isinstance(incr, dict):
+        each = ", ".join(f"{kind} {s} same/{d} differ" for kind, (s, d) in (incr.get("kinds") or {}).items())
+        lists = incr.get("lists") or [0, 0, 0]
+        late = ", ".join(f"{kind} {n}" for kind, n in (incr.get("late_kinds") or {}).items())
+        lines.append(f"Incremental Plan ({incr['mode']}): {incr['same']} per-issue read(s) answered as the tick before, {incr['differ']} differently"
+                     + (f" ({each})" if each else "")
+                     + (f", {incr['late']} late, GitHub's answer having caught up or changed during the tick ({late})" if incr.get("late") else "")
+                     + f"; {incr['objects']} issue(s) remembered; since-lists {lists[0]} same, {lists[1]} different, "
+                     f"{lists[2]} not compared" + (f"; {incr['answered']} per-issue read(s) answered from the lab instead of GitHub" if incr.get("answered") else "")
+                     + "." + _named(incr, "named", "Differing") + _named(incr, "named_counts", "Item counts of those GitHub only adds to")
+                     + _named(incr, "lists_named", "Since-lists that differed"))
+        rule = incr.get("comments_rule")
+        if isinstance(rule, dict) and rule:
+            refused = ", ".join(f"{why} {rule[why]}" for why in ("unread", "changed", "count", "command") if rule.get(why))
+            lines.append(f"Comments by comment (control#5465): {rule.get('same', 0)} read(s) the rule would have answered from memory as GitHub did, "
+                         f"{rule.get('differ', 0)} differently" + (f"; asked of GitHub: {refused}" if refused else "") + "."
+                         + _named(incr, "comments_rule_named", "Differing"))
+        prs = incr.get("prs")
+        if isinstance(prs, dict):
+            lines.append(f"Pull requests, by the bus ({'read' if prs.get('bus') == 'ok' else 'not read'}): {prs.get('same', 0)} read(s) memory would have "
+                         f"answered as GitHub did ({prs.get('saved', 0)} call(s)), {prs.get('differ', 0)} differently, {prs.get('moved', 0)} moved on the bus, "
+                         f"{prs.get('late', 0)} changed after the bus was read, {prs.get('unknown', 0)} not judged"
+                         + (f"; {prs.get('answered', 0)} answered from memory instead of GitHub" if prs.get("answered") else "") + "."
+                         + _named(prs, "named", "Differing") + _named(prs, "changes", "What changed (field names)"))
+        checks = incr.get("checks")
+        if isinstance(checks, dict):
+            lines.append(f"Checks, by the bus ({'read' if checks.get('bus') == 'ok' else 'not read'}): {checks.get('same', 0)} settled read(s) memory would "
+                         f"have answered as GitHub did ({checks.get('saved', 0)} call(s)), {checks.get('differ', 0)} differently, "
+                         + (f"{checks['started']} with a run started since (no event comes until it ends), " if checks.get("started") else "")
+                         + f"{checks.get('moved', 0)} "
+                         f"moved on the bus, {checks.get('pending', 0)} not settled, {checks.get('unknown', 0)} not judged"
+                         + (f"; {checks.get('answered', 0)} answered from memory instead of GitHub" if checks.get("answered") else "") + "."
+                         + _named(checks, "named", "Differing") + _named(checks, "started_named", "Started")
+                         + _named(checks, "changes", "What changed (field names)"))
     if "store_runs" in cost:
         lines.append(f"Run checks: {cost['store_runs']} run(s) from the session store's kept runs, {cost.get('listed_runs', 0)} from this tick's "
                      f"own run list, {cost.get('asked_runs', 0)} asked of GitHub ({cost.get('young_runs', 0)} of them younger than the settle window).")
@@ -373,6 +623,10 @@ def summary_lines(cost: dict) -> list[str]:
             lines.append(f"{words} ledger: from GitHub, {read['lines']} comment(s)" + (f" ({read['why']})" if read.get("why") else "")
                          + (f" [{read['why_code']}]" if read.get("why_code") else "") + ".")
     return lines
+
+
+# The most callers the cost line names.
+MOST_SITES = 30
 
 
 def _top(endpoints: dict, most: int | None = None) -> list:
@@ -393,14 +647,16 @@ def ledger_line(cost: dict) -> str:
     groom=<s>/<n> display=<s>/<n> decide=<s>/<n> other=<s>/<n>
     stopped_in=<phase>|- phases=<name>:<s>/<n>,... remaining=<n>|- limit=<n>|-
     reset=<time>|- [graphql_remaining=<n> graphql_limit=<n> graphql_reset=<time>]
-    [endpoints=<request>:<n>,...] [not_modified=<n>] [kept_runs=<n>] [kept_pages=<n>] [kept_issues=<n>] [kept_compares=<n>] [lagged=<n>] [yielded=<why>]
+    [endpoints=<request>:<n>,... purposes=<purpose>:<n>,...] [not_modified=<n>] [kept_runs=<n>] [kept_pages=<n>] [kept_issues=<n>] [kept_compares=<n>] [lagged=<n>] [yielded=<why>] [short=1]
     [<ledger>_from=store|github <ledger>_lines=<n> <ledger>_tail=<n> <ledger>_tail_calls=<n> <ledger>_saved=<n> [<ledger>_why=<fallback>]]
     for each of runs, reviews and accounts -->`
 
     `remaining`, `limit` and `reset` are the core (REST) allowance left when
     Plan ended, `-` when no answer said it; the `graphql_` three are there
     when Plan used GraphQL. `endpoints` names the MOST_ENDPOINTS kinds of
-    request with the most calls (agentlib/github.py `endpoint`);
+    request with the most calls (agentlib/github.py `endpoint`), and
+    `purposes` every call by what it is for (`by_purpose`: tickets, prs,
+    code, actions, other);
     `not_modified` the calls GitHub answered 304 from an ETag Plan kept
     (agentlib/kept.py), which the rate limit does not count; `kept_runs` the
     finished runs taken from the last tick's kept answers without a request;
@@ -410,7 +666,8 @@ def ledger_line(cost: dict) -> str:
     `lagged` the items GitHub's REST lists hid that the GraphQL fallbacks
     found (agentlib/runtime.py `lagged_found`);
     `yielded` why the tick ran no full Plan (agentlib/pace.py): behind_pace,
-    too_soon or no_allowance.
+    too_soon or no_allowance;
+    `short` that a full Plan missed a ledger only the session store holds.
 
     Every value is checked for its shape first (ValueError otherwise), so
     the line says only numbers and the planner's own phase names."""
@@ -434,9 +691,14 @@ def ledger_line(cost: dict) -> str:
             raise ValueError("a phase is out of shape")
         phases.append(f"{name}:{_number(row.get('seconds')):.1f}/{_number(row.get('calls'), int)}")
     fields.append("phases=" + (",".join(phases) or "-"))
+    # Where Plan's own compute went, by the innermost frame of our code (agentlib/sampler.py).
+    hot = cost.get("hot")
+    if isinstance(hot, dict) and hot.get("top"):
+        fields += [f"hot={hot_words(hot)}", f"hot_samples={_number(hot.get('samples', 0), int)}",
+                   f"hot_github={_number(hot.get('github', 0), int)}", f"hot_overhead={_number(hot.get('overhead_pct', 0)):.1f}"]
     # The watchdog's numbers (agentlib/watchdog.py): what this tick saw and did.
     fields += watchdog.fields(cost.get("watch"))
-    # Where each ledger was read from, and the GitHub calls that saved (the related change).
+    # Where each ledger was read from, and the GitHub calls that saved.
     for name in LEDGER_READS:
         read = (cost.get("ledger_reads") or {}).get(name)
         if isinstance(read, dict) and read.get("from") in RUNS_SOURCES:
@@ -444,6 +706,57 @@ def ledger_line(cost: dict) -> str:
                        f"{name}_tail_calls={_number(read.get('tail_calls', 0), int)}", f"{name}_saved={_number(read.get('saved', 0), int)}"]
             if read["from"] == "github" and _WHY.fullmatch(str(read.get("why_code") or "")):
                 fields.append(f"{name}_why={read['why_code']}")
+    incr = cost.get("incremental")
+    if isinstance(incr, dict) and incr.get("mode") in ("shadow", "on"):
+        fields += [f"incr={incr['mode']}", f"incr_same={_number(incr.get('same', 0), int)}", f"incr_differ={_number(incr.get('differ', 0), int)}",
+                   f"incr_late={_number(incr.get('late', 0), int)}",
+                   f"incr_saved={_number(int(incr.get('same', 0)) + int(incr.get('differ', 0)) + int(incr.get('late', 0)), int)}",
+                   f"incr_objects={_number(incr.get('objects', 0), int)}"]
+        kinds = [f"{kind}:{_number(s, int)}/{_number(d, int)}" for kind, (s, d) in (incr.get("kinds") or {}).items() if re.fullmatch(r"[a-z_]{1,20}", kind)]
+        if kinds:
+            fields.append("incr_kinds=" + ",".join(kinds))
+        if incr.get("mode") == "on":
+            fields.append(f"incr_answered={_number(incr.get('answered', 0), int)}")
+        lists = incr.get("lists")
+        if isinstance(lists, list) and len(lists) == 3:
+            fields.append("incr_lists=" + "/".join(str(_number(n, int)) for n in lists))
+        # The comment-level rule's shadow (incremental.py `comment_rule`, control#5465): comments reads it would have answered
+        # from memory as GitHub did, differently, and asked of GitHub.
+        rule = incr.get("comments_rule")
+        if isinstance(rule, dict) and rule:
+            asked = sum(_number(rule.get(why, 0), int) for why in ("unread", "changed", "count", "command"))
+            fields.append(f"incr_comments={_number(rule.get('same', 0), int)}/{_number(rule.get('differ', 0), int)}/{asked}")
+        # The pull request reads, judged by the bus (agentlib/prshadow.py).
+        prs = incr.get("prs")
+        if isinstance(prs, dict):
+            fields += [f"prs_{name}={_number(prs.get(name, 0), int)}" for name in ("same", "differ", "moved", "late", "unknown", "saved")]
+            if prs.get("mode") == "on":
+                fields.append(f"prs_answered={_number(prs.get('answered', 0), int)}")
+            fields.append(f"prs_bus={'ok' if prs.get('bus') == 'ok' else 'none'}")
+            kinds = [f"{kind}:{_number(s, int)}/{_number(d, int)}" for kind, (s, d) in (prs.get("kinds") or {}).items() if re.fullmatch(r"[a-z_]{1,20}", kind)]
+            if kinds:
+                fields.append("prs_kinds=" + ",".join(kinds))
+        # The check reads, judged by the bus (agentlib/checkshadow.py).
+        checks = incr.get("checks")
+        if isinstance(checks, dict):
+            fields += [f"checks_{name}={_number(checks.get(name, 0), int)}" for name in ("same", "differ", "moved", "pending", "unknown", "saved")]
+            # A run started on a settled commit (control#6952): on the line when there was one, so a line from before reads as it did.
+            if checks.get("started"):
+                fields.append(f"checks_started={_number(checks.get('started', 0), int)}")
+            if checks.get("mode") == "on":
+                fields.append(f"checks_answered={_number(checks.get('answered', 0), int)}")
+            fields.append(f"checks_bus={'ok' if checks.get('bus') == 'ok' else 'none'}")
+            kinds = [f"{kind}:{_number(s, int)}/{_number(d, int)}" for kind, (s, d) in (checks.get("kinds") or {}).items() if re.fullmatch(r"[a-z_]{1,20}", kind)]
+            if kinds:
+                fields.append("checks_kinds=" + ",".join(kinds))
+    direct = cost.get("plane_direct")
+    if isinstance(direct, dict):
+        fields += [f"pd_{word}={_number(direct.get(word, 0), int)}" for word in PLANE_DIRECT_WORDS]
+    if "forge_room" in cost:
+        fields.append(f"forge_room={'unsaid' if cost['forge_room'] == 'unsaid' else _number(cost['forge_room'], int)}")
+    ahead = cost.get("ahead")
+    if isinstance(ahead, dict):
+        fields += [f"ahead_{word}={_number(ahead.get(word, 0), int)}" for word in ("asked", "used", "unused")]
     if "store_runs" in cost:
         fields += [f"store_runs={_number(cost['store_runs'], int)}", f"asked_runs={_number(cost.get('asked_runs', 0), int)}",
                    f"young_runs={_number(cost.get('young_runs', 0), int)}", f"listed_runs={_number(cost.get('listed_runs', 0), int)}"]
@@ -472,6 +785,8 @@ def ledger_line(cost: dict) -> str:
         endpoints.append(f"{name}:{_number(count, int)}")
     if endpoints:
         fields.append("endpoints=" + ",".join(endpoints))
+        # From every kind of request, not only the MOST_ENDPOINTS named above.
+        fields.append("purposes=" + ",".join(f"{k}:{n}" for k, n in by_purpose(cost.get("endpoints")).items()))
     if "lead_basis_calls" in cost:
         fields.append(f"lead_basis={_number(cost['lead_basis_calls'], int)}")
     if cost.get("not_modified"):
@@ -487,6 +802,12 @@ def ledger_line(cost: dict) -> str:
         if cost["yielded"] not in YIELDS:
             raise ValueError("yielded is not a known reason")
         fields.append(f"yielded={cost['yielded']}")
+    if cost.get("short"):
+        fields.append("short=1")
+    if cost.get("woke"):
+        if cost["woke"] not in WOKE:
+            raise ValueError("woke is not a known wake")
+        fields.append(f"woke={cost['woke']}")
     return f"<!-- agent-plan-cost {' '.join(fields)} -->"
 
 
@@ -534,14 +855,70 @@ def entries(comments: list[dict], author: str) -> list[dict]:
             entry["kept_compares"] = int(fields.get("kept_compares") or 0)
             entry["lagged"] = int(fields.get("lagged") or 0)
             entry["yielded"] = fields.get("yielded") if fields.get("yielded") in YIELDS else ""
+            entry["short"] = fields.get("short") == "1"
+            entry["woke"] = fields.get("woke") if fields.get("woke") in WOKE else ""
             entry["endpoints"] = {}
             for part in (fields.get("endpoints") or "").split(","):
                 if part:
                     name, count = part.rsplit(":", 1)
                     entry["endpoints"][name] = int(count)
+            entry["purposes"] = {}
+            for part in (fields.get("purposes") or "").split(","):
+                if part:
+                    name, count = part.split(":", 1)
+                    if name in PURPOSE_WORDS:
+                        entry["purposes"][name] = int(count)
             if "lead_basis" in fields:
                 entry["lead_basis"] = int(fields["lead_basis"])
-            # The run checks' runs from the store and from GitHub (the related change follow-up); 0 on a line from before.
+            # The shadow of starting from the Plane item: None on a line without it.
+            # What the round asked ahead (agentlib/readahead.py): None on a line without it.
+            entry["ahead"] = ({word: int(fields[f"ahead_{word}"]) for word in ("asked", "used", "unused")}
+                              if all(re.fullmatch(r"[0-9]+", fields.get(f"ahead_{word}") or "") for word in ("asked", "used", "unused")) else None)
+            entry["plane_direct"] = ({word: int(fields.get(f"pd_{word}") or 0) for word in PLANE_DIRECT_WORDS}
+                                     if all(re.fullmatch(r"[0-9]+", fields.get(f"pd_{word}") or "") for word in PLANE_DIRECT_WORDS) else None)
+            # The incremental Plan (agentlib/incremental.py): None on a line in `off` or from before.
+            entry["incremental"] = None
+            if fields.get("incr") in ("shadow", "on"):
+                lists = [int(n) for n in fields["incr_lists"].split("/")] if re.fullmatch(r"[0-9]+/[0-9]+/[0-9]+", fields.get("incr_lists") or "") else [0, 0, 0]
+                kinds = {}
+                for part in (fields.get("incr_kinds") or "").split(","):
+                    pair = re.fullmatch(r"([a-z_]{1,20}):([0-9]+)/([0-9]+)", part)
+                    if pair:
+                        kinds[pair.group(1)] = (int(pair.group(2)), int(pair.group(3)))
+                entry["incremental"] = {"mode": fields["incr"], "same": int(fields.get("incr_same") or 0), "differ": int(fields.get("incr_differ") or 0),
+                                        # GitHub's answer caught up, not a difference (incremental.py `late`); 0 on a line from before.
+                                        "late": int(fields["incr_late"]) if re.fullmatch(r"[0-9]+", fields.get("incr_late") or "") else 0,
+                                        "answered": int(fields.get("incr_answered") or 0), "lists": lists, "kinds": kinds}
+                # The pull request reads, judged by the bus (agentlib/prshadow.py): when the line says them.
+                if re.fullmatch(r"[0-9]+", fields.get("prs_same") or ""):
+                    prs_kinds = {}
+                    for part in (fields.get("prs_kinds") or "").split(","):
+                        pair = re.fullmatch(r"([a-z_]{1,20}):([0-9]+)/([0-9]+)", part)
+                        if pair:
+                            prs_kinds[pair.group(1)] = (int(pair.group(2)), int(pair.group(3)))
+                    entry["incremental"]["prs"] = {**{name: int(fields.get(f"prs_{name}") or 0) if re.fullmatch(r"[0-9]+", fields.get(f"prs_{name}") or "0") else 0
+                                                      for name in ("same", "differ", "moved", "late", "unknown", "saved", "answered")},
+                                                   "bus": "ok" if fields.get("prs_bus") == "ok" else "none", "kinds": prs_kinds,
+                                                   # prs_answered is on the line in `on` alone.
+                                                   "mode": "on" if "prs_answered" in fields else "shadow"}
+                # The check reads, judged by the bus (agentlib/checkshadow.py): when the line says them.
+                if re.fullmatch(r"[0-9]+", fields.get("checks_same") or ""):
+                    checks_kinds = {}
+                    for part in (fields.get("checks_kinds") or "").split(","):
+                        pair = re.fullmatch(r"([a-z_]{1,20}):([0-9]+)/([0-9]+)", part)
+                        if pair:
+                            checks_kinds[pair.group(1)] = (int(pair.group(2)), int(pair.group(3)))
+                    entry["incremental"]["checks"] = {
+                        **{name: int(fields.get(f"checks_{name}") or 0) if re.fullmatch(r"[0-9]+", fields.get(f"checks_{name}") or "0") else 0
+                           for name in ("same", "differ", "moved", "pending", "unknown", "saved", "answered")},
+                        **({"started": int(fields["checks_started"])} if re.fullmatch(r"[0-9]+", fields.get("checks_started") or "") else {}),
+                        "bus": "ok" if fields.get("checks_bus") == "ok" else "none", "kinds": checks_kinds,
+                        # checks_answered is on the line in `on` alone.
+                        "mode": "on" if "checks_answered" in fields else "shadow"}
+            # The places of the lab's room for models, or "unsaid"; None when no model works there.
+            room = fields.get("forge_room", "")
+            entry["forge_room"] = room if room == "unsaid" else int(room) if room.isdigit() else None
+            # The run checks' runs from the store and from GitHub (ticket 732 follow-up); 0 on a line from before.
             entry["store_runs"], entry["asked_runs"] = int(fields.get("store_runs") or 0), int(fields.get("asked_runs") or 0)
             entry["young_runs"], entry["listed_runs"] = int(fields.get("young_runs") or 0), int(fields.get("listed_runs") or 0)
             # The other ledgers together (slice 3); None on a line from before it said so.
@@ -549,7 +926,7 @@ def entries(comments: list[dict], author: str) -> list[dict]:
                                        "saved": int(fields.get("ledgers_saved") or 0),
                                        "why": dict(part.split(":", 1) for part in (fields.get("ledgers_why") or "").split(",") if ":" in part)}
                                       if fields.get("ledgers_store", "").isdigit() else None)
-            # Where each ledger was read from (the related change); None on a line from before it said so.
+            # Where each ledger was read from; None on a line from before it said so.
             for name in LEDGER_READS:
                 entry[name] = ({"from": fields[f"{name}_from"], "lines": int(fields.get(f"{name}_lines") or 0), "tail": int(fields.get(f"{name}_tail") or 0),
                                 "tail_calls": int(fields.get(f"{name}_tail_calls") or 0), "saved": int(fields.get(f"{name}_saved") or 0),

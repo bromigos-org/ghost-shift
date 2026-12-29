@@ -65,3 +65,44 @@ def marker(set_id: str) -> str:
     """The digest's footer line saying which set this run picked (the file
     job writes it after the model's text was neutralised)."""
     return f"<!-- agent-design-pick set={set_id} -->"
+
+
+# The picked set's pictures, for the card that shows the pick (control#6185):
+# the digest's own marker (written by the file job, never the model) names the
+# set; its pictures are that set's folder in this repository, read by the tick
+# from the tree. The jobs channel's post of the run carries them as its
+# attachments (agentlib/jobposts.py, session_tick.py `job_posts_of`).
+MAX_PICTURES = 6
+PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){1,7}")
+
+
+def picture_ok(path) -> bool:
+    """A plain repository path to an image file: no `..`, no leading slash,
+    no other characters (the store checks the same, sessions.py)."""
+    return (isinstance(path, str) and len(path) <= 300 and PATH_RE.fullmatch(path) is not None
+            and ".." not in path.split("/") and path.lower().endswith(IMAGE_SUFFIXES))
+
+
+def pictures(paths) -> list[dict]:
+    """The attachments for a set's pictures, in their order: [{kind: picture,
+    path, option}], at most MAX_PICTURES; a path of another shape is left out."""
+    out = []
+    for path in paths or []:
+        if picture_ok(path) and len(out) < MAX_PICTURES:
+            out.append({"kind": "picture", "path": path, "option": option_of(path)[:24]})
+    return out
+
+
+def picked_in(body: str | None) -> str:
+    """The set a digest says its run picked (its marker); "" for none."""
+    found = MARKER_RE.search(body or "")
+    return found.group(1) if found else ""
+
+
+def set_pictures(paths: list[str], root: str, set_id: str) -> list[dict]:
+    """The attachments for set `set_id` under `root` in a tree listing (the
+    same pictures `sets` finds, the ones the judge was shown, in name order);
+    [] when the set is not there."""
+    if not root or not SET_ID.fullmatch(set_id or ""):
+        return []
+    return pictures((sets(paths, root).get(set_id) or {}).get("pictures"))

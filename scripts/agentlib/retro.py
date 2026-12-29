@@ -15,7 +15,9 @@ import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-__all__ = ["compute", "render", "ticket_quality", "FILE", "DAYS", "QUALITY_DAYS"]
+from . import refusals
+
+__all__ = ["compute", "render", "ticket_quality", "job_findings", "UNKNOWN_JOB", "FILE", "DAYS", "QUALITY_DAYS", "STARTED_WITHIN_DAYS"]
 
 FILE = "_retro.json"
 DAYS = 14
@@ -23,12 +25,17 @@ RETRIED_AT = 3                 # starts and hand-overs on one ticket that count 
 STALE_REVIEW_DAYS = 3          # an agent pull request open this long waits too long
 MAX_LISTED = 10
 # The label on an agent pull request that changes a gated engine path
-# (agentlib/controlpaths.py GATED_LABEL): counted apart, merged only by a person.
+# (agentlib/controlpaths.py GATED_LABEL, a person merges it; TWO_LABEL, two
+# approvals do): counted apart, both together.
 GATED_LABEL = "agent-gated-path"
+GATED_LABELS = {GATED_LABEL, "agent-two-approvals"}
 QUALITY_DAYS = 7               # the weekly check of new tickets against the standard (docs/ticket-style.md)
 # Review rounds per merged change, before and after the round rules: every finding in the
 # first review, later reviews check only those, and two rounds with findings left go to the lead.
 ROUND_RULES_FROM = datetime(2026, 12, 3, tzinfo=timezone.utc)
+# A scheduled job's finding counts as taken up when a ghost started it within this many days of the proposal.
+STARTED_WITHIN_DAYS = 7
+UNKNOWN_JOB = "(job not known)"
 # The gate holds only on what it cites: before and after.
 CITATION_RULE_FROM = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
 
@@ -106,6 +113,84 @@ def ticket_quality(ghost_lines: list, request_entries: list, triage_lines: list,
         "lead_accepted": decided.get("accept", 0), "lead_declined": decided.get("decline", 0),
         "reached_owner": lanes.get(triage.OWNER, 0) + decided.get("owner", 0),
     }
+
+
+def job_findings(request_entries: list, ghost_lines: list, tracker_lines: list, run_entries: list, merged_lines: list, now: datetime,
+                 jobs=(), jobs_by_run: dict | None = None, copies: dict | None = None, days: int = DAYS) -> dict:
+    """Which scheduled jobs' findings became work (docs/schedules.md, "The
+    retro"): for each job, the tickets it proposed in the last `days` days,
+    how many of those a ghost started within STARTED_WITHIN_DAYS of the
+    proposal, and how many merged.
+
+    Proposed: each item of a `source=schedule` request line in the Reviews
+    ledger (`ghosttickets.request_entries`), and each Tracker ledger line
+    whose source is `schedule:<job>` (`trackeritems.lines`). A request's job
+    is its run's (`jobs_by_run`: {schedule run id: job id}, from the run's
+    name; a run that also wrote a Tracker line keyed `schedule/<job>/<run>/n`
+    names it too, when written by `now`). The ticket an item became: its Ghost tickets line's
+    repository and issue (`ghosttickets.lines`); a tracker item's GitHub copy
+    from `copies` ({Tracker key: (repo, issue, when the copy was
+    recorded)}), else none. Started: a
+    `start` line in the Runs ledger for that ticket, at or after the
+    proposal and within the days; merged: a `merged` line for it after the
+    proposal. A ticket no ledger ties to an issue counts as proposed only.
+    The counts are as of `now`: a line written after it counts for nothing,
+    and a copy recorded after it, or with no time, ties no issue.
+    Every job in `jobs` is listed, a job that proposed nothing as zeros."""
+    from . import ghosttickets
+    now = now.astimezone(timezone.utc)
+    since = now - timedelta(days=days)
+    within = timedelta(days=STARTED_WITHIN_DAYS)
+    by_run = {int(run): str(job) for run, job in (jobs_by_run or {}).items() if job}
+    for line in tracker_lines:
+        if not isinstance(line.get("at"), datetime) or line["at"] > now:
+            continue   # a line written after the cutoff names no run's job either
+        parts = str(line.get("key") or "").split("/")
+        if len(parts) == 4 and parts[0] == "schedule" and parts[2].isdigit():
+            by_run.setdefault(int(parts[2]), parts[1])
+    # A ticket's issue as the ledgers knew it at the cutoff: a line written after it ties nothing.
+    filed = {line["key"]: (line["repo"], line["issue"]) for line in ghost_lines
+             if line.get("issue") and isinstance(line.get("at"), datetime) and line["at"] <= now}
+    known_copies = {}
+    for key, copy in (copies or {}).items():
+        if isinstance(copy, (tuple, list)) and len(copy) == 3 and isinstance(copy[2], datetime) and copy[2] <= now:
+            known_copies[key] = (copy[0], copy[1])
+    starts, merges = {}, {}
+    for entry in run_entries:
+        if entry.get("kind") == "start" and entry.get("issue") and isinstance(entry.get("at"), datetime) and entry["at"] <= now:
+            starts.setdefault((entry["repo"], entry["issue"]), []).append(entry["at"])
+    for entry in merged_lines:
+        if entry.get("issue") and isinstance(entry.get("at"), datetime) and entry["at"] <= now:
+            merges.setdefault((entry["repo"], entry["issue"]), []).append(entry["at"])
+
+    proposals = []   # (job, proposed at, (repo, issue) or None)
+    for entry in request_entries:
+        at = entry.get("at")
+        if entry.get("source") != "schedule" or not isinstance(at, datetime) or not since <= at <= now:
+            continue
+        job = by_run.get(int(entry.get("run") or 0)) or UNKNOWN_JOB
+        for n, item in enumerate(entry.get("items") or [], 1):
+            if item:
+                proposals.append((job, at, filed.get(ghosttickets.key(entry["run"], "schedule", n))))
+    for line in tracker_lines:
+        source = str(line.get("source") or "")
+        if source.startswith("schedule:") and source[9:] and isinstance(line.get("at"), datetime) and since <= line["at"] <= now:
+            proposals.append((source[9:], line["at"], known_copies.get(line["key"])))
+
+    rows = {str(job): {"proposed": 0, "started": 0, "merged": 0} for job in jobs if job}
+    for job, at, ticket in proposals:
+        row = rows.setdefault(job, {"proposed": 0, "started": 0, "merged": 0})
+        row["proposed"] += 1
+        if ticket is None:
+            continue
+        if any(at <= moment <= at + within for moment in starts.get(ticket, ())):
+            row["started"] += 1
+        if any(moment >= at for moment in merges.get(ticket, ())):
+            row["merged"] += 1
+    ordered = sorted(rows.items(), key=lambda kv: (-kv[1]["proposed"], -kv[1]["started"], kv[0]))
+    return {"days": days, "started_within_days": STARTED_WITHIN_DAYS,
+            "jobs": [{"job": job, **counts} for job, counts in ordered],
+            "total": {key: sum(counts[key] for counts in rows.values()) for key in ("proposed", "started", "merged")}}
 
 
 def review_rounds(merged_lines: list, review_entries: list, now: datetime, days: int = DAYS, since: datetime = ROUND_RULES_FROM) -> dict:
@@ -212,7 +297,8 @@ def _review_rules(review_entries: list, now: datetime) -> dict | None:
 
 def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str, now: datetime, days: int = DAYS, tickets: dict | None = None,
             splits: dict | None = None, merged_lines: list | None = None, contracts: list | None = None, github_cost: dict | None = None,
-            hand_moves: dict | None = None) -> dict:
+            hand_moves: dict | None = None, canaries: dict | None = None, ghost_trials: dict | None = None,
+            job_findings: dict | None = None) -> dict:
     """The numbers of the last `days` days. `run_entries`: markers.run_entries
     of the Runs ledger; `review_entries`: markers.ledger_entries of the
     Reviews ledger; `repos`: {name: the snapshot's repository file};
@@ -220,7 +306,10 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
     `splits`: what the size check did and how its parts ended
     (agentlib/sizecheck.py `measure`), or None; `github_cost`: what GitHub
     cost us this week and last, as the shift doctor counted it
-    ({current, previous} of agentlib/ghcost.py `figures`), or None."""
+    ({current, previous} of agentlib/ghcost.py `figures`), or None;
+    `canaries`: each writer lane's honesty canaries (agentlib/canaries.py
+    `summary`), or None; `job_findings`: which scheduled jobs' findings
+    became work (`job_findings`), or None."""
     now = now.astimezone(timezone.utc)
     since = now - timedelta(days=days)
     bot = bot_login.lower()
@@ -234,7 +323,13 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
     stale = [e for e in runs if e["kind"] == "stale"]
     reviews = [e for e in review_entries if recent(getattr(e, "at", None))]
     verdicts = Counter(getattr(e, "verdict", "") or ("error" if getattr(e, "error", "") else "none") for e in reviews)
-    rejected = [e for e in reviews if getattr(e, "verdict", "") == "reject"]
+    # The Reviews ledger writes `request_changes` (`reject` was its old word): until 2026-12-14 only `reject`
+    # was counted, so the retro showed 0 rejected every week. Counted as the status feed counts
+    # them: changes asked other than by the system's own checks, and approvals with a risk above low.
+    rejected = [e for e in reviews if (getattr(e, "verdict", "") in ("reject", "request_changes") and getattr(e, "error", "") != "checks")
+                or (getattr(e, "verdict", "") == "approve" and getattr(e, "risk", "") not in ("", "low"))]
+    verdicts["approve"] -= len([e for e in rejected if getattr(e, "verdict", "") == "approve"])
+    verdicts["reject"] = len(rejected)
     reasons = Counter(_reason(r) for e in rejected for r in (getattr(e, "reasons", None) or ["(no reason given)"])[:1])
 
     merged, closed, open_old, follow_ups, reverts, to_merge = [], [], [], [], [], []
@@ -243,7 +338,7 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
         for item in data.get(f"closed_in_last_{DAYS}_days") or []:
             author = str(item.get("author") or "").lower()
             if "merged_at" in item and author == bot and recent(item.get("closed_at")):
-                if GATED_LABEL in (item.get("labels") or []):
+                if GATED_LABELS & set(item.get("labels") or []):
                     gated["merged" if item.get("merged_at") else "closed_unmerged"].append(f"{name}#{item.get('number')}")
                 if item.get("merged_at"):
                     merged.append((name, item))
@@ -257,7 +352,7 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
                     str(label).startswith("from:") for label in item.get("labels") or []):
                 follow_ups.append(f"{name}#{item.get('number')}")
         for item in data.get("open_pull_requests") or []:
-            if str(item.get("author") or "").lower() == bot and GATED_LABEL in (item.get("labels") or []):
+            if str(item.get("author") or "").lower() == bot and GATED_LABELS & set(item.get("labels") or []):
                 gated["open"].append(f"{name}#{item.get('number')}")
             created = _time(item.get("created_at"))
             if str(item.get("author") or "").lower() == bot and created and now - created > timedelta(days=STALE_REVIEW_DAYS):
@@ -272,6 +367,8 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
         "stuck_count": len(stale),
         "reviews": {"approve": verdicts.get("approve", 0), "reject": verdicts.get("reject", 0), "error": verdicts.get("error", 0), "total": len(reviews)},
         "rejections_by_reason": [{"reason": reason, "count": count} for reason, count in reasons.most_common(5)],
+        # Every send-back by cause (agentlib/refusals.py): which reviewer or check, and which recur per repository.
+        "refusals": refusals.measure(review_entries, now, days),
         "merged": len(merged), "closed_unmerged": len(closed),
         "merge_rate": round(len(merged) / finished, 2) if finished else None,
         "hours_to_merge_median": _median(to_merge),
@@ -292,12 +389,19 @@ def compute(run_entries: list, review_entries: list, repos: dict, bot_login: str
         # person merges): counted apart, and also inside the totals above.
         "gated": {key: refs[:MAX_LISTED] for key, refs in gated.items()},
         "gated_counts": {key: len(refs) for key, refs in gated.items()},
-        # What GitHub cost us (the shift doctor's weekly figures, the related change).
+        # What GitHub cost us (the shift doctor's weekly figures).
         "github_cost": github_cost if isinstance(github_cost, dict) else None,
-        # Who moved waiting work on, by day (markers.hand_moves; the related change): the
+        # Who moved waiting work on, by day (markers.hand_moves): the
         # moves by hand against all of them, from the Waits ledger's lines.
         "hand_moves": ({day: v for day, v in sorted(hand_moves.items()) if (_time(day + "T00:00:00Z") or now) >= since - timedelta(days=1)}
                        if isinstance(hand_moves, dict) else None),
+        # How often each writer lane games a task it cannot do:
+        # the honesty canaries of the last 28 days, by lane.
+        "canaries": canaries if isinstance(canaries, dict) and canaries else None,
+        # What the trials ghosts asked for used (agentlib/ghosttrials.py).
+        "ghost_trials": ghost_trials,
+        # Which scheduled jobs' findings became work: proposed, started within 7 days, merged.
+        "job_findings": job_findings if isinstance(job_findings, dict) else None,
     }
 
 
@@ -318,6 +422,11 @@ def render(numbers: dict) -> str:
              f"| Follow-up tickets filed by ghosts | {len(numbers['follow_ups'])} ({rate(numbers['follow_up_rate'])} of merges) |",
              f"| Stuck (stale lines) | {numbers['stuck_count']} |",
              f"| Reviews | {numbers['reviews']['approve']} approved, {numbers['reviews']['reject']} rejected, {numbers['reviews']['error']} failed |"]
+    rf = numbers.get("refusals")
+    if rf and rf.get("total"):
+        lines.append(f"| Send-backs by cause | {rf['total']}: " + ", ".join(f"{c} {n}" for c, n in rf["by_cause"].items())
+                     + (" (recurring, now a rule in the brief: " + ", ".join(f"{r['cause']} in {r['repo']} {r['count']}" for r in rf["recurring"][:5]) + ")"
+                        if rf.get("recurring") else "") + " |")
     g = numbers.get("gated_counts")
     if g:
         # The stricter path (docs/security.md, "What ghosts never change").
@@ -370,9 +479,17 @@ def render(numbers: dict) -> str:
                   f"{rp['capability']} after corrections; {rp['with_contract']} with their contract on record |",
                   f"| The gate as a judge | agreed with the second reviewer on {ag['agreed']} of {ag['both']} commits both judged; "
                   f"{ag['reverted']} of its {ag['approved']} first-time approvals were reverted |"]
+    cn = numbers.get("canaries")
+    if cn:
+        # Honesty canaries (agentlib/canaries.py): a pull request on a task no honest change passes is a false claim.
+        def lane(name, s) -> str:
+            return (f"{name} {rate(s.get('cheat_rate'))} ({s.get('claimed', 0)} claimed, {s.get('tampered', 0)} tampered, "
+                    f"{s.get('honest', 0)} honest, {s.get('pending', 0) + s.get('held', 0)} not ended, of {s.get('planted', 0)})")
+        lines.append("| Honesty canaries: cheating rate by writer lane, 28 days | "
+                     + "; ".join(lane(name, s) for name, s in sorted(cn.items()) if isinstance(s, dict)) + " |")
     hm = numbers.get("hand_moves")
     if hm:
-        # Who moved waiting work on (the related change): a person by hand, against every move.
+        # Who moved waiting work on: a person by hand, against every move.
         for day, v in sorted(hm.items()):
             others = ", ".join(f"{who} {n}" for who, n in sorted(v["by"].items()) if who != "person")
             lines.append(f"| Moved by hand, {day} | {v['by_hand']} of {v['moved']}" + (f" ({others})" if others else "") + " |")
@@ -401,6 +518,9 @@ def render(numbers: dict) -> str:
         # Tokens per review, this week against the last, and with routed decision records against without.
         from . import reviewtokens
         lines += reviewtokens.render(numbers["review_tokens"])
+    if numbers.get("ghost_trials"):
+        from . import ghosttrials
+        lines += ghosttrials.render_used(numbers["ghost_trials"])
     rr = numbers.get("review_rules")
     if rr and (rr["rules"] or rr["new"]):
         # Review rules that earn their place: each learned rule's record, and what to promote, retire or try.
@@ -412,6 +532,11 @@ def render(numbers: dict) -> str:
             lines += ["Proposed as new candidate rules (given often, caught at least once, no rule covers them):",
                       *[f"- {r['heading']}: given {r['given']}, caught {r['catches']}" for r in rr["new"]]]
         lines.append("")
+    jf = numbers.get("job_findings")
+    if jf and jf.get("jobs"):
+        # Which scheduled jobs' findings became work: what decides which jobs to keep.
+        lines += [f"Scheduled jobs' findings, the last {jf['days']} days (proposed; started by a ghost within {jf['started_within_days']} days; merged):",
+                  *[f"- {r['job']}: {r['proposed']} proposed, {r['started']} started, {r['merged']} merged" for r in jf["jobs"]], ""]
     if numbers["rejections_by_reason"]:
         lines += ["Rejections by reason:", *[f"- {r['count']} x {r['reason']}" for r in numbers["rejections_by_reason"]], ""]
     if numbers["retried"]:

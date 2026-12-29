@@ -13,7 +13,17 @@ person, and puts plain words in its place:
   with "+"), an @handle.
 
 The company's own people (their names in its trackers), its ghosts, VECTOR
-and the names an owner marked as the company's own stay. A given name that
+and the names an owner marked as the company's own stay. So do the
+business's own names (`own_names`: its products, plans and features, as
+business.yml lists them): each is kept whole wherever it stands ("Studio
+Max" stays, though "Max" alone is a given name), and a capitalised word right
+after the first words of one is never read as a person ("Studio Mid" when
+"Studio Max" is listed). Words of an own name are kept as that name only:
+"Max" elsewhere is screened as ever. A ghost is written by its job and its
+character name with a middle dot between ("Builder · Max", "Writer ·
+Paige"; agents ghosts/cast.json): the word right after one of the cast's
+jobs and that dot is the ghost's name and stays, whatever name a company
+gave its ghost; "Max" anywhere else is screened as ever. A given name that
 is also a common word ("Will", "Mark", "Grant", "Hope") is taken only when it
 is capitalised in the middle of a sentence, or a known surname follows it.
 
@@ -30,6 +40,9 @@ in screen_names.txt.
 
 from __future__ import annotations
 
+import functools
+import json
+import logging
 import os
 import re
 
@@ -62,6 +75,38 @@ def _load(path: str) -> tuple:
 
 
 GIVEN, SURNAMES = _load(os.path.join(HERE, "screen_names.txt"))
+
+# The cast (agents ghosts/cast.json; the store's image has it beside this file
+# as ghosts-cast.json, as sessions.py reads it): each ghost is shown as
+# "Job · Name". Only the jobs are read here, so a company that renames its
+# Builder (ghosts.yml) keeps "Builder · Maxine" too.
+CAST_FILES = (os.path.join(HERE, "ghosts-cast.json"), os.path.join(os.path.dirname(HERE), "ghosts", "cast.json"))
+DOT = "·"
+
+
+@functools.lru_cache(maxsize=4)
+def _jobs(paths=CAST_FILES) -> frozenset:
+    """The cast's jobs, read once. With no cast to read, none: every
+    character name is screened as any other given name, and the log says so."""
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        jobs = set()
+        for entry in (data.get("ghosts") or []) if isinstance(data, dict) else []:
+            if not isinstance(entry, dict):
+                continue
+            job = entry.get("job")
+            display = entry.get("display")
+            if not isinstance(job, str) and isinstance(display, str) and DOT in display:
+                job = display.split(DOT, 1)[0]
+            if isinstance(job, str) and WORD_RE.fullmatch(job.replace(" ", "")):
+                jobs.add(" ".join(job.split()))
+        return frozenset(jobs)
+    logging.getLogger(__name__).warning("name screen: no cast in %s, so ghosts' names (Builder · Max) are screened too", ", ".join(paths))
+    return frozenset()
 
 # Never a person here, even capitalised mid-sentence: months, days, seasons,
 # places, companies and products whose names are also given names, and
@@ -123,9 +168,24 @@ class Screen:
     """One writer's text, screened. Call it on each free text; `taken` is
     what it took out, in order, for the writer's answer."""
 
-    def __init__(self, allowed=()):
+    def __init__(self, allowed=(), own=(), jobs=None):
         self.allowed = frozenset(w.lower() for name in allowed for w in WORD_RE.findall(name or "")) | {"vector"}
         self.taken: list = []
+        # The business's own names (products, plans, features): each kept
+        # whole, longest first; and the words that start one of several
+        # words ("studio" of "Studio Max"), after which a capitalised word
+        # is the name's, never a person's.
+        names = sorted({" ".join(n.split()) for n in own if isinstance(n, str) and n.strip()}, key=len, reverse=True)
+        self.own = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(r"\s+".join(map(re.escape, n.split())) for n in names) + r")(?![A-Za-z0-9])",
+                              re.I) if names else None
+        # As the business spells them: "Studio" starts "Studio Max", "studio" does not.
+        self.own_prefixes = frozenset(" ".join(WORD_RE.findall(n)[:k]) for n in names for k in range(1, len(WORD_RE.findall(n))))
+        # The cast's jobs (None: as ghosts/cast.json lists them): a word right
+        # after "<job> · " is that ghost's name ("Builder · Max").
+        jobs = sorted(_jobs() if jobs is None else {" ".join(j.split()) for j in jobs if isinstance(j, str) and j.strip()}, key=len, reverse=True)
+        self.ghost_job = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(r"[ \t]+".join(map(re.escape, j.split())) for j in jobs) + r")[ \t]*"
+                                    + DOT + r"[ \t]*$") if jobs else None
+        self.ghost_job_ahead = re.compile(r"(?:" + "|".join(r"[ \t]+".join(map(re.escape, j.split())) for j in jobs) + r")[ \t]*" + DOT) if jobs else None
 
     def __call__(self, text: str) -> str:
         return self.text(text)
@@ -156,9 +216,34 @@ class Screen:
             return self._take("phone", found)
         return found
 
+    def _kept(self, line: str) -> list:
+        """The spans of the business's own names in a line."""
+        return [m.span() for m in self.own.finditer(line)] if self.own is not None else []
+
+    def _after_own(self, line: str, start: int) -> bool:
+        """Does a word starting at `start` follow the first words of one of
+        the business's own names ("Studio" of "Studio Max")?"""
+        if not self.own_prefixes:
+            return False
+        before = WORD_RE.findall(line[max(0, start - 120):start])
+        if not before or not re.search(r"[A-Za-z'’-][ \t]+$", line[:start]):
+            return False
+        return any(" ".join(before[-k:]) in self.own_prefixes for k in range(1, min(len(before), 6) + 1))
+
+    def _ghost_name(self, line: str, start: int) -> bool:
+        """Does a word starting at `start` follow one of the cast's jobs and
+        a middle dot ("Builder · " of "Builder · Max")?"""
+        # The look-behind still sees what is before `pos`: "DevOps · Max" is not "Ops · Max".
+        return self.ghost_job is not None and self.ghost_job.search(line, max(0, start - 60), start) is not None
+
+    def _ghost_job_at(self, line: str, start: int) -> bool:
+        """Does one of the cast's jobs and a middle dot start at `start` ("Lead · ")?"""
+        return self.ghost_job_ahead is not None and self.ghost_job_ahead.match(line, start) is not None
+
     def _names(self, line: str) -> str:
         titled = _title_case(line)
         out, last, tokens = [], 0, list(TOKEN_RE.finditer(line))
+        kept = self._kept(line)
         skip = set()
         for i, m in enumerate(tokens):
             if i in skip:
@@ -166,9 +251,17 @@ class Screen:
             base = _base(m.group(0))
             if base in self.allowed or base in NEVER or base not in GIVEN:
                 continue
+            if any(a <= m.start() < b for a, b in kept) or self._after_own(line, m.start()):
+                continue
             nxt = tokens[i + 1] if i + 1 < len(tokens) and line[m.end():tokens[i + 1].start()] == " " else None
             next_base = _base(nxt.group(0)) if nxt else None
-            surname = nxt is not None and next_base not in NEVER and next_base not in self.allowed and (next_base in SURNAMES or next_base not in WORDS)
+            surname = (nxt is not None and next_base not in NEVER and next_base not in self.allowed and (next_base in SURNAMES or next_base not in WORDS)
+                       and not any(a <= nxt.start() < b for a, b in kept))
+            # A ghost's name is one word: with a surname after it, by the same reading as anywhere
+            # else ("Builder · Jennifer Walsh", "Builder · Jennifer Zyzzkowski"), it is a person's full
+            # name and is screened as any other; the next ghost ("Ops · Otto Lead · VECTOR") is never its surname.
+            if self._ghost_name(line, m.start()) and not (surname and not self._ghost_job_at(line, nxt.start())):
+                continue
             if base in WORDS:
                 if titled and not (nxt is not None and next_base in SURNAMES and next_base not in WORDS):
                     continue

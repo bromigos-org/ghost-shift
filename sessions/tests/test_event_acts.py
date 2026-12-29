@@ -77,7 +77,7 @@ class Shape(unittest.TestCase):
 class Stored(base.MustSeeTest):
     def test_a_money_alert_is_told_once_and_linked(self):
         receipts = self.relay([event(source="gcp-alerts", delivery="9001", kind="incident.opened", subject="incident/0.nq3x"),
-                               acted("money", about="SeeGen balance", ref="EXAMPLE-41")])
+                               acted("money", about="SeeGen balance", ref="ENG-41")])
         self.assertEqual([r["status"] for r in receipts], ["appended", "appended"])
         self.assertEqual(receipts[0]["session_id"], receipts[1]["session_id"], "the act sits beside its alert")
         self.maker()
@@ -85,7 +85,7 @@ class Stored(base.MustSeeTest):
         self.assertEqual([(i["kind"], i["line"]) for i in message["message"]["items"]],
                          [("money", "A money alert came in through gcp-alerts: SeeGen balance. Nothing was done about it: only a founder adds money "
                                     "or credits.")])
-        self.assertEqual(self.relay([acted("money", about="SeeGen balance", ref="EXAMPLE-41")])[0]["status"], "duplicate")
+        self.assertEqual(self.relay([acted("money", about="SeeGen balance", ref="ENG-41")])[0]["status"], "duplicate")
         self.maker()
         self.assertEqual(self.company(), [], "told once")
 
@@ -95,6 +95,19 @@ class Stored(base.MustSeeTest):
         (message,) = self.company()
         self.assertEqual([(i["kind"], i["line"]) for i in message["message"]["items"]],
                          [("alert", "An alert from gcp-alerts (5xx on /api) was not handled in 2 h. The lab did not fix it by itself.")])
+
+    def test_an_escalation_whose_ticket_went_before_it_was_sent_is_not_told(self):
+        """2026-12-14: a flood of lab alerts folded into one ticket per group; its escalations go with the tickets."""
+        self.relay([acted("escalated", delivery="9005", about="GitMirrorBehind", after=0), acted("escalated", delivery="9006", about="KubeJobFailed", after=0)])
+        self.relay([acted("dropped", delivery="9005", reason="regrouped")])
+        self.maker()
+        (message,) = self.company()
+        self.assertEqual([i["line"] for i in message["message"]["items"]],
+                         ["An alert from gcp-alerts (KubeJobFailed) was not handled at all. The lab did not fix it by itself."])
+        self.relay([acted("escalated", delivery="9007", about="GitMirrorBehind", after=0)])
+        self.relay([acted("dropped", delivery="9007", reason="regrouped")])
+        self.maker()
+        self.assertEqual(self.company(), [], "a message left with nothing is dropped")
 
     def test_refused_for_another_writer(self):
         status, answer = self.post([acted("money", delivery="9004")], writer="writer_lead_bromigos")

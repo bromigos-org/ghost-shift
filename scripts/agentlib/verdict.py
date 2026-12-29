@@ -25,8 +25,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 
-from . import ghosttickets, markers, prompts
+from . import approvals, ghosttickets, markers, prompts, spentplans
 
 __all__ = ["parse_verdict", "sanitize_for_comment", "evaluate", "render_pr_comment", "render_ledger_comment", "paths_digest", "UNAVAILABLE"]
 
@@ -172,7 +173,7 @@ CITATION_RULE = "citation_rule"
 # shows false (agentlib/claims.py): a request for changes.
 CLAIM_RULE = "claim_rule"
 # The test reviewer refused the changes to existing test files a behaviour
-# change made (agentlib/testreview.py, the related change): a request for changes, and
+# change made (agentlib/testreview.py): a request for changes, and
 # the gate was not asked on those commits.
 TEST_REVIEW = "test_review"
 _ROUND_TAG = re.compile(r"^\[(prior|new|regression|ok|pass|follow-up|note)(?:,[^\]]{1,30})?\]\s", re.I)
@@ -214,12 +215,18 @@ def _classes(value, reasons: list) -> dict:
 def round_rule(parsed: dict, round_no: int) -> dict:
     """The reviewer may not move the goalposts: from fix round 2 (round_no,
     the work run's round, 2 or more), a request for changes whose every
-    point is tagged, with no `[prior]` point still open, no `[regression]`,
-    and every `[new]` point classed minor, is an approval, marked `by:
+    point is tagged, with no `[regression]`, and every `[new]` and every
+    still-open `[prior]` point classed minor, is an approval, marked `by:
     round_rule`, its minor points kept as reasons (they read as `should` on
     the board) and its follow-ups in `out_of_scope` as the reviewer gave
-    them. One that names a decision record it contradicts stays a request
-    (a person decides those). Anything else: as it was."""
+    them. Only a serious point (security, data loss, a broken build, the
+    contract not met, a faked test, a guard bypassed) holds a fix round's
+    work: on 2026-12-09 lab-infra#759's third review held a change whose
+    every acceptance check passed for two minor earlier points (a
+    case-insensitive de-duplication, a rate-limit wait), and the attempt
+    started again from nothing. One that names a decision record it
+    contradicts stays a request (a person decides those). An unclassed
+    point, `[prior]` too: as it was."""
     if round_no < 2 or parsed.get("verdict") != "request_changes" or parsed.get("contradicts"):
         return parsed
     reasons, classes = parsed.get("reasons") or [], parsed.get("classes") or {}
@@ -232,7 +239,7 @@ def round_rule(parsed: dict, round_no: int) -> dict:
         word = tag.group(1).lower()
         if word in ("ok", "pass", "follow-up", "note"):
             continue
-        if word in ("prior", "regression") or (classes.get(number) or {}).get("class") != "minor":
+        if word == "regression" or (classes.get(number) or {}).get("class") != "minor":
             return parsed
     return {**parsed, "verdict": "approve", "by": ROUND_RULE}
 
@@ -684,7 +691,7 @@ def evaluate(raw, engine_status: str = "ok", engine_note: str = "", changed=None
     (`error`, `oversize`, `not_configured`, `leaked`, missing) is unavailable
     whatever the text says. Returns verdict (`approve`, `request_changes` or
     `unavailable`), risk (`low`/`medium`/`high`/`unknown`), reasons, error
-    (`` , `engine`, `oversize`, `parse` or `coverage`), a one-line note, and
+    (`` , `engine`, `plans_spent`, `oversize`, `parse` or `coverage`), a one-line note, and
     `coverage` ({reviewed, omitted, complete, changed}, or None when there was
     no well-formed answer).
 
@@ -718,7 +725,7 @@ def evaluate(raw, engine_status: str = "ok", engine_note: str = "", changed=None
     (`citation_rule`).
     """
     if engine_status != "ok":
-        error = engine_status if engine_status in ("oversize", "edited", "awaits_claude") else "engine"
+        error = engine_status if engine_status in ("oversize", "edited", "awaits_claude") else spentplans.code(engine_note)
         note = engine_note or ("the diff is too large for the reviewer" if error == "oversize" else "the engine did not answer")
         return {"verdict": "unavailable", "risk": "unknown", "reasons": [], "error": error, "note": note, "coverage": None}
     parsed = parse_verdict(raw)
@@ -773,6 +780,9 @@ def _headline(result: dict) -> str:
     if result.get("error") == "standins":
         # agentlib/standins.py: not a review; the gate was not asked on these commits.
         return "Sent back before review by the stand-in check: findings the writer can fix alone (the gate was not asked)"
+    if result.get("error") == "copied":
+        # agentlib/privatecopy.py: not a review either.
+        return "Sent back before review: part of the change is the same as private code (the gate was not asked)"
     if result["verdict"] == "approve" and result.get("by") == READ_ONLY_RULE:
         return ("Approved: what the reviewer asked for needs a change to a read-only path, which this run may not make; it goes as a follow-up ticket"
                 + ("" if result["risk"] == "low" else f", but risk {result['risk']}"))
@@ -783,8 +793,10 @@ def _headline(result: dict) -> str:
         return (f"Approved by the citation rule: no point cited a contract line or a serious problem with its file and line; {result.get('notes', 0)} note(s) "
                 "kept, the ones with a place filed as follow-ups" + ("" if result["risk"] == "low" else f", but risk {result['risk']}"))
     if result["verdict"] == "approve" and result.get("by") == ROUND_RULE:
-        minor = sum(1 for reason in result.get("reasons") or [] if (_ROUND_TAG.match(reason) or [None, ""])[1].lower() in ("new",))
-        return (f"Approved by the round rule ({minor} minor new point(s), no earlier point open, nothing serious)"
+        tags = [(_ROUND_TAG.match(reason) or [None, ""])[1].lower() for reason in result.get("reasons") or []]
+        minor, prior = tags.count("new"), tags.count("prior")
+        left = f"{prior} minor earlier point(s) still open" if prior else "no earlier point open"
+        return (f"Approved by the round rule ({minor} minor new point(s), {left}, nothing serious)"
                 + ("" if result["risk"] == "low" else f", but risk {result['risk']}"))
     if result["verdict"] == "approve" and result["risk"] == "low":
         return "Approved"
@@ -855,6 +867,10 @@ def _safe_engine(engine: str) -> str:
 
 
 def _safe_run_url(url: str) -> str:
+    """The run's own page. On the lab's forge its address is the forge's (scripts/review_chain.py `page`), and GitHub's is no run of ours."""
+    from . import brokerclient
+    if brokerclient.on_forge():
+        return url if re.fullmatch(r"https://(?!github\.com/)[a-z0-9.-]{1,200}(:[0-9]{1,5})?/[\w.-]+/[\w.-]+/actions/runs/[0-9]+", url or "", re.A) else ""
     return url if re.match(r"^https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(/attempts/\d+)?$", url or "") else ""
 
 
@@ -869,6 +885,8 @@ def render_pr_comment(result: dict, sha: str, engine: str, run_url: str = "") ->
     ]
     if result["verdict"] != "unavailable":
         lines += [f"Verdict: `{result['verdict']}`, risk: `{result['risk']}`.", ""]
+    if by_a_writer_line(result):
+        lines += [by_a_writer_line(result), ""]
     lines += _reason_lines(result)
     table = findings_table(result)
     if table:
@@ -886,39 +904,8 @@ def render_pr_comment(result: dict, sha: str, engine: str, run_url: str = "") ->
     return "\n".join(lines)
 
 
-# Model names of the GPT family (OpenAI's), as the gateway names them. The
-# owner's Copilot plan serves models of every family under `copilot-<id>`
-# (docs/copilot.md): the name after the prefix says the family, so a
-# Copilot-served Claude is Claude and never gates a Claude-written change.
-_GPT_FAMILY = re.compile(r"^(?:openai/|copilot-)?(?:gpt-|chatgpt-|codex|o[0-9])", re.IGNORECASE)
-
-
-_CLAUDE_FAMILY = re.compile(r"^(?:anthropic/|copilot-)?claude", re.IGNORECASE)
-_GEMINI_FAMILY = re.compile(r"^(?:google/|gemini/|copilot-)?gemini", re.IGNORECASE)
-FAMILIES = markers.FAMILIES
-# The families a reviewer may be of: the writers' and Gemini, which reviews
-# (a gate fallback on the Copilot plan) and never writes.
-REVIEW_FAMILIES = FAMILIES + ("gemini",)
-
-
-def model_family(model: str, families: dict | None = None) -> str:
-    """A model's family: business.yml `review.model_families` first (the
-    gateway's names for the lab's own models, which say nothing by their
-    names), then the name (`gpt-…`, `o<n>…`, `codex…`: `gpt`; `claude…`:
-    `claude`), else `unknown`. A caller compares it with a writer's family
-    and treats `unknown` as that writer's own, so nothing passes on a
-    reviewer whose family is not known (docs/how-it-works.md, "Which model
-    writes")."""
-    named = (families or {}).get(model or "")
-    if named in REVIEW_FAMILIES:
-        return named
-    if _GPT_FAMILY.match(model or ""):
-        return "gpt"
-    if _CLAUDE_FAMILY.match(model or ""):
-        return "claude"
-    if _GEMINI_FAMILY.match(model or ""):
-        return "gemini"
-    return "unknown"
+# Which family a model is of: agentlib/approvals.py's, which stands alone (the merge queue runs it by itself).
+FAMILIES, REVIEW_FAMILIES, model_family = approvals.FAMILIES, approvals.REVIEW_FAMILIES, approvals.model_family
 
 
 def other_family(model: str, writer: str, families: dict | None = None) -> bool:
@@ -926,6 +913,40 @@ def other_family(model: str, writer: str, families: dict | None = None) -> bool:
     writer's (fail closed: unknown is never another)."""
     family = model_family(model, families)
     return family != "unknown" and family != writer
+
+
+WRITER_WORDS = {"claude": "Claude", "gpt": "GPT", "lab": "the lab's model"}
+
+
+def writers_of(value) -> tuple[str, ...]:
+    """The families that wrote for a change, when more than one did, from a
+    file another step of the run wrote; () for one writer and anything else."""
+    found = value if isinstance(value, (list, tuple)) else ()
+    kept = tuple(family for family in WRITER_WORDS if family in [one for one in found if isinstance(one, str)])
+    return kept if len(kept) > 1 else ()
+
+
+def judged_by_writer(result: dict, model: str, wrote, last: str, families: dict | None = None) -> dict:
+    """The result, noting it when the model that gave it is of a family that
+    wrote part of the change (`by_a_writer_line`)."""
+    wrote, judge = writers_of(wrote), model_family(model or "", families)
+    if judge not in wrote or result.get("verdict") not in VERDICTS:
+        return result
+    return {**result, "judged_by_writer": {"wrote": list(wrote), "judge": judge, "last": last}}
+
+
+def by_a_writer_line(result: dict) -> str:
+    """One line for the record of a review by a family that wrote part of the
+    change, or ''. Its fields come from another job: known names only."""
+    said = result.get("judged_by_writer")
+    if not isinstance(said, dict):
+        return ""
+    wrote, judge, last = writers_of(said.get("wrote")), said.get("judge"), said.get("last")
+    if judge not in wrote or last not in wrote:
+        return ""
+    names = [WRITER_WORDS[family] for family in wrote]
+    return (f"{', '.join(names[:-1])} and {names[-1]} wrote this change. No model of another company gave this review: it is by {WRITER_WORDS[judge]}"
+            + (f", not by the last writer ({WRITER_WORDS[last]})." if judge != last else "."))
 
 
 # What an unparseable gate answer leaves in the run's record
@@ -952,6 +973,64 @@ def checked_evidence(value) -> list:
     return out
 
 
+_SEATS = ("gate", "second")
+_ASKED_MOST = 12
+_TOKENS = ("input", "output", "cached", "reasoning")
+# What a gate request did, for measuring (review.py `attempt_facts`): how it ended, seconds to its first word, pieces streamed.
+_ASKED_KEYS = {"seat", "model", "status", "began", "ended", "tokens", "end", "first", "pieces"}
+_ENDS = ("completed", "cut", "waiting", "writing", "refused", "failed")
+
+
+def checked_asked(value) -> list:
+    """The reviewers a review job says it asked, only the entries of exactly the expected shape, bounded; [] for anything else."""
+    whole = lambda n, most: isinstance(n, int) and not isinstance(n, bool) and 0 <= n < most
+    out = []
+    for entry in value[:_ASKED_MOST] if isinstance(value, list) else []:
+        if (isinstance(entry, dict) and {"seat", "model", "status", "began", "ended", "tokens"} <= set(entry) <= _ASKED_KEYS and entry["seat"] in _SEATS
+                and isinstance(entry["model"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", entry["model"])
+                and entry["status"] in ("ok", "unavailable", "error", "leaked") and whole(entry["began"], 10 ** 11) and whole(entry["ended"], 10 ** 11)
+                and 0 <= entry["ended"] - entry["began"] < 86400 and isinstance(entry["tokens"], dict)
+                and all(k in _TOKENS and whole(n, 10 ** 10) for k, n in entry["tokens"].items())
+                and entry.get("end", "completed") in _ENDS and whole(entry.get("first", 0), 86400)
+                and isinstance(entry.get("pieces", {}), dict) and all(k in ("reasoning", "answer") and whole(n, 10 ** 8) for k, n in entry.get("pieces", {}).items())):
+            out.append(entry)
+    return out
+
+
+def asked_lines(asked: list, prices: dict | None = None) -> list[str]:
+    """One line per reviewer that was asked: from when to when (UTC), its tokens, and what they cost at the list price.
+    `prices`: routingcost.prices, {model: (unit, input, cached, output)} per million tokens. No list items: each line of the
+    ledger's comment that begins with "- " is read as one of the review's reasons (markers.py `ledger_entries`)."""
+    lines = []
+    for entry in checked_asked(asked):
+        began, ended = (datetime.fromtimestamp(entry[k], timezone.utc) for k in ("began", "ended"))
+        said = f"Asked: {'gate' if entry['seat'] == 'gate' else 'second review'}, {entry['model']}: {began:%Y-%m-%d %H:%M:%S} to {ended:%H:%M:%S} UTC, {entry['ended'] - entry['began']} s"
+        if "first" in entry:
+            said += f", first word after {entry['first']} s"
+        if entry["status"] != "ok":
+            pieces = entry.get("pieces") or {}
+            ended_as = {"cut": "cut off at its output limit", "waiting": "out of time before its first word", "writing": "out of time while writing",
+                        "refused": "could not serve", "failed": "no usable answer"}.get(entry.get("end", ""), "")
+            lines.append(said + (", could not serve" if entry["status"] == "unavailable" else f", {ended_as or 'no usable answer'}")
+                         + (f"; {pieces.get('reasoning', 0)} pieces of thinking and {pieces.get('answer', 0)} of answer streamed" if any(pieces.values()) else ""))
+            continue
+        used = entry["tokens"]
+        if "input" not in used or "output" not in used:
+            lines.append(said + "; the gateway gave no token count, so its cost is not known")
+            continue
+        said += (f"; {used['input']:,} tokens in ({used.get('cached', 0):,} from the cache), {used['output']:,} out"
+                 + (f" ({used['reasoning']:,} of them thinking)" if used.get("reasoning") else ""))
+        price = (prices or {}).get(entry["model"])
+        if not price:
+            lines.append(said + "; no price is set for it")
+            continue
+        unit, plain, cached, output = price
+        held = min(used.get("cached", 0), used["input"])
+        total = ((used["input"] - held) * plain + held * cached + used["output"] * output) / 10 ** 6
+        lines.append(said + (f"; about ${total:.3f}" if unit == "usd" else f"; about {total:.1f} of the plan's credits"))
+    return lines
+
+
 def _inert(text: str) -> str:
     """Evidence text that opens no fence and mentions nobody in a comment."""
     return text.replace("`", "'").replace("@", "(at)").replace("\r", "")
@@ -967,8 +1046,9 @@ def _evidence_lines(result: dict) -> list[str]:
 
 
 def render_ledger_comment(result: dict, repo: str, issue: int, sha: str, engine: str, run_url: str = "", base: str = "", run: int = 0, round_: int = 0,
-                          model: str = "", *, scope_digest: str = "") -> str:
-    """The line the planner trusts, written in the control repo. `run` is the
+                          model: str = "", *, scope_digest: str = "", subject: str = "", writer: str = "", prices: dict | None = None) -> str:
+    """The line the planner trusts, written in the control repo. `writer`: the
+    family that wrote the change (agentlib/approvals.py counts by it). `run` is the
     workflow run that writes it: the planner checks that run before it
     believes the line. `round_`: the fix round of a work run the verdict
     was given in (docs/how-it-works.md, "Fix rounds"); 0 says nothing."""
@@ -977,18 +1057,25 @@ def render_ledger_comment(result: dict, repo: str, issue: int, sha: str, engine:
                               round_=round_, model=model, by=result.get("by", "") if result.get("by") in (ROUND_RULE, READ_ONLY_RULE, UNCHANGED_RULE, CITATION_RULE,
                                                                                                          CLAIM_RULE, TEST_REVIEW) else "",
                               records=len(result["records"]) if isinstance(result.get("records"), list) else None,
-                              tokens=result.get("tokens") if isinstance(result.get("tokens"), dict) else None, scope_digest=scope_digest),
-        f"{repo}, issue #{int(issue)}, commit {sha[:12]}: {_headline(result)} (engine {_safe_engine(engine)})",
+                              tokens=result.get("tokens") if isinstance(result.get("tokens"), dict) else None, scope_digest=scope_digest,
+                              subject=subject),
+        f"{repo}, {subject if subject and not int(issue) else f'issue #{int(issue)}'}, commit {sha[:12]}: {_headline(result)} (engine {_safe_engine(engine)})",
     ]
     if result.get("review_context") == "fresh":
         gate_model = str(result.get("gate_model") or "")
         fields = " context=fresh" + (f" gatemodel={gate_model}" if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", gate_model) else "")
+        fields += " gateown=yes" if result.get("gate_own") is True else ""
         lines[0] = lines[0].removesuffix(" -->") + fields + " -->"
-        lines.append(f"Fresh gateway second review; gate model {gate_model or 'unrecorded'} approved low risk. No writer session or tools.")
+        lines.append(f"Fresh {'second review by Claude on an account' if model == 'claude' else 'gateway second review'}; gate model {gate_model or 'unrecorded'} approved low risk. No writer session or tools.")
+    if writer in FAMILIES:
+        lines[0] = lines[0].removesuffix(" -->") + f" writer={writer} -->"
     if isinstance(result.get("records"), list) and result["records"]:
         # The decision records the gate was shown in full, by id only.
         lines.append("Decision records shown: " + ", ".join(r for r in result["records"][:40] if re.fullmatch(r"[0-9]{8}-[0-9]{6}", str(r))))
+    if by_a_writer_line(result):
+        lines.append(by_a_writer_line(result))
     lines += _reason_lines(result)
+    lines += asked_lines(result.get("asked"), prices)
     lines += _evidence_lines(result)
     if coverage_line(result):
         lines.append(coverage_line(result))

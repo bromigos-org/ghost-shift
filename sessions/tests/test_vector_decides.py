@@ -71,6 +71,33 @@ class VectorDecides(base.LeadAnswers):
         status, answer = self.decide(theirs["request_id"], why="The design judge reviews pictures; founders do not judge design, so the work goes on.")
         self.assertEqual((status, answer["status"]), (200, "for_a_person"), "a founders' word in the question itself")
 
+    def test_an_interfaces_contract_and_a_token_a_part_holds_are_vectors(self):
+        """Q-162..Q-172 (2026-12-11): the store's answer contract and a token the watch lacks are
+        engineering words, never a founder's alone (agentlib/founderwords.py); a token handled
+        or named as a secret still is."""
+        options = [{"id": "house", "label": "choice = first pick, rest in note", "effect": "works on today's store contract", "kind": "choose"},
+                   {"id": "none", "label": "Wait for the store's contract", "effect": "the desktop pauses", "kind": "decline"}]
+        mine = self.asked("decide-1112a", anchor="github:42#5214", category="clarify", options=options,
+                          question="The watch holds no store token: how do several picks reach the store's answer route?")
+        status, answer = self.decide(mine["request_id"], why="Went with the ghost's own pick; nothing on record says otherwise: it works on today's store.")
+        self.assertEqual((status, answer["status"]), (200, "applied"), answer)
+        theirs = self.asked("decide-1112b", anchor="github:42#5215", category="clarify", options=options,
+                            question="Should the bridge share its API token with the watch so picks reach the store?")
+        status, answer = self.decide(theirs["request_id"], why="Went with the ghost's own pick; nothing on record says otherwise: it works on today's store.")
+        self.assertEqual((status, answer["status"]), (200, "for_a_person"), "a secret, named as one")
+
+    def test_a_machines_budget_is_vectors_and_a_sum_of_money_is_not(self):
+        """Q-534 (2026-12-26): the memory a node has to give was taken for money."""
+        options = [{"id": "house", "label": "Leave the bookings as they are", "effect": "nothing booking the memory budget can shrink", "kind": "choose"},
+                   {"id": "none", "label": "Book less", "effect": "a check gets 2,944 MiB", "kind": "decline"}]
+        mine = self.asked("decide-1112c", anchor="github:42#5216", category="direction", options=options, question="The memory budget is full: which way?")
+        status, answer = self.decide(mine["request_id"], why="Went with the ghost's own pick; nothing on record says otherwise: nothing can shrink.")
+        self.assertEqual((status, answer["status"]), (200, "applied"), answer)
+        theirs = self.asked("decide-1112d", anchor="github:42#5217", category="direction", options=options,
+                            question="The memory budget is full: is $40 a month for another node all right?")
+        status, answer = self.decide(theirs["request_id"], why="Went with the ghost's own pick; nothing on record says otherwise: nothing can shrink.")
+        self.assertEqual((status, answer["status"]), (200, "for_a_person"), "money, named as a sum")
+
     def test_a_sorting_note_never_holds(self):
         mine = self.asked("decide-3", anchor="github:42#5203")
         status, answer = self.decide(mine["request_id"], choice=None, kind="sorting", why="VECTOR is sorting this out: its readings did not agree yet.")

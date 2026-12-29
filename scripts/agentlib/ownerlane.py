@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["RESERVED", "WORDS", "why_lines", "reserved_reason", "kind_of", "decide", "has_steps", "lane_words", "owners_by_words"]
+__all__ = ["RESERVED", "WORDS", "why_lines", "reserved_reason", "kind_of", "decide", "has_steps", "lane_words", "owners_by_words", "private_space"]
 
 # Each reserved reason and how its words are recognised in a "why you" line
 # (or, for a kind the policy reserves, the kind itself).
@@ -55,7 +55,7 @@ RESERVED = {
 }
 WORDS = {"money": "money or a purchase", "secret": "a secret or a sign-in only your own account can give", "legal": "legal terms",
          "arming": "arming live trading or the kill switch", "send": "sending something in your name",
-         "login": "an act only your own login can do"}
+         "login": "an act only your own login can do", "private": "opening something of your own private space"}
 # Kinds policy.yml files that are reserved by what they are.
 RESERVED_KINDS = {"money": "money", "budget-change": "money", "secret": "secret", "sign-in": "secret", "live-arm": "arming", "kill-switch": "arming",
                   "message-out": "send", "outward-switch": "send", "legal": "legal"}
@@ -86,6 +86,22 @@ def why_lines(text: str) -> list:
     out = [m.group(1).strip() for m in _WHO_CAN.finditer(text)]
     out += [m.group(0).strip() for m in _WHY.finditer(text)]
     return list(dict.fromkeys(line for line in out if line))
+
+
+# What is the owner's alone: their personal lane, their own mail, their own machines.
+_SPACE = (r"(?:(?:personal|private)[ -]lane|business-personal|personal (?:mail(?:box)?|e-?mails?|inbox|calendar|files|messages|space)"
+          r"|(?:the owner|the founder|your|their)(?:'s|\u2019s)? (?:own )?(?:computer|workstation|laptop|desktop|phone|mail(?:box)?|e-?mails?|inbox|calendar"
+          r"|home (?:folder|directory)|private (?:files|messages|chats?)))")
+_WHO = r"(?:ghosts?|agents?|vector|the lead|(?:lab(?:'s|\u2019s)? )?reader|sessions?|the system|the engine|others|anyone|everyone)"
+_OPENS = re.compile(rf"\b(?:let|allow|give|grant|open|connect)(?:s|ing)?\b[^.\n]{{0,60}}\b{_WHO}\b[^.\n]{{0,80}}\b{_SPACE}\b|"
+                    rf"\b(?:open|unlock|expose|share)(?:s|ing)?\b[^.\n]{{0,60}}\b{_SPACE}\b[^.\n]{{0,60}}\b(?:to|for|with) (?:the |a |any )?{_WHO}\b", re.I)
+
+
+def private_space(text: str) -> bool:
+    """Would this open a private space of the owner's to ghosts or others (docs/lead.md, "The owner's lane")? Read in what it
+    asks for, a sentence that gives access, never a word that only names the space. On 2026-12-26 the lead said yes to
+    "Let ghosts read the personal lane's state", which its own text called "not the owner's to decide"."""
+    return bool(_OPENS.search(_QUOTED.sub(" ", str(text or ""))))
 
 
 def reserved_reason(lines: list, logins=(), kind: str = "") -> str:
@@ -126,7 +142,8 @@ def decide(card: dict, logins=(), lead_decides: bool = True) -> dict:
     """{lane: owner | lead | coordinator, reason (a reserved reason, or ''),
     kind, why (plain words, for the item and the ledger)} for one card in
     the owner's lane. `card`: {title, text, kind (policy's), labels,
-    lane_now, source, intake}."""
+    lane_now, source, intake, why (optional lines extracted from the original
+    description before it was flattened or shortened)}."""
     kind = kind_of(card)
     if kind == "failed_run":
         return {"lane": "coordinator", "reason": "", "kind": kind,
@@ -135,8 +152,8 @@ def decide(card: dict, logins=(), lead_decides: bool = True) -> dict:
     if kind == "proof":
         return {"lane": "coordinator", "reason": "", "kind": kind,
                 "why": "trying it and reporting back is a proof, and proofs run as the sandbox tester, not as a card for the owner"}
-    lines = why_lines(f"{card.get('text') or ''}")
-    reason = reserved_reason(lines, logins, str(card.get("kind") or ""))
+    lines = card["why"] if "why" in card else why_lines(card.get("text") or "")
+    reason = reserved_reason(lines, logins, str(card.get("kind") or "")) or ("private" if private_space(f"{card.get('title') or ''}\n{card.get('text') or ''}") else "")
     if reason:
         return {"lane": "owner", "reason": reason, "kind": kind, "why": f"only the owner can do it: {WORDS[reason]}"}
     said = f"its reason ({_clip(lines[0])}) is not one only the owner can give" if lines else "it does not say why only the owner can do it"
@@ -161,7 +178,7 @@ def owners_by_words(text: str, logins=(), kind: str = "") -> str:
     "money" column, names its "pages contract", or answers "through the
     person's own sign-in" is code a ghost writes. Only a reserved kind, or a
     "why you" line (`why_lines`) that names a reserved reason, makes it his."""
-    return reserved_reason(why_lines(text), logins, kind)
+    return reserved_reason(why_lines(text), logins, kind) or ("private" if private_space(text) else "")
 
 
 def lane_words(decision: dict) -> str:

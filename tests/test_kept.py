@@ -39,8 +39,8 @@ import fake_github as fx
 
 import plan as plan_script
 import plan_kept
-from agentlib import kept as kept_mod, markers, plancost
-from agentlib.github import ACTIONS_BOT, GitHub, GitHubError, RateLimited
+from agentlib import kept as kept_mod, ledgerread, markers, plancost
+from agentlib.github import ACTIONS_BOT, GitHub, GitHubError, OutOfTime, RateLimited
 
 API = "https://api.github.com"
 ORG, CONTROL = fx.ORG, fx.CONTROL
@@ -163,7 +163,7 @@ class SameAnswers(unittest.TestCase):
         # The ledgers' list, both pages of the Runs ledger, the Reviews
         # ledger and a person's issue's comments: 5 answered 304 (within one
         # token, as here). A target repository's issue's comments are never
-        # kept (EXAMPLE-1230). The finished run: taken from the last tick's,
+        # kept. The finished run: taken from the last tick's,
         # not asked at all.
         self.assertEqual((second.not_modified, second.kept.kept_used), (5, 1))
         self.assertEqual(second.calls, plain.calls - 1)
@@ -611,13 +611,19 @@ class KeptAfter(unittest.TestCase):
     """scripts/plan.py keeps its answers only after a full Plan: a yielded
     or `no_allowance` tick leaves no file, so tick.yml uploads nothing."""
 
+    def setUp(self):
+        # What a Plan missed is kept for its process; here a test of another module may have left something in it.
+        clean = mock.patch.dict(ledgerread.AWAY, clear=True)
+        clean.start()
+        self.addCleanup(clean.stop)
+
     def run_plan(self, comments, plan_result=None):
         from test_pace import NOW
         from test_plan_cost import busy_org
         gh = busy_org()
         gh.state_issue("Plan cost", 9, comments, month=f"{NOW:%Y-%m}")
         out = io.StringIO()
-        def staged_plan(args, cfg, client, clock, accounts, schedules, ghosts):
+        def staged_plan(args, cfg, client, *_rest):
             client.kept.stops.select([("app", 12)], 1)
             client.kept.stops.finish(True)
             client.kept.stops.select([("app", 12), ("app", 24)], 1)
@@ -656,7 +662,54 @@ class KeptAfter(unittest.TestCase):
         cost, kept, said = self.run_plan(ledger([(6, 2500, "ok")]))
         self.assertEqual((cost["outcome"], kept["run_id"]), ("ok", 77))
         self.assertEqual(kept["schema"], kept_mod.SCHEMA)
-        self.assertEqual(plan_script.KEPT_AFTER, ("ok", "failed"))
+        self.assertEqual(plan_script.KEPT_AFTER, ("ok", "failed", "out_of_time"))
+
+    def test_a_plan_that_missed_a_ledger_keeps_nothing_so_the_next_takes_the_last_full_ones(self):
+        """2026-12-27, 15:55 and 16:35 PT: such a Plan of 200 calls left its file in place of the last full one's 789 answers,
+        and the full Plan after it read everything again."""
+        with mock.patch.dict(ledgerread.AWAY, {"Unstick": "not_fetched"}, clear=True):
+            cost, kept, said = self.run_plan([])
+            self.assertEqual((cost["outcome"], cost.get("short"), kept), ("ok", True, None))
+            self.assertIn("No answers kept (a ledger was missed, so it read little); the next tick takes the last full Plan's.", said)
+        cost, kept, _said = self.run_plan([])
+        self.assertEqual((cost["outcome"], cost.get("short"), kept["run_id"]), ("ok", None, 77))
+
+    def test_a_plan_out_of_its_own_time_ends_cleanly_and_keeps_its_answers(self):
+        """2026-12-12: Plans killed by the job's 15 minutes left no cost line and
+        no answers, so every next tick read everything again and was killed too."""
+        cost, kept, said = self.run_plan([], plan_result=plan_script.OUT_OF_TIME)
+        self.assertEqual(cost["outcome"], "out_of_time")
+        self.assertIsNotNone(kept, "what it read is kept for the next tick")
+        self.assertIn("out_of_time", plan_script.KEPT_AFTER)
+        self.assertNotIn("No answers kept", said)
+
+    def test_the_alarm_ends_a_plan_stuck_outside_github_the_same_way(self):
+        def stuck(*a, **k):
+            raise plan_script.PlanAlarm()
+        with mock.patch.object(plan_script, "plan_and_write", side_effect=stuck):
+            cost, kept, said = self.run_plan([], plan_result=None)
+        self.assertEqual(cost["outcome"], "out_of_time")
+        self.assertIsNotNone(kept)
+        self.assertIn(f"Out of time: Plan ran past its {plan_script.PLAN_HARD_SECONDS} s (the alarm)", said)
+
+    def test_past_the_deadline_every_request_is_refused_unsent(self):
+        now = [1000.0]
+        gh = GitHub("no-token", api=API, clock=lambda: now[0])
+        gh.deadline = 1500.0
+        server = control_server()
+        with mock.patch("urllib.request.build_opener", server.opener):
+            gh.workflow_runs(ORG, CONTROL)
+            asked = len(server.asked)
+            now[0] = 1501.0
+            for _ in range(2):
+                with self.assertRaises(OutOfTime):
+                    gh.workflow_runs(ORG, CONTROL)
+        self.assertEqual(len(server.asked), asked, "nothing sent after the deadline")
+        self.assertIsInstance(gh.exhausted, OutOfTime)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = plan_script.no_allowance(mock.Mock(out=None, dry_run=True), gh.exhausted)
+        self.assertEqual(code, plan_script.OUT_OF_TIME)
+        self.assertIn("Out of time", said.getvalue())
 
     def test_only_a_completed_plan_publishes_its_next_stop_cursor(self):
         for code, expected in ((0, ["app", 24]), (1, ["app", 12]), (plan_script.NO_ALLOWANCE, None), (plan_script.YIELDED, None)):
@@ -681,6 +734,118 @@ class KeptAfter(unittest.TestCase):
         loaded = carried(first)
         self.assertEqual(loaded.stops.select([("app", 1), ("app", 3), ("app", 4)], 2), (("app", 3), ("app", 4)))
 
+
+
+class StoreRunsCarried(unittest.TestCase):
+    """2026-12-12: the broker crash-looped, the session store's runs answered
+    503, and each Plan asked ~1,700 runs of GitHub (2,200 calls, past the
+    job's 15 minutes); the file of answers was then too big to keep, so the
+    next tick did the same. The store's runs carry in the file, and a file
+    too big sheds finished runs instead of keeping nothing."""
+
+    def record(self, run_id, status="completed"):
+        return {"id": run_id, "status": status, "path": ".github/workflows/tick.yml", "head_branch": "main", "event": "schedule",
+                "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:05:00Z", "run_attempt": 1, "conclusion": "success"}
+
+    def test_the_stores_runs_carry_to_the_next_tick_as_they_were(self):
+        first = fresh_kept()
+        first.store_runs = {n: self.record(n) for n in (7, 9, 8)}
+        loaded = carried(first)
+        self.assertEqual(loaded.carried_runs, {n: self.record(n) for n in (7, 8, 9)})
+        # And carried again by a tick that had only those.
+        loaded.store_runs = loaded.carried_runs
+        self.assertEqual(carried(loaded).carried_runs, {n: self.record(n) for n in (7, 8, 9)})
+        # None held: nothing carried, and an older file without them loads.
+        self.assertNotIn("store_runs", fresh_kept().dump(1))
+        self.assertEqual(carried(fresh_kept()).carried_runs, {})
+
+    def test_only_completed_runs_carry_and_anything_out_of_place_carries_none(self):
+        first = fresh_kept()
+        first.store_runs = {7: self.record(7), 8: self.record(8, status="in_progress"), 9: dict(self.record(9), id=10)}
+        self.assertEqual(carried(first).carried_runs, {7: self.record(7)})
+        first.store_runs = {7: self.record(7), 9: self.record(9)}
+        good = json.loads(json.dumps(first.dump(42)))
+        tampered = copy.deepcopy(good)
+        tampered["store_runs"]["records"][0]["conclusion"] = "failure"
+        in_progress = copy.deepcopy(good)
+        in_progress["store_runs"]["records"][0]["status"] = "in_progress"
+        text = json.dumps(in_progress["store_runs"]["records"], sort_keys=True, separators=(",", ":"))
+        in_progress["store_runs"]["sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        for bad in (tampered, in_progress, dict(good, store_runs=[1]), dict(good, store_runs={"records": "x"})):
+            loaded, why = kept_mod.Kept.load(bad, ORG, CONTROL, STATE, ACTIONS_BOT, run_id=42)
+            self.assertEqual((why, loaded.carried_runs), ("", {}))
+            self.assertTrue(loaded.dump(1)["entries"] == [] or loaded._old, "the rest of the file still loads")
+
+    def test_the_newest_carry_first_within_the_bounds(self):
+        first = fresh_kept()
+        first.store_runs = {n: self.record(n) for n in range(1, 21)}
+        with mock.patch.object(kept_mod, "STORE_RUNS_MOST", 5):
+            self.assertEqual(sorted(carried(first).carried_runs), [16, 17, 18, 19, 20])
+
+    def test_a_plan_without_the_stores_runs_uses_the_carried_ones(self):
+        from agentlib import github as github_mod
+        first = fresh_kept()
+        first.store_runs = {500: dict(RUN_500, conclusion="success")}
+        loaded = carried(first)
+        with mock.patch.dict(github_mod.KEPT_RUNS, clear=True), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(plan_script.use_carried_runs(fx.cfg(), loaded), 1)
+            self.assertEqual(github_mod.KEPT_RUNS, {(CONTROL.lower(), 500): dict(RUN_500, conclusion="success")})
+            self.assertEqual(plan_script.use_carried_runs(fx.cfg(), fresh_kept()), 0)
+            self.assertEqual(plan_script.use_carried_runs(fx.cfg(), None), 0)
+        self.assertIn("1 completed run(s) it gave an earlier tick are used instead", said.getvalue())
+
+    def test_a_file_too_big_sheds_the_longest_read_runs_and_keeps_the_rest(self):
+        from agentlib import github as github_mod
+        kept = fresh_kept()
+        for n in range(1, 11):
+            body = json.dumps(dict(RUN_500, id=n, pad="x" * 1000)).encode()
+            kept._new[f"{API}/repos/{ORG}/{CONTROL}/actions/runs/{n}"] = {"etag": "e", "body": body, "link": "", "read_at": 1000.0 + n, "checked_at": 1000.0 + n}
+        size = len(json.dumps(kept.dump(77), separators=(",", ":")).encode())
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(kept_mod, "MAX_BYTES", size - 3000), \
+                mock.patch.dict(github_mod.KEPT_RUNS, {(CONTROL.lower(), 600): dict(RUN_500, id=600)}, clear=True), \
+                mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "77"}), contextlib.redirect_stdout(io.StringIO()) as said:
+            path = os.path.join(folder, "kept.json")
+            plan_script.write_kept(kept, path)
+            with open(path, encoding="utf-8") as handle:
+                document = json.load(handle)
+        runs = sorted(int(e["url"].rsplit("/", 1)[1]) for e in document["entries"])
+        self.assertTrue(runs and runs[-1] == 10 and len(runs) < 10, runs)
+        self.assertEqual(runs, list(range(11 - len(runs), 11)), "the longest-read went first")
+        self.assertEqual([r["id"] for r in document["store_runs"]["records"]], [600])
+        self.assertIn("finished run(s) shed to fit", said.getvalue())
+        self.assertNotIn("too many to keep", said.getvalue())
+
+
+class ShedBiggestFirst(unittest.TestCase):
+    """2026-12-16: the ledgers' comment pages grew past 42 MB of the 48 MB
+    file. Only finished runs were shed, which could not make room, so from
+    04:15 UTC no tick kept anything and each Plan asked about 100 more runs
+    of GitHub (tick wall time 18 -> 30 minutes). Each answer saves one call
+    whatever its size: the biggest go first, and the runs stay."""
+
+    def test_a_file_too_big_sheds_its_biggest_pages_and_keeps_its_runs(self):
+        from agentlib import github as github_mod
+        kept = fresh_kept()
+        for n in range(1, 11):
+            body = json.dumps(dict(RUN_500, id=n)).encode()
+            kept._new[f"{API}/repos/{ORG}/{CONTROL}/actions/runs/{n}"] = {"etag": "e", "body": body, "link": "", "read_at": 1000.0 + n, "checked_at": 1000.0 + n}
+        for n in range(1, 4):
+            body = json.dumps([{"id": n * 100 + i, "body": "y" * 2000} for i in range(100)]).encode()
+            kept._new[f"{API}/repos/{ORG}/{CONTROL}/issues/{n}/comments?per_page=100&page=1"] = {"etag": "e", "body": body, "link": "", "read_at": 2000.0 + n,
+                                                                                                    "checked_at": 2000.0 + n}
+        size = len(json.dumps(kept.dump(77), separators=(",", ":")).encode())
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(kept_mod, "MAX_BYTES", size - 150000), \
+                mock.patch.dict(github_mod.KEPT_RUNS, {}, clear=True), \
+                mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "77"}), contextlib.redirect_stdout(io.StringIO()) as said:
+            path = os.path.join(folder, "kept.json")
+            plan_script.write_kept(kept, path)
+            with open(path, encoding="utf-8") as handle:
+                document = json.load(handle)
+        urls = [e["url"] for e in document["entries"]]
+        self.assertEqual(len([u for u in urls if "/actions/runs/" in u]), 10, "every run kept")
+        self.assertLess(len([u for u in urls if "/comments" in u]), 3, "a page shed")
+        self.assertIn("other answer(s) shed to fit, the biggest first", said.getvalue())
+        self.assertNotIn("too many to keep", said.getvalue())
 
 
 class TokenServer(Server):
@@ -884,12 +1049,32 @@ class LedgerPages(unittest.TestCase):
                 self.assertEqual(kept.pages_used, 1 if case == "list behind" else 0)
 
     def test_too_many_changes_to_read_in_one_go_is_none(self):
-        gh = mock.Mock()
-        gh.repo_comments.return_value = [{}] * plan_script.CHANGES_MOST
-        self.assertIsNone(plan_script.comment_changes(gh, fx.cfg())(CONTROL, "2026-12-03T00:00:00Z"))
-        gh.repo_comments.return_value = [{}] * (plan_script.CHANGES_MOST - 1)
-        self.assertEqual(len(plan_script.comment_changes(gh, fx.cfg())("app", "2026-12-03T00:00:00Z")), plan_script.CHANGES_MOST - 1)
-        gh.repo_comments.assert_called_with(ORG, "app", "2026-12-03T00:00:00Z")
+        def read(count, each=1, edited=None):
+            """What the changes are of `count` comments, `each` of them written in the same second, and the times asked from."""
+            rows = [{"id": n + 1, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_796_256_000 + n // each))} for n in range(count)]
+            asked = []
+
+            def repo_comments(org, repo, since):
+                self.assertEqual((org, repo), (ORG, "app"))
+                asked.append(since)
+                if edited and len(asked) == 2:          # edited between the two answers: it moves to the end
+                    rows.append(dict(rows.pop(edited), updated_at="2026-12-31T00:00:00Z"))
+                return [row for row in rows if row["updated_at"] >= since][:plan_script.CHANGES_ANSWER]
+            gh = mock.Mock()
+            gh.repo_comments.side_effect = repo_comments
+            return plan_script.comment_changes(gh, fx.cfg())("app", "2026-12-01T00:00:00Z"), asked
+        for count, calls in ((0, 1), (299, 1), (300, 2), (380, 2), (plan_script.CHANGES_MOST - 1, 6)):
+            found, asked = read(count)
+            self.assertEqual(sorted(comment["id"] for comment in found), list(range(1, count + 1)), count)
+            self.assertEqual(len(asked), calls, count)
+            self.assertEqual(asked[0], "2026-12-01T00:00:00Z")
+        self.assertIsNone(read(plan_script.CHANGES_MOST)[0])
+        self.assertEqual(len(read(400, each=7)[0]), 400, "none is lost where one second is in two answers")
+        found, _asked = read(400, edited=5)
+        self.assertEqual({comment["id"]: comment["updated_at"] for comment in found}[6], "2026-12-31T00:00:00Z")
+        found, asked = read(400, each=400)
+        self.assertIsNone(found, "more in one second than an answer gives")
+        self.assertEqual(len(asked), 2)
 
     def test_a_page_asked_again_the_same_tick_is_the_same_kept_answer(self):
         """Plan changes nothing: what the one read of the changes said holds for the tick."""
@@ -899,6 +1084,21 @@ class LedgerPages(unittest.TestCase):
         self.assertEqual(found[3], found[2])
         self.assertEqual(second.calls, 2)
         self.assertEqual(second.kept.pages_used, 4)
+
+    def test_a_page_read_afresh_after_the_chains_were_worked_out(self):
+        """2026-12-07: the chains are worked out once a tick; a page of one
+        read from GitHub since is no longer kept, and the issue's later
+        pages then read in full instead of failing the tick (KeyError)."""
+        s, first, _ = self.two_ticks()
+        kept = carried(first.kept)
+        page_one = f"{API}/repos/{ORG}/{CONTROL}/issues/3/comments?per_page=100"
+        self.assertIn(page_one, kept._old)
+        kept._old[page_one]["read_at"] -= kept_mod.REFRESH_HOURS * 3600
+        reviews_first = lambda gh: [gh.issues(ORG, CONTROL, labels=STATE, state="all"), gh.comments(ORG, CONTROL, 2), gh.comments(ORG, CONTROL, 3)]
+        second, found, asked = self.tick(s, kept, "tok-b", reviews_first)
+        self.assertEqual(found[2], s.comments[3])
+        self.assertEqual(found[1], s.comments[2])
+        self.assertEqual(second.kept.pages_used, 1)  # the Reviews ledger's
 
     def test_a_page_past_its_refresh_is_read_afresh(self):
         s, first, _ = self.two_ticks()
@@ -931,7 +1131,7 @@ class LedgerPages(unittest.TestCase):
 
 class TargetComments(unittest.TestCase):
     """A target repository's issue's comments are never kept (the
-    coordinator, 2026-12-03, EXAMPLE-1230: no other repository's text in
+    coordinator, 2026-12-03, ticket 1230: no other repository's text in
     `plan-kept`): read in full every tick, and its changes never asked. A
     person's issue in this repository is kept like a ledger."""
 
@@ -985,7 +1185,7 @@ class Issues(unittest.TestCase):
     """An issue of this repository (`issues/N`) is taken as kept when an
     issue list read this tick gives it with the same `updated_at`; anything
     else is a full read. Never a pull request's own answer (`pulls/N`), and
-    never a target repository's issue (EXAMPLE-1230)."""
+    never a target repository's issue."""
 
     def server(self, listed=(5,), updated="2026-12-03T01:00:00Z"):
         s = TokenServer()
@@ -1111,7 +1311,7 @@ class Compares(unittest.TestCase):
         self.assertEqual(second.kept.compares_used, 2)
         self.assertEqual(plancost.with_allowance({}, second)["kept_compares"], 2)
         # Kept: the status, the counts and the commits' SHAs, never a target
-        # repository's file names, patches or words (EXAMPLE-1230).
+        # repository's file names, patches or words.
         text = json.dumps(first.kept.dump(1))
         self.assertNotIn("secret.py", text)
         self.assertNotIn("+code", text)
@@ -1141,7 +1341,7 @@ class Compares(unittest.TestCase):
             self.assertEqual(len(kept.dump(1)["entries"]), 2)
 
     def test_the_planners_file_lists_are_read_every_time_and_never_kept(self):
-        """planner `compare_files` (the base-move check, EXAMPLE-1230) asks
+        """planner `compare_files` (the base-move check) asks
         for `page=1`, which is never kept: read from GitHub each tick."""
         s = self.server()
         s.put(f"repos/{ORG}/app/compare/{SHA_A}...{SHA_B}?page=1", comparison())

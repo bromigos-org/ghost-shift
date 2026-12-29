@@ -1,0 +1,21 @@
+
+PLAY [Installer and smoke check on the disposable VM] **************************
+
+TASK [Run the installer] *******************************************************
+[ERROR]: Task failed: Module failed: The command exited with a non-zero return code.
+Origin: /tmp/rec/pb-ignore.yml:5:7
+
+3   gather_facts: false
+4   tasks:
+5     - name: Run the installer
+        ^ column 7
+
+fatal: [disposable]: FAILED! => {"changed": true, "cmd": ["sh", "-c", "echo installing x; exit 3"], "delta": "0:00:00.003362", "end": "2026-12-23 10:27:49.793465", "msg": "The command exited with a non-zero return code.", "rc": 3, "start": "2026-12-23 10:27:49.790103", "stderr": "", "stderr_lines": [], "stdout": "installing x", "stdout_lines": ["installing x"]}
+...ignoring
+
+TASK [Run the smoke check] *****************************************************
+changed: [disposable]
+
+PLAY RECAP *********************************************************************
+disposable                 : ok=2    changed=2    unreachable=0    failed=0    skipped=0    rescued=0    ignored=1
+

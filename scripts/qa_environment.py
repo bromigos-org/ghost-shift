@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from agentlib import projects, qa_prepare, runtime
+from agentlib import brokerclient, config, homes, projects, qa_prepare, runtime
 from agentlib.github import GitHub, GitHubError
 
 MAX_BUNDLE = 32 * 1024 * 1024
@@ -42,8 +42,9 @@ def source() -> Source:
 
 
 def prepare(origin: Source, github: GitHub, destination: Path) -> str:
-    prefix = f'repos/{origin.owner}/{origin.repo}'
-    if github.get(prefix + '/commits/' + origin.sha).get('sha') != origin.sha:
+    if homes.on_forge(github, origin.repo) and not brokerclient.run_pass('FORGE_READ_PASS_FILE'):
+        raise qa_prepare.Unavailable("the profile's repository lives on the lab's forge, and this run has no pass to read it there")
+    if github.commit(origin.owner, origin.repo, origin.sha).get('sha') != origin.sha:
         raise qa_prepare.Unavailable('source SHA is not a commit in the mapped repository')
     recipe = qa_prepare.RECIPES[origin.profile]
     with tempfile.TemporaryDirectory(prefix='qa-manifests-', dir=destination.parent) as folder:
@@ -130,10 +131,26 @@ def publish(origin: Source, activation: Path) -> Path:
         env = {key: value for key, value in os.environ.items() if key in ('PATH', 'DOCKER_HOST')}
         env['DOCKER_CONFIG'] = config
         for arguments, stdin in [(['login', 'ghcr.io', '--username', user, '--password-stdin'], token), (['push', tagged], None)]:
+            phase = arguments[0]
             try:
-                subprocess.run(['docker', *arguments], input=stdin, capture_output=True, text=True, check=True, timeout=1200, env=env)
-            except (OSError, subprocess.SubprocessError) as error:
-                raise qa_prepare.Unavailable('registry login or push unavailable') from error
+                subprocess.run(['docker', *arguments], input=stdin, capture_output=True, text=True,
+                               encoding='utf-8', errors='replace', check=True, timeout=1200, env=env)
+            except subprocess.TimeoutExpired:
+                raise qa_prepare.Unavailable(f'registry publication phase={phase} class=timeout') from None
+            except OSError:
+                raise qa_prepare.Unavailable(f'registry publication phase={phase} class=launch') from None
+            except subprocess.CalledProcessError as error:
+                # Only fixed categories leave this boundary; daemon output may contain credentials.
+                stderr = (error.stderr or '')[:8192].lower()
+                category = next((name for name, phrases in (
+                    ('authentication', ('unauthorized:', 'authentication required')),
+                    ('authorization', ('denied:', 'forbidden', 'insufficient_scope')),
+                    ('rate_limit', ('toomanyrequests', 'too many requests')),
+                    ('network', ('i/o timeout', 'tls handshake timeout', 'connection refused',
+                                 'connection reset', 'no such host', 'x509:')),
+                ) if any(phrase in stderr for phrase in phrases)), 'unknown')
+                raise qa_prepare.Unavailable(
+                    f'registry publication phase={phase} class=exit exit={error.returncode} category={category}') from None
     info = verify_image(tagged, origin.profile, data['key'])
     candidates = [digest for digest in info.get('RepoDigests', []) if digest.startswith(image + '@') and qa_prepare.IMAGE.fullmatch(digest)]
     if len(candidates) != 1:
@@ -157,7 +174,7 @@ def main() -> None:
         case ['resolve']:
             runtime.set_output('repo', origin.repo)
         case ['prepare']:
-            digest = prepare(origin, GitHub(runtime.env('GH_TOKEN')), bundle)
+            digest = prepare(origin, homes.by_pass(GitHub(runtime.env('GH_TOKEN')), config.load()), bundle)
             runtime.set_output('bundle_sha256', digest)
         case ['build']:
             build(origin, bundle, runtime.env('EXPECTED_SHA256'))

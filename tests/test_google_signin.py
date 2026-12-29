@@ -242,7 +242,7 @@ class SignIn(unittest.TestCase):
         self.assertEqual(code, 0, printed)
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.opened[0]).query))
         self.assertEqual(query["scope"], "openid email https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive "
-                                         "https://www.googleapis.com/auth/meetings.space.readonly")
+                                         "https://www.googleapis.com/auth/meetings.space.readonly https://www.googleapis.com/auth/meetings.space.created")
         self.assertNotIn("gmail", self.opened[0])
         self.assertEqual(self.fakes.kv["customer_data"], '{"none":true}')
         refresh, _email = google_signin.check(self.fakes.answer, "example.com")
@@ -414,13 +414,13 @@ class PersonalAccount(unittest.TestCase):
         return {"refresh_token": REFRESH, "scope": ALL, "id_token": f"eyJhbGciOiJSUzI1NiJ9.{part}.c2ln"}
 
     def test_only_that_address_verified(self):
-        mine = ("nick.personal@personal.example",)
-        self.assertEqual(google_signin.check(self.token("Nick.Personal@personal.example"), "", accounts=mine)[0], REFRESH)
-        for wrong in (self.token("someone@personal.example"), self.token("nick.personal@personal.example", verified=False)):
+        mine = ("pat.personal@example.com",)
+        self.assertEqual(google_signin.check(self.token("Pat.Personal@example.com"), "", accounts=mine)[0], REFRESH)
+        for wrong in (self.token("someone@example.com"), self.token("pat.personal@example.com", verified=False)):
             with self.assertRaises(google_signin.SignInError):
                 google_signin.check(wrong, "", accounts=mine)
 
     def test_the_consent_page_hints_at_the_one_address(self):
-        url = google_signin.consent_url("id", "http://127.0.0.1:1/", "c", "s", "", accounts=("nick.personal@personal.example",))
+        url = google_signin.consent_url("id", "http://127.0.0.1:1/", "c", "s", "", accounts=("pat.personal@example.com",))
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-        self.assertEqual((query.get("hd"), query["login_hint"]), (None, "nick.personal@personal.example"))
+        self.assertEqual((query.get("hd"), query["login_hint"]), (None, "pat.personal@example.com"))

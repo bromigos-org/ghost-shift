@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -26,7 +27,7 @@ from fake_github import own_business, own_policy  # noqa: F401  (this repository
 import account_ticket
 import account_token
 import plan
-from agentlib import brokerclient, config
+from agentlib import brokerclient, config, sealed
 
 IDENTITY = "aGVhZGVy.Y2xhaW1z.c2lnbmF0dXJl"
 ACCOUNT = "claude-token-" + "t" * 40
@@ -286,7 +287,7 @@ class Redeem(unittest.TestCase):
 
 
 class WaitsOutARestart(unittest.TestCase):
-    """EXAMPLE-650: a broker that restarts during a job's ticket exchange is
+    """ticket 650: a broker that restarts during a job's ticket exchange is
     waited out for the job's patience (8 minutes, not the old two), and a
     refusal still ends it at once."""
 
@@ -391,6 +392,18 @@ class AskForATicket(unittest.TestCase):
             self.assertIn(words, str(error))
         self.assertEqual(self.slept, [])
 
+    def test_a_repository_whose_place_is_not_known_is_said_on_the_ticket_and_not_tried_again(self):
+        from agentlib import failcause, infrahold
+        for error, said in (("home_not_known", "the tick has not said it"), ("home_without_forge", "the broker has no forge for this business")):
+            self.broker.queue(409, {"error": error})
+            seen = len(self.broker.seen)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(brokerclient.NoToken) as refused:
+                account_ticket.ask_ticket(self.broker.url, IDENTITY, "author", repository="example-org/app", issue=4, sleep=self.slept.append)
+            self.assertIn(said, str(refused.exception))
+            self.assertEqual(len(self.broker.seen), seen + 1)
+            self.assertEqual(failcause.classify(f"##[error]{refused.exception}"), "home_unknown")
+            self.assertEqual(infrahold.path_of("home_unknown", "app", ""), "repo:app", "that repository's starts wait, no other's")
+
     def test_an_account_held_at_its_limit_is_said_plainly_and_not_tried_again(self):
         """A run of a business that shares the account reported its limit
         (broker/holds.py): no ticket until the reset, in words."""
@@ -403,18 +416,91 @@ class AskForATicket(unittest.TestCase):
         self.broker.queue(409, {"error": "account_held", "account": "2; rm", "until": "soon"})
         self.assertIn("holds this account at its usage limit", str(self.ask()[0]))
 
+    def minted(self):
+        """A stand-in for the job's `lambda: identity_token(broker)`: a new
+        identity token each time it is called."""
+        made = []
+
+        def mint():
+            made.append(f"aGVhZGVy.bWludGVk{len(made)}.c2lnbmF0dXJl")
+            return made[-1]
+        return mint, made
+
+    def ask_minting(self, mint, purpose="author"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                return account_ticket.ask_ticket(self.broker.url, mint, purpose, sleep=self.slept.append, identity=mint), out.getvalue()
+            except brokerclient.NoToken as error:
+                return error, out.getvalue()
+
     def test_a_broker_that_cannot_verify_is_tried_again_then_given_up(self):
+        mint, _made = self.minted()
         self.broker.queue(503, {"error": "unavailable"})
         self.broker.queue(200, {"ticket": TICKET, "expires_at": 1})
-        answer, _ = self.ask()
+        answer, _ = self.ask_minting(mint)
         self.assertEqual((answer[0], self.slept), (TICKET, [5]))
         for _ in range(len(brokerclient.waits(brokerclient.PATIENCE_SECONDS)) + 1):
             self.broker.queue(503, {"error": "unavailable"})
         self.slept.clear()
-        error, printed = self.ask()
+        error, printed = self.ask_minting(mint)
         self.assertIsInstance(error, brokerclient.NoToken)
         self.assertIn("not usable", str(error))
         self.assertEqual(self.slept, brokerclient.waits(brokerclient.PATIENCE_SECONDS))
+
+    def test_a_try_after_the_brokers_own_503_carries_a_new_identity_token(self):
+        """ticket 1819 (agents run 48015278989): the broker read the token,
+        took it, then answered 503 (store_403); the same token sent again
+        was refused as replayed_token on every try. Each try now mints one."""
+        mint, made = self.minted()
+        self.broker.queue(503, {"error": "unavailable", "reason": "store_403"})
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1})
+        answer, _ = self.ask_minting(mint)
+        self.assertEqual((answer[0], self.slept), (TICKET, [5]))
+        sent = [seen["authorization"] for seen in self.broker.seen]
+        self.assertEqual(sent, [f"Bearer {made[0]}", f"Bearer {made[1]}"])
+        self.assertNotEqual(sent[0], sent[1], "the second try carries a new token, never the one the broker took")
+
+    def test_a_token_that_cannot_be_minted_again_is_not_sent_again_after_the_brokers_own_503(self):
+        self.broker.queue(503, {"error": "unavailable", "reason": "store_403"})
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1})
+        error, printed = self.ask()
+        self.assertIsInstance(error, brokerclient.NoToken)
+        self.assertIn("answered 503 (store_403)", str(error))
+        self.assertIn("Not tried again", str(error))
+        self.assertEqual((len(self.broker.seen), self.slept, printed), (1, [], ""))
+        # The lab's front without a broker behind it (no JSON) never saw the token: that is still waited out.
+        self.broker.answers.clear()
+        self.broker.seen.clear()
+        self.broker.queue(503, b"<html>Service Unavailable</html>")
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1})
+        answer, _ = self.ask()
+        self.assertEqual((answer[0], self.slept), (TICKET, [5]))
+        self.assertEqual([seen["authorization"] for seen in self.broker.seen], [f"Bearer {IDENTITY}"] * 2)
+
+    def test_a_broker_that_is_restarting_is_waited_out_and_said(self):
+        """ticket 401: a broker that has begun stopping answers 503
+        `restarting` before it reads the request, so even a bearer that
+        cannot be minted again is sent again, and the log says why."""
+        self.broker.queue(503, {"error": "restarting", "reason": "restarting"})
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1})
+        answer, printed = self.ask()
+        self.assertEqual((answer[0], self.slept), (TICKET, [5]))
+        self.assertIn("it is restarting (it answered 503 restarting", printed)
+        self.assertIn("answered after 5 s of waiting", printed)
+        self.assertEqual([seen["authorization"] for seen in self.broker.seen], [f"Bearer {IDENTITY}"] * 2)
+        # Still restarting when the patience is spent: the error says so, for the card.
+        self.broker.answers.clear()
+        self.slept.clear()
+        for _ in range(len(brokerclient.waits(brokerclient.PATIENCE_SECONDS)) + 1):
+            self.broker.queue(503, {"error": "restarting", "reason": "restarting"})
+        error, _ = self.ask()
+        self.assertIsInstance(error, brokerclient.NoToken)
+        self.assertTrue(error.restarting)
+        self.assertIn("it is restarting", str(error))
+        self.broker.answers.clear()
+        self.broker.queue(503, {"error": "unavailable", "reason": "store_403"})
+        self.assertFalse(self.ask()[0].restarting, "any other 503 is not a restart")
 
     def test_an_answer_that_is_not_a_ticket(self):
         for body in ({"ticket": "short"}, {"ticket": TICKET + "x"}, {"ticket": TICKET[:-1] + "="}, {"ticket": 5}, {"token": ACCOUNT}, b"not json", {"ticket": "a b" + TICKET[3:]}):
@@ -453,6 +539,14 @@ class IdentityToken(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Authorization"), f"Bearer {REQUEST_TOKEN}")
         self.assertEqual(seen[0].get_method(), "GET")
 
+    def test_on_the_forge_each_is_asked_for_with_a_word_of_its_own(self):
+        for says in ("AGENT_RUN_PLACE", "FORGEJO_ACTIONS", "GITEA_ACTIONS"):
+            with mock.patch.dict(os.environ, {says: "forge" if says == "AGENT_RUN_PLACE" else "true"}):
+                asked = [self.ask((200, {"value": IDENTITY}))[1][0].full_url for _ in range(2)]
+            for url in asked:
+                self.assertRegex(url, r"&audience=http%3A%2F%2Fbroker\.example%3A8080%23[0-9a-f]{32}\Z")
+            self.assertNotEqual(*asked)
+
     def test_a_job_without_the_permission_is_told_so(self):
         for variables in ({}, {"ACTIONS_ID_TOKEN_REQUEST_URL": REQUEST_URL}, {"ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN}):
             error, seen, _ = self.ask((200, {"value": IDENTITY}), environment=variables)
@@ -464,6 +558,30 @@ class IdentityToken(unittest.TestCase):
         error, seen, _ = self.ask((200, {"value": IDENTITY}), environment={"ACTIONS_ID_TOKEN_REQUEST_URL": "http://runner.example.invalid/x", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN})
         self.assertIsInstance(error, brokerclient.NoToken)
         self.assertEqual(seen, [])
+
+    # As runner 13 hands it on from Forgejo 15.0.13, which builds it from its public address.
+    FORGE = {"AGENT_RUN_PLACE": "forge", "FORGE_INTERNAL_URL": "http://forgejo-http.forgejo-example.svc.cluster.local:3000", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN,
+             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://forge.example.invalid/api/actions/_apis/pipelines/workflows/41/idtoken?placeholder=true"}
+
+    def test_on_the_forge_it_asks_inside_the_cluster(self):
+        token, seen, _ = self.ask((200, {"value": IDENTITY}), environment=self.FORGE)
+        self.assertEqual(token, IDENTITY)
+        asked, _, word = seen[0].full_url.rpartition("%23")        # the forge's own: a word behind the audience
+        self.assertEqual(asked, "http://forgejo-http.forgejo-example.svc.cluster.local:3000/api/actions/_apis/pipelines/workflows/41/idtoken?placeholder=true"
+                                "&audience=http%3A%2F%2Fbroker.example%3A8080")
+        self.assertRegex(word, r"\A[0-9a-f]{32}\Z")
+
+    def test_only_the_forge_s_own_address_inside_and_only_on_the_forge(self):
+        for change in ({"FORGE_INTERNAL_URL": "http://elsewhere.svc.cluster.local:3000"}, {"FORGE_INTERNAL_URL": "http://forgejo-http.forgejo-example.svc.cluster.local:3000@else"},
+                       {"FORGE_INTERNAL_URL": "http://forgejo-http.forgejo-example.svc.cluster.local:3000/x"}, {"FORGE_INTERNAL_URL": "https://forge.else.invalid"},
+                       {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://forge.example.invalid/api/v1/user?placeholder=true"}, {"ACTIONS_ID_TOKEN_REQUEST_URL": "http://forge.example.invalid/x"}):
+            error, seen, _ = self.ask((200, {"value": IDENTITY}), environment={**self.FORGE, **change})
+            self.assertIsInstance(error, brokerclient.NoToken, change)
+            self.assertEqual(seen, [], change)
+        # At GitHub the variable means nothing; on the forge without it, its public address stands.
+        for change in ({"AGENT_RUN_PLACE": ""}, {"FORGE_INTERNAL_URL": ""}):
+            _, seen, _ = self.ask((200, {"value": IDENTITY}), environment={**self.FORGE, **change})
+            self.assertTrue(seen[0].full_url.startswith("https://forge.example.invalid/api/actions/"), change)
 
     def test_an_answer_without_a_token(self):
         for answer in ((200, {}), (200, {"value": "not a jwt"}), (200, {"value": 5}), (401, {"value": IDENTITY}), (500, {}), OSError("down")):
@@ -489,14 +607,25 @@ class Steps(unittest.TestCase):
 
         self.answer = answer
 
-    def run_step(self, module, source="broker", **changes):
-        cfg = config.parse(fx.BUSINESS + f"\naccounts:\n  source: {source}\n")
+    def run_step(self, module, source="broker", business_extra="", **changes):
+        cfg = config.parse(fx.BUSINESS + f"\naccounts:\n  source: {source}\n" + business_extra)
         variables = {"AGENT_BROKER_URL": self.broker.url, "GITHUB_OUTPUT": self.output, "AGENTS_ENABLED": "true",
                      "GITHUB_REPOSITORY": f"{fx.ORG}/{fx.CONTROL}", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": fx.OWNER, "GITHUB_TRIGGERING_ACTOR": fx.OWNER}
+        variables["RUNNER_TEMP"] = self.dir.name
         if module is account_ticket:
             variables.update({"ACTIONS_ID_TOKEN_REQUEST_URL": REQUEST_URL, "ACTIONS_ID_TOKEN_REQUEST_TOKEN": REQUEST_TOKEN, "TICKET_PURPOSE": "author"})
+            shutil.rmtree(os.path.join(self.dir.name, "sealed-out"), ignore_errors=True)
         else:
-            variables["ACCOUNT_TICKET"] = TICKET
+            # The ticket job's sealed file, as the step before fetched it
+            # (agentlib/sealed.py): never a ticket in the step's env.
+            changes = dict(changes)
+            ticket = changes.pop("ACCOUNT_TICKET", TICKET)
+            folder = os.path.join(self.dir.name, "sealed-ticket")
+            shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "sealed.json"), "w", encoding="utf-8") as handle:
+                json.dump({"ticket": ticket}, handle)
+            variables["ACCOUNT_TICKET_SHA256"] = sealed.sha256(os.path.join(folder, "sealed.json"))
         variables.update(changes)
         if os.path.exists(self.output):
             os.remove(self.output)
@@ -521,13 +650,63 @@ class Steps(unittest.TestCase):
         self.broker.queue(200, {"ticket": TICKET, "expires_at": 1800000000})
         code, printed, written = self.run_step(account_ticket)
         self.assertEqual(code, 0)
-        self.assertEqual(written, f"ticket={TICKET}\n")
-        self.assertNotIn(TICKET, printed)
-        # The identity token is masked; the ticket cannot be (see the script).
-        self.assertEqual([line for line in printed.splitlines() if line.startswith("::add-mask::")], [f"::add-mask::{IDENTITY}"])
+        # The step outputs say which slot and the sealed file's hash: never the ticket.
+        path = os.path.join(self.dir.name, "sealed-out", "sealed.json")
+        self.assertRegex(written, rf"\Aticket=ticket\nticket_sha256={sealed.sha256(path)}\nsuffix=[0-9a-f]{{16}}\n\Z")
+        self.assertNotIn(TICKET, written)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), {"ticket": TICKET})
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
+        # Both the identity token and the ticket are masked, and nothing else prints the ticket.
+        self.assertEqual([line for line in printed.splitlines() if line.startswith("::add-mask::")], [f"::add-mask::{IDENTITY}", f"::add-mask::{TICKET}"])
+        self.assertEqual(printed.count(TICKET), 1)
         self.assertEqual(printed.count(IDENTITY), 1)
         self.assertIn("2027-01-15 08:00 UTC", printed)
         self.assertEqual(self.broker.seen, [{"path": "/v1/ticket", "authorization": f"Bearer {IDENTITY}", "body": b'{"purpose": "author"}'}])
+
+    # A run on the lab's own forge (docs/security.md, "A model's run on the forge"): registered, then claimed by its pod.
+    # Its own, empty: these tests run on the lab's forge too, whose runners set one.
+    FORGE = {"AGENT_RUN_PLACE": "forge", "FORGE_INTERNAL_URL": "", "GITHUB_REPOSITORY": f"{fx.ORG}/ghost-runs", "GITHUB_ACTOR": "forge-engine", "GITHUB_TRIGGERING_ACTOR": "forge-engine",
+             "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "1", "TICKET_PURPOSE": "author", "RUN_JOB": "agent", "ACTIONS_RUNTIME_TOKEN": "am9i.dG9rZW4.c2ln"}
+
+    def test_on_the_forge_the_first_job_registers_the_run_and_holds_no_ticket(self):
+        self.broker.queue(200, {"registered": True, "expires_at": 1800000000})
+        code, printed, written = self.run_step(account_ticket, **self.FORGE, RUN_ACCOUNT="2")
+        self.assertEqual((code, written, os.path.exists(os.path.join(self.dir.name, "sealed-out"))), (0, "", False), printed)
+        self.assertEqual(json.loads(self.broker.seen[0]["body"]), {"purpose": "author", "account": 2, "job": "agent"})
+        self.assertIn("registered this run for `author` on account 2", printed)
+        for changes, queued, said in (({"RUN_ACCOUNT": ""}, None, "RUN_ACCOUNT is not"), ({"RUN_ACCOUNT": "0"}, None, "RUN_ACCOUNT is not"), ({"RUN_ACCOUNT": "2", "RUN_JOB": ""}, None, "RUN_JOB is not"),
+                                      ({"RUN_ACCOUNT": "2"}, (403, {"error": "forbidden"}), "did not register this run"),
+                                      ({"RUN_ACCOUNT": "2"}, (200, {}), "without saying that this run is registered"),
+                                      ({"RUN_ACCOUNT": "2"}, (200, {"ticket": TICKET, "expires_at": 1800000000}), "without saying that this run is registered")):
+            if queued:
+                self.broker.queue(*queued)
+            code, printed, written = self.run_step(account_ticket, **dict(self.FORGE, **changes))
+            self.assertEqual((code, written), (1, ""), changes)
+            self.assertIn(said, printed)
+
+    def test_on_the_forge_the_model_s_pod_claims_the_run_with_its_own_token(self):
+        pod = os.path.join(self.dir.name, "pod-token")
+        with open(pod, "w", encoding="ascii") as handle:
+            handle.write(IDENTITY + "\n")
+        forge = dict(self.FORGE, AGENT_POD_TOKEN_FILE=pod)
+        self.broker.queue(503, {"error": "unavailable"})
+        self.broker.queue(200, {"token": ACCOUNT})
+        code, printed, written = self.run_step(account_token, **forge)
+        self.assertEqual((code, written), (0, f"token={ACCOUNT}\n"), printed)
+        self.assertEqual([(seen["path"], seen["authorization"], json.loads(seen["body"])) for seen in self.broker.seen],
+                         [("/v1/redeem", f"Bearer {IDENTITY}", {"run_id": "41", "run_attempt": "1", "purpose": "author", "job_token": "am9i.dG9rZW4.c2ln"})] * 2,
+                         "a broker that could not check the pod is asked again")
+        self.assertTrue(printed.startswith("::add-mask::am9i.dG9rZW4.c2ln") and f"::add-mask::{IDENTITY}" in printed)
+        for changes, queued, said in (({}, (403, {"error": "forbidden"}), "refused this pod's claim"), ({}, (409, {"error": "not_registered"}), "no such run waiting"),
+                                      ({"AGENT_POD_TOKEN_FILE": pod + "-none"}, None, "own token could not be read"), ({"TICKET_PURPOSE": ""}, None, "TICKET_PURPOSE"),
+                                      ({"ACTIONS_RUNTIME_TOKEN": ""}, None, "ACTIONS_RUNTIME_TOKEN is not")):
+            if queued:
+                self.broker.queue(*queued)
+            code, printed, written = self.run_step(account_token, **dict(forge, **changes))
+            self.assertEqual((code, written), (1, ""), changes)
+            self.assertIn(said, printed)
 
     def test_the_ticket_step_fails_closed(self):
         cases = (
@@ -555,6 +734,50 @@ class Steps(unittest.TestCase):
             self.assertEqual(written, "", "no output at all without a ticket")
             if not answer:
                 self.assertEqual(self.broker.seen, [], words)
+
+    EVENTS_APP = "example-lab-events[bot]"
+    APP_START = {"TICKET_PURPOSE": "desk", "GITHUB_ACTOR": EVENTS_APP, "GITHUB_TRIGGERING_ACTOR": EVENTS_APP,
+                 "DESK_REQUEST_ID": "dsr_" + "ab" * 12, "DESK_SESSION_ANCHOR": ""}
+
+    def test_a_desk_the_broker_started_with_the_events_app_gets_its_ticket(self):
+        """2026-12-10, run 48657064916 (`bromigos desk sign-in`): the lab's
+        broker dispatched the desk with the events App, prepare took the
+        owner's signed start, and this step refused it as no person in
+        allowed_actors. The events App named in business.yml, with the
+        start request prepare checked, now asks; the broker spends the
+        request once."""
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1800000000})
+        code, printed, written = self.run_step(account_ticket, business_extra=f'events:\n  app: "{self.EVENTS_APP}"\n', **self.APP_START)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("ticket=ticket", written)
+        self.assertEqual(json.loads(self.broker.seen[0]["body"]), {"purpose": "desk", "desk_request": self.APP_START["DESK_REQUEST_ID"]})
+        # a join by the calendar the same way
+        self.broker.seen.clear()
+        self.broker.queue(200, {"ticket": TICKET, "expires_at": 1800000000})
+        code, printed, _written = self.run_step(account_ticket, business_extra=f'events:\n  app: "{self.EVENTS_APP}"\n',
+                                                **{**self.APP_START, "DESK_REQUEST_ID": "dsj_" + "cd" * 12})
+        self.assertEqual(code, 0, printed)
+
+    def test_only_the_events_app_and_only_for_a_desk_start(self):
+        """Exactly the business's events App, for the desk's purpose, with a
+        start request: never another App, another purpose, or no request."""
+        named = f'events:\n  app: "{self.EVENTS_APP}"\n'
+        other = "someone-else-app[bot]"
+        cases = (
+            ("", self.APP_START, "may not start this workflow"),                       # no events App in business.yml
+            (named, {**self.APP_START, "GITHUB_ACTOR": other, "GITHUB_TRIGGERING_ACTOR": other}, "may not start this workflow"),
+            (named, {**self.APP_START, "GITHUB_TRIGGERING_ACTOR": fx.OWNER}, "may not start this workflow"),
+            (named, {**self.APP_START, "TICKET_PURPOSE": "author"}, "may not start this workflow"),
+            (named, {**self.APP_START, "DESK_REQUEST_ID": ""}, "named neither"),
+            (named, {**self.APP_START, "DESK_REQUEST_ID": "dsr_short"}, "named neither"),
+        )
+        for extra, changes, words in cases:
+            self.broker.answers.clear()
+            self.broker.seen.clear()
+            code, printed, written = self.run_step(account_ticket, business_extra=extra, **changes)
+            self.assertEqual(code, 1, (changes, printed))
+            self.assertIn(words, printed, changes)
+            self.assertEqual((written, self.broker.seen), ("", []), changes)
 
     def test_the_token_step_masks_the_ticket_then_the_token(self):
         self.broker.queue(200, {"token": ACCOUNT})
@@ -624,8 +847,9 @@ class Steps(unittest.TestCase):
         its retries and when the broker last started."""
         started = "2026-12-02T10:29:26Z"
         with mock.patch.object(account_token, "broker_started_at", lambda _broker: started):
-            # The broker restarting: 503, then the token.
-            self.broker.queue(503, {"error": "unavailable"})
+            # The broker restarting: the lab's front answers 503 (no JSON: no
+            # broker saw the ticket), then the token.
+            self.broker.queue(503, b"no available server")
             self.broker.queue(200, {"token": ACCOUNT})
             code, printed, _written = self.run_step(account_token)
             self.assertEqual(code, 0)
@@ -637,10 +861,18 @@ class Steps(unittest.TestCase):
             self.assertIn(f"redeem outcome=refused retries=0 broker_started_at={started}", printed.splitlines())
             # A broker that never came back within the window.
             for _ in range(len(brokerclient.waits(brokerclient.PATIENCE_SECONDS)) + 1):
-                self.broker.queue(503, {"error": "unavailable"})
+                self.broker.queue(503, b"no available server")
             code, printed, _written = self.run_step(account_token)
             self.assertEqual(code, 1)
             self.assertIn(f"redeem outcome=unreachable retries={len(brokerclient.waits(brokerclient.PATIENCE_SECONDS))} broker_started_at={started}", printed.splitlines())
+            # The broker's own 503 came after it read the one-time ticket: never sent again.
+            self.broker.answers.clear()
+            self.broker.queue(503, {"error": "unavailable"})
+            self.broker.queue(200, {"token": ACCOUNT})
+            code, printed, _written = self.run_step(account_token)
+            self.assertEqual(code, 1)
+            self.assertIn(f"redeem outcome=failed retries=0 broker_started_at={started}", printed.splitlines())
+            self.broker.answers.clear()
             # A redeem that went through at once prints no such line.
             self.broker.queue(200, {"token": ACCOUNT})
             code, printed, _written = self.run_step(account_token)
@@ -686,7 +918,7 @@ class Steps(unittest.TestCase):
         anchor = "github:1475073738#7"
         self.broker.queue(200, {"ticket": TICKET, "expires_at": 1800000000})
         code, printed, written = self.run_step(account_ticket, GITHUB_EVENT_PATH=self.event_file({"repo": "app", "session_anchor": anchor}))
-        self.assertEqual((code, written), (0, f"ticket={TICKET}\n"))
+        self.assertEqual((code, written.splitlines()[0]), (0, "ticket=ticket"))
         self.assertEqual(json.loads(self.broker.seen[0]["body"]), {"purpose": "author", "session_anchor": anchor})
         self.assertIn(anchor, printed)
 
@@ -707,7 +939,7 @@ class Steps(unittest.TestCase):
     def test_a_hand_run_of_a_page_job_names_its_own_issue(self):
         """A hand dispatch of schedule.yml names no anchor (only the planner
         knows it): the job's own issue, as its prepare job found it, so the
-        run gets a session grant and writes its page (EXAMPLECO's first hand
+        run gets a session grant and writes its page (NORTHWIND's first hand
         run, 47025673808, wrote none)."""
         own = "github:1475073738#42"
         for inputs, sent in (({"schedule": "pipeline"}, own), ({"schedule": "pipeline", "session_anchor": ""}, own),
@@ -756,6 +988,23 @@ class Steps(unittest.TestCase):
         with open(os.path.join(self.dir.name, "agent-session", "grant.json"), encoding="utf-8") as handle:
             self.assertNotIn("gcp", json.load(handle))
 
+    def test_what_a_run_may_ask_about_the_lab_is_kept(self):
+        path = os.path.join(self.dir.name, "agent-session", "grant.json")
+        for given, kept in ((["apps", "metric"], ["apps", "metric"]), ([], None), ("apps", None), (["Rm -rf"], None), ([1], None), (["x"] * 21, None), (True, None)):
+            self.broker.answers.clear()
+            self.broker.queue(200, {"token": ACCOUNT, "session": {"grant": "S" * 43, "url": "http://b:8084", "expires_at": 1, "anchor": "github:1#7", "lab": given}})
+            self.run_step(account_token, RUNNER_TEMP=self.dir.name)
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle).get("lab"), kept, given)
+
+    def test_the_words_about_the_pages_reach_the_tool(self):
+        for name, given, kept in (("index", False, False), ("index", True, None), ("index", "no", None), ("links", True, True), ("links", False, None), ("links", 1, None)):
+            self.broker.answers.clear()
+            self.broker.queue(200, {"token": ACCOUNT, "session": {"grant": "S" * 43, "url": "http://b:8084", "expires_at": 1, "anchor": "github:1#7", name: given}})
+            self.run_step(account_token, RUNNER_TEMP=self.dir.name)
+            with open(os.path.join(self.dir.name, "agent-session", "grant.json"), encoding="utf-8") as handle:
+                self.assertIs(json.load(handle).get(name), kept)
+
     def test_no_session_grant_or_a_bad_one_leaves_nothing(self):
         path = os.path.join(self.dir.name, "agent-session", "grant.json")
         good = {"grant": "S" * 43, "url": "http://b:8084", "expires_at": 1, "anchor": "github:1#7"}
@@ -774,7 +1023,7 @@ class Steps(unittest.TestCase):
         is sent: a broker image from before the grant would refuse it."""
         event = self.event_file({"repo": "app", "issue": "12"})
         self.broker.queue(200, {"ticket": TICKET, "expires_at": 1800000000})
-        code, printed, _ = self.run_step(account_ticket, GITHUB_EVENT_PATH=event, EGRESS_TARGET="bromigos-agents-shell", GITHUB_REPOSITORY_OWNER=fx.ORG)
+        code, printed, _ = self.run_step(account_ticket, GITHUB_EVENT_PATH=event, EGRESS_TARGET="example-agents-shell", GITHUB_REPOSITORY_OWNER=fx.ORG)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(self.broker.seen[0]["body"]), {"purpose": "author", "repository": f"{fx.ORG}/app", "issue": 12})
         self.assertIn(f"{fx.ORG}/app", printed)

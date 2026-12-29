@@ -1,4 +1,4 @@
-"""A ledger read once a step, then only what changed (EXAMPLE-1276).
+"""A ledger read once a step, then only what changed.
 
 On 3 Dec 2026 the work runs' prepare and publish steps spent about 1,230 of
 the workflow token's 5,000 calls an hour reading whole ledger issues again (two months of the Reviews and Runs ledgers, a page
@@ -162,6 +162,57 @@ class Reread(Base):
         self.read()
         self.read()[0]["body"] = "changed by a reader"
         self.assertNotEqual(self.read()[0]["body"], "changed by a reader")
+
+
+class OnceAJob(Base):
+    """2026-12-23: Act took the tick's ledgers file, its copy of the Plane ledger was 41 minutes old, and each of six
+    filings read that ledger whole from GitHub, a minute each: cut off at the job's 25 minutes."""
+
+    def setUp(self):
+        super().setUp()
+        self.said = []
+        lines = [dict(e, seq=n + 1) for n, e in enumerate(ledgerstore.mirror_lines([self.start], {RUNS_ISSUE: f"Runs {ledgerstore.months_back(NOW, 1)[0]}"}))]
+        months = ledgerstore.months_back(NOW, 2)
+        part = {"schema": 1, "ledger": "runs", "months": months, "fetched_at": markers.iso(NOW), "lines": lines,
+                "complete": {"at": markers.iso(NOW - timedelta(hours=25)), "watermark": self.start["id"], "months": months}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "ledgers.json")
+            with open(path, "w", encoding="ascii") as handle:
+                json.dump({"schema": 2, "run": 4242, "job": "tick", "ledgers": {"runs": part}}, handle)
+            self.assertEqual(ledgerread.use_file(path, 4242, job="tick", say=self.said.append), "fetched")
+
+    def test_a_job_with_many_filings_and_an_old_copy_reads_the_ledger_from_github_once(self):
+        self.assertIsNone(ledgerread._MEMO, "the strict reads stay GitHub's of now")
+        first = [c["id"] for c in self.read()]
+        for n in range(6):
+            # Each filing writes a line of its own, and the next one must see it, whatever the issue list says yet.
+            for issue in self.gh.control_issues:
+                issue["updated_at"] = markers.iso(NOW - timedelta(days=2))
+            self.gh.comment_map[(CONTROL, RUNS_ISSUE)].append(stamped(fx.started("app", 20 + n), 30_000 + n, datetime.now(timezone.utc)))
+            self.assertEqual([c["id"] for c in self.read()], first + [30_000 + k for k in range(n + 1)])
+        whole = [since for number, since in self.count.reads if number == RUNS_ISSUE and since is None]
+        self.assertEqual((len(whole), len([1 for number, _s in self.count.reads if number == RUNS_ISSUE])), (1, 7))
+
+    def test_a_line_edited_meanwhile_is_seen_edited(self):
+        self.read()
+        edited = dict(self.start, body=self.start["body"] + " (edited)", updated_at=markers.iso(datetime.now(timezone.utc)))
+        comments = self.gh.comment_map[(CONTROL, RUNS_ISSUE)]
+        comments[comments.index(self.start)] = edited
+        (mine,) = [c for c in self.read() if c["id"] == self.start["id"]]
+        self.assertEqual(mine["updated_at"], edited["updated_at"])
+
+    def test_what_a_person_allowed_is_read_whole_each_time(self):
+        self.assertEqual(ledgerread.READ_EACH_TIME, ("grants", "unstick", "security_accepted", "admin_proposals"))
+        with mock.patch.object(ledgerread, "READ_EACH_TIME", ("runs",)):
+            self.read()
+            self.read()
+        self.assertEqual([since for number, since in self.count.reads if number == RUNS_ISSUE], [None, None])
+
+    def test_the_next_file_or_the_steps_end_forgets_it(self):
+        self.read()
+        self.assertTrue(ledgerread._WHOLE)
+        ledgerread.use_file("", 4242)
+        self.assertIsNone(ledgerread._WHOLE)
 
 
 class Checks(Base):

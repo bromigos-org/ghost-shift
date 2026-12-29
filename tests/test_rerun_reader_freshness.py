@@ -29,7 +29,7 @@ class AuthenticatedReaders(unittest.TestCase):
     def invoke(self, entry, *, user=fx.ACTIONS_BOT, historical=False, wrong=False, late=False):
         _name, comment, workflow, read = entry
         at = fx.NOW - timedelta(hours=72) if historical else fx.NOW
-        comment = dict(comment, user={"login": user}, created_at=markers.iso(at), updated_at=markers.iso(at))
+        comment = dict(comment, node_id="IC_1", user={"login": user}, created_at=markers.iso(at), updated_at=markers.iso(at))
         old = run(77, path=f".github/workflows/{workflow}", hours=72)
         fresh = dict(old, run_attempt=2, updated_at=markers.iso(fx.NOW - timedelta(hours=1) if late else fx.NOW),
                      head_branch="untrusted" if wrong else "main")

@@ -1,13 +1,14 @@
 """What a ticket needs of the machine it runs on, and what a stop says the
-machine lacked (the related change; docs/how-it-works.md, "What a ticket needs of
+machine lacked (ticket 1114; docs/how-it-works.md, "What a ticket needs of
 its lane").
 
 A ghost's run happens in the lab's shell: a sandbox whose way out is the
-lane's egress proxy, with no GPU and no device. Some tickets cannot be done
-there whatever the model does: a re-shoot whose build downloads a library
-from GitHub's release downloads (brodec #558 to #579, 2 Dec 2026: 17 runs of
-8 to 25 minutes, each stopped on the proxy's 403), a job that needs a GPU, a
-check on a real phone. Starting them spends a run and a review to learn what
+lane's egress proxy, with no GPU of its own and no device. Some tickets cannot be done
+there whatever the model does: a build whose downloads the proxy refuses
+(brodec #558 to #579, 2 Dec 2026: 17 runs of 8 to 25 minutes, each stopped on
+its 403 for a GitHub release; let through since 14 Dec), a program that runs
+on CUDA, a check on a real phone. A render or a painting is not one of them:
+the broker does it on the lab's GPUs (docs/media.md). Starting them spends a run and a review to learn what
 the text could have said.
 
     NEEDS        what a ticket may need: `github_downloads`, `network` (any
@@ -42,11 +43,11 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["NEEDS", "DEFAULT_LACKS", "LABEL_PREFIX", "text_needs", "stop_need", "route", "words", "STOP_HEADING"]
+__all__ = ["NEEDS", "DEFAULT_LACKS", "LABEL_PREFIX", "text_needs", "stop_need", "stop_tool", "route", "words", "STOP_HEADING"]
 
 NEEDS = ("github_downloads", "network", "gpu", "device", "tool", "memory")
 # What the lab's shell lacks unless business.yml says otherwise
-# (`environment.lacks`): its egress proxy refuses github.com (release
+# (`environment.lacks`): a new lane's egress proxy refuses github.com (release
 # downloads included), and it has no GPU and no device. `network`, `tool`
 # and `memory` are learned from a stop, never assumed.
 DEFAULT_LACKS = ("github_downloads", "gpu", "device")
@@ -56,10 +57,13 @@ STOP_HEADING = "The agent stopped without a pull request. Its reason:"
 
 _NEEDS_LINE = re.compile(r"(?im)^\s*needs:\s*([a-z_, ]{1,120})\s*$")
 # Plain cases a ticket's text names (title and body, case-insensitive). Kept
-# narrow on purpose: a ticket that only mentions a GPU in passing is not held.
+# narrow on purpose: a ticket that only mentions a GPU in passing is not held,
+# nor one that says it needs a GPU, which is most often a render or a painting,
+# and those go through the broker. One that must have a GPU in the shell itself
+# says CUDA or ROCm, or carries `needs: gpu`.
 _NEED_RULES = (
     ("github_downloads", re.compile(r"github\.com/[^\s`'\")]+/releases/download/|\bLK_CUSTOM_WEBRTC\b", re.I)),
-    ("gpu", re.compile(r"\b(?:needs?|requires?|on) (?:a |the )?(?:GPU|CUDA|ROCm)\b", re.I)),
+    ("gpu", re.compile(r"\b(?:needs?|requires?|on) (?:a |the )?(?:CUDA|ROCm)\b", re.I)),
     ("device", re.compile(r"\bon (?:a |the )?(?:real|physical) (?:device|phone|watch|tablet)\b|\badb (?:install|shell|push)\b", re.I)),
 )
 # What an environment's stop says, in the agent's own words, first match
@@ -111,10 +115,33 @@ def stop_need(text: str) -> tuple[str, str] | None:
     return None
 
 
+# The program a `tool` stop names, in the shapes its reasons take: a shell's
+# own "helm: command not found" (also "bash: helm: ..."), "`promtool` is not
+# installed" and "no `flutter` on the shell". A bare name only, never a path.
+_TOOL_NAMES = (
+    re.compile(r"(?<![\w./-])([A-Za-z][A-Za-z0-9_.+-]{0,40})`?:\s*command not found"),
+    re.compile(r"`([A-Za-z][A-Za-z0-9_.+-]{0,40})`\s+(?:is not installed|is not available|is missing|was not found)"),
+    re.compile(r"\bno `([A-Za-z][A-Za-z0-9_.+-]{0,40})`"),
+)
+
+
+def stop_tool(text: str) -> str:
+    """The program a stop says the machine lacked, by its bare name, or ''
+    (the shift doctor files one ticket per program)."""
+    text = str(text or "")
+    if STOP_HEADING in text:
+        text = text.split(STOP_HEADING, 1)[1]
+    for rule in _TOOL_NAMES:
+        found = rule.search(text)
+        if found:
+            return found.group(1)
+    return ""
+
+
 WORDS = {
-    "github_downloads": "GitHub's release downloads (the shell's egress refuses github.com)",
+    "github_downloads": "a GitHub address the shell's egress refuses (a release download or a repository)",
     "network": "an address outside the shell's egress list",
-    "gpu": "a GPU",
+    "gpu": "a GPU in the shell itself",
     "device": "a real device",
     "tool": "a program the shell does not have",
     "memory": "more memory than its sandbox size",

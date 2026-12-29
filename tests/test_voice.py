@@ -9,6 +9,7 @@ import math
 import os
 import struct
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -64,7 +65,8 @@ class Segments(unittest.TestCase):
 class Speaking(unittest.TestCase):
     def test_the_microphone_is_open_only_while_it_speaks_and_shuts_when_talked_over(self):
         muted = []
-        v = voice.Voice({"grant": "g" * 43, "url": "http://127.0.0.1:1"}, "vector", {"HOME": "/tmp"}, lambda *a: None, muted.append)
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        v = voice.Voice({"grant": "g" * 43, "url": "http://127.0.0.1:1"}, "vector", {"HOME": home}, lambda *a: None, muted.append)
         player = mock.Mock()
         player.poll.return_value = None
         with mock.patch.object(voice.subprocess, "Popen", return_value=player), mock.patch.object(voice.threading, "Thread"):

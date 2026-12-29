@@ -2,6 +2,7 @@ import copy
 import unittest
 
 from test_pagefile import PAGE, pagefile, store_pages
+from scratch import tearDownModule  # noqa: E402,F401  (removes the temp folders the helpers it uses made)
 
 
 class MapValidation(unittest.TestCase):

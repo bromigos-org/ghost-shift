@@ -6,7 +6,7 @@ A schedule file is front matter plus a prompt:
     name: Mission Control
     when: weekdays 07:00        # days + HH:MM in the business timezone
     tools: [github-read]        # `web`, `github-read`, `tracker-read` (and `lab-read`, a doctor's)
-    may_file: 0                 # most tickets one run may file
+    may_file: 0                 # most tickets one run may file; `all`: every new finding
     auto_start: false           # filed tickets also get the start label
     repos: any                  # where tickets may go: `any`, a list, or `projects` (projects.yml's active and maintained)
     visibility: any             # snapshot covers: any, private or public repositories
@@ -16,6 +16,7 @@ A schedule file is front matter plus a prompt:
     lab_repo: infra             # doctor only: the repository the lab is described in
     enabled: true               # optional: false keeps the job and never runs it (paused)
     lab_ignore: ["*other-co*"]  # doctor only: lab workloads it never reports (names or globs)
+    merge_queue_order: [a, b]   # doctor only: the repositories the lab merge queue drives next, in order (`merge_queue_next`)
     citations: false            # true: every claim line cites the snapshot, or is marked "Unverified:"
     model: local                # optional: `local` (the lab's models) or `frontier` (Claude); default business.yml schedule_model
     feeds: [https://...]        # optional, with `web`: public RSS/Atom feeds and forum listings, read before the model starts
@@ -39,15 +40,19 @@ A schedule file is front matter plus a prompt:
     control_digests: [own]      # optional: whose earlier digests `_control.json` holds (`own` = this job); default every job's
     page: true                  # optional: the job keeps one page of its own, named by its id, from pages/<id>.json (agentlib/pagefile.py)
     post: no_call               # optional, with page and calendar-read: on a day with no call, its short version in General with the page
+    tracker_asks: true          # optional, with page and tracker-read: the snapshot also holds the owner's requests (agentlib/asks.py)
+    follow_up_own: true         # optional, with tracker-read and file_to: tracker: the job follows up its own earlier tickets (agentlib/ownfollow.py)
     renders: ["repo:play-phone-*"]  # optional: our own renders (media manifest asset ids), as pictures; or a mapping per turn
     renders_max: 30             # optional, with renders: how many pictures a run fetches, 1 to 40 (default 6); the vision model sees them 6 at a time
     renders_focus: "..."        # optional, with renders: one extra thing the vision model is asked to say about each picture (at most 400 characters)
+    renders_rotate: true        # optional, with renders: each run (each round of its turn) takes the next renders_max of the matching renders, in turn
     option_sets: design/options # optional: this repository's folder of design option sets; each run picks the oldest set not yet picked (agentlib/optionsets.py)
     judge: repo:path#Heading    # optional, `model: local` with `renders`: the design judge scores each screen row of that table (agentlib/judgetable.py)
     drive: [<file id or link>]  # optional, with `drive-read`: documents of the business's Google Workspace to read (docs/google.md)
     google: [default, nick]     # optional, with calendar-read, drive-read or meeting-read: only these of the business's Google accounts (default: every one it connected for its agents)
     admin_reads: [funnel_health]  # optional, with admin-read: only these of the business's admin queries (default: those the lab marks `any_job`)
     audience: owners            # optional: `owners` keeps the digest and the job's card to the company's owners (default `members`)
+    reports_into: repo:site     # optional: the line of work the job reports into: a module's key (or `module:<key>`), `project:<name>` or `repo:<name>`
     on:                         # optional: also start when something happens (agentlib/schedevents.py); `when` still runs it at its times
       merged:
         label: release-note
@@ -55,6 +60,7 @@ A schedule file is front matter plus a prompt:
     max_per_hour: 2             # optional, with `on`: event starts an hour (1 to 6) and a day (`max_per_day`, 1 to 24)
     keep_days: 30               # optional: the digest is kept this many days (1 to 365) in the app, then removed; the issue holds a stub
     scan: nightly               # `kind: security` only: which scan set runs (nightly or weekly; docs/security-ghost.md)
+    read_code: true             # `kind: security` with `scan: nightly`: the gateway's model reads each finding in the code (agentlib/seccode.py)
     ---
     <the prompt>
 
@@ -130,9 +136,45 @@ _SYSTEM_LABEL = re.compile(r"roadmap|board:(todo|research)|meeting:[0-9]{4}-[0-9
 # A doctor's checks (agentlib/doctor.py CHECKS, by name). The opt-in ones
 # run only in a doctor that lists them in `checks`; every other check runs in
 # a doctor that lists none.
-DOCTOR_CHECKS = ("lanes", "stuck", "flakes", "stranded", "pins", "argo", "outages", "tags", "channel", "egress", "failed_workloads",
-                 "failed_runners", "listeners", "credentials", "workflows", "mirrors", "arch", "media", "spend", "ci_gap", "silent_schedules", "unpublished", "paid_runners", "same_family", "lead_lane", "sandbox", "copilot", "no_checks", "watchdog", "friction", "skill_blocks", "decision_records", "lane_needs", "review_rules", "gcp", "github_cost", "skill_use", "house_rules", "tick_gaps", "broker_restarts",
-                 "cards_waiting_on_nobody", "stalled_pulls", "silent_waits")
+DOCTOR_CHECKS = ("lanes", "stuck", "flakes", "stranded", "stranded_runs", "passed_over", "mcp_cache", "act_unknown", "repo_cache", "desk_seat", "pins", "argo", "outages", "core_services", "forge_branches", "lab_read", "tags", "channel", "egress", "forge", "forge_writes", "forge_refused", "forge_unknown", "forge_runners", "control_server", "failed_workloads",
+                 "failed_runners", "listeners", "stopped_pods", "prometheus_ingest", "prometheus_backup", "credentials", "workflows", "mirrors", "arch", "media", "spend", "ci_gap", "shell_tools", "silent_schedules", "unpublished", "paid_runners", "paid_runner_budget", "same_family", "lead_lane", "failing_schedules", "sandbox", "copilot", "gemini_budget", "no_checks", "unproven_main", "watchdog", "runner_deaths", "ghost_runs", "idle_fleet", "plan_incremental", "plane_direct", "merge_queue_next", "friction", "skill_blocks", "decision_records", "lane_needs", "review_rules", "gcp", "github_cost", "github_spend", "skill_use", "house_rules", "tick_gaps", "heartbeat_failing", "status_stale", "planner_stopped", "broker_restarts", "infra_holds", "signed_out",
+                 "cards_waiting_on_nobody", "cards_sweep", "cards_read", "stalled_pulls", "silent_waits", "ghosts_tool", "loop_guard", "nameless_ghosts", "carried_on", "held_too_long", "work_flowing", "improving", "shipping_stuck", "yield_day", "desk_check", "desk_calls",
+                 "schedule_filing", "report_work", "owner_list", "unfiled_tickets", "lead_backlog", "lead_seen", "plan_allowance", "forge_room", "tracker_lanes", "idle_ghost", "plane_webhooks", "lost_runs", "git_mirror", "missing_blockers")
+# On its own line too: runner pods no node has room for (2026-12-17).
+DOCTOR_CHECKS += ("unplaced_runners",)
+# control#2870's check on its own line, so the checks added at the lists' ends do not meet it.
+DOCTOR_CHECKS += ("store_answer_size",)
+DOCTOR_CHECKS += ("ticket_lists",)
+DOCTOR_CHECKS += ("events_aside",)
+DOCTOR_CHECKS += ("search_index",)
+DOCTOR_CHECKS += ("session_starts",)
+DOCTOR_CHECKS += ("ledger_copies",)
+DOCTOR_CHECKS += ("create_cap",)
+DOCTOR_CHECKS += ("plane_reads",)
+DOCTOR_CHECKS += ("forge_claims",)
+DOCTOR_CHECKS += ("homes",)
+DOCTOR_CHECKS += ("project_ids",)
+DOCTOR_CHECKS += ("run_chain",)
+DOCTOR_CHECKS += ("tick_switch",)
+DOCTOR_CHECKS += ("stopped_cards",)
+DOCTOR_CHECKS += ("gpu_render",)
+DOCTOR_CHECKS += ("builder_lane",)
+DOCTOR_CHECKS += ("untold_tickets",)
+DOCTOR_CHECKS += ("gated_waiting",)
+DOCTOR_CHECKS += ("release_stalled",)
+DOCTOR_CHECKS += ("queued_again",)
+DOCTOR_CHECKS += ("owner_answers",)
+DOCTOR_CHECKS += ("answers_unmoved",)
+DOCTOR_CHECKS += ("early_deaths",)
+DOCTOR_CHECKS += ("same_error",)
+DOCTOR_CHECKS += ("orders_unheard",)
+DOCTOR_CHECKS += ("clock_ahead",)
+DOCTOR_CHECKS += ("tick_duration",)
+DOCTOR_CHECKS += ("updates_refused",)
+DOCTOR_CHECKS += ("github_documents",)
+DOCTOR_CHECKS += ("lists_cut",)
+DOCTOR_CHECKS += ("writers_silent",)
+DOCTOR_CHECKS += ("plan_pace",)
 OPT_IN_CHECKS = ("media",)
 # `retro`: a digest whose numbers come from the engine's own ledgers,
 # computed by code (agentlib/retro.py); the model writes only the summary.
@@ -142,13 +184,23 @@ OPT_IN_CHECKS = ("media",)
 # in the lab's scanner lane, code decides where each finding goes, the lab's
 # model only triages; its digest is the owners', its items the tracker's.
 # `experiments`: scout ideas scored on the replay suite (agentlib/experiments.py,
-# the related change): code replays the cases through the gateway; no model writes.
+# ticket 719): code replays the cases through the gateway; no model writes.
 # `highlights`: the Progress pieces' highlights (agentlib/highlights.py): the
 # lab's model words what moved, code checks every word and citation, and the
 # store keeps them; nothing public.
-KINDS = ("digest", "doctor", "retro", "wrapup", "corrections", "experiments", "security", "highlights")
+KINDS = ("digest", "doctor", "retro", "wrapup", "corrections", "experiments", "security", "highlights", "unread")
 # A security job's scan sets (`scan`; scripts/security_scan.py).
 SCANS = ("nightly", "weekly")
+DOCTOR_CHECKS += ("desk_service",)   # down here, away from the list's end, where new checks meet
+DOCTOR_CHECKS += ("logs_lost",)
+DOCTOR_CHECKS += ("routing_evidence",)
+DOCTOR_CHECKS += ("merge_queue_workflows", "merge_queue_unread")
+DOCTOR_CHECKS += ("account_usage",)
+DOCTOR_CHECKS += ("ledger_left_out", "red_default", "work_failures")   # the silent failures of 20-22 Dec
+DOCTOR_CHECKS += ("left_on_branch",)   # what a workflow left on a branch for somebody to bring in
+DOCTOR_CHECKS += ("red_at_github",)   # what fails at GitHub on its copy of a repository that moved
+DOCTOR_CHECKS += ("router_names",)   # the router's names against the lab repository's (control#6066)
+DOCTOR_CHECKS += ("node_settings",)   # what each machine runs with against the lab repository (control#7168)
 # Which model runs a job (docs/schedules.md, "Which model"): the lab's own,
 # through the gateway; the gateway's stronger model (business.yml
 # `schedule_local.gateway_model`), falling back to the lab's own when it
@@ -159,7 +211,11 @@ CATEGORIES = ("brief", "doctor", "watcher", "keeper")
 # `skip_unchanged`: a run whose inputs are exactly the last written one's, within
 # this many hours of it, skips the model (docs/schedules.md, "Free when nothing moved").
 QUIET_HOURS = 24
+MOST_MINUTES = 240        # a job's own `minutes`, at most
 MAX_MAY_FILE = 10
+# `may_file: all`: every new thing the job finds, with no count of its own. What bounds it is real: one ticket per
+# finding, an open one never filed again, and the tick files as many at once as the broker takes (trackeritems.MAX_PER_TICK).
+ALL = 1_000_000
 # `admin_reads`: the most admin queries one job names (the broker's own
 # limit on a business's list, broker/admin.py MAX_QUERIES), each a query's name.
 MAX_ADMIN_READS = 24
@@ -215,6 +271,10 @@ class Schedule:
     # reports, as names or globs (case ignored). For what runs in the lab but
     # is not this business's to fix, for example another company's.
     lab_ignore: tuple[str, ...] = ()
+    # Doctor only: the repositories the lab merge queue should drive next, in
+    # order (the `merge_queue_next` check; docs/merge-queue.md, "The cut-over").
+    merge_queue_order: tuple[str, ...] = ()
+    required_checks: tuple[str, ...] = ()
     # Every claim line of the digest cites what the run read, or the file job
     # marks it "Unverified:" (agentlib/citations.py).
     citations: bool = False
@@ -279,6 +339,11 @@ class Schedule:
     # weighs the gap against the work in flight and decides what is filed.
     goals: str = ""
     goal_checks: tuple = dataclasses.field(default=(), hash=False)
+    # `standards: watch`: the standards watch (agentlib/standards.py): code
+    # picks the watch list's items due today, reads their feeds and pins, and
+    # files what is already known; the lab's model reads the sources, one
+    # call to the structure model works out the impact.
+    standards: str = ""
     # `monthly D HH:MM`: the day of the month it runs on; 0 for every day of `days`.
     month_day: int = 0
     # Doctor only: the checks it runs; () for every check but the opt-in ones.
@@ -316,6 +381,8 @@ class Schedule:
     # new" (agentlib/quiet.py); at least one written run every `quiet_hours`.
     skip_unchanged: bool = False
     quiet_hours: int = QUIET_HOURS
+    # The model job's own limit in minutes, where it needs longer than business.yml's `schedule_timeout_minutes`; 0: that one.
+    minutes: int = 0
     # For people (the Schedules screen, docs/sessions.md): one line on what
     # the job is for, its group on the screen, and the template it was made
     # from. Display only; nothing decides by them.
@@ -358,6 +425,10 @@ class Schedule:
     # the lab's own; an input too long for it fails the run with a line
     # saying so, never the gateway's model (docs/schedules.md, "Lab only").
     lab_only: bool = False
+    # `small_model` (with `model: local`): the lab's small model answers first,
+    # the lab's own model after it, the gateway's last (localmodel.cascade,
+    # docs/schedules.md, "Small model first"); '' for the lab's model alone.
+    small_model: str = ""
     # `page_audience: owners`: the job's page is for the company's owners
     # alone, so its owners-only reads (admin.money_counts) read on it. Only
     # for a job that is owners-only itself (`audience: owners`); the store
@@ -368,6 +439,15 @@ class Schedule:
     # General channel with its page attached; on a call day, nothing
     # (scripts/schedule.py `post_when_no_call`).
     post: str = ""
+    # `tracker_asks: true` (with `page` and `tracker-read`): the tracker snapshot
+    # also asks the broker for the owner's requests, done ones too, for the
+    # page's parts built by code (agentlib/asks.py, docs/pages.md).
+    tracker_asks: bool = False
+    # `follow_up_own: true` (with `tracker-read` and `file_to: tracker`): the
+    # snapshot also holds this job's own earlier tickets, of any state; done
+    # ones are judged, ones open too long go to the lead, declined ideas are
+    # never proposed again (agentlib/ownfollow.py; GS-301).
+    follow_up_own: bool = False
     # `judge`: a `repo:path#Heading` (also in `read_files`) whose Markdown
     # table lists screens with their audit verdict and pictures; the model
     # job asks the design judge once per row and records both verdicts
@@ -379,6 +459,10 @@ class Schedule:
     # `renders_focus`: one more thing the vision model is asked to say about
     # each picture, besides what is on it and the standing rules it breaks.
     renders_focus: str = ""
+    # `renders_rotate`: more renders match than a run fetches, so each run
+    # (each round of its turn, for a job with `turns`) takes the next ones,
+    # decided by the date and the slot alone (render_round).
+    renders_rotate: bool = False
     # `option_sets`: this repository's folder of design option sets; the
     # prepare job hands the oldest set not yet picked to the run, its pictures
     # as renders (docs/schedules.md, "The design pick").
@@ -387,9 +471,26 @@ class Schedule:
     # their history, images, charts, GitHub's settings) or `weekly` (our own
     # endpoints); '' for every other kind.
     scan: str = ""
+    # `read_code: true` (a nightly security job): the gateway's frontier model
+    # reads the code around each new finding of a code scanner, one question a
+    # rule; a clear false alarm is not filed, and its ticket closes
+    # (agentlib/seccode.py, docs/security-ghost.md "Read in the code").
+    read_code: bool = False
+    # `closes_a_day` (`kind: unread`): how many tickets its readings may close in one day, the rest on the next; 0 is no number of its own.
+    closes_a_day: int = 0
+    # `reports_into`: the line of work the job reports into, as the session
+    # store keys a line target (sessions/sessions.py `check_target`): a
+    # module's key, `project:<name>` or `repo:<name>`; '' for none. Parsed
+    # here only; posting into the line is a later part of ticket 5769.
+    reports_into: str = ""
 
     def allows_repo(self, name: str) -> bool:
         return self.repos is None or name in self.repos
+
+
+def minutes_of(cfg, schedule) -> int:
+    """How long this job's model step may take: the job's own `minutes`, never less than every job has."""
+    return max(cfg.limit("schedule_timeout_minutes"), getattr(schedule, "minutes", 0) or 0)
 
 
 def _parse_days(spec: str) -> frozenset:
@@ -412,11 +513,11 @@ def parse(schedule_id: str, text: str) -> Schedule:
     except miniyaml.YamlError as error:
         raise ScheduleError(f"{schedule_id}: {error}") from error
 
-    known = ("name", "when", "tools", "may_file", "auto_start", "repos", "visibility", "ghost_role", "kind", "lab_repo", "lab_ignore", "citations",
+    known = ("name", "when", "tools", "may_file", "auto_start", "repos", "visibility", "ghost_role", "kind", "lab_repo", "lab_ignore", "merge_queue_order", "required_checks", "citations",
              "enabled", "file_to", "model", "feeds", "read_files", "doc_files", "structure_proposals", "no_public", "shape", "writer", "mirrors", "mirrors_sha256", "labels", "window_days", "may_propose", "may_create", "rota", "goals", "goal_checks", "carry_forward", "follow_through_days",
-             "checks", "turns", "digests_from", "renders", "drive", "google", "skip_unchanged", "quiet_hours", "purpose", "category", "template", "admin_reads", "audience", "on", "max_per_hour",
-             "max_per_day", "keep_days", "control_digests", "page", "lab_only", "page_audience", "judge", "post",
-             "renders_max", "renders_focus", "option_sets", "scan")
+             "checks", "turns", "digests_from", "renders", "drive", "google", "skip_unchanged", "quiet_hours", "minutes", "purpose", "category", "template", "admin_reads", "audience", "on", "max_per_hour",
+             "max_per_day", "keep_days", "control_digests", "page", "lab_only", "page_audience", "judge", "tracker_asks", "follow_up_own", "post",
+             "renders_max", "renders_focus", "renders_rotate", "option_sets", "scan", "read_code", "standards", "small_model", "reports_into", "closes_a_day")
     extra = sorted(set(meta) - set(known))
     if extra:
         raise ScheduleError(f"{schedule_id}: unknown key(s): {', '.join(extra)}")
@@ -457,9 +558,12 @@ def parse(schedule_id: str, text: str) -> Schedule:
     if not isinstance(tools, list) or (not tools and meta.get("kind") != "highlights") or any(t not in TOOLS for t in tools) or len(set(tools)) != len(tools):
         raise ScheduleError(f"{schedule_id}: `tools` must be a list drawn from {', '.join(TOOLS)}")
 
-    may_file = meta.get("may_file", 0)
-    if isinstance(may_file, bool) or not isinstance(may_file, int) or not 0 <= may_file <= MAX_MAY_FILE:
-        raise ScheduleError(f"{schedule_id}: `may_file` must be 0 to {MAX_MAY_FILE}")
+    may_file = ALL if meta.get("may_file") == "all" else meta.get("may_file", 0)
+    if may_file == ALL:
+        if meta.get("auto_start") or meta.get("file_to", "github") != "tracker" and meta.get("kind") != "doctor":
+            raise ScheduleError(f"{schedule_id}: `may_file: all` is for a job that files to the tracker, or a doctor, and never with `auto_start`")
+    elif isinstance(may_file, bool) or not isinstance(may_file, int) or not 0 <= may_file <= MAX_MAY_FILE:
+        raise ScheduleError(f"{schedule_id}: `may_file` must be 0 to {MAX_MAY_FILE}, or `all`")
 
     # Starting an agent on a ticket nobody read is opt-in, always: the default
     # is false, which is what keeps web-derived tickets waiting for a person.
@@ -549,6 +653,17 @@ def parse(schedule_id: str, text: str) -> Schedule:
         lab_ignore = [lab_ignore]
     if not isinstance(lab_ignore, list) or any(not isinstance(p, str) or not _GLOB_RE.match(p) for p in lab_ignore):
         raise ScheduleError(f"{schedule_id}: `lab_ignore` must be a list of names or globs")
+    merge_queue_order = meta.get("merge_queue_order", [])
+    if not isinstance(merge_queue_order, list) or any(not isinstance(r, str) or not NAME_RE.match(r) for r in merge_queue_order) \
+            or len(set(merge_queue_order)) != len(merge_queue_order):
+        raise ScheduleError(f"{schedule_id}: `merge_queue_order` must be a list of repository names, each once")
+    # `<repository>: <check name>`: what must have succeeded on a commit of its default branch (`unproven_main`).
+    required_checks = meta.get("required_checks", [])
+    if not isinstance(required_checks, list) or any(not isinstance(r, str) or not NAME_RE.match(r.partition(":")[0].strip()) or not r.partition(":")[2].strip()
+                                                    for r in required_checks):
+        raise ScheduleError(f"{schedule_id}: `required_checks` must be a list of \"<repository>: <check name>\"")
+    if required_checks and kind != "doctor":
+        raise ScheduleError(f"{schedule_id}: `required_checks` is for `kind: doctor` only")
     if kind == "doctor":
         # A doctor's tickets come from its checks, never from the model, and
         # the checks decide which of them start a ghost.
@@ -559,8 +674,8 @@ def parse(schedule_id: str, text: str) -> Schedule:
         if "tracker-read" in tools:
             raise ScheduleError(f"{schedule_id}: a doctor reads `github-read` and `lab-read`, not `tracker-read`")
     else:
-        if "lab-read" in tools or lab_repo or lab_ignore or hourly:
-            raise ScheduleError(f"{schedule_id}: `lab-read`, `lab_repo`, `lab_ignore` and `hourly` are for `kind: doctor` only")
+        if "lab-read" in tools or lab_repo or lab_ignore or merge_queue_order or hourly:
+            raise ScheduleError(f"{schedule_id}: `lab-read`, `lab_repo`, `lab_ignore`, `merge_queue_order` and `hourly` are for `kind: doctor` only")
 
     checks = meta.get("checks", [])
     if isinstance(checks, str):
@@ -586,6 +701,9 @@ def parse(schedule_id: str, text: str) -> Schedule:
         raise ScheduleError(f"{schedule_id}: `quiet_hours` must be 1 to 168")
     if "quiet_hours" in meta and not skip_unchanged:
         raise ScheduleError(f"{schedule_id}: `quiet_hours` goes with `skip_unchanged: true`")
+    minutes = meta.get("minutes", 0)
+    if "minutes" in meta and (isinstance(minutes, bool) or not isinstance(minutes, int) or not 30 <= minutes <= MOST_MINUTES):
+        raise ScheduleError(f"{schedule_id}: `minutes` must be 30 to {MOST_MINUTES}")
     if kind == "wrapup" and ("meeting-read" not in tools or "web" in tools or auto_start or meta.get("shape")):
         # It reads one call's record (and may read the tracker to see what is
         # already ticketed); nothing it files starts by itself, and its items
@@ -601,6 +719,12 @@ def parse(schedule_id: str, text: str) -> Schedule:
         # files nothing: its ledger lines and comments are its output.
         raise ScheduleError(f"{schedule_id}: the experiments job never reads the web, runs on `model: gateway` or `local`, "
                             "and files nothing (`may_file: 0`, no `auto_start`)")
+    if kind == "unread" and (list(tools) != ["github-read"] or auto_start or may_file or meta.get("model") != "gateway" or visibility != "any"):
+        # It closes tickets or hands them to the lead, by code (agentlib/ticketread.py), and files none.
+        raise ScheduleError(f"{schedule_id}: `kind: unread` has `tools: [github-read]` and `model: gateway`, and files and starts nothing")
+    closes_a_day = meta.get("closes_a_day", 0)
+    if isinstance(closes_a_day, bool) or not isinstance(closes_a_day, int) or not 0 <= closes_a_day <= 500 or closes_a_day and kind != "unread":
+        raise ScheduleError(f"{schedule_id}: `closes_a_day` is a number up to 500, for `kind: unread` alone")
     if kind == "highlights" and (tools or auto_start or may_file or meta.get("model") not in ("gateway", "local") or visibility != "any"
                                  or meta.get("page") or meta.get("post")):
         # It reads the pieces that moved from the store through its grant,
@@ -618,14 +742,16 @@ def parse(schedule_id: str, text: str) -> Schedule:
     if file_to not in ("github", "tracker"):
         raise ScheduleError(f"{schedule_id}: `file_to` must be github or tracker")
     if file_to == "tracker":
-        # A tracker item is for people: nothing it says starts a ghost, and a
-        # doctor's tickets are its checks', in GitHub.
+        # A tracker item is for people: nothing it says starts a ghost. A
+        # doctor files its checks' findings there as a digest files its items
+        #: at most `may_file`, keyed by finding so an open one is
+        # never filed twice; a doctor never has `auto_start` (above).
         if may_file == 0:
             raise ScheduleError(f"{schedule_id}: `file_to: tracker` needs `may_file` above 0")
         if auto_start:
             raise ScheduleError(f"{schedule_id}: `file_to: tracker` files items for people: leave out `auto_start`")
-        if kind not in ("digest", "retro", "wrapup", "corrections", "security"):
-            raise ScheduleError(f"{schedule_id}: `file_to: tracker` is for a digest, a retro, a wrap-up, the corrections or a security job")
+        if kind not in ("digest", "doctor", "retro", "wrapup", "corrections", "security"):
+            raise ScheduleError(f"{schedule_id}: `file_to: tracker` is for a digest, a doctor, a retro, a wrap-up, the corrections or a security job")
 
     feeds = meta.get("feeds", [])
     if (not isinstance(feeds, list) or len(feeds) > 10
@@ -689,6 +815,7 @@ def parse(schedule_id: str, text: str) -> Schedule:
     if rota and repos is not None:
         raise ScheduleError(f"{schedule_id}: `rota: projects` picks its repositories from projects.yml: leave out `repos`")
     goals, goal_checks = _goal_keeper(schedule_id, meta, kind, tools, citations, file_to, shape, may_file, rota)
+    standards = _standards(schedule_id, meta, kind, tools, citations, file_to, shape, may_file)
     digests_from = meta.get("digests_from", [])
     if (not isinstance(digests_from, list) or len(digests_from) > 3 or len(set(map(str, digests_from))) != len(digests_from)
             or not all(isinstance(d, str) and ID_RE.match(d) and d != schedule_id for d in digests_from)):
@@ -711,6 +838,15 @@ def parse(schedule_id: str, text: str) -> Schedule:
     if lab_only and any(meta.get(k) for k in ("renders", "judge", "option_sets")):
         # Pictures are described by the vision model through the gateway: never on a lab-only job.
         raise ScheduleError(f"{schedule_id}: a `lab_only` job reads no `renders`, `judge` or `option_sets` (a vision model on the gateway describes them)")
+    small_model = meta.get("small_model", "")
+    if small_model and (not isinstance(small_model, str) or not re.match(r"^[a-z0-9][a-z0-9._:/-]{0,79}$", small_model) or meta.get("model") != "local"):
+        raise ScheduleError(f"{schedule_id}: `small_model` is a lab model's name on the gateway (`qwen3.5-9b`), with `model: local`")
+    tracker_asks = meta.get("tracker_asks", False)
+    if not isinstance(tracker_asks, bool) or (tracker_asks and (not page or "tracker-read" not in tools)):
+        raise ScheduleError(f"{schedule_id}: `tracker_asks` is true or false, and true only with `page: true` and `tracker-read`")
+    follow_up_own = meta.get("follow_up_own", False)
+    if not isinstance(follow_up_own, bool) or (follow_up_own and ("tracker-read" not in tools or meta.get("file_to") != "tracker")):
+        raise ScheduleError(f"{schedule_id}: `follow_up_own` is true or false, and true only with `tracker-read` and `file_to: tracker`")
     post = meta.get("post", "")
     if post not in ("", "no_call"):
         raise ScheduleError(f"{schedule_id}: `post` is no_call")
@@ -762,6 +898,12 @@ def parse(schedule_id: str, text: str) -> Schedule:
         if not isinstance(renders_focus, str) or not renders_focus.strip() or len(renders_focus) > MAX_RENDERS_FOCUS or "\n" in renders_focus.strip():
             raise ScheduleError(f"{schedule_id}: `renders_focus` is one line of at most {MAX_RENDERS_FOCUS} characters")
         renders_focus = renders_focus.strip()
+    renders_rotate = meta.get("renders_rotate", False)
+    if "renders_rotate" in meta:
+        if not isinstance(renders_rotate, bool):
+            raise ScheduleError(f"{schedule_id}: `renders_rotate` is true or false")
+        if renders_rotate and (not renders and not turn_renders or judge):
+            raise ScheduleError(f"{schedule_id}: `renders_rotate` needs `renders`, and not with `judge` (which fetches every picture its table names)")
     if turns and (kind == "doctor" or rota or hourly):
         # A doctor's checks cover everything every hour; the project rota is
         # its own kind of turn.
@@ -792,8 +934,10 @@ def parse(schedule_id: str, text: str) -> Schedule:
 
     triggers = {}
     if "on" in meta:
-        if kind != "digest" or hourly:
-            raise ScheduleError(f"{schedule_id}: `on` is for a digest that runs at its times of day, never an hourly job or a {kind}")
+        # A wrap-up may start after a call (`call_ended`), and on nothing else.
+        if hourly or not (kind == "digest" or (kind == "wrapup" and isinstance(meta["on"], dict) and set(meta["on"]) == {"call_ended"})):
+            raise ScheduleError(f"{schedule_id}: `on` is for a digest that runs at its times of day (a wrap-up: `call_ended` only), "
+                                f"never an hourly job or a {kind}")
         try:
             triggers = schedevents.parse(schedule_id, meta["on"], admin_reads if "admin-read" in tools else ())
         except schedevents.EventError as error:
@@ -814,6 +958,8 @@ def parse(schedule_id: str, text: str) -> Schedule:
     if (kind == "security") != bool(scan):
         raise ScheduleError(f"{schedule_id}: `scan` (nightly or weekly) comes with `kind: security`, and `kind: security` needs it")
     if kind == "security":
+        if not isinstance(meta.get("read_code", False), bool) or meta.get("read_code") and scan != "nightly":
+            raise ScheduleError(f"{schedule_id}: `read_code` is true or false, for the nightly scan (the weekly one reads no code)")
         _security(schedule_id, scan, meta, tools, model=meta.get("model", ""), file_to=file_to, may_file=may_file, audience=audience,
                   no_public=no_public, visibility=visibility)
     if audience == "owners" and kind == "security":
@@ -830,6 +976,11 @@ def parse(schedule_id: str, text: str) -> Schedule:
         # health, the call dashboard): an owners-only job writes its digest only.
         raise ScheduleError(f"{schedule_id}: `audience: owners` is for a digest that files nothing (no `may_file`, `may_propose`, `may_create`, "
                             "`rota` or `carry_forward`) and is never `visibility: public`")
+
+    reports_into = _reports_into(schedule_id, meta.get("reports_into", ""), "reports_into" in meta)
+    if reports_into and audience == "owners":
+        # A line's channel is read by every member of the company; an owners-only digest never lands there.
+        raise ScheduleError(f"{schedule_id}: `reports_into` is for a job members may see, never `audience: owners`")
 
     keep_days = meta.get("keep_days", 0)
     if isinstance(keep_days, bool) or not isinstance(keep_days, int) or not 0 <= keep_days <= 365 or ("keep_days" in meta and not keep_days):
@@ -870,15 +1021,41 @@ def parse(schedule_id: str, text: str) -> Schedule:
         raise ScheduleError(f"{schedule_id}: `template` is a template's id")
     job = Schedule(id=schedule_id, name=name, days=days, at=at, when=when, tools=tuple(tools), may_file=may_file, auto_start=auto_start, repos=repos,
                    prompt=body, visibility=visibility, ghost_role=ghost_role, hourly=bool(hourly), kind=kind, lab_repo=lab_repo,
-                   lab_ignore=tuple(lab_ignore), citations=citations, enabled=enabled, file_to=file_to, model=model, feeds=tuple(feeds),
+                   lab_ignore=tuple(lab_ignore), merge_queue_order=tuple(merge_queue_order), required_checks=tuple(required_checks), citations=citations, enabled=enabled, file_to=file_to, model=model, feeds=tuple(feeds),
                    read_files=tuple(read_files), doc_files=doc_files, structure_proposals=structure_proposals, no_public=no_public, shape=shape, writer=writer,
                    mirrors=mirrors, mirrors_sha256=mirrors_sha256, labels=tuple(labels), window_days=window_days, may_propose=may_propose, rota=rota,
                    month_day=month_day, checks=tuple(checks), turns=turns, carry_forward=carry_forward, follow_through_days=follow_through_days,
                    digests_from=tuple(digests_from), renders=renders, turn_renders=turn_renders, drive=tuple(drive), may_create=may_create,
-                   times=times_, skip_unchanged=skip_unchanged, quiet_hours=quiet_hours)
+                   times=times_, skip_unchanged=skip_unchanged, quiet_hours=quiet_hours, minutes=minutes)
     return dataclasses.replace(job, purpose=purpose.strip(), category=category, template=template, google=tuple(google),
-                               admin_reads=tuple(admin_reads), audience=audience, on=triggers, keep_days=keep_days, control_digests=control_digests, page=page, lab_only=lab_only, page_audience=page_audience, judge=judge, post=post,
-                               renders_max=renders_max, renders_focus=renders_focus, option_sets=option_sets, goals=goals, goal_checks=goal_checks, scan=scan, **caps)
+                               admin_reads=tuple(admin_reads), audience=audience, on=triggers, keep_days=keep_days, control_digests=control_digests, page=page, tracker_asks=tracker_asks, follow_up_own=follow_up_own, lab_only=lab_only, small_model=small_model, page_audience=page_audience, judge=judge, post=post,
+                               renders_max=renders_max, renders_focus=renders_focus, renders_rotate=renders_rotate, option_sets=option_sets, closes_a_day=closes_a_day, reports_into=reports_into, goals=goals, goal_checks=goal_checks, scan=scan, read_code=kind == "security" and meta.get("read_code") is True, standards=standards, **caps)
+
+
+# The line keys the session store takes as a target (sessions/sessions.py
+# `check_target`): a module's key is lines.LINE_RE (sessions/lines.py),
+# the others `_PREFIXED_LINE_RE`. Kept in step by hand: agentlib does not
+# import the store.
+_MODULE_LINE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
+_PREFIXED_LINE_RE = re.compile(r"(project|repo):[A-Za-z0-9][A-Za-z0-9._-]{0,55}")
+
+
+def _reports_into(schedule_id: str, value, given: bool) -> str:
+    """`reports_into`: the line key the job reports into, '' for none. A
+    module's key, bare or as `module:<key>` (kept bare, as the store keys
+    it), `project:<name>` or `repo:<name>`. After `module:` only a module's
+    own key is taken, so `module:repo:site` or `module:project:BROMI` is
+    refused, never read as a repository's or a project's line."""
+    if not given:
+        return ""
+    if isinstance(value, str):
+        if value.startswith("module:"):
+            if _MODULE_LINE_RE.fullmatch(value[len("module:"):]):
+                return value[len("module:"):]
+        elif _MODULE_LINE_RE.fullmatch(value) or _PREFIXED_LINE_RE.fullmatch(value):
+            return value
+    raise ScheduleError(f"{schedule_id}: `reports_into` is a line of work: a module's key (or `module:<key>`), "
+                        "`project:<name>` or `repo:<name>`, with no other prefix after `module:`")
 
 
 def _goal_keeper(schedule_id: str, meta: dict, kind: str, tools: list, citations: bool, file_to: str, shape: str, may_file: int, rota: str) -> tuple:
@@ -905,6 +1082,23 @@ def _goal_keeper(schedule_id: str, meta: dict, kind: str, tools: list, citations
         return goals, goalkeeper.parse_checks(meta.get("goal_checks"))
     except goalkeeper.CheckError as error:
         raise ScheduleError(f"{schedule_id}: {error}") from None
+
+
+def _standards(schedule_id: str, meta: dict, kind: str, tools: list, citations: bool, file_to: str, shape: str, may_file: int) -> str:
+    """`standards: watch` (agentlib/standards.py, docs/schedules.md "The
+    standards watch"): a digest that reads the web on the lab's model, cites
+    it, keeps its page and files shaped tickets to the tracker; not
+    lab-only, since the impact is worked out by the structure model."""
+    standards = meta.get("standards", "")
+    if standards not in ("", "watch"):
+        raise ScheduleError(f"{schedule_id}: `standards` is `watch` or left out")
+    if not standards:
+        return ""
+    if (kind != "digest" or tuple(tools) != ("web",) or meta.get("model") != "local" or meta.get("lab_only") or not citations
+            or file_to != "tracker" or shape != "ticket" or may_file < 1 or meta.get("page") is not True or meta.get("auto_start")):
+        raise ScheduleError(f"{schedule_id}: `standards: watch` is for a digest with `tools: [web]`, `model: local` (not `lab_only`), "
+                            "`citations: true`, `file_to: tracker`, `shape: ticket`, `may_file` above 0 and `page: true`")
+    return standards
 
 
 # What a security job may not have: everything that would put the web, a
@@ -1019,14 +1213,39 @@ def turn_of(schedule: Schedule, day: date, slot: int = 0) -> tuple[int, str, tup
     days, slots and turns is on the same turn in the same slot."""
     if not schedule.turns:
         raise ScheduleError(f"{schedule.id}: no `turns`")
+    index = _run_slots(schedule, day, slot) % len(schedule.turns)
+    name, files = schedule.turns[index]
+    return index, name, files
+
+
+def _run_slots(schedule: Schedule, day: date, slot: int = 0) -> int:
+    """How many of the job's run slots come before this one, from TURNS_FROM."""
     count, cursor = 0, TURNS_FROM
     while cursor < day:
         if on_day(schedule, cursor):
             count += 1
         cursor += timedelta(days=1)
-    index = (count * len(times_of(schedule)) + slot) % len(schedule.turns)
-    name, files = schedule.turns[index]
-    return index, name, files
+    return count * len(times_of(schedule)) + slot
+
+
+def render_round(schedule: Schedule, day: date, slot: int = 0) -> int:
+    """Which round of `renders_rotate` a run on local date `day`, in slot
+    `slot`, is: for a job with `turns`, how many times its turn came round
+    before (so each turn's renders move on once per round of that turn);
+    else how many run slots came before. By the date and the slot alone, as
+    turn_of: a retry sees the same renders, the next round the next ones."""
+    slots = _run_slots(schedule, day, slot)
+    return slots // len(schedule.turns) if schedule.turns else slots
+
+
+def rotated(matched: list, most: int, round_: int) -> list:
+    """`matched` started at this round's place: round r begins at r * most,
+    wrapping, so consecutive rounds take consecutive groups of `most` and
+    every one comes round. All of them, in order, when no more than `most`."""
+    if len(matched) <= most or most <= 0:
+        return list(matched)
+    start = (round_ * most) % len(matched)
+    return list(matched[start:]) + list(matched[:start])
 
 
 def turn_prompt(prompt: str, name: str) -> str:
@@ -1151,8 +1370,10 @@ def is_due(schedule: Schedule, now: datetime, tz: ZoneInfo, window_hours: int = 
         return False
     local = now.astimezone(tz)
     if schedule.hourly:
-        # Every hour from its minute to the end of that hour.
-        return local.minute >= schedule.at.minute
+        # Every hour from its minute until that minute of the next. On 2026-12-24 no shift doctor (`hourly :20`) ran for almost
+        # six hours: GitHub's allowance came back on the hour, the plans that had some came before :20, and later starts were refused. A day's first
+        # slot is not carried over midnight: the planner reads the runs of the day.
+        return local.minute >= schedule.at.minute or local.hour > 0
     if not on_day(schedule, local.date()):
         return False
     if schedule.times:
@@ -1215,7 +1436,7 @@ def on_day(schedule: Schedule, day) -> bool:
 
 def slot_start_utc(schedule: Schedule, now: datetime, tz: ZoneInfo) -> datetime:
     """When the current run slot began: today's midnight for a job with one
-    time a day, this hour's scheduled minute for an hourly one, the latest of
+    time a day, the latest scheduled minute for an hourly one, the latest of
     today's times for one with several."""
     if schedule.times:
         local = now.astimezone(tz)
@@ -1227,7 +1448,8 @@ def slot_start_utc(schedule: Schedule, now: datetime, tz: ZoneInfo) -> datetime:
     if not schedule.hourly:
         return start_of_day_utc(now, tz)
     local = now.astimezone(tz)
-    return local.replace(minute=schedule.at.minute, second=0, microsecond=0).astimezone(timezone.utc)
+    slot = local.replace(minute=schedule.at.minute, second=0, microsecond=0).astimezone(timezone.utc)
+    return slot if slot <= now else slot - timedelta(hours=1)
 
 
 def slots_between(schedule: Schedule, start: datetime, end: datetime, tz: ZoneInfo) -> list:
@@ -1246,14 +1468,14 @@ def slots_between(schedule: Schedule, start: datetime, end: datetime, tz: ZoneIn
     return sorted(out)
 
 
-def missed_slot(schedule: Schedule, now: datetime, tz: ZoneInfo, window_hours: int) -> datetime | None:
+def missed_slot(schedule: Schedule, now: datetime, tz: ZoneInfo, window_hours: int, back: timedelta = timedelta(hours=24)) -> datetime | None:
     """The slot a late run would make up for (docs/schedules.md, "A late
-    run"): the job's latest slot of the last day, when the job is not due now
+    run"): the job's latest slot of the last day (`back`), when the job is not due now
     (its window or its room passed) and its next slot is more than its window
     away. None for an hourly or paused job, or when the next run comes soon."""
     if schedule.hourly or not schedule.enabled or is_due(schedule, now, tz, window_hours):
         return None
-    passed = slots_between(schedule, now - timedelta(hours=24), now, tz)
+    passed = slots_between(schedule, now - back, now, tz)
     if not passed:
         return None
     coming = slots_between(schedule, now + timedelta(seconds=1), now + timedelta(days=32), tz)

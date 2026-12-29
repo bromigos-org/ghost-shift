@@ -25,7 +25,7 @@ def ours() -> str:
 class TheRules(unittest.TestCase):
     def test_every_rule_has_its_id_and_none_of_it_reaches_a_prompt(self):
         rules = houserules.parse(ours())
-        self.assertEqual([r["id"] for r in rules], ["check-known", "verify-claim", "say-how-sure", "stand-ins", "failing-repro", "real-data"])
+        self.assertEqual([r["id"] for r in rules], ["check-known", "verify-claim", "say-how-sure", "stand-ins", "failing-repro", "targeted-checks", "real-data"])
         self.assertEqual(ours().count("\n- "), len(rules), "every bullet is a rule with an id")
         text = prompts.house_rules()
         self.assertNotIn("<!--", text)

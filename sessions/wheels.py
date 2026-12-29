@@ -40,6 +40,7 @@ from agentlib import scrub
 
 RING_BYTES = 256 * 1024             # the holder's raw output, per wheel
 WATCH_RING_BYTES = 256 * 1024       # the watchers' scrubbed copy, per wheel
+_LINK = re.compile(rb":\\{0,4}/\\{0,4}/")   # `://`, also as JSON escapes it (agentlib/linkpasswords.py)
 MAX_LINE_BYTES = 4096               # a line longer than this is cut into pieces for watchers
 IDLE_SECONDS = 600                  # no input for this long: back to the ghost
 HEARTBEAT_SECONDS = 60              # the holder's screen gone this long: back to the ghost
@@ -118,10 +119,13 @@ class Scrubbed:
         while True:
             cut = self.partial.find(b"\n")
             if cut < 0:
-                if len(self.partial) > MAX_LINE_BYTES:
+                if len(self.partial) > MAX_LINE_BYTES + 10:   # a `://` that starts before the cut is whole
                     # A run of output without a line end: cut at a space if there is one.
                     space = self.partial.rfind(b" ", 0, MAX_LINE_BYTES)
                     cut = space if space > MAX_LINE_BYTES // 2 else MAX_LINE_BYTES
+                    if cut == MAX_LINE_BYTES:   # never inside a link that could go whole into the next piece: it may hold a password
+                        starts = [m.start() for m in _LINK.finditer(self.partial, MAX_LINE_BYTES // 2, MAX_LINE_BYTES + 10)]
+                        cut = max([s for s in starts if s < MAX_LINE_BYTES], default=cut)
                     lines.append(self._one(self.partial[:cut]))
                     self.partial = self.partial[cut:]
                     continue

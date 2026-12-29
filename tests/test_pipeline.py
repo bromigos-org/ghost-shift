@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 import schedule  # noqa: E402
 from agentlib import pipeline, schedules  # noqa: E402
 
-# The answers as EXAMPLECO's broker hands them on: held to each query's shape,
+# The answers as NORTHWIND's broker hands them on: held to each query's shape,
 # `window`, `privacy`, `source` and `reason` dropped inside the broker.
 SALES = {"open": {"stages": [{"stage": "researched", "now": 41, "weekAgo": 35, "change": 6},
                              {"stage": "contacting", "now": 12, "weekAgo": 14, "change": -2},
@@ -34,13 +34,13 @@ SALES = {"open": {"stages": [{"stage": "researched", "now": 41, "weekAgo": 35, "
                   "total": {"now": 60, "weekAgo": 59, "change": 1}},
          "closed": {"won": {"last7Days": "<3", "previous7Days": 0, "change": None},
                     "lost": {"last7Days": 4, "previous7Days": 3, "change": 1}},
-         "unavailable": [], "asOf": "2026-12-02T15:04:00Z", "url": "https://admin.exampleco.ai/sales/pipeline"}
+         "unavailable": [], "asOf": "2026-12-02T15:04:00Z", "url": "https://admin.northwind.ai/sales/pipeline"}
 REPLIES = {"window": {"days": 30, "from": "2026-11-02", "to": "2026-12-02"}, "total": 14,
            "byKind": {"positive": 5, "negative": "<3", "neutral": 6, "outOfOffice": "<3", "optOut": 0},
            "byClass": {"interested": 5, "not_interested": "<3"}, "unavailable": [], "asOf": "2026-12-02T15:04:00Z"}
 SENDS = {"window": {"days": 7, "from": "2026-11-25", "to": "2026-12-02"},
          "sends": {"sent": 120, "bounced": "<3", "bounceRatePct": 1.7, "complained": 0, "complaintRatePct": 0, "replied": 5, "replyRatePct": 4.2},
-         "dmarc": {"reports": 4, "messages": 300, "passed": 294, "passRatePct": 98, "byDomain": [{"domain": "exampleco.ai", "messages": 300, "passRatePct": 98}],
+         "dmarc": {"reports": 4, "messages": 300, "passed": 294, "passRatePct": 98, "byDomain": [{"domain": "northwind.ai", "messages": 300, "passRatePct": 98}],
                    "lastReportAt": "2026-12-01"},
          "unavailable": [], "asOf": "2026-12-02T15:04:00Z"}
 
@@ -65,7 +65,7 @@ The founders' morning brief.
 
 
 class Reader(unittest.TestCase):
-    """The goal keeper's reader (EXAMPLE-737): `sales_pipeline` and `stage_count`."""
+    """The goal keeper's reader: `sales_pipeline` and `stage_count`."""
 
     def test_the_pipeline_as_the_admin_system_gave_it(self):
         pipe = pipeline.sales_pipeline(admin(sales_counts=SALES))
@@ -75,7 +75,7 @@ class Reader(unittest.TestCase):
         self.assertEqual(pipe["total"], {"now": 60, "week_ago": 59, "change": 1})
         self.assertEqual(pipe["won"], {"last_7_days": "<3", "previous_7_days": 0, "change": None})
         self.assertEqual(pipe["lost"], {"last_7_days": 4, "previous_7_days": 3, "change": 1})
-        self.assertEqual((pipe["as_of"], pipe["url"]), ("2026-12-02T15:04:00Z", "https://admin.exampleco.ai/sales/pipeline"))
+        self.assertEqual((pipe["as_of"], pipe["url"]), ("2026-12-02T15:04:00Z", "https://admin.northwind.ai/sales/pipeline"))
         self.assertEqual(pipeline.stage_count(pipe, "meeting"), 3)
         self.assertEqual(pipeline.stage_count(pipe, "pilot"), "<3")
         self.assertIsNone(pipeline.stage_count(pipe, "won"))
@@ -105,8 +105,8 @@ class Reader(unittest.TestCase):
 
 class Section(unittest.TestCase):
     def test_the_section_says_the_counts_as_given(self):
-        text = pipeline.section(admin(sales_counts=SALES, reply_counts=REPLIES, send_health=SENDS), "EXAMPLECO")
-        self.assertTrue(text.startswith("## EXAMPLECO pipeline\n\n"))
+        text = pipeline.section(admin(sales_counts=SALES, reply_counts=REPLIES, send_health=SENDS), "NORTHWIND")
+        self.assertTrue(text.startswith("## NORTHWIND pipeline\n\n"))
         self.assertIn("written by the script, not a model", text)
         self.assertIn("| Researched | 41 | 35 | +6 |", text)
         self.assertIn("| Contacting | 12 | 14 | -2 |", text)
@@ -118,21 +118,21 @@ class Section(unittest.TestCase):
         self.assertIn("Replies, last 30 days: 14 (positive 5, negative <3, neutral 6, out of office <3, opt-out 0).", text)
         self.assertIn("Sending, last 7 days: 120 sent; bounces 1.7% (<3), complaints 0% (0), replies 4.2% (5).", text)
         self.assertIn("DMARC: 98% of 300 messages passed, in 4 reports (the last 2026-12-01).", text)
-        self.assertIn("[Sales in the admin console](https://admin.exampleco.ai/sales/pipeline)", text)
+        self.assertIn("[Sales in the admin console](https://admin.northwind.ai/sales/pipeline)", text)
         self.assertTrue(text.endswith("\n\n"))
 
     def test_what_did_not_answer_is_said(self):
-        text = pipeline.section(admin(sales_counts={"status": "failed", "why": "timeout"}), "EXAMPLECO")
-        self.assertEqual(text, "## EXAMPLECO pipeline\n\n*The pipeline was not read this run (sales_counts: failed): nothing here comes from the admin system.*\n\n")
-        text = pipeline.section(admin(sales_counts=SALES, send_health={"status": "refused", "why": "$.x"}), "EXAMPLECO")
+        text = pipeline.section(admin(sales_counts={"status": "failed", "why": "timeout"}), "NORTHWIND")
+        self.assertEqual(text, "## NORTHWIND pipeline\n\n*The pipeline was not read this run (sales_counts: failed): nothing here comes from the admin system.*\n\n")
+        text = pipeline.section(admin(sales_counts=SALES, send_health={"status": "refused", "why": "$.x"}), "NORTHWIND")
         self.assertIn("Replies: not read this run (reply_counts: not answered).", text)
         self.assertIn("Sending: not read this run (send_health: refused).", text)
         gone = dict(SALES, open={}, unavailable=[{"section": "open", "reasonCode": "timeout"}])
-        text = pipeline.section(admin(sales_counts=gone), "EXAMPLECO", ("sales_counts",))
+        text = pipeline.section(admin(sales_counts=gone), "NORTHWIND", ("sales_counts",))
         self.assertNotIn("| Open, by stage", text)
         self.assertIn("Pipeline not available: open (timeout).", text)
         self.assertNotIn("Replies", text, "only the reads the job names")
-        self.assertEqual(pipeline.section(admin(sales_counts=SALES), "EXAMPLECO", ("reply_counts",)), "")
+        self.assertEqual(pipeline.section(admin(sales_counts=SALES), "NORTHWIND", ("reply_counts",)), "")
 
 
 class ChatLine(unittest.TestCase):

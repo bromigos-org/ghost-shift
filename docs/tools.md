@@ -62,6 +62,8 @@ Queries are the reads (`queries`, [admin.md](admin.md)). Acts are the things the
 | `tool` | the MCP tool it calls (or, with `via: http`, a name for the log) |
 | `connection` | one of the business's `connections` (never the reading client, but for a read marked `read_only` below) |
 | `read_only` | `true`: the act only reads. With no `connection`, such a read runs on the business's **reading client** (the base one its queries use), when it is all of: free (`per_call: 0`, no other cost), never outward, attached to nothing, requiring nothing, over MCP, and taking one required `string` key with a `pattern` (a lifecycle email preview, `^[a-z][a-z0-9_]{2,62}$`). The configuration fails to load if one is missing. No connection switch holds it (the acts switch does); the catalog names its connection `reading`. Its name is never taken as a sign that it goes outward (a `get_lifecycle_email_preview` names an email and sends none): it only reads. Marked on a connection's act, it must still be free and inside |
+| `approval` | `"each"`: every call needs a person's one-time yes for exactly that request ([A person's yes for each act](#a-persons-yes-for-each-act)). Never on a read or a Google act |
+| `verb` | what the act does to the product, when its names do not say it: one of `read`, `create`, `update`, `label`, `archive`, `send`, `delete` ([Grants per verb](#grants-per-verb)) |
 | `via`, `path` | `mcp` (the default) or `http`: a JSON POST to `path` on the connection's `api_url`, the endpoint the product's command-line tool calls |
 | `fields` | what a job may set: per field `type` (`string`, `integer`, `boolean`, `string_list`, `id` with an optional `prefix`, `url` with `hosts`, `time`, `base64`), `pattern` (a `string`'s whole shape, one regular expression from `^` to `$` of at most 200 characters: lifecycle keys like `^[a-z][a-z0-9_]{2,62}$`; a value of another shape is refused before anything is called), `max` (characters, or the largest number: 1 to 2,000; a `string` field of an act 1 to 32,000, see [Large fields](#large-fields)), `min` (a `string`'s fewest characters, 1 to its `max`), `values` (allowed values), `max_items`, `required`, and for `time` and `base64` the keys in [Times and files](#times-and-files). Anything else is refused, and the reason names the field, never the value |
 | `fixed` | arguments the configuration sets and a job cannot |
@@ -69,6 +71,8 @@ Queries are the reads (`queries`, [admin.md](admin.md)). Acts are the things the
 | `result` | which answer fields are the made thing's `id` (required, of type `id`; a read that costs nothing, is never outward and takes one id, its one required field of type id, or a `string` with a `pattern`, may leave it out when its answer names none, such as `check_article` and `list_revisions`: its id is then the one it was asked for), `link` (of type `url`, on the business's own `hosts`) and `status` (a dimension). Each is a field of the answer or a dotted path into it, the way `cost.from_answer` is (`"id": "asset.id"`, up to four parts): every part must be in the answer's `keys` or `types`, and the last one must have the right type. Only these and the cost leave the broker |
 | `cost` | how the cost is known (below) |
 | `outward` | `true` for an act that goes outward (below) |
+| `undoes` | for an outward act that takes back another: `{"act": "publish", "id": "id", "hours": 12, "from": "goLiveAt"}`. `id` is this act's field with the made thing's id; the `hours` (1 to 72) run from when the other act was made or, with `from`, from the time it set, when later. Inside them the same job (any run of it; a ghost's own run) takes back its own with no yes. Anything older, another job's, or that a person made in the product is asked every time. The broker tells from its own ledger, so it knows only what was made through it |
+| `about` | what the act does, in plain words for the founders, one line of at most 160 characters ("Publish a finished article on the website"): on the card that asks for a yes and on the list of those that last. Without it, its name and connection |
 | `attaches_to` | for an act that only attaches something to a draft (`upload_media` onto a draft post): the field naming that draft, a required field of type `id` whose name says draft (`draft_id`). The act is then inside the business whatever its name looks like, and may never also be `outward` (below) |
 | `method` | `via: http` only: `POST` (the default) or `GET`. A GET sends no body: its one field is the id in its path |
 | `path` with `{field}` | `via: http`: the path may name one field, a required field of type `id`, whose value fills it (`/v1/jobs/{job_id}`) and leaves the body |
@@ -84,7 +88,7 @@ Queries are the reads (`queries`, [admin.md](admin.md)). Acts are the things the
 
 An act's `string` field may declare a `max` up to **32,000** characters (any other field, and a proposal's, up to 2,000): a whole draft's text, such as a `doc` on `create_draft` and `update_draft`. Every path the value travels carries it whole, never cut:
 
-- **A schedule's acts** go through GitHub, which takes at most 65,536 characters in an issue body or a comment. The file job writes a run's acts into the digest as JSON with every character escaped to ASCII (an article's quotes add about a tenth), at most **48,000** characters for the run. An act that would pass that, with the acts before it, is not asked, and the digest's notes say which act and its largest field (never the value). The digest's own text is cut to leave the acts room, and says so; if the rest of the footer would leave it less than 2,000 characters, the run's acts are not asked and a note says why. Each act's line in the `Acts <yyyy-mm>` ledger is smaller still. So a 32,000-character draft of ordinary text fits; one whose escaping more than doubles it (mostly characters outside ASCII) is refused plainly, before anything is sent.
+- **A schedule's acts** go through GitHub, which takes at most 65,536 characters in an issue body or a comment. The file job writes a run's acts into the digest as JSON with every character escaped to ASCII (an article's quotes add about a tenth), at most **48,000** characters for the run. An act that would pass that, with the acts before it, is not asked, and the digest's notes say which act and its largest field (never the value). The digest's own text runs on in comments to leave the acts room ([schedules.md](schedules.md#a-digest-past-githubs-size)), and says so; if the rest of the footer would leave it less than 2,000 characters, the run's acts are not asked and a note says why. Each act's line in the `Acts <yyyy-mm>` ledger is smaller still. So a 32,000-character draft of ordinary text fits; one whose escaping more than doubles it (mostly characters outside ASCII) is refused plainly, before anything is sent.
 - **The tick's request** (`POST /v1/admin/act`) and **a ghost's** (`POST /v1/session/act`) take bodies of about 400 KB: one 32,000-character field in any JSON escaping, beside the rest.
 - **The broker** holds every field to the act's own `max` and refuses a longer value by the field's name.
 
@@ -296,13 +300,95 @@ No budget for a connection, or an amount of zero, refuses every act of it that c
 
 The repository variable `AGENTS_ENABLED` still stops the whole fleet, and with it every schedule's acts.
 
+## A person's yes for each act
+
+Some acts should run only when a person has looked at the exact thing first, whatever the switches and the budget allow. Mark such an act `"approval": "each"`:
+
+1. A ghost asks for it (`POST /v1/session/act`) without a yes. Nothing is checked further, held or sent. The broker itself opens a request on the run's session for the company's owner, in words it builds from the request (the act, its connection, and its arguments in the card's detail; never the ghost's words), with two choices, *Yes, this once* and *No*. It answers `202` `approval_needed` with the request's id (`request_id`, `short_id`). Asked again, it answers with the same request; it never asks twice.
+2. The ghost waits for the answer (its inbox), then sends the same request again with `"approval": "<request_id>"`.
+3. The broker reads the answer from the store itself (the run's session inbox, with its own token; never what the ghost reports). It runs the act only when the answer is the owner's own *Yes*: `role` owner, chosen `approve`, not relayed by a writer, and not VECTOR's decision for him. Until then it answers `202` `approval_pending`.
+4. The yes is for exactly that request: its act, its arguments and its key, in that run. Other arguments or another key are `403` `approval_not_for_this_request`; a *No*, an expired question or anyone else's answer is `403` `approval_declined`. A yes is spent once (`approval_used`), and the key is made once by the ledger whatever happens after, a restart included.
+
+A scheduled job's acts come through the tick, which carries no person's yes: a job's call of such an act is refused `approval_needed`. The broker's own reads (`requires`, `fresh`, `settled_by`) may not name such an act; the configuration does not load if one does. The catalogue shows `"approval": "each"` on the act. The test: `broker/tests/test_act_approval.py`.
+
+### One gateway per company: what it is made of
+
+Every outside call a ghost makes goes through the company's broker or its lane's egress proxy, and a ghost holds no credential of its own:
+
+- **The product's tools** (this page): only the acts and reads listed here, with their fields, through `POST /v1/session/act` and the jobs' routes. The broker holds every token and calls the product itself; a run never sees one.
+- **No unlisted tool, no tool description.** The broker calls only the tools named here, by name, with the arguments checked here, and holds each answer to its shape. A tool nobody listed is hidden: unreachable, and only its name is recorded. No server's description ever reaches a model.
+- **Tool definitions, captured.** What each server says its listed tools are is pinned; a changed one is held until a person reviews it ([below](#tool-definitions-captured-and-held-when-they-change)).
+- **Read, write and act.** Every listed tool is one of the three ([below](#read-write-and-act)); an act runs only with its one-time yes for exactly that request (above).
+- **Switches, budgets, caps, outward rules and the stop file** (above), `approval: each` per act, and `verb_grants` per connection ([Grants per verb](#grants-per-verb)).
+- **Google Workspace, mail and Google Cloud** on their own desks in the same broker ([google.md](google.md), [mail.md](mail.md), [gcp.md](gcp.md)).
+- **Everything else on the network** goes through the lane's egress proxy, the shells' only way out, which adds the run's own GitHub token for its one repository ([security.md](security.md), "The egress grant").
+
+## Grants per verb
+
+A product's own permission scopes are coarse: a token that may label mail may usually delete it too. `verb_grants` says, per connection, what the agents may do with it, below those scopes:
+
+```json
+"verb_grants": {"studio": ["read", "create"],
+                "content_drafts": {"jobs": ["read", "create", "update"], "ghosts": ["read", "create"]},
+                "google": ["create", "update"]}
+```
+
+- **The verbs:** `read`, `create`, `update`, `label`, `archive`, `send`, `delete`.
+- **Each act has one.** Its names say it: a `read_only` act is `read`, an outward act is `send`, a name with a delete word anywhere (`delete`, `remove`, `trash`, `purge`, `cancel`, `revoke` and the like) is `delete`, and otherwise the first word that says a verb (`generate_video` is `create`, `hold_email` is `update`, `label_thread` is `label`). A Google act has its own (`file_trash` and `event_cancel` are `delete`, `share` and `meeting_invite` are `send`); a share or an invite outside the business is a `send` whatever the act. An act whose names say nothing takes `"verb": "<verb>"`; with `verb_grants` the broker does not start without it. An outward act's verb is always `send`, and a `read_only` act's always `read`: a `verb` cannot hide either.
+- **For whom:** a list applies to every run; `{"jobs": [...], "ghosts": [...]}` grants scheduled jobs (and the broker's own status reads) and ghosts' runs apart.
+- *It allows:* an act only when its verb is granted on its connection for that kind of run, beside every switch, budget and cap.
+- *It does not allow:* any verb not listed. A connection the map does not name does nothing, so "never delete" is simply leaving `delete` out. A refused act is refused before anything is held or sent, as `verb_not_granted:<connection>:<verb>`, and written to the ledger. Reads on the business's reading client (its queries, and `read_only` reads with no connection) only read, and are not in the map.
+- Without `verb_grants` (every configuration written before it), every listed act runs as before. The catalogue (`acts` in `_admin.json`) shows each act's `verb`, and `verb_grants` when the business has it. Mail has its own verbs on the lead's port ([mail.md](mail.md)). The test: `broker/tests/test_verb_grants.py`.
+
+## Read, write and act
+
+Every tool the configuration lists has a class, shown on the act's catalogue entry (`class`) and in the connection's row (`may`):
+
+| Class | What it is | What it needs |
+|---|---|---|
+| `read` | `read_only: true`: costs nothing, changes nothing (a query is always a read) | the acts switch |
+| `write` | makes or changes something inside the company's own system | the switches, the budget, the caps; outward only with the outward switch |
+| `act` | `approval: "each"` | all of the above, and a person's one-time yes for exactly that request |
+
+The founders may say it (`"class": "read" | "write" | "act"`); then it must match the keys: a `read` is `read_only: true`, a `write` is neither `read_only` nor `approval`, and `class: act` sets `approval: "each"`. Left out, the class follows from those keys. A tool on the server that the configuration does not list has no class and is hidden. The test: `broker/tests/test_tool_definitions.py` (`Classes`).
+
+## Tool definitions: captured, and held when they change
+
+A company's MCP server can change what a listed tool does behind the same name: a new description, new arguments, a new destructive hint (a "rug pull"). So when the broker opens a session on a connection's MCP server, at most every ten minutes per connection, it asks the server's `tools/list` (every page) and compares it with what it pinned (`broker/tooldefs.py`):
+
+- **A listed tool seen for the first time** is captured: its name, title, description, input and output schemas and annotations, and their SHA-256.
+- **A listed tool whose definition changed** is held: no read, act or estimate calls it (`tool_definition_changed`; an act held this way is refused before anything is held or sent, and counts nothing). Its new definition is kept beside the pinned one for a person to compare. It stays held, across restarts, until a person reviews it, or until the server goes back to the pinned definition (asked again before the next act once ten minutes have passed).
+- **A tool the configuration does not list** is hidden: recorded by name only, never called, never shown to a model.
+- **A listed tool the server no longer lists** is recorded as missing.
+- **A listing that fails** (an error, more than 1,000 tools, a page that is no listing) changes nothing: the pins stand, and the broker logs `admin_mcp` `tools_unlisted`. An unreadable record holds every tool of its connection until a person looks.
+
+The record is one file per company and connection in the broker's state directory (`<BROKER_STATE_DIR>/tool-definitions/<company>@<connection>.json`, `@own` for the company's own connection); without a state directory it is kept in memory and captured afresh after a restart. The connection's row in the connections list leads with the held tools' names. A person reviews a held tool inside the broker's pod, accepting exactly the definition they read:
+
+    python3 /app/tooldefs.py --dir <state>/tool-definitions list
+    python3 /app/tooldefs.py --dir <state>/tool-definitions show <company> <connection|own> <tool>
+    python3 /app/tooldefs.py --dir <state>/tool-definitions review <company> <connection|own> <tool> <sha256>
+
+`review` pins the new definition only when the SHA-256 given is the one held now. The test: `broker/tests/test_tool_definitions.py`.
+
+## No real person's likeness
+
+An act whose tool's or own name says it makes a picture or a clip (image, picture, photo, video, clip, avatar, animation and the like: `generate_video`, `make_image`) is refused, before anything is held, estimated or sent, when any text the run set names a real person or asks for someone's look-alike: `likeness: <reason>`, and a `refuse` line in the ledger with why `likeness` (never the words). The check is the painter's ([media.md](media.md#pictures-made-on-the-lab), `broker/likeness.py`), by code and with its limits said there: a floor that catches the common cases, not a guarantee. An act that makes no picture (a draft's caption) is not checked.
+
 ## Outward acts
 
 Publishing, posting, scheduling a post, sending, boosting, sharing outside: the agents may do these through the business's own tools when the founders want them to. Such an act is listed like any other, marked `"outward": true`, and runs only while the business's `outward_switch` is `on`. It has the same field limits, the same ledger, the same record on the session and the digest, and the budget wherever it spends (a boost's spend is an act's cost like any other).
 
-A tool whose name says it goes outward (publish, post, send, schedule, boost, share, email, message, reply, comment, upload, launch and the like) must be marked `outward: true`, or the broker does not start: an outward tool cannot be slipped in as an ordinary one. A tool whose name begins with `draft`, `preview` or `estimate` keeps what it makes inside the business's own system and is not outward by its name (a draft in the marketing calendar, for a person to post).
+Where the broker enforces it (`BROKER_OUTWARD_YES: enforce`), each call of an outward act also needs a person's yes: the broker asks as for `approval: each` ([A person's yes for each act](#a-persons-yes-for-each-act)), the catalogue says so, and the owner chooses whether it covers this call, this task, or every call by that job or ghost until he takes it back. Until then the broker writes down each call that had none ([security.md](security.md#acts-and-budgets)).
+
+A tool whose name says it goes outward (publish, post, send, schedule, boost, share, email, message, reply, comment, upload, launch and the like) must be marked `outward: true`, or the broker does not start: an outward tool cannot be slipped in as an ordinary one. A tool whose name begins with `draft`, `preview` or `estimate` keeps what it makes inside the business's own system and is not outward by its name (a draft in the marketing calendar, for a person to post), and one that begins with `hold` keeps something from going out (`hold_email`).
 
 An act whose name looks outward but only attaches something to a draft (`upload_media`, which puts a file on a draft post) names the draft in `attaches_to`: `"attaches_to": "draft_id"`. That field must be a required `id` field whose name says draft, so the act cannot run without a draft to attach to. It is then inside, runs while `outward_switch` is off, and can never be marked `outward` too. A person writes this, like every other line here; the broker only checks that its shape holds.
+
+### Leads and outreach: drafts stay held
+
+A company's ghosts may build its lead lists and draft its outreach through its admin console's lead tools, when the owner allows it: add a lead, research a company, start a lookalike search, draft a sequence and hold it. Each is an act like any other, listed on its own connection (its token with the console's sales scopes), under a `caps` count per day for the batch of leads and for drafts, and off until a person turns that connection on in `connection_switches`. Every one is keyed and written to the ledger with who asked.
+
+Approving and sending stay a founder's act. No act may name a tool that approves or releases what waits on a person (`approve_sequence`, `release_email`, `release_hold`: any tool or act whose name has the word `approve` or `release`): the broker does not start with one listed, whatever the switches say. A send (`test_send_lifecycle_email`) is outward, and runs only while that connection is in `outward_connections`; leave it out, and a ghost's drafts are never sent. The test: `broker/tests/test_lead_acts.py`.
 
 ### Ids with a prefix
 
@@ -319,9 +405,9 @@ Without a declared prefix such an id is refused, and the act's answer as "no id 
 
 ## How the broker spends
 
-1. **Check.** The act is listed, the switches are on (the business's, the act's connection's, and for an outward act its connection among `outward_connections` when listed), the stop file is not there, the fields are exactly what the act allows, this run read what the act `requires`, the caps have room, the connection has a budget, the broker has its ledger. Then a `fresh` read and a carried file's source, when the act has them.
+1. **Check.** The act is listed, the switches are on (the business's, the act's connection's, and for an outward act its connection among `outward_connections` when listed), its verb is granted on its connection for this run (`verb_grants`, when listed), the stop file is not there, the fields are exactly what the act allows, this run read what the act `requires`, the caps have room, the connection has a budget, the broker has its ledger. Then a `fresh` read and a carried file's source, when the act has them.
 2. **Estimate**, when the act has one.
-3. **Reserve**, under one lock for the whole broker: what is settled this period, plus what other calls hold right now, plus this act's hold, must fit the budget; this run's spend must fit `per_run`; the hold must fit `per_act`; the act must not be held. The caps are counted again here, under the same lock. Otherwise it is refused with a plain reason (`over_budget`, `over_per_run`, `over_per_act`, `over_cap`, `held`, `no_budget`, `acts_off`, `connection_off`, `outward_off`, `requires`, `carry`, `stopped`, `no_ledger`). Parallel runs can never overspend: the second waits for the lock and sees the first one's hold.
+3. **Reserve**, under one lock for the whole broker: what is settled this period, plus what other calls hold right now, plus this act's hold, must fit the budget; this run's spend must fit `per_run`; the hold must fit `per_act`; the act must not be held. The caps are counted again here, under the same lock. Otherwise it is refused with a plain reason (`over_budget`, `over_per_run`, `over_per_act`, `over_cap`, `held`, `no_budget`, `acts_off`, `connection_off`, `outward_off`, `verb_not_granted`, `approval_needed`, `requires`, `carry`, `stopped`, `no_ledger`). Parallel runs can never overspend: the second waits for the lock and sees the first one's hold.
 4. **Call.** A line saying the call is being sent is written first. The tool's answer is held to the act's shape.
 5. **Settle** what it cost, and write the running total. A call with no answer to trust is settled at what was held (`unknown`), at once.
 

@@ -36,6 +36,10 @@ class ShippingGitHub:
     def path_changed_since(self, org, repo, path, since):
         return True
 
+    def commits_touching(self, org, repo, path, most=1):
+        self.reads.append((repo, "commits:" + path))
+        return [{"sha": "b" * 40, "commit": {"committer": {"date": fx.ago(minutes=5)}}}]
+
 class PublicBehavior(unittest.TestCase):
     def test_chart_pin_and_shipping_read_the_configured_lab_repository(self) -> None:
         for lab in ("infrastructure", "customer-platform"):
@@ -46,7 +50,11 @@ class PublicBehavior(unittest.TestCase):
                 assert plan._waits_one({"kind": "pin", "chart": "app", "repo": "app", "sha": "a" * 40}, set(), False)
                 shipping = plan.shipping_stage("app", 1, 2)
                 assert shipping is not None and shipping.step == "roll"
-                assert gh.reads == [(lab, "helm/app/values.yaml"), (lab, "helm/app/values.yaml")]
+                # The pin's commit and the sources file come from the same lab repository, and the
+                # chart's values are read once for its pins and digest.
+                assert gh.reads == [(lab, "helm/app/values.yaml"), (lab, "helm/app/values.yaml"), (lab, "commits:helm/app/values.yaml"),
+                                    (lab, "pins/sources.yaml")], gh.reads
+                assert "no pins/sources.yaml source" in shipping.why, shipping.why
 
     def test_absent_or_ambiguous_lab_never_reads_a_guessed_repository(self) -> None:
         for labs in ([], ["one-lab", "another-lab"]):
@@ -94,22 +102,30 @@ class PublicBehavior(unittest.TestCase):
                 for domain in ("google.com.example.com", "notgoogle.com", "mail.google.com"):
                     assert pubsub.classify(local + "@" + domain, "status") not in {"billing", "cloud-alert"}
 
+    # The plain workflows' runners as this business names them. A public
+    # copy's are its self-hosted ones (`ghost-shift`, `ghost-shift-docker`):
+    # the public build rewrites these lines and the workflows alike.
+    OWN_TESTS = """${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}"""
+    OWN_DOCKER_IMAGE = """${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}"""
+    OWN_GATES = """${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}"""
+    HAND_STARTED = """[self-hosted, "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"]"""
+
     def test_docker_image_jobs_always_require_self_hosted_runners(self) -> None:
-        """qa-environment, started by hand, needs the lab's Docker runner. The
-        lead image runs on pull requests, so a public repository builds it on
-        GitHub's hosted runners and a private one on its own Docker runner."""
-        hosted_or_own = ("${{ github.event.repository.private && fromJSON(format('[\"self-hosted\",\"{0}\"]', "
-                         "vars.CI_RUNNER%s || 'ghost-shift%s')) || 'ubuntu-latest' }}")
+        """qa-environment, started by hand, needs the business's own Docker
+        runner, never GitHub's. The lead image runs on pull requests, so a
+        public repository builds it on GitHub's hosted runners and a private
+        one on its own Docker runner."""
         for name in ("lead", "qa-environment"):
             with self.subTest(case=name):
                 workflow = Path(__file__).parents[1] / ".github/workflows" / (name + ".yml")
                 lines = [line.strip() for line in workflow.read_text().splitlines() if line.strip().startswith("runs-on:")]
                 assert lines
+                selectors = [line.split(":", 1)[1].strip() for line in lines]
                 if name == "qa-environment":
-                    selectors = [miniyaml.loads(line)["runs-on"] for line in lines]
+                    assert selectors == [self.HAND_STARTED]
                     for selector in selectors:
-                        assert isinstance(selector, list) and selector[0] == "self-hosted"
-                    assert ["self-hosted", "${{ vars.CI_RUNNER_DOCKER || 'ghost-shift-docker' }}"] in selectors
+                        assert "CI_RUNNER_DOCKER" in selector and "ubuntu-latest" not in selector
+                        if selector.startswith("["):
+                            assert miniyaml.loads("runs-on: " + selector)["runs-on"][0] == "self-hosted"
                 else:
-                    selectors = [line.split(":", 1)[1].strip() for line in lines]
-                    assert set(selectors) == {hosted_or_own % ("", ""), hosted_or_own % ("_DOCKER", "-docker")}
+                    assert set(selectors) == {self.OWN_TESTS, self.OWN_DOCKER_IMAGE, self.OWN_GATES}

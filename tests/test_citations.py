@@ -114,6 +114,44 @@ class Sources(unittest.TestCase):
         self.assertEqual(citations.collect_sources(os.path.join(self.tmp.name, "nope")), set())
 
 
+class NormalUrl(unittest.TestCase):
+    def test_one_form_for_one_page(self):
+        for url in ("https://github.com/acme/app/issues/3", "https://github.com/acme/app/issues/3/", "https://github.com/acme/app/issues/3.",
+                    "https://github.com/acme/app/issues/3#issuecomment-9", " https://github.com/acme/app/issues/3/, "):
+            self.assertEqual(citations.normal_url(url), "https://github.com/acme/app/issues/3", url)
+
+
+class ExtractSources(unittest.TestCase):
+    def test_every_link_once_in_order_and_normal(self):
+        text = ("Per https://example.org/guide/, the setting moved (see https://docs.example.org/a#part).\n"
+                "- Again https://example.org/guide. [src: https://github.com/acme/app/issues/3]\n"
+                "Not https only: http://plain.example/x, and <https://example.net/b>.")
+        self.assertEqual(citations.extract_sources(text), [
+            "https://example.org/guide", "https://docs.example.org/a", "https://github.com/acme/app/issues/3", "https://example.net/b",
+        ])
+
+    def test_a_caller_gets_both_from_a_star_import(self):
+        names = {}
+        exec("from agentlib.citations import *", names)
+        self.assertEqual(names["extract_sources"]("See https://example.org/guide/#top and https://example.org/guide."), ["https://example.org/guide"])
+        self.assertEqual(names["normal_url"]("https://example.org/guide/;"), "https://example.org/guide")
+
+    def test_what_extract_gives_is_what_check_matches(self):
+        text = "- The guide moved [src: https://example.org/guide/]\n- So did this [src: https://example.org/other#x]"
+        sources = set(citations.extract_sources("Read: https://example.org/guide and https://example.org/other/."))
+        self.assertEqual(citations.check(text, sources)[1], {"claims": 2, "cited": 2, "marked": 0})
+
+    def test_no_link_is_dropped_past_the_snapshot_cap(self):
+        count = citations.MAX_SOURCES + 5
+        got = citations.extract_sources(" ".join(f"https://example.org/p/{n}" for n in range(count)))
+        self.assertEqual(len(got), count)
+        self.assertEqual(got[-1], f"https://example.org/p/{count - 1}")
+
+    def test_nothing_to_extract(self):
+        for value in ("", "no links here", "http://insecure.example/page", None, 7, ["https://example.org"]):
+            self.assertEqual(citations.extract_sources(value), [], repr(value))
+
+
 class Loader(unittest.TestCase):
     BASE = "---\nname: Brief\nwhen: weekdays 07:00\ntools: [{tools}]\n{extra}---\nWrite the brief for the founders, cited.\n"
 

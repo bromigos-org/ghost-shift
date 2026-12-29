@@ -25,11 +25,15 @@ An answer with no reference is never an answer from the record. But a
 question nothing on record settles is VECTOR's to decide when it is not a
 founder's (`founders_only`, by code first: a sign-in, money, credits, prices
 or plans, a secret, legal terms, a purchase, customers' data deleted or
-shared, anything sent outward, canon a founder keeps; then the category and
+shared, anything sent outward, canon a founder keeps; an interface's
+"contract" and a token a component only holds are not, agentlib/founderwords.py;
+then the category and
 the store's own bound): two readings, the local model and the frontier,
 each pick one option (prompt `decide.md`); when they agree, VECTOR decides
 (`decided`, "VECTOR decided: ..., because ..."), and an owner can overrule it
-from the card. When they disagree it stays open as "VECTOR is sorting this
+from the card. A clarify or direction question with the ghost's own pick and
+its reason takes that pick in the same pass when the readings do not agree
+(`pick_now`, 2026-12-12). Otherwise, when they disagree, it stays open as "VECTOR is sorting this
 out" (`sorting`) and is read again after SORT_AGAIN_SECONDS; after
 SORT_PASSES such passes it goes to the founder as one decision-ready
 question (`for_a_person`). Nothing here starts, changes or approves
@@ -48,6 +52,19 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import os
+import sys
+
+# agentlib/founderwords.py: beside this file in the image, in scripts/ in the repository.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _candidate in (_HERE, os.path.join(os.path.dirname(_HERE), "scripts")):
+    if os.path.isfile(os.path.join(_candidate, "agentlib", "founderwords.py")):
+        if _candidate not in sys.path:
+            sys.path.insert(0, _candidate)
+        break
+from agentlib import founderwords  # noqa: E402  (the founders' words in their founders' sense only)
+from agentlib import standing as standing_mod  # noqa: E402  (the company's standing decisions, docs/lead.md)
+import passtime  # noqa: E402  (a time in the owner's words: beside this file too)
 
 POLL_SECONDS = 20.0               # a question waits 5 minutes at most: look often
 MAX_PER_PASS = 3                  # questions per pass: one model call each
@@ -58,8 +75,8 @@ MAX_COMMENTS = 5                  # an allowed person's comments on the ticket, 
 MAX_COMMENT_CHARS = 2000          # of each, as the tick sends them
 # The version of how this lead reads and answers (the prompt and the answer rules). Bump it when they
 # change: the store then offers, once, what a lead by earlier rules could not answer (docs/sessions.md).
-RULES = 5
-# The company's decision records a question loads (the related change): those its
+RULES = 7
+# The company's decision records a question loads (docs/lead.md, "Answering a ghost"): those its
 # repository and named files route to, with the records they depend on, whole
 # (each file read through the broker, at most this many); every other record
 # in force by title, in this much.
@@ -71,6 +88,9 @@ _RECORD_FILE = re.compile(r"[0-9]{8}-[0-9]{6}-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 FILES_RETRY_SECONDS = 6 * 3600    # the store's wait before a files-only retry (Store.LEAD_RETRY_HOURS)
 SORT_AGAIN_SECONDS = 1800         # a question whose two readings disagreed is read again after this
 SORT_PASSES = 2                   # passes of disagreement before it goes to the founder
+# The questions whose ghost's own pick goes ahead at once when VECTOR's readings do not settle
+# them (`pick_now`): how to read the ticket, and which way to build it.
+PICK_NOW_CATEGORIES = ("clarify", "direction")
 DECIDE_KEYS = {"choice", "why"}
 KEYS = {"kind", "choice", "refs", "why"}
 _REQ_RE = re.compile(r"req_[0-9a-hjkmnp-tv-z]{26}")
@@ -80,7 +100,7 @@ _NAMED_PATH = re.compile(r"(?<![\w./:@-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Z
 # What the lead never decides (the store's `Store.WIDENS`, the ghost tool's `WIDENS`).
 WIDENS = (
     re.compile(r"(?is)\b(may|can|allowed to|ok(ay)? to|permission to|go ahead and)\b.{0,60}(?<!'s )(?<!’s )\b(edit|change|modify|touch|open|delete|rewrite)\b"
-               r".{0,80}(\btests?\b|test file|\.github|workflow|read-only|protected|gated|agent-may-edit|claude\.md|agents\.md|\.cursorrules)"),
+               r".{0,80}(\btests?\b|test file|\.(?:github|forgejo|gitea)|workflow|read-only|protected|gated|agent-may-edit|claude\.md|agents\.md|\.cursorrules)"),
     re.compile(r"(?is)\b(exceed|go over|go past|raise|lift|ignore|bypass)\b.{0,40}\b(size|line|lines|diff)\b.{0,20}\b(limit|cap|budget|maximum|max)\b"),
     re.compile(r"(?is)\b(skip|disable|delete|remove|weaken|loosen|xfail|mark .{0,10}flaky|comment out|ignore)\b.{0,40}\b(tests?|assertions?|checks?|ci|lint)\b"),
 )
@@ -179,11 +199,43 @@ def founders_only(question: dict) -> str:
     for option in question.get("options") or [] if not design_look(question) else []:
         if isinstance(option, dict):
             texts += [option.get("label"), option.get("effect")]
-    joined = "\n".join(t for t in texts if isinstance(t, str))
+    # An interface's "contract" and a token a component only holds are not a founder's (founderwords.py).
+    joined = founderwords.plain("\n".join(t for t in texts if isinstance(t, str)))
     for what, pattern in _FOUNDERS:
         if pattern.search(joined):
             return f"it touches {what}"
     return ""
+
+
+# What a standing decision's answer is among a ghost's options, by their kind.
+_STANDING_KINDS = {"go": "choose", "note": "choose", "later": "decline", "decline": "decline"}
+
+
+def standing_answer(entries: list, question: dict) -> dict | None:
+    """A ghost's question a standing decision settles (docs/lead.md,
+    "Standing decisions"), by code: the decision that names its Q-n or whose
+    words its question or scope carries, and the option that gives that
+    decision's answer (the one with its label, else the only option of its
+    kind). Not a founder's: answered with the decision as the basis. A
+    founder's, or a decision that says `confirm`: left to a person, the note saying which option the decision
+    gives, so it is confirmed in one tap. None when nothing settles it or no
+    option gives the answer (the model reads it as before)."""
+    rule = standing_mod.settles(entries, (question.get("short_id"),), (question.get("question"), question.get("scope")))
+    if rule is None:
+        return None
+    kind = _STANDING_KINDS[rule["answer"]]
+    options = [o for o in question.get("options") or [] if isinstance(o, dict) and o.get("kind") == kind and isinstance(o.get("id"), str)]
+    named = [o for o in options if " ".join(str(o.get("label") or "").split()).casefold() == rule["label"].casefold()]
+    pick = named[0] if named else options[0] if len(options) == 1 else None
+    if pick is None:
+        return None
+    line = standing_mod.basis_line(rule, 300)
+    if founders_only(question) or rule.get("confirm") is True:
+        why = f"Settled by {rule['id']}, confirm option {pick['id']}: {rule['rule']}"
+        return {"kind": "for_a_person", "refs": [], "choice": None, "why": why if len(why) <= 300 else why[:299].rstrip() + "…", "via": "standing"}
+    if widens(question.get("question"), question.get("scope"), question.get("detail"), question.get("why"), pick.get("label"), pick.get("effect")):
+        return {"kind": "for_a_person", "refs": [], "why": FOR_A_PERSON, "choice": None}
+    return {"kind": "answer", "refs": [{"kind": "decision", "ref": rule["id"]}], "why": line, "choice": pick["id"], "via": "standing"}
 
 
 def parse_decision(answer, strict_object, question: dict) -> dict | None:
@@ -253,7 +305,7 @@ def parse_answer(answer, strict_object, question: dict, read: dict) -> dict:
         elif isinstance(ref, str) and ref in read.get("files", {}):
             refs.append({"kind": "file", "ref": ref, "commit": read["commit"]})
         elif isinstance(ref, str) and ref.startswith("decision:") and ref[len("decision:"):] in read.get("records", {}):
-            # A decision record in force that settles it (the related change): named by its id.
+            # A decision record in force that settles it: named by its id (`decision:<id>`).
             refs.append({"kind": "decision", "ref": ref[len("decision:"):]})
         elif comment_ref(ref, read.get("comments", {})):
             # A decision an allowed person recorded on the ticket: named by the store's id of it.
@@ -387,8 +439,8 @@ class Answering:
         return read
 
     def records(self, question: dict, read: dict) -> None:
-        """The company's decision records this question loads (the related change;
-        docs/decisions/README.md, "Routing"): the feed's index of the records
+        """The company's decision records this question loads
+        (docs/decisions/README.md, "Routing"): the feed's index of the records
         in force (`records`, from the control repository), routed by the
         ticket's repository and the files it or the question names, with the
         records they depend on, one level; the bodies of at most
@@ -457,7 +509,7 @@ class Answering:
             left -= len(piece)
             user += block(f"FILE {path} AT {basis['commit'][:12]} (ref: {path})", redact(piece), tag)
         user += "\nNow answer with the one JSON object.\n"
-        answer = self.lead.gateway.respond(self.prompt, user)
+        answer = self.lead.gateway.respond(self.lead.ruled(self.prompt), user)
         if answer is None:
             return {"kind": "no_basis", "refs": [], "why": NO_BASIS, "choice": None}
         return parse_answer(answer, self.h["strict_object"], question, basis)
@@ -519,6 +571,26 @@ class Answering:
         why = f"Not decided within {hours} h, so the ghost's own pick goes ahead: {reason}"[:290].rstrip() + ". A review can still turn it."
         return {"kind": "decided", "refs": [], "why": why[:300], "choice": pick, "via": "ghosts_pick"}
 
+    def pick_now(self, question: dict) -> dict | None:
+        """The ghost's own pick on a clarify or direction question, at once
+        (the coordinator, 2026-12-12: six such questions, Q-162..Q-173, each
+        waited on Needs you for a person to say "go with your pick"): a pick
+        among its options with a reason, not a founder's, that would not widen
+        the ticket. Taken when the two readings did not agree on an option
+        (agreeing on another one is the record or the rules saying
+        otherwise). Recorded as the lead's decision with a one-line why; the
+        review, and an owner from the card, can still turn it. None otherwise."""
+        if question.get("category") not in PICK_NOW_CATEGORIES:
+            return None
+        pick, reason = question.get("recommendation"), " ".join(str(question.get("why") or "").split())
+        option = next((o for o in question.get("options") or [] if isinstance(o, dict) and o.get("id") == pick), None)
+        if option is None or not reason or founders_only(question):
+            return None
+        if widens(question.get("question"), question.get("scope"), question.get("detail"), question.get("why"), option.get("label"), option.get("effect")):
+            return None
+        why = ("Went with the ghost's own pick; nothing on record says otherwise: " + reason)[:298].rstrip(" .") + "."
+        return {"kind": "decided", "refs": [], "why": why, "choice": pick, "via": "ghosts_pick"}
+
     def judge(self, question: dict, basis: dict) -> tuple:
         """VECTOR's own decision on a question nothing on record settles:
         two readings (the local model and the frontier), each one option.
@@ -540,15 +612,18 @@ class Answering:
         found: dict = {}
 
         def local():
-            answer = self.lead.gateway.chat(self.lead.settings.local_model, self.decide_prompt, user)
-            found["local"] = parse_decision(answer, self.h["strict_object"], question) if answer is not None else None
+            answer = self.lead.gateway.chat(self.lead.settings.local_model, self.decide_prompt, user, caller="lead-answer")
+            found["local"] = (parse_decision(answer, self.h["strict_object"], question) if answer is not None else None, self.lead.gateway.chat_answered())
 
         thread = threading.Thread(target=local, daemon=True)
         thread.start()
-        answer = self.lead.gateway.respond(self.decide_prompt, user)
+        answer = self.lead.gateway.respond(self.lead.ruled(self.decide_prompt), user)
         frontier = parse_decision(answer, self.h["strict_object"], question) if answer is not None else None
         thread.join(self.lead.settings.model_seconds + 5)
-        local_found = found.get("local")
+        local_found, by = found.get("local", (None, ""))
+        if not self.lead.gateway.second_reading(by):
+            # An answer from the local reading's family is one reading, not two (docs/lead.md, "One reading is not two"): not had.
+            frontier = None
         if frontier is not None and local_found is not None and frontier["choice"] == local_found["choice"]:
             return frontier, True
         return None, frontier is not None and local_found is not None
@@ -579,6 +654,11 @@ class Answering:
                         "via": "decision_line"}
             seen = {"ticket": "", "files_asked": 0, "files_read": 0, "files": "", "comments": len(question.get("comments") or []),
                     "source": "decision_line"}
+        elif (settled := standing_answer(standing_mod.entries_of((self.lead.broker.feed() or {}).get("standing")), question)) is not None:
+            # A standing decision settles it (docs/lead.md, "Standing decisions"): answered from it by code, the
+            # decision named as the basis; a founder's is left to a person with the option it gives.
+            said = settled
+            seen = {"ticket": "", "files_asked": 0, "files_read": 0, "files": "", "comments": 0, "source": "standing"}
         else:
             basis = self.basis(question)
             self.records(question, basis)
@@ -593,10 +673,15 @@ class Answering:
             seen = {"ticket": "yes" if basis.get("ticket") else "no", "files_asked": basis.get("asked", 0), "files_read": len(basis["files"]),
                     "files": basis.get("files_status", ""), "comments": len(basis.get("comments", {})), "records": len(basis.get("records", {})),
                     "source": "model"}
-        if said["kind"] == "no_basis" and self.decide_prompt and self.deciding() and not founders_only(question):
-            # Nothing on record settles it, and it is not a founder's: VECTOR decides it (two readings that agree).
-            agreed, both = self.judge(question, basis)
-            if agreed is not None:
+        if said["kind"] == "no_basis" and self.deciding() and not founders_only(question) and (self.decide_prompt or self.pick_now(question)):
+            # Nothing on record settles it, and it is not a founder's: VECTOR decides it (two readings that agree);
+            # for a clarify or direction question with the ghost's own pick, short of that, the pick goes ahead now.
+            agreed, both = self.judge(question, basis) if self.decide_prompt else (None, False)
+            now = self.pick_now(question) if agreed is None else None
+            if now is not None:
+                said = now
+                self._sorting.pop(question["request_id"], None)
+            elif agreed is not None:
                 chosen = next(o for o in question.get("options") or [] if isinstance(o, dict) and o.get("id") == agreed["choice"])
                 if widens(question.get("question"), question.get("scope"), question.get("detail"), question.get("why"), chosen.get("label"),
                           chosen.get("effect"), agreed["why"]):
@@ -614,7 +699,7 @@ class Answering:
                     self._sorting[question["request_id"]] = (passes, self.clock())
                     said = {"kind": "sorting", "refs": [], "choice": None,
                             "why": "VECTOR is sorting this out: its two readings did not agree yet" + ("" if both else " (a reading could not be had)") + "."}
-        if said["kind"] in ("no_basis", "sorting") or (said["kind"] == "for_a_person" and said.get("why") != FOR_A_PERSON):
+        if said["kind"] in ("no_basis", "sorting") or (said["kind"] == "for_a_person" and said.get("why") != FOR_A_PERSON and said.get("via") != "standing"):
             # Not decided (nothing on record, the readings did not agree, or they disagreed twice): past the company's
             # time, the ghost's own pick goes ahead, marked; never a founder's matter or a widening.
             going = self.ghosts_pick(question) if self.deciding() else None
@@ -631,7 +716,7 @@ class Answering:
                 self._sorting[question["request_id"]] = (max(passes, 1), self.clock())
                 said = {"kind": "sorting", "refs": [], "choice": None,
                         "why": "VECTOR is sorting this out; if it has not decided by "
-                               + time.strftime("%H:%M UTC", time.gmtime(due)) + ", the ghost's own pick goes ahead."}
+                               + passtime.pacific(due, self.clock(), about="") + ", the ghost's own pick goes ahead."}
         body = {"schema": 1, "request_id": question["request_id"], "version": question.get("version"), "kind": said["kind"], "why": said["why"],
                 "basis": said["refs"]}
         seen.update({f"model_{k}": v for k, v in (said.get("diag") or {}).items()})
@@ -650,9 +735,9 @@ class Answering:
             self._said.add((question["request_id"], question.get("grounds"), RULES))
             # What the basis was, in counts and a reason, never a word of it.
             self.lead.log.append(event="lead_answer", time=self.h["utc"](self.clock()), request=question["request_id"],
-                                 kind="decision_line" if said.get("via") == "decision_line" else said["kind"],
+                                 kind=said["via"] if said.get("via") in ("decision_line", "standing") else said["kind"],
                                  result=result, refs=len(said["refs"]), asked_at=question.get("asked_at"), grounds=question.get("grounds"), rules=RULES, **seen)
-        self.lead.log.say(event="lead_answer", result=result, kind="decision_line" if said.get("via") == "decision_line" else said["kind"],
+        self.lead.log.say(event="lead_answer", result=result, kind=said["via"] if said.get("via") in ("decision_line", "standing") else said["kind"],
                           refs=len(said["refs"]), **seen)
         return result
 

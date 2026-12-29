@@ -79,6 +79,11 @@ class Policy(unittest.TestCase):
         self.assertEqual((found.coordinator.kinds, found.coordinator.paths, found.coordinator.repos),
                          (("deps-major", "release"), (".github/workflows/**",), ("infra",)))
         self.assertIsNone(policies.parse(POLICY + "triage:\n  lead:\n    enabled: true\n").triage.coordinator)
+        said = "triage:\n  lead:\n    enabled: true\n    per_day: "
+        self.assertEqual(policies.parse(POLICY + said + "none\n").triage.lead_per_day, policies.NO_LIMIT, "the word every limit takes")
+        for other in ("unlimited", "no limit", "\"30\""):
+            with self.assertRaises(policies.PolicyError):
+                policies.parse(POLICY + said + other + "\n")
         self.assertFalse(policies.parse(POLICY + "triage:\n  owner:\n    kinds: []\n").triage.lead_enabled, "the lead decides only once switched on")
 
     def test_what_is_the_owners_can_not_be_given_to_anyone_else(self):
@@ -87,7 +92,7 @@ class Policy(unittest.TestCase):
                     "triage:\n  owner:\n    kinds: [x-y]\n  roles:\n    coordinator:\n      kinds: [x-y]\n",
                     "triage:\n  owner:\n    kinds: [fix]\n",                                # starts by itself
                     "triage:\n  roles:\n    lead:\n      kinds: [docs]\n",                  # no such role
-                    "triage:\n  lead:\n    per_day: 500\n",
+                    "triage:\n  lead:\n    per_day: 5000\n",
                     "triage:\n  lead:\n    enabled: yes please\n",
                     "triage:\n  owner:\n    paths: [\"../etc\"]\n",
                     "triage:\n  anyone: {}\n",
@@ -238,8 +243,8 @@ class Planning(unittest.TestCase):
         tracked = found["tracked"]
         self.assertNotIn("intake", tracked)
         self.assertEqual((tracked["labels"], tracked["assignee"]), (["for:coordinator"], "Carol Coord"))
-        self.assertEqual(tracked["doc"]["sections"][0]["heading"], "For the coordinator")
-        self.assertIn("not yours", tracked["doc"]["sections"][0]["text"])
+        self.assertEqual(tracked["doc"]["sections"][0]["heading"], "For the lead")
+        self.assertIn("Not the owner's", tracked["doc"]["sections"][0]["text"])
 
     def test_without_a_coordinator_in_business_yml_it_is_unassigned_and_said(self):
         p = self.plan(self.small(kind="ci-fix", paths=[".github/workflows/ci.yml"]), business=gt.TRACKER_BUSINESS + "    proposals: intake\n")
@@ -284,7 +289,7 @@ class Planning(unittest.TestCase):
     def test_no_triage_block_files_as_today(self):
         (found,) = self.filed(self.plan(self.small(kind="release"), pol=policies.parse(POLICY)))
         self.assertEqual((found["lane"], found["tracked"]["intake"], found["tracked"]["labels"], found["tracked"]["assignee"]), ("", True, [], ""))
-        self.assertNotIn(found["tracked"]["doc"]["sections"][0]["heading"], ("Queued", "For the coordinator", "The question"))
+        self.assertNotIn(found["tracked"]["doc"]["sections"][0]["heading"], ("Queued", "For the lead", "The question"))
 
     def test_nothing_starts_that_did_not_before(self):
         """The same proposals with and without triage: the same outcomes
@@ -333,7 +338,7 @@ class Ledger(unittest.TestCase):
         self.assertEqual(actor.failed, 0, actor.results)
         ((_, _repo, _title, body, labels, _),) = [entry for entry in acting.gh.log if entry[0] == "create_issue"]
         self.assertIn("for:coordinator", labels)
-        self.assertTrue(body.startswith("### For the coordinator"), body[:80])
+        self.assertTrue(body.startswith("### For the lead"), body[:80])
         (line,) = acting.ledger()
         self.assertEqual(line["block"]["lane"], "coordinator")
 

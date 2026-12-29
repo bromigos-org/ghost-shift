@@ -15,6 +15,7 @@ between markers, as data. The answer must be exactly one JSON object.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import secrets
@@ -23,9 +24,18 @@ import time
 import urllib.error
 import urllib.request
 
+import passtime  # beside this file, here and in the image
+
 POLL_SECONDS = 60.0
 PER_PASS = 5                     # sessions worded per pass: one local model call each
 MAX_TRIES = 2                    # a state whose words failed twice is left with the facts' own
+# Pacing (2026-12-17): a busy session changes state every few minutes, and it
+# was worded again each time: 375 asks of the lab's model in under five hours
+# for 85 sessions, one of them 14 times, while the model's answers slowed down.
+# Now a session is worded at most once in SESSION_GAP, and one whose words
+# failed twice in a row rests for FAILED_REST: the facts' own words stand.
+SESSION_GAP = 30 * 60.0
+FAILED_REST = 6 * 3600.0
 STAGES = (10, 25, 50, 75, 90, 100)
 MAX_WORDS, MAX_CHARS = 6, 40
 KEYS = {"goal", "state", "stage"}
@@ -66,13 +76,17 @@ class Purpose:
         # The file's first lines are its licence note, for people: not sent to the model.
         self.prompt = re.sub(r"\A<!--.*?-->\s*", "", helpers["load_prompt"]("purpose.md"), flags=re.S)
         self._tries: dict = {}
+        self._asked: dict = {}           # session -> when it was last worded
+        self._failed: dict = {}          # session -> no answers in a row
 
     @property
     def enabled(self) -> bool:
         settings = self.lead.settings
         return bool(settings.sessions_url) and getattr(settings, "purpose_lines", True)
 
-    def _store(self, method: str, path: str, body: dict | None = None) -> tuple:
+    def _store(self, method: str, path: str, body: dict | None = None, errors: bool = False) -> tuple:
+        """(status, the answer's JSON object or None). An error answer's body is read only when `errors` is
+        set (the building pass, for the store's refusal code); otherwise it is None, as always."""
         token = self.read_token()
         if not token:
             return 0, None
@@ -86,7 +100,13 @@ class Purpose:
                 status, raw = response.status, response.read(256 * 1024 + 1)
         except urllib.error.HTTPError as error:
             with error:
-                return error.code, None
+                if not errors:
+                    return error.code, None
+                status = error.code
+                try:
+                    raw = error.read(256 * 1024 + 1)
+                except (OSError, ValueError, http.client.HTTPException):
+                    return status, None         # a body that breaks off (IncompleteRead): the status still stands
         except (urllib.error.URLError, OSError, ValueError):
             return 0, None
         try:
@@ -102,22 +122,31 @@ class Purpose:
         for item in items if isinstance(items, list) else []:
             if (isinstance(item, dict) and isinstance(item.get("session_id"), str) and _SES_RE.fullmatch(item["session_id"])
                     and isinstance(item.get("source_seq"), int) and not isinstance(item.get("source_seq"), bool)
-                    and self._tries.get((item["session_id"], item["source_seq"]), 0) < MAX_TRIES):
+                    and self._tries.get((item["session_id"], item["source_seq"]), 0) < MAX_TRIES and self.may_ask(item["session_id"])):
                 out.append(item)
         return out[:PER_PASS]
+
+    def may_ask(self, session: str) -> bool:
+        """Not worded in the last SESSION_GAP, and not resting after two failures in a row."""
+        now, last = self.clock(), self._asked.get(session)
+        rest = FAILED_REST if self._failed.get(session, 0) >= MAX_TRIES else SESSION_GAP
+        return last is None or now - last >= rest
 
     def word(self, item: dict) -> str:
         """One session: the model's words, handed to the store. What became
         of it: `taken`, `stale`, `refused`, `no_answer`."""
         key = (item["session_id"], item["source_seq"])
         self._tries[key] = self._tries.get(key, 0) + 1
+        self._asked[item["session_id"]] = self.clock()
         tag = secrets.token_hex(8)
         data = json.dumps({k: item.get(k) for k in FIELDS}, ensure_ascii=True)
         user = self.h["block"]("WORK", self.h["redact"](data), tag) + "\nNow answer with the one JSON object.\n"
-        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.prompt, user)
+        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.prompt, user, caller="lead-purpose", seconds=passtime.lab_seconds(self.lead.settings))
         words = parse_words(answer, self.h["strict_object"], item.get("cap") or 75) if answer is not None else None
         if words is None:
+            self._failed[item["session_id"]] = self._failed.get(item["session_id"], 0) + 1
             return "no_answer"
+        self._failed.pop(item["session_id"], None)
         status, _body = self._store("POST", "/v1/purpose", {"session_id": item["session_id"], "source_seq": item["source_seq"], **words})
         return {200: "taken", 409: "stale"}.get(status, "refused")
 
@@ -129,6 +158,10 @@ class Purpose:
             self.lead.log.say(event="purpose", result=result, session=item["session_id"])
         if len(self._tries) > 5000:
             self._tries.clear()
+        if len(self._asked) > 5000:
+            cutoff = self.clock() - FAILED_REST
+            self._asked = {s: at for s, at in self._asked.items() if at >= cutoff}
+            self._failed = {s: n for s, n in self._failed.items() if s in self._asked}
         return done
 
     def _paused(self, stop: threading.Event, delay: float) -> bool:

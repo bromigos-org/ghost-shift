@@ -4,6 +4,7 @@ The gateway is a stand-in: a function in place of `urlopen` where a test only
 needs an answer, and an HTTP server on 127.0.0.1 that streams server-sent
 events where the test is about the stream or about HTTP errors."""
 
+import contextlib
 import dataclasses
 import io
 import json
@@ -22,13 +23,15 @@ from fake_github import BOT, CONTROL, NOW, SHA, SHA2, FakeGitHub
 
 import review
 import schedule
-from agentlib import ghosttickets, config, handoff, markers, runtime, schedules, verdict
-from agentlib.github import ACTIONS_BOT
+from agentlib import ghosttickets, config, handoff, markers, responses, runtime, schedules, verdict
+from agentlib.github import ACTIONS_BOT, GitHubError, RateLimited
 
 ENV = {
     "AGENTS_ENABLED": "true", "GITHUB_REPOSITORY": "acme/control", "AGENT_ACCOUNT_COUNT": "2",
     "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": ACTIONS_BOT, "GITHUB_TRIGGERING_ACTOR": ACTIONS_BOT,
     "RUN_URL": "https://github.com/acme/control/actions/runs/5", "GITHUB_RUN_ID": "5",
+    # A job at GitHub, as its Actions say (kept verdicts are GitHub's: agentlib/keptverdict.py `none_here`).
+    "GITHUB_SERVER_URL": "https://github.com",
 }
 
 
@@ -134,9 +137,11 @@ class Base(unittest.TestCase):
     module = None
 
     def setUp(self):
-        patcher = mock.patch.object(review, "_sleep", lambda seconds: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Its own list of spent plans too: a mark another test left in this process makes the gate pass over that model (2026-12-22, a copy's run).
+        for name, value in (("_sleep", lambda seconds: None), ("SPENT", responses.SpentRoutes())):
+            patcher = mock.patch.object(review, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.gh, self.control = FakeGitHub(), FakeGitHub()
         self.gh.add_repo("app")
         self.tmp = tempfile.TemporaryDirectory()
@@ -236,6 +241,31 @@ class Review(Base):
         review.fetch()
         self.assertIn("not opened by the bot", json.loads(self.get("agent-review", "meta.json"))["skip"])
 
+    def test_the_merge_queues_forge_shipped_pull_request_is_reviewed_with_its_proof_alone(self):
+        """2026-12-23: a forge-shipped change whose review contract moved is reviewed afresh at its own head, the commit
+        its proof shows is the lab head's change, its narrowing the one published for that lab head."""
+        lab = "c" * 40
+        app = "q[bot]"
+        proof = fx.comment(f'<!-- forge-ship-proof {{"base":"{fx.TIP}","forge":16,"head":"{lab}","issue":7,"sha":"{SHA}"}} -->\nchecked', user=app, id=50)
+        proof["node_id"] = "IC_50"
+        shipped = review.config.parse(fx.BUSINESS + f'merge_queue:\n  app: "{app}"\n')
+        self.gh.diffs[("app", SHA)] = "diff --git a/p.py b/p.py\n+x\n"
+        self.gh.pulls[("app", 12)].update(user={"login": app}, labels=[{"name": "forge-shipped"}])
+        for what, comments, skipped in (("with its proof", [proof], False), ("without one", [], True),
+                                        ("someone else's proof", [dict(proof, user={"login": "mallory"})], True)):
+            with self.subTest(what), mock.patch.object(review.config, "load", lambda path=None: shipped):
+                self.gh.comment_map[("app", 12)] = comments
+                review.fetch()
+                meta = json.loads(self.get("agent-review", "meta.json"))
+                self.assertEqual(bool(meta["skip"]), skipped, meta)
+                if not skipped:
+                    self.assertEqual(meta["scope_head"], lab)
+        self.gh.pulls[("app", 12)]["labels"] = []
+        with mock.patch.object(review.config, "load", lambda path=None: shipped):
+            self.gh.comment_map[("app", 12)] = [proof]
+            review.fetch()
+        self.assertIn("not opened by the bot", json.loads(self.get("agent-review", "meta.json"))["skip"], "not without its label")
+
     def test_an_example_key_in_context_does_not_block_a_review_and_is_not_redacted(self):
         aws = "AKIA" + "ABCDEFGHIJKLMNOP"
         self.gh.diffs[("app", SHA)] = f"diff --git a/fixture.txt b/fixture.txt\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1,3 +1,3 @@\n line one\n key {aws}\n-line three\n+line three, changed\n"
@@ -248,6 +278,20 @@ class Review(Base):
         review.fetch()
         facts = self.get("agent-review", "prompt.md").partition("Facts from the system:\n")[2].partition("\n\n")[0]
         self.assertIn("2 removed or changed line(s) look like assertions or test declarations", facts)
+
+    def test_the_reviewer_is_given_the_count_of_added_lines_that_swallow_an_error(self):
+        # control#1126 (GS-369): a pointer for the rubric's check on swallowed errors.
+        self.gh.diffs[("app", SHA)] = "diff --git a/p.py b/p.py\n@@ -1,1 +1,4 @@\n-x = run()\n+try:\n+    x = run()\n+except Exception:\n+    pass\n"
+        review.fetch()
+        prompt = self.get("agent-review", "prompt.md")
+        facts = prompt.partition("Facts from the system:\n")[2].partition("\n\n")[0]
+        self.assertIn("1 added line(s) look like they swallow an error", facts)
+        self.assertIn("11. No swallowed errors.", prompt)
+
+    def test_no_swallowed_error_no_fact(self):
+        self.gh.diffs[("app", SHA)] = "diff --git a/p.py b/p.py\n@@ -1,1 +1,4 @@\n+try:\n+    x = run()\n+except OSError as error:\n+    raise Missing() from error\n"
+        review.fetch()
+        self.assertNotIn("swallow an error (", self.get("agent-review", "prompt.md").partition("Facts from the system:\n")[2].partition("\n\n")[0])
 
     def test_the_review_fingerprints_the_task_as_the_runs_did(self):
         self.gh.diffs[("app", SHA)] = "diff --git a/p.py b/p.py\n+x\n"
@@ -304,6 +348,22 @@ class Review(Base):
         self.assertIn("parse(None) raises", prompt.partition("----- BEGIN CONTRACT AMENDMENT APPROVED EARLIER")[2].partition("----- END")[0])
         self.assertNotIn("not on record", prompt.partition("Facts from the system:\n")[2].partition("\n\n")[0])
 
+    def test_a_review_on_the_lab_s_forge_is_given_that_contract_too(self):
+        # A step there has no GitHub token: the reviewer was told that no contract is on record, although the store had it.
+        self.gh.diffs[("app", SHA)] = "diff --git a/p.py b/p.py\n+x\n"
+        task = markers.task_hash("Parser crashes on empty input", "Steps: pass an empty string.")
+        self.control.state_issue("Reviews", 2, [fx.contract("app", 7, task, "Done means: parse('') returns [].", at=fx.ago(hours=3))])
+        given = lambda name, *_, **__: self.control if name == "CONTROL_TOKEN" else self.gh
+        with mock.patch.dict(os.environ, {"CONTROL_TOKEN": "", "IN_TASK_HASH": task, "AGENT_RUN_PLACE": "forge"}), \
+                mock.patch.object(review.runtime, "github_from_env", given):
+            review.fetch()
+        self.assertIn("parse('') returns []", self.get("agent-review", "prompt.md").partition("----- BEGIN ACCEPTANCE CONTRACT")[2].partition("----- END")[0])
+        refused = review.GitHubError(0, "GET", "/issues", "this run is on the lab forge and has no GitHub token")
+        with mock.patch.dict(os.environ, {"CONTROL_TOKEN": "", "IN_TASK_HASH": task, "AGENT_RUN_PLACE": "forge"}), \
+                mock.patch.object(review.runtime, "github_from_env", given), mock.patch.object(review.runtime, "ledger_comments", side_effect=refused), \
+                self.assertRaises(review.GitHubError):
+            review.fetch()   # a contract that can't be read is not one that isn't there
+
     def test_fetch_refuses_to_review_against_an_issue_that_was_edited(self):
         given = markers.task_hash("Parser crashes on empty input", "Steps: pass an empty string.")
         with mock.patch.dict(os.environ, {"IN_TASK_HASH": given}):
@@ -343,6 +403,19 @@ class Review(Base):
         self.assertTrue(json.loads(self.get("agent-review", "meta.json"))["oversize"])
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "agent-review", "prompt.md")))
 
+    def test_a_diff_nobody_could_read_whole_comes_empty_and_counts_as_oversize(self):
+        """The lab forge's client gives no text at all of a change of too many files, or with one too big to read
+        (agentlib/forgeread.py `compare_diff`): no reviewer is asked, and no approval comes of it."""
+        self.gh.compare_diff = lambda *_args: ("", True)
+        review.fetch()
+        self.assertTrue(json.loads(self.get("agent-review", "meta.json"))["oversize"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "agent-review", "prompt.md")))
+        review.ask_the_gate()
+        self.assertEqual(json.loads(self.get("agent-review", "engine.json"))["status"], "oversize")
+        self.report(fx.answer("approve", "low", []), engine=json.loads(self.get("agent-review", "engine.json")), meta=json.loads(self.get("agent-review", "meta.json")))
+        (entry,) = self.ledger_entries()
+        self.assertEqual((entry.verdict, entry.error, entry.mergeable), ("unavailable", "oversize", False))
+
     def test_fetch_refuses_excluded_repositories_and_bad_inputs(self):
         self.gh.repos = [fx.repo("app", archived=True)]
         with self.assertRaises(SystemExit):
@@ -363,7 +436,7 @@ class Review(Base):
         self.assertEqual(review.report(), 0)
 
     def test_the_chatgpt_plans_reading_from_the_gates_headers(self):
-        """EXAMPLE-641: the backend's x-codex-* rate-limit headers, as the gateway passes them on (LiteLLM's
+        """ticket 641: the backend's x-codex-* rate-limit headers, as the gateway passes them on (LiteLLM's
         `llm_provider-` prefix, or bare), become the plan's five-hour and weekly windows; only rate-limit
         header names are kept for the run's summary, never a value."""
         now = 1_800_000_000.0
@@ -605,7 +678,8 @@ class Review(Base):
         self.assertEqual((prompt_text, kwargs["tools"], kwargs["max_turns"]), ("the prompt" + review.FINAL_LINE, "", 1))
         self.assertNotIn("permission_mode", kwargs)
         self.assertNotIn("extra_env", kwargs)
-        self.assertNotIn("model", kwargs, "the second reviewer is the account's own default model, in a fresh session")
+        # Named since 2026-12-16 (before: the account's own default model, which nobody here chose and which could be any).
+        self.assertEqual(kwargs["model"], fx.cfg().agent_model, "business.yml's model, in a fresh session")
         self.assertEqual((text, engine), (answer, {"status": "ok", "note": ""}))
 
     def test_the_claude_job_reports_failures_and_never_hands_over_its_token(self):
@@ -655,7 +729,7 @@ class Review(Base):
         self.assertEqual((engine["status"], engine["usage"], engine["usage_windows"]), ("ok", week, [five, week]))
 
     def test_a_second_review_writes_its_accounts_readings_like_a_work_run(self):
-        """EXAMPLE-642: the second review of a GPT-written change runs on a Claude account; its five-hour and weekly
+        """ticket 642: the second review of a GPT-written change runs on a Claude account; its five-hour and weekly
         readings, with their resets, go to the Accounts record as a work run's do, checked field by field."""
         five, week = self.readings()
         engine = json.dumps({"status": "ok", "note": "", "usage": week, "usage_windows": [five, week, {"window": "made_up", "utilization": 2}]})
@@ -791,7 +865,7 @@ class Review(Base):
         self.assertEqual(call["body"], {
             "model": "big-model", "instructions": review.SYSTEM_PROMPT,
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "the prompt"}]}],
-            "stream": True, "store": False,
+            "stream": True, "store": False, "disable_fallbacks": True,
         })
         self.assertNotIn("tools", call["body"])
         self.assertNotIn("previous_response_id", call["body"], "a fresh context every time")
@@ -822,7 +896,7 @@ class Review(Base):
             self.assertEqual(review.gate_review(fx.cfg(), "the prompt\n", "key-123456789"), ("ok", "", approve))
         first, second = sent
         self.assertEqual((first["url"], first["body"]["model"]), ("http://gateway.example:4000/v1/chat/completions", "hive"))
-        self.assertEqual((first["body"]["temperature"], first["body"]["no-log"], first["body"]["stream"]), (0, True, False))
+        self.assertEqual((first["body"]["temperature"], first["body"]["user"], first["body"]["stream"]), (0, "prefilter", False))
         self.assertEqual(first["body"]["messages"][1], {"role": "user", "content": "the prompt\n" + review.FINAL_LINE})
         self.assertIn("You do not approve or reject", first["body"]["messages"][0]["content"])
         ((gate_input,),) = [[part["text"] for part in message["content"]] for message in second["body"]["input"]]
@@ -904,7 +978,7 @@ class GateStream(unittest.TestCase):
         self.assertEqual(call["body"], {
             "model": "big-model", "instructions": review.SYSTEM_PROMPT,
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "the prompt"}]}],
-            "stream": True, "store": False,
+            "stream": True, "store": False, "disable_fallbacks": True,
         })
         # As large as the real thing: about 33 kB for a few words.
         padded = sse(("response.created", {"type": "response.created", "response": {"instructions": "x" * 33000}}), *WRITING, completed(finished("the answer")))
@@ -1073,6 +1147,9 @@ class GateStream(unittest.TestCase):
             (400, {"error": {"message": "key not allowed to access model. This key can only access models=['hive']"}}),
             (404, {"error": {"message": "The model `big-model` does not exist or you do not have access to it.", "code": "model_not_found"}}),
             (404, {"detail": "Model big-model.1 not found"}),
+            # LiteLLM's answer for a model the key no longer lists: gpt-5.6-sol on 2026-12-17, its route retired.
+            (403, {"error": {"message": "The requested model 'big-model' is not available for this API key, or the model name is invalid.",
+                             "type": "auth_error", "code": "403"}}),
         )
         for status, body in errors:
             self.assertEqual(self.ask((status, body)), ("ok", f"{self.SPARE} (big-model: the gateway answered HTTP {status} (it cannot serve this model))", "from the spare"), body)
@@ -1127,7 +1204,9 @@ class GateStream(unittest.TestCase):
         waited = " (asked 4 times over 300 s of waiting for the gateway)"
         self.assertEqual((status, note, answer), ("error", "no gate model could serve (big-model: the gateway answered HTTP 429; spare-model: the gateway answered HTTP 503)" + waited, ""))
         self.assertEqual(self.gateway.asked, ["big-model", "big-model", "spare-model", "spare-model"] * 4)
-        self.assertEqual(self.slept, [30, 90, 180])
+        self.assertEqual([s for s in self.slept if s >= 30], [30, 90, 180])
+        # And before each second try of a model that said 429, its moment (agentlib/responses.py `moment_wait`).
+        self.assertEqual([5 <= s <= 6 for s in self.slept if s < 30], [True] * 4)
         self.assertGreaterEqual(review.LAST_WAIT_SECONDS, 300)
         result = verdict.evaluate(PLANTED, status, note)
         self.assertEqual((result["verdict"], result["error"], result["note"]), ("unavailable", "engine", note))
@@ -1294,6 +1373,15 @@ class Schedule(Base):
             with mock.patch.dict(os.environ, {"IN_SHA256": "0" * 64}):
                 self.assertEqual(self.tickets_step("Pick: A\n")["option_set"], "")
 
+    def test_prepare_for_a_goals_job_without_the_repositories_snapshot(self):
+        # claude-intake (`tools: [drive-read, tracker-read, goals-read]`, no
+        # `github-read`) failed in prepare on 2026-12-10: the goals step read
+        # what the snapshot could not fetch, and with no snapshot there was none.
+        self.fill()
+        job = "---\nname: Intake\nwhen: daily 08:00\ntools: [goals-read]\nmodel: frontier\n---\nRead the goals and say what moved.\n"
+        _area, _everything, data = self.prepared(job)
+        self.assertIn("goals", data(schedule.GOALS_FILE), "the goals reach the run")
+
     def test_prepare_lists_only_repositories_in_scope_and_packs_a_snapshot(self):
         self.fill()
         ordinary = SCHEDULE_FILE.replace("may_file: 2\nauto_start: {auto}\n", "may_file: 0\n")
@@ -1314,6 +1402,8 @@ class Schedule(Base):
         self.assertEqual(app["closed_in_last_14_days"][0]["title"], "Old bug")
         self.assertEqual((app["agent_pull_request_details"][0]["additions"], app["agent_pull_request_details"][0]["files"]), (40, ["src/app.py", "tests/test_app.py"]))
         self.assertEqual([r["conclusion"] for r in app["default_branch_runs"]], ["failure", "success"])
+        self.gh.branch_run_map["app"].insert(0, dict(self.gh.branch_run_map["app"][0], id=999, conclusion="skipped"))
+        self.assertEqual(self.prepared(ordinary)[2]("app.json")["failed_run_logs"], app["failed_run_logs"], "a skipped run over it hides nothing")
         self.assertEqual((app["failed_run_logs"][0]["failed_step"], "AssertionError" in app["failed_run_logs"][0]["log_tail"]), ("Run tests", True))
         self.assertEqual(data("_control.json")["digests_last_8_days"][0]["body"], "Yesterday's digest text, written by a model.")
         self.assertIn("| `app.json` | private | 1 | 1 | failure |", data("index.md"))
@@ -1368,6 +1458,13 @@ class Schedule(Base):
         self.fill()
         self.prepared(SCHEDULE_FILE.format(auto="true"))
         self.assertEqual(self.outputs["targets"], "app", "the one repository with a failing run in the snapshot")
+        # A failure with nothing in its log is red as well: it never started, timed out, or its jobs can't be read.
+        for jobs in ([], [{"id": 1, "name": "x", "conclusion": "cancelled"}], schedule.GitHubError(502, "GET", "jobs", "down")):
+            with mock.patch.object(self.gh, "run_jobs", side_effect=jobs if isinstance(jobs, Exception) else None, return_value=jobs):
+                area, _, _ = self.prepared(SCHEDULE_FILE.format(auto="true"))
+            self.assertEqual(self.outputs["targets"], "app", jobs)
+            with open(os.path.join(area, "data", "app.json"), encoding="utf-8") as handle:
+                self.assertNotIn("_red", json.load(handle))
         self.gh.branch_run_map["app"] = []
         self.prepared(SCHEDULE_FILE.format(auto="true"))
         self.assertEqual(self.outputs["targets"], "")
@@ -1662,6 +1759,33 @@ class Schedule(Base):
         self.assertEqual(len(plan["notes"]), 2)
         self.assertEqual(self.outputs["repos"], "app")
 
+    def test_a_repository_whose_tickets_cannot_be_listed_costs_no_finding(self):
+        """One that moved to the lab forge: the call is refused unsent. The findings of a run, those for the other repositories
+        too, were lost with it; the tick compares with the tracker's open items anyway."""
+        self.gh.items["app"] = [fx.issue(3, title="CI: tests fail on main")]
+        self.gh.items["brodec"] = [fx.issue(4, title="CI: build fails on main")]
+        read = schedule.runtime.labelled_issues
+
+        def refused(error):
+            def listed(gh, org, name, *rest):
+                if name == "app":
+                    raise error
+                return read(gh, org, name, *rest)
+            return mock.patch.object(schedule.runtime, "labelled_issues", listed)
+
+        wanted = [{"repo": "app", "title": "CI: lint fails on main: unused import", "body": "Remove it. Done when lint passes."},
+                  {"repo": "brodec", "title": "ci build fails on main", "body": "there already"}]
+        answer = "# Digest\n\nTwo red.\n\n```json\n" + json.dumps(wanted) + "\n```\n"
+        moved = GitHubError(0, "GET", "/repos/x/app/issues", "not asked: app lives on the lab forge; GitHub has only a copy")
+        with refused(moved), mock.patch.object(schedule.schedroute, "to_tracker", return_value=True):
+            plan = self.tickets_step(answer, targets="app,brodec")
+        self.assertEqual([entry["title"] for entry in plan["tracker"]], ["CI: lint fails on main in app: unused import"], "brodec's is still compared")
+        self.assertTrue(any("app's open tickets could not be read (not asked)" in note for note in plan["notes"]), plan["notes"])
+        # Without a tracker nothing else compares: it stops as before. So does GitHub's spent allowance.
+        for error, tracker in ((moved, False), (RateLimited(403, "GET", "/x", "limit", 60), True)):
+            with refused(error), mock.patch.object(schedule.schedroute, "to_tracker", return_value=tracker), self.assertRaises(type(error)):
+                self.tickets_step(answer, targets="app,brodec")
+
     def test_a_citing_digest_is_checked_against_the_prepared_snapshot(self):
         """docs/schedules.md, "Citations": the prompt asks for sources, and
         the tickets step marks every claim line the snapshot does not back,
@@ -1762,6 +1886,7 @@ class Schedule(Base):
 
     def file(self, run=None, tickets=None, digest="# Digest\n\nAll green. Thanks @alice.", write_token=True):
         self.put("schedule-file", "tickets.json", {"digest": digest, "tickets": tickets or [], "notes": [], "result": run or {"ok": True, "error": "", "limited": False}})
+        self.writer.add_repo("app")
         with mock.patch.dict(os.environ, dict({"TODAY": "2026-11-27", "GITHUB_RUN_ID": "5"}, **({"WRITE_TOKEN": "t"} if write_token else {}))):
             return schedule.file()
 
@@ -1838,12 +1963,131 @@ class Schedule(Base):
             self.assertEqual(self.outputs["repos"], "")
             self.assertEqual(schedule.file(), 0)
         self.assertEqual(self.writer.log, [], "nothing is filed in GitHub")
-        body = self.control.did("create_issue")[0][3]
+        # The job's own issue first (its rolling page's anchor, agentlib/schedroute.py), then its run's record.
+        body = self.control.did("create_issue")[-1][3]
         self.assertIn("For the tracker (plane ACME), created by the system's next tick:", body)
         self.assertIn("- Pricing page shows zero plan clicks (for alice)", body)
         [(schedule_id, run, asked)] = trackeritems.requests(body)
         self.assertEqual((schedule_id, run, len(asked)), ("ci-doctor", 5, 2))
+        identity = asked[0].pop("identity")
+        self.assertRegex(identity, r"\Afinding/[0-9a-f]{16}/20[0-9]{6}\Z", "keyed by what it is, so a repeat is not a second ticket")
         self.assertEqual(asked[0], {"title": "Pricing page shows zero plan clicks", "text": "Check the funnel.", "labels": ["board:todo"], "assignee": "alice"})
+
+    def test_a_job_that_follows_up_its_own_tickets_drops_a_declined_idea_and_raises_an_old_one(self):
+        """agentlib/ownfollow.py (GS-301): with `follow_up_own`, the file step
+        reads the job's own earlier items from the tracker snapshot: a
+        proposal repeating a declined one is dropped and said, and an item
+        open past 14 days becomes one `for:lead` request."""
+        from agentlib import config as config_mod, trackerread
+        business = fx.BUSINESS + "tickets:\n  plane:\n    workspace: acme\n    projects:\n      ACME:\n        default_repo: \"\"\n"
+        text = SCHEDULE_FILE.replace("tools: [github-read]", "tools: [github-read, tracker-read]").replace("auto_start: {auto}\n", "file_to: tracker\nfollow_up_own: true\n")
+        now = schedule.runtime.now()
+        ago = lambda days: (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+        own = [{"ref": "ACME-50", "title": "Animated starfield behind the dashboard", "state": "Cancelled", "group": "cancelled",
+                "key": "schedule/ci-doctor/40/1", "created_at": ago(20), "updated_at": ago(12)},
+               {"ref": "ACME-60", "title": "Red branches get a one-line cause", "state": "Backlog", "group": "backlog",
+                "key": "schedule/ci-doctor/41/1", "created_at": ago(15), "updated_at": ago(1)},
+               {"ref": "ACME-70", "title": "Branch list shows the failing step", "state": "Done", "group": "completed",
+                "key": "schedule/ci-doctor/42/1", "created_at": ago(9), "updated_at": ago(2)}]
+        snapshot = {"schema": 1, "trackers": [{"kind": "plane", "workspace": "acme", "web": "", "projects": [], "documents": [], "documents_note": "",
+                                              "own": own, "own_more": 0}], "could_not_fetch": []}
+        wanted = [{"title": "Animated starfield behind the dashboard page", "body": "Again."}, {"title": "Flaky tests get their own list", "body": "New."}]
+        answer = "# Digest\n\nJudged:\n- ACME-70: yes.\n\n```json\n" + json.dumps(wanted) + "\n```\n"
+        with mock.patch.object(schedule.schedules, "load_one", lambda directory, schedule_id: schedules.parse(schedule_id, text)), \
+             mock.patch.object(schedule.config, "load", lambda path=None: config_mod.parse(business)), \
+             mock.patch.dict(os.environ, {"TRACKER_SNAPSHOT": trackerread.pack(snapshot)}):
+            plan = self.tickets_step(answer)
+        titles = [item["title"] for item in plan["tracker"]]
+        self.assertEqual(titles[0], "Flaky tests get their own list", "the declined idea is not proposed again")
+        self.assertEqual(len(titles), 2)
+        self.assertTrue(titles[1].startswith("Decide ACME-60: open 15 days"), "the old open one goes to the lead")
+        self.assertEqual(plan["tracker"][1]["labels"], ["for:lead"])
+        self.assertTrue(any("ACME-50 proposed this and it was declined" in note for note in plan["notes"]))
+
+    def test_with_a_tracker_a_jobs_tickets_go_to_the_tracker_and_its_record_is_filed_closed(self):
+        """agentlib/schedroute.py (the owner, 2026-12-09): a job that leaves
+        `file_to` out, in a business with a tracker, files no GitHub issue:
+        each ticket is a decision-ready tracker request, routed and keyed by
+        what it is, and the run's record is filed closed (no pile)."""
+        from agentlib import config as config_mod, schedroute, trackeritems
+        business = fx.BUSINESS + "tickets:\n  plane:\n    workspace: acme\n    projects:\n      ACME:\n        default_repo: \"\"\n"
+        self.auto = "false"
+        answer = ("# Digest\n\nOne red branch.\n\n```json\n" + json.dumps([{"repo": "app", "title": "Build fails on main after the parser change",
+                                                                      "body": "The parser test fails.\n\n## Done when\n\nThe build is green."}]) + "\n```\n")
+        with mock.patch.object(schedule.config, "load", lambda path=None: config_mod.parse(business)):
+            plan = self.tickets_step(answer)
+            self.assertEqual(plan["tickets"], [], "never a GitHub issue")
+            [entry] = plan["tracker"]
+            self.assertRegex(entry["identity"], r"\Afinding/[0-9a-f]{16}/20[0-9]{6}\Z")
+            self.assertEqual(entry["labels"], ["queued", "board:todo", "repo:app"], "the ghost backlog, with its repository")
+            for heading in ("What this is", "Why it matters", "If you accept", "If you decline", "Size and risk", "Repository", "Done when"):
+                self.assertIn(f"## {heading}", entry["text"], heading)
+            self.assertIn("The build is green.", entry["text"])
+            self.assertTrue(entry["text"].rstrip().endswith(f"For the system: key {entry['identity']}"), "machine text at the bottom")
+            self.assertEqual(self.outputs["repos"], "")
+            self.assertEqual(schedule.file(), 0)
+        self.assertEqual(self.writer.log, [], "nothing is filed in GitHub")
+        record = self.control.did("create_issue")[-1]
+        [(_sid, _run, asked)] = trackeritems.requests(record[3])
+        self.assertEqual(asked[0]["identity"], entry["identity"])
+        self.assertIn(("close_issue", CONTROL, 500 + len(self.control.did("create_issue")) - 1, "completed"), self.control.did("close_issue"),
+                      "the run's record is filed closed")
+        self.assertTrue(schedroute.rolling_page(config_mod.parse(business), schedules.parse("ci-doctor", SCHEDULE_FILE.format(auto="false"))))
+
+    def test_a_fault_in_a_workflow_file_is_a_builders_ticket(self):
+        """bromigOS's faces, 19 to 21 December 2026: the CI doctor named the cause each day and filed nothing."""
+        from agentlib import config as config_mod, doctorclose, preflight, trackeritems
+        for body, named in (("x\n\n## Done when\n\n`.github/workflows/a b.yml` is fixed.", ".github/workflows/a b.yml"), ("## Done when\nlint passes", ""),
+                            ("In .github/workflows/x.yml.\n\n## Done when\n\nlint passes", ""), ("```\n## Done when\n.github/workflows/x.yml\n```\n\n## Done when\n\nlint passes", ""),
+                            ("```\nlog\n```\n## Done when\n.forgejo/workflows/x.yaml passes.\n\n## More\n", ".forgejo/workflows/x.yaml"),
+                            ("  ```\nlog\n  ```\n## Done when\n\n`.github/workflows/x.yml` is fixed.\n", ".github/workflows/x.yml"),
+                            ("## Done when\n\nlint passes\n\n## Log\n\n.github/workflows/x.yml", ""), ("", "")):
+            self.assertEqual(doctorclose.ci_workflow_file(body), named, body)
+            self.assertEqual(bool(named) and named not in [h["path"] for h in preflight.named(body, "app", "agents", lambda path: True)], False, "the pre-flight reads it too: a builder's")
+        self.gh.add_repo("site", public=True)
+        self.auto = "true"
+        end = "\n\n## Done when\n\n`.github/workflows/faces.yml` is fixed and faces passes on the default branch."
+        faults = [{"repo": repo, "title": f"CI: {name} fails on main: the checkout leaves out its action", "body": "The job checks out without its own action." + tail}
+                  for repo, name, tail in (("site", "faces", end), ("app", "faces", end), ("site", "lint", "\n\n## Done when\n\nlint passes."))]
+        answer = "# Digest\n\n```json\n" + json.dumps(faults) + "\n```\n"
+        tracked = config_mod.parse(fx.BUSINESS + "tickets:\n  plane:\n    workspace: acme\n    projects:\n      ACME:\n        default_repo: \"\"\n")
+        schedule_file = SCHEDULE_FILE.replace("may_file: 2", "may_file: 3").replace("repos: any", "repos: any\nvisibility: public").format(auto="true")
+        with mock.patch.object(schedule.config, "load", lambda path=None: tracked), \
+                mock.patch.object(schedule.schedules, "load_one", lambda directory, schedule_id: schedules.parse(schedule_id, schedule_file)):
+            plan = self.tickets_step(answer, targets="app,site")
+            self.assertEqual(([t["repo"] for t in plan["tickets"]], self.outputs["repos"]), (["site"], "site"), "the public one is filed there")
+            self.assertEqual([t["labels"][-1] for t in plan["tracker"]], ["repo:app", "repo:site"], "the rest go to the tracker, as ever")
+            self.assertEqual([t["title"].split(":")[1] for t in plan["tracker"]], [" faces fails on main in app", " lint fails on main in site"])
+            with mock.patch.dict(os.environ, {"TODAY": "2026-11-27", "GITHUB_RUN_ID": "5", "WRITE_TOKEN": "t"}):
+                self.assertEqual(schedule.file(), 0)
+            [(_sid, _run, asked)] = trackeritems.requests(self.control.did("create_issue")[-1][3])
+            self.assertEqual([a["identity"] for a in asked], [t["identity"] for t in plan["tracker"]], "each in one place, once")
+            private = schedule_file.replace("visibility: public", "visibility: private")
+            with mock.patch.object(schedule.schedules, "load_one", lambda directory, schedule_id: schedules.parse(schedule_id, private)):
+                plan = self.tickets_step(answer, targets="app,site")
+                self.assertEqual([t["repo"] for t in plan["tickets"]], ["app"], "a run that read private data files nothing public")
+                with mock.patch.object(schedule.schedroute, "to_tracker", lambda cfg, sched: False):
+                    plan = self.tickets_step(answer, targets="app,site")
+                self.assertNotIn("site", [t["repo"] for t in plan["tickets"]], "nor with no tracker, when the repository was made public meanwhile")
+                self.assertIn("site is public now", " ".join(plan["notes"]))
+                self.put("schedule-file", "tickets.json", {**plan, "tickets": [{**faults[0], "builder": True}]})
+                with mock.patch.dict(os.environ, {"TODAY": "2026-11-27", "GITHUB_RUN_ID": "5", "WRITE_TOKEN": "t"}):
+                    self.assertEqual(schedule.file(), 0)
+                self.assertIn("site is public now", self.control.did("create_issue")[-1][3], "nor when that happened after the plan")
+            # A job of any visibility that reads GitHub reads the private repositories too.
+            either = schedule_file.replace("visibility: public\n", "")
+            self.assertNotEqual(either, schedule_file)
+            with mock.patch.object(schedule.schedules, "load_one", lambda directory, schedule_id: schedules.parse(schedule_id, either)), \
+                    mock.patch.object(schedule.schedroute, "to_tracker", lambda cfg, sched: False):
+                self.assertNotIn("site", [t["repo"] for t in self.tickets_step(answer, targets="app,site")["tickets"]])
+        ((_, repo, title, body, labels, _),) = self.writer.did("create_issue")
+        self.assertEqual((repo, title, labels), ("site", faults[0]["title"], ("agent-filed", "agent-builder")), "no start label: no ghost may do it")
+        self.assertIn("on the builders' list", body)
+        digest = next(call[3] for call in self.control.did("create_issue") if "On the builders' list" in call[3])
+        self.assertIn("On the builders' list, each a fault in a workflow file:", digest)
+        self.assertEqual([(repo, run) for (repo, _), run in markers.ticket_markers(digest).items()], [("site", 5)], "by this the store knows it for the doctor's own")
+        plan = self.tickets_step(answer, targets="app,site")
+        self.assertEqual([(t["repo"], bool(t.get("builder"))) for t in plan["tickets"]], [("app", True)], "with no tracker, every one is filed on GitHub; none in public by a job that read private data")
 
     def test_items_for_the_ghost_tickets_intake_are_listed_in_the_digest(self):
         item = {"title": "Docs: the board's health banner in the manual", "repo": "app", "paths": ["manual/src/lab-board.md"], "kind": "docs",
@@ -1944,6 +2188,35 @@ class CarryForward(Base):
         self.assertEqual([e[2] for e in self.control.did("update_comment")], [4242])
         self.assertEqual(len(self.control.did("comment")), 1, "edited, never posted twice")
 
+    def test_the_call_brief_reads_what_merged_and_only_the_digests_since_the_call(self):
+        """ticket 2594: call-prep asked for `_shipped.json`, which only the
+        since-call page got, and paged the head of eight days of digests.
+        Since is the call's day in the business's zone, by time."""
+        from agentlib import sincecall, wrapup
+        brief = ("---\nname: Call prep\nwhen: monthly 1 05:00\non:\n  call:\n    before: 60\n    every: 20\nmax_per_hour: 3\n"
+                 "tools: [github-read, tracker-read]\ncarry_forward: call-wrapup\n---\nThe agenda; use `_shipped.json` for the wins.\n")
+        self.env(IN_SCHEDULE="call-prep", IN_ACCOUNT="2")
+        self.control.digest(70, "call-wrapup", body="Wrap-up.\n---\n" + wrapup.block("0123456789abcdef", "2026-11-25", None, []),
+                            created="2026-11-26T02:00:00Z")
+        self.control.digest(60, "ci-doctor", body="Before the call.", created="2026-11-24T18:00:00Z")
+        self.control.digest(71, "ci-doctor", body="After the call.", created="2026-11-26T18:00:00Z")
+        self.control.digest(80, "call-prep", body="An earlier refresh.", created="2026-11-27T18:00:00Z")
+        self.control.digest(81, "call-prep", body="The newest refresh.", created="2026-11-27T19:00:00Z")
+        self.gh.control_issues = self.control.control_issues
+        merged = lambda number, at: dict(fx.issue(number, title=f"Work {number} (ACME-{number})"), closed_at=at, pull_request={"merged_at": at},
+                                          html_url=f"https://github.com/acme/app/pull/{number}")
+        # 05:00 UTC on the 25th is the 24th, 21:00 in Los Angeles: before the call's day.
+        self.gh.closed["app"] = [merged(31, "2026-11-25T05:00:00Z"), merged(32, "2026-11-25T09:00:00Z")]
+        with mock.patch.object(schedule.schedules, "load_one", lambda directory, schedule_id: schedules.parse(schedule_id, brief)):
+            _area, everything, data = self.prepared()
+        shipped = data(sincecall.FILE)
+        self.assertEqual([m["number"] for m in shipped["merged"]], [32], "by time in the business's zone, never the UTC date")
+        self.assertEqual(shipped["since_at"], "2026-11-25T08:00:00Z")
+        control = data("_control.json")
+        self.assertEqual([d["number"] for d in control["digests_last_8_days"]], [81, 71, 70], "since the call, newest first, one refresh of its own")
+        self.assertEqual(control["digests_since"], "2026-11-25")
+        self.assertIn("`_carry.json` is the wrap-up's machine block, whole", everything)
+
     def test_without_a_wrap_up_the_brief_says_so(self):
         from agentlib import trackerread
         self.prepared()
@@ -2012,6 +2285,115 @@ class Wrapup(Base):
         self.assertEqual(calls, [])
         self.assertTrue(finished[-1][0]["skipped"])
 
+    def model_job(self, env, look=None):
+        """The model job as the workflow runs it: the prepare job's area (a
+        prompt and a data folder with no call record: prepare runs before the
+        observe job), and the observe job's outputs in the environment."""
+        self.put("schedule-area", "prompt.md", "the prompt")
+        os.makedirs(os.path.join(self.tmp.name, "schedule-area", "data"), exist_ok=True)
+        calls = []
+
+        def fake_run(binary, prompt_text, **kwargs):
+            calls.append((prompt_text, sorted(os.listdir(kwargs["workdir"]))))
+            return {"ok": True, "text": '```json\n{"items": []}\n```', "turns": 1, "subtype": "success", "limited": False, "error": ""}
+
+        printed = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "claude-token-value", "WRAPPED": "", **env}), \
+             mock.patch.object(schedule.claude_cli, "ensure_cli", lambda v, sha, dest: "/cli/claude"), \
+             mock.patch.object(schedule.claude_cli, "run_print", look or fake_run), contextlib.redirect_stdout(printed):
+            self.assertEqual(schedule.run(), 0)
+        taken = handoff.take(os.path.join(self.tmp.name, "schedule-out.tar"), os.path.join(self.tmp.name, "t"), schedule.OUT_FILES, 10 ** 7)
+        with open(taken["run.json"]) as record:
+            return calls, json.load(record), printed.getvalue()
+
+    def test_the_model_job_reads_the_record_the_observe_job_handed_over(self):
+        # Another company's backfill, 2026-12-08: observe found the call of
+        # 2026-11-29; the model job read `_meeting.json` before anything wrote it from
+        # MEETING_RECORD, skipped in 0.5 s, and the file job said "no new call record".
+        packed = self.meetingread.pack(self.record)
+        calls, run, printed = self.model_job({"MEETING_RECORD": packed, "MEETING_RECORD_SHA256": self.meetingread.digest(packed)})
+        self.assertTrue(run["ok"], run)
+        self.assertFalse(run["skipped"], "a call the observe job found is read, never skipped")
+        self.assertGreater(len(calls), 1, "a long record is read in parts")
+        self.assertIn("part 1 of", calls[0][0])
+        self.assertIn(self.meetingread.META, calls[0][1])
+        self.assertIn(self.meetingread.PARTS.format(1), calls[0][1])
+        self.assertIn("Wrap-up: the call of 2026-11-29, 2000 lines", printed)
+        with open(os.path.join(self.tmp.name, "t", "answer.md")) as answer:
+            self.assertEqual(answer.read().count("```json"), len(calls))
+
+    def test_the_sandboxs_empty_env_files_never_stop_the_next_part(self):
+        # Another company's backfill, 2026-12-07: part 1 ran, then parts 2 and 3 were refused for
+        # nine `.env*` files. The CLI (a Bun program) runs its tools under bubblewrap, which masks
+        # the `.env` files Bun would read from its working directory and leaves an empty file as
+        # each mount point. Those go after the run; a file with anything in it is still refused.
+        packed = self.meetingread.pack(self.record)
+        env = {"MEETING_RECORD": packed, "MEETING_RECORD_SHA256": self.meetingread.digest(packed)}
+        bun = [".env", ".env.local", ".env.development", ".env.development.local", ".env.production",
+               ".env.production.local", ".env.test", ".env.test.local", ".envrc"]
+        calls = []
+
+        def sandboxed(binary, prompt_text, **kwargs):
+            calls.append((prompt_text, sorted(os.listdir(kwargs["workdir"]))))
+            for name in bun:
+                if not os.path.exists(os.path.join(kwargs["workdir"], name)):
+                    open(os.path.join(kwargs["workdir"], name), "w").close()
+            return {"ok": True, "text": '```json\n{"items": []}\n```', "turns": 1, "subtype": "success", "limited": False, "error": ""}
+
+        _calls, run, printed = self.model_job(env, sandboxed)
+        self.assertTrue(run["ok"], run)
+        self.assertEqual(run["error"], "", "every part was read")
+        self.assertGreater(len(calls), 1)
+        for _prompt, listed in calls:
+            self.assertFalse([n for n in listed if n.startswith(".env")], "no part starts beside a `.env` file")
+        self.assertIn("removed 9 empty file(s) the CLI's sandbox left there", printed)
+        self.assertNotIn("shaped like a secret's (", printed)
+
+        calls.clear()
+
+        def wrote_one(binary, prompt_text, **kwargs):
+            calls.append(prompt_text)
+            with open(os.path.join(kwargs["workdir"], ".env.local"), "w") as handle:
+                handle.write("TOKEN=x\n")
+            return {"ok": True, "text": '```json\n{"items": []}\n```', "turns": 1, "subtype": "success", "limited": False, "error": ""}
+
+        shutil.rmtree(os.path.join(self.tmp.name, "schedule-area", "data"))
+        _calls, run, printed = self.model_job(env, wrote_one)
+        self.assertEqual(len(calls), 1, "a `.env` file with anything in it still stops the next part")
+        self.assertIn("part 2: the run's folder holds 1 file(s) shaped like a secret's (`.env.local`)", run["error"])
+
+    def test_a_record_the_observe_job_announced_and_the_model_job_lost_fails_loudly(self):
+        packed = self.meetingread.pack(self.record)
+        for env in ({"MEETING_RECORD": "", "MEETING_RECORD_SHA256": self.meetingread.digest(packed)},
+                    {"MEETING_RECORD": packed[:-8], "MEETING_RECORD_SHA256": self.meetingread.digest(packed)},
+                    {"MEETING_RECORD": "bm90IGEgcmVjb3Jk", "MEETING_RECORD_SHA256": ""}):
+            calls, run, printed = self.model_job(env)
+            self.assertEqual(calls, [], "no model run on a record that did not arrive")
+            self.assertFalse(run["ok"])
+            self.assertFalse(run["skipped"], "never a quiet success")
+            self.assertIn("the call record did not reach the model job", run["error"])
+            self.assertIn("::error::Wrap-up:", printed)
+        calls, run, printed = self.model_job({"MEETING_RECORD": "", "MEETING_RECORD_SHA256": ""})
+        self.assertEqual((calls, run["ok"], run["skipped"]), ([], True, True), "no call found: a quiet skip, as before")
+        self.assertIn("the observe job found no call record", printed)
+
+    def test_the_file_job_never_reads_a_skipped_found_call_as_nothing_new(self):
+        packed = self.meetingread.pack(self.record)
+        env = {"MEETING_RECORD": packed, "MEETING_RECORD_SHA256": self.meetingread.digest(packed), "WRAPPED": ""}
+        with mock.patch.dict(os.environ, env):
+            plan = self.tickets_step("", {"ok": True, "skipped": True, "error": "", "limited": False})
+        self.assertNotIn("skip", plan)
+        self.assertFalse(plan["result"]["ok"])
+        self.assertIn("the model job skipped the call of 2026-11-29", plan["result"]["error"])
+        from agentlib import wrapup
+        with mock.patch.dict(os.environ, dict(env, WRAPPED=wrapup.fingerprint(self.record))):
+            plan = self.tickets_step("", {"ok": True, "skipped": True, "error": "", "limited": False})
+        self.assertTrue(plan["skip"], "a call wrapped up already is nothing new")
+        with mock.patch.dict(os.environ, dict(env, MEETING_RECORD="")):
+            plan = self.tickets_step("", {"ok": True, "skipped": True, "error": "", "limited": False})
+        self.assertFalse(plan["result"]["ok"])
+        self.assertIn("reached this job empty", plan["result"]["error"])
+
     def test_the_tickets_step_files_the_uncaptured_ask_and_the_file_job_marks_the_record(self):
         from agentlib import trackeritems, wrapup
         answer = "Part 1:\n```json\n" + json.dumps({"items": [
@@ -2034,6 +2416,43 @@ class Wrapup(Base):
         carried = wrapup.parse_block(body)
         self.assertEqual((carried["date"], carried["next"], [i["identity"] for i in carried["items"]]), ("2026-11-29", None, ["meeting/2026-11-29/L1200"]))
         self.assertIn("Next call: not set", body)
+
+    def test_the_call_page_names_the_founders_who_missed_it(self):
+        # docs/meetings.md, "A recap for a founder who missed the call": from the broker's attendance, by code.
+        from agentlib import wrapup
+        record = dict(self.record, kind="google", record="rec-29", attendance={"present": ["nick"], "absent": ["jordan"]})
+        with mock.patch.dict(os.environ, {"MEETING_RECORD": self.meetingread.pack(record)}):
+            plan = self.tickets_step("Part 1:\n```json\n{\"items\": []}\n```\n")
+            self.assertEqual(plan["missed"], {"record": "rec-29", "whom": ["jordan"]})
+            self.assertEqual(schedule.file(), 0)
+        body = self.control.did("create_issue")[0][3]
+        self.assertEqual(wrapup.parse_missed_line(body), {"date": "2026-11-29", "record": "rec-29", "whom": ["jordan"]})
+        self.assertIn("Missed this call, each told once that this page is its recap: jordan.", body)
+        unsure = dict(record, attendance={"unsure": "unnamed_participant"})
+        with mock.patch.dict(os.environ, {"MEETING_RECORD": self.meetingread.pack(unsure)}):
+            self.assertEqual(self.tickets_step("Part 1:\n```json\n{\"items\": []}\n```\n")["missed"], {}, "unsure: nobody is named")
+
+    def test_an_ask_already_on_the_tracker_is_a_comment_on_it_not_a_new_proposal(self):
+        # 2026-12-07: the wrap-up proposed asks people had already filed by hand from the same transcript.
+        from agentlib import trackeritems, trackerread
+        answer = "Part 1:\n```json\n" + json.dumps({"items": [
+            {"type": "automation", "title": "Watch DM delivery for silent failures", "text": "A standing check on DM sends.", "quote": "nobody caught it",
+             "line": 1200, "speaker": "Founder B", "owner": None, "due": None, "qualifiers": [], "certainty": "implied", "automation": "monitor",
+             "ticket": None, "corrects": None, "outward": False, "done_when": None}]}) + "\n```\n"
+        snapshot = {"schema": 1, "trackers": [{"kind": "plane", "workspace": "acme", "projects": [{"identifier": "ACME", "found": True, "more": 0, "items": [
+            {"ref": "ACME-77", "title": "Watch DM delivery for silent failures", "state": "Todo", "labels": ["meeting:2026-11-29"],
+             "text": "Filed by hand from the founders' call."}]}]}], "could_not_fetch": []}
+        with mock.patch.dict(os.environ, {"MEETING_RECORD": self.meetingread.pack(self.record), "TRACKER_SNAPSHOT": trackerread.pack(snapshot)}):
+            plan = self.tickets_step(answer)
+            self.assertEqual(plan["tracker"], [], "not proposed again")
+            self.assertEqual([(c["ref"], c["identity"]) for c in plan["tracker_comments"]], [("ACME-77", "meeting/2026-11-29/L1200")])
+            self.assertIn("## Already on the tracker", plan["digest"])
+            self.assertEqual(schedule.file(), 0)
+        body = self.control.did("create_issue")[0][3]
+        self.assertEqual(trackeritems.requests(body), [])
+        [(_sid, _run, commented)] = trackeritems.comment_requests(body)
+        self.assertEqual([c["ref"] for c in commented], ["ACME-77"])
+        self.assertTrue(commented[0]["text"].startswith('Also raised in the 2026-11-29 call: Founder B: "nobody caught it"'))
 
     def test_the_prompt_asks_for_items_not_a_digest_or_tickets(self):
         text, _ = schedule.build_prompt(self.cfg_(), schedules.parse("call-wrapup", self.TEXT), [], NOW)

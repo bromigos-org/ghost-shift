@@ -54,6 +54,32 @@ class Refusal(unittest.TestCase):
         self.assertEqual(rundir.listing(self.root), ["_feeds.json"])
 
 
+class Leftovers(unittest.TestCase):
+    """The empty `.env*` mount points the CLI's sandbox leaves (2026-12-07 wrap-up)."""
+
+    def test_only_new_empty_secret_shaped_files_go(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree(root, {"_meeting.md": "x", "old/.env": ""})
+            before = rundir.listing(root)
+            tree(root, {".env": "", ".env.development.local": "", ".env.local": "TOKEN=x\n", "notes.md": "", "sub/.npmrc": ""})
+            os.symlink("/etc/hostname", os.path.join(root, ".env.test"))
+            removed = rundir.clear_leftovers(root, before)
+            self.assertEqual(sorted(removed), [".env", ".env.development.local", "sub/.npmrc"])
+            self.assertTrue(os.path.exists(os.path.join(root, ".env.local")), "a file with content is never removed")
+            self.assertTrue(os.path.exists(os.path.join(root, "old/.env")), "one there before the run is left")
+            self.assertTrue(os.path.lexists(os.path.join(root, ".env.test")), "a link is left")
+            self.assertTrue(os.path.exists(os.path.join(root, "notes.md")))
+            said = rundir.refusal(root)
+            self.assertIn("`.env.local`", said)
+            self.assertIn("symbolic link", said)
+
+    def test_no_listing_removes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree(root, {".env": ""})
+            self.assertEqual(rundir.clear_leftovers(root, None), [])
+            self.assertIn("shaped like a secret's", rundir.refusal(root))
+
+
 class Deny(unittest.TestCase):
     def test_everything_beside_the_folder_and_above_it_and_the_runners_files(self):
         with tempfile.TemporaryDirectory() as tmp:

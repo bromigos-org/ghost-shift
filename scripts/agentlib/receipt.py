@@ -35,7 +35,7 @@ import re
 from . import proof as proof_mod, prompts, sanitizer
 
 __all__ = ["FILE", "CHECK_FALLBACK", "MEDIA_FILE", "MAX_BYTES", "CHECKS", "parse_agent", "parse_media", "agent_text", "verification_output", "read_verification", "render",
-           "decisions"]
+           "decisions", "format_fallback_reason"]
 
 FILE = "receipt.json"
 # Under "Check it yourself" when the agent wrote nothing there: the system's
@@ -274,10 +274,22 @@ def _quote(text: str) -> list[str]:
     return ["> " + _escape_line(line) if line.strip() else ">" for line in text.splitlines()] or ["> (empty)"]
 
 
+def format_fallback_reason(why: object) -> str:
+    """Explain a fallback from the start record's `why` code.
+
+    The planner records `plan_room` when the preferred family has no room
+    and another family takes the run (routing.yml, writer_rules). Return
+    an empty string when the code does not establish a fallback.
+    """
+    if isinstance(why, str) and why == "plan_room":
+        return "The preferred writer family had no room, so another family took the run."
+    return ""
+
+
 def shift_footer(callsign: str) -> str:
-    """The receipt's last line: who wore the run (docs/ghosts.md), from the
-    identity index, never from anything the agent wrote."""
-    if not callsign or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'-]{0,39}", callsign):
+    """The receipt's last line: who wore the run ("Builder · Max", docs/ghosts.md),
+    from the cast, never from anything the agent wrote."""
+    if not callsign or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .'·-]{0,39}", callsign):
         return ""
     return f"_{callsign} on the shift._"
 

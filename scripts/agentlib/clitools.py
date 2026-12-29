@@ -7,7 +7,7 @@ A ghost works in one repository. A ticket filed in this repository whose
 "Done when" runs a command another repository's command line holds asks
 for something the writer can neither change nor run, and the writer says
 the work "cannot be done honestly as asked" after minutes of a run
-(the related change, #1303, #1265, #1297 on 3 Dec 2026). Grooming reads the table
+(control#1310, #1303, #1265, #1297 on 3 Dec 2026). Grooming reads the table
 (groom.other_repo_commands) before it promotes an item. Each row of it:
 
     | `<command>` | <the repository that owns it> | `<its script here>` or none |

@@ -1,7 +1,5 @@
 # Setup
 
-New to Ghost Shift? Try [ghost](https://github.com/bromigos-org/ghost) first: the coding agent on your own machine, no account needed. This page sets up a company's fleet.
-
 Do these in order. Leave `AGENTS_ENABLED` at `false` until the last step: while it is not `true`, no workflow here does anything.
 
 The commands run in a checkout of this repository, the control repository, and take its name from business.yml (`org`, `control_repo`):
@@ -12,13 +10,18 @@ CONTROL="$(sed -n 's/^org: *//p' business.yml)/$(sed -n 's/^control_repo: *//p' 
 
 ## 1. The GitHub App
 
-One App, installed on every repository of the organisation (Organisation settings, Developer settings, GitHub Apps). Here it is `bromigos-agent`.
+One App, installed on every repository of the organisation (Organisation settings, Developer settings, GitHub Apps). The examples use an App named `example-agent`. Substitute your own App name.
 
 - Webhook: not active.
 - Repository permissions, exactly: **Contents** read and write, **Pull requests** read and write, **Issues** read and write, **Checks** read, **Actions** read, **Commit statuses** read, **Metadata** read. Everything else no access. In particular **Workflows: no access**: that is what stops any agent from changing a workflow file anywhere.
 - Install it on **All repositories** of the organisation. `exclude_repos` in business.yml, not the installation, decides where agents work; the planner needs to see every repository to say which ones it leaves alone.
 - Note the App ID, generate a private key, and get the bot user's numeric id:
-  `gh api 'users/bromigos-agent[bot]' --jq .id`
+  `gh api 'users/example-agent[bot]' --jq .id`
+
+**A control repository on a person's own account** (a personal space: nothing personal in a company's organisation). `org` in business.yml is then the account's login, and `control_repo` the repository on it. The engine reads the account's repositories the same way (`agentlib/github.py` `org_repos`: an installation's own list; with a person's token, GitHub answers 404 for an account as an organisation, and the repositories that person owns there are listed instead). Two things differ from an organisation:
+
+- **The App.** A company's App is private to its organisation and can't be installed on a person's account. Either set `AGENT_APP` to `none` (below), which suits a space whose only repository is its control repository, or make the App on the account itself (Settings, Developer settings, GitHub Apps), with the permissions above, installed on **Only select repositories**.
+- **The runners.** An account has no organisation-level runners. The lab's lane for it is a repository-level scale set (`githubConfigUrl` is the repository's URL), registered with a runner App on the account that has **Administration** read and write and **Metadata** read, installed on that one repository. bromigOS's `bromigos business setup control-repo --repo LOGIN/NAME` makes it and writes its keys to the lab's Vault.
 
 ## 2. The environments and their secrets
 
@@ -34,26 +37,28 @@ Do not create any of these as repository or organisation secrets: a secret outsi
 
 ```sh
 gh secret set AGENT_APP_ID --env agents -R "$CONTROL"
-gh secret set AGENT_APP_PRIVATE_KEY --env agents -R "$CONTROL" < bromigos-agent.private-key.pem
+gh secret set AGENT_APP_PRIVATE_KEY --env agents -R "$CONTROL" < example-agent.private-key.pem
 gh secret set REVIEW_GATEWAY_KEY --env agents -R "$CONTROL"
 ```
 
 **A company with no GitHub App yet** (the sandbox, the lab's `docs/sandbox.md`): set the repository variable `AGENT_APP` to `none` and leave the two App secrets out. The tick then mints no App token: its Plan and Act use the workflow's own token, which GitHub limits to the control repository, so the planner sees and changes nothing else (tests/test_tick_no_app.py). A scheduled job mints none either (`schedule.yml`): its prepare job takes the snapshot, and its file job reads, with the workflow's own token, so it sees this repository alone; it files its digest here as always, and files no ticket and reruns nothing in another repository (its digest says how many were not). Work, review and cache runs need the App to reach a target repository, so with `none` their first job is skipped and nothing runs. No workflow mints an App token with `none`: each mint is guarded, or its workflow is one of those three (tests/test_no_app.py; 3 Dec 2026: the sandbox's every scheduled run had failed at the schedule's unguarded mint since 2 Dec). A company whose heartbeat starts every tick can also set `AGENT_TICK_CRON` to `off`, so the clock's ticks are skipped and it never ticks twice. With neither variable set the tick is unchanged. A company with its own proof of the founders' stop (`scripts/act_proof.py`, listed in its `.engine-business`) asks for it with the tick's input `act_proof: yes`.
 
 ```sh
-gh variable set AGENT_APP -b none -R <org>/<control-repo>
-gh variable set AGENT_TICK_CRON -b off -R <org>/<control-repo>
+gh variable set AGENT_APP -b none -R "$CONTROL"
+gh variable set AGENT_TICK_CRON -b off -R "$CONTROL"
 ```
 
 ### The Claude tokens: in the lab's Vault, not at GitHub
 
 `accounts.source: broker` in business.yml (the default). The tokens are typed into Vault by the operator and nothing about them is stored at GitHub: no secret in the `agent-account-<n>` environments, none in the repository, none in the organisation. A small trusted `ticket` job gets a one-time ticket from the account broker in the lab, and the model's job exchanges it for its account's token at the moment it starts ([security.md](security.md#the-account-broker)).
 
+The examples use `example-company` for the business slug. Substitute your own slug.
+
 One Vault entry per business, one field per subscription, numbered like the environments: `claude_1`, `claude_2`, … at `<accounts prefix>/<business>` (mount `secret`), where the prefix is the business's secret store path for accounts (`accounts` in `data/vault-paths.json`). Here `<business>` is `bromigos`. Get each token on a machine signed in to that subscription with `claude setup-token`, then store it with `scripts/add_account.py` ([accounts.md](accounts.md)), which reads it without showing it, from standard input, never as an argument (an argument ends up in the shell's history and in the process list), creates the entry for the first account and changes one field for every further one or a rotation:
 
 ```sh
-python3 scripts/add_account.py bromigos      # the next free number: claude_1 the first time
-python3 scripts/add_account.py bromigos 2    # that number: add, or rotate
+python3 scripts/add_account.py example-company      # the next free number: claude_1 the first time
+python3 scripts/add_account.py example-company 2    # that number: add, or rotate
 ```
 
 The broker serves a new or changed field within a few minutes, without a restart, and answers `404` for an account whose field does not exist. The prefix is one the Vault policies of the lab's other agents deny.
@@ -61,7 +66,7 @@ The broker serves a new or changed field within a few minutes, without a restart
 Check without printing a value (the field names only):
 
 ```sh
-python3 -c 'import sys; sys.path.insert(0, "scripts"); import add_account; print(add_account.vault_fields("bromigos"))'
+python3 -c 'import sys; sys.path.insert(0, "scripts"); import add_account; print(add_account.vault_fields("example-company"))'
 ```
 
 ### A business without a lab
@@ -69,35 +74,36 @@ python3 -c 'import sys; sys.path.insert(0, "scripts"); import add_account; print
 Set `accounts.source: github-secrets` in business.yml and run `python3 scripts/account_source.py --write`: it rewrites the three workflows to take the token from the environment's secret instead (no ticket jobs, no identity token anywhere, no broker; the model job in its account's environment with an empty job token), takes the status feed's mirror out of the tick (its step and its `id-token: write`: there is no broker to leave a copy with), and the tests hold the files to that. Then each `agent-account-<n>` environment holds one secret, with the same name in each:
 
 ```sh
-gh secret set CLAUDE_CODE_OAUTH_TOKEN --env agent-account-1 -R <org>/<repository>
+gh secret set CLAUDE_CODE_OAUTH_TOKEN --env agent-account-1 -R "$CONTROL"
 ```
 
 ## 3. The variables
 
-Repository variables (Settings, Secrets and variables, Actions, Variables):
+Open Settings → Secrets and variables → Actions → Variables. Substitute your own runner labels and broker endpoints in the examples.
 
 | Variable | Value |
 | --- | --- |
 | `AGENT_BOT_USER_ID` | The number from step 1. Agent commits are authored as the bot. |
 | `AGENT_ACCOUNT_COUNT` | Only without the account broker, or with one from before 2026-12-03: how many accounts there are. With the broker the tick counts the Claude pool by the tokens it holds ([accounts.md](accounts.md#how-many-accounts-there-are)), and this is only the ring a usage-limited run hands its work around. |
-| `AGENT_LANE` | The lab lane's runner label, the same as `runners.lane` in business.yml (`bromigos-agents`). The tick runs there. A workflow cannot read business.yml before it has a runner, so this one value exists twice; the tick's first step fails with a clear message if the two differ. |
-| `AGENT_TIMER` | The runner label of the heartbeat's own pool (`bromigos-agents-timer`): one small machine at a time that reaches GitHub and nothing else. Never the lane's label: the heartbeat refuses that. Without this variable the heartbeat asks for no runner at all, and ticks are started by GitHub's schedule alone, which can be hours late (section 10). |
-| `AGENT_LANE_AMD64` | Optional. The amd64 lane's label, always `AGENT_LANE` with `-amd64` (`bromigos-agents-amd64`): the work and review runs of every repository that projects.yml does not mark `arch: any` ask for it, so they land only on amd64 machines ([how-it-works.md](how-it-works.md#lanes-and-architectures)). Set it after the lab has that pool and before the lab lets `AGENT_LANE` land on arm64 machines. Any other value stops the tick at its preflight. Unset: every job runs where it did before. |
-| `AGENT_SHELL` | Optional. The runner label of the lane's shell pool (`bromigos-agents-shell`): the jobs that run a model go there, whose only way out is the lane's egress proxy, and the author's ticket names the run's repository for its egress grant ([security.md](security.md#the-egress-grant)). Set it only after the lab runs a broker image with the egress grant and has the pool (the lab repository's `docs/egress-proxy.md`); a broker from before the grant refuses a ticket that names a repository. Unset: every job runs on the lane, as before. |
-| `AGENT_SHELL_ANY` | Optional. The shell pool's wide label, always `AGENT_SHELL` with `-any` (`bromigos-agents-shell-any`). The author's model job of a repository that projects.yml marks `arch: any` asks for it, so it may land on a shell machine of either architecture ([how-it-works.md](how-it-works.md#lanes-and-architectures)). Every other model job keeps `AGENT_SHELL`. Set it only after the lab gives that label to its shell sets, and to the amd64 one too, so there is always an amd64 place. A work run's prepare job stops on any other value. Unset, nothing changes. |
-| `AGENT_SHELL_SIZES` | Optional. The shell pool's other sizes the lab has, space-separated: `AGENT_SHELL` with `-small` or `-large`, optionally followed by `-any` (`bromigos-agents-shell-small`). A repository whose `sandbox` in projects.yml is `small` or `large` gets that set when it is listed here, else the standard one ([how-it-works.md](how-it-works.md#sandbox-sizes)). A work run's prepare job stops on any other value. Unset, every model job asks for the standard set as before. |
+| `AGENT_LANE` | The lab lane's runner label, the same as `runners.lane` in business.yml (`example-agents`). The tick runs there. A workflow cannot read business.yml before it has a runner, so this one value exists twice; the tick's first step fails with a clear message if the two differ. |
+| `AGENT_TIMER` | The runner label of the heartbeat's own pool (`example-agents-timer`): one small machine at a time that reaches GitHub and nothing else. Never the lane's label: the heartbeat refuses that. Without this variable the heartbeat asks for no runner at all, and ticks are started by GitHub's schedule alone, which can be hours late (section 10). |
+| `AGENT_LANE_AMD64` | Optional. The amd64 lane's label, always `AGENT_LANE` with `-amd64` (`example-agents-amd64`): the work and review runs of every repository that projects.yml does not mark `arch: any` ask for it, so they land only on amd64 machines ([how-it-works.md](how-it-works.md#lanes-and-architectures)). Set it after the lab has that pool and before the lab lets `AGENT_LANE` land on arm64 machines. Any other value stops the tick at its preflight. Unset: every job runs where it did before. |
+| `AGENT_SHELL` | Optional. The runner label of the lane's shell pool (`example-agents-shell`): the jobs that run a model go there, whose only way out is the lane's egress proxy, and the author's ticket names the run's repository for its egress grant ([security.md](security.md#the-egress-grant)). Set it only after you deploy a shell pool and a broker that supports the egress grant. A broker from before the grant refuses a ticket that names a repository. Unset: every job runs on the lane, as before. |
+| `AGENT_SHELL_ANY` | Optional. The shell pool's wide label, always `AGENT_SHELL` with `-any` (`example-agents-shell-any`). The author's model job of a repository that projects.yml marks `arch: any` asks for it, so it may land on a shell machine of either architecture ([how-it-works.md](how-it-works.md#lanes-and-architectures)). Every other model job keeps `AGENT_SHELL`. Set it only after the lab gives that label to its shell sets, and to the amd64 one too, so there is always an amd64 place. A work run's prepare job stops on any other value. Unset, nothing changes. |
+| `AGENT_SHELL_SIZES` | Optional. The shell pool's other sizes the lab has, space-separated: `AGENT_SHELL` with `-small` or `-large`, optionally followed by `-any` (`example-agents-shell-small`). A repository whose `sandbox` in projects.yml is `small` or `large` gets that set when it is listed here, else the standard one ([how-it-works.md](how-it-works.md#sandbox-sizes)). A work run's prepare job stops on any other value. Unset, every model job asks for the standard set as before. |
+| `GIT_MIRROR` | Optional, and usually not needed: business.yml `caches.git_mirror` is the company's lab git mirror's read address, `http://git-mirror.git-mirror-<business>.svc.cluster.local:8080`. This variable, when set to such an address, is used instead. With either one, a work run's prepare job asks the mirror to fetch the target and wait until it is current, then clones from it with no GitHub token. It clones from GitHub as before when the mirror is not current, is away, or a fetch from it fails, and its log says which (`Clone: from the lab's git mirror` or `Clone: from GitHub; ... (why)`). GitHub stays `origin`, and every push goes there. Set the address only once the mirror is verified and the lanes may reach it. |
 | (business.yml `runners.shells`) | Not a variable: the shell pool's sets, each by its own label with `arch` and `runners`. Listed, the planner sends each standard-size run's model job to the set with the most free room its repository's architecture may use, instead of a label several sets share ([how-it-works.md](how-it-works.md#which-shell-set)). Unlisted, the variables above decide as before. |
-| `AGENT_BROKER_URL` | The account broker's address inside the lab's cluster, with no path: `http://agent-broker.agent-broker.svc.cluster.local:8080`. It is also the audience of the identity token a ticket job, and the tick's mirror step, asks GitHub for, so it must be exactly the audience the broker is configured with. Not needed with `accounts.source: github-secrets`. The tick's first step fails with a clear message if it is missing. |
-| `AGENT_BROKER_WAKE_URL` | The account broker's wake port, with no path: `http://agent-broker.agent-broker.svc.cluster.local:8087`. Only for a business with `tickets.plane.early_tick: true`: the heartbeat asks it whether Plane's webhook rang (docs/plane.md, "The early tick"); it is the one port of the broker the heartbeat's pod may reach. Without it the heartbeat only sleeps. |
+| `AGENT_BROKER_URL` | The account broker's address inside the lab's cluster, with no path: `http://broker.fleet.svc.cluster.local:8080`. It is also the audience of the identity token a ticket job, and the tick's mirror step, asks GitHub for, so it must be exactly the audience the broker is configured with. Not needed with `accounts.source: github-secrets`. The tick's first step fails with a clear message if it is missing. |
+| `AGENT_BROKER_WAKE_URL` | The account broker's wake port, with no path: `http://broker.fleet.svc.cluster.local:8087`. Only for a business with `tickets.plane.early_tick: true`: the heartbeat asks it whether Plane's webhook rang (docs/plane.md, "The early tick"); it is the one port of the broker the heartbeat's pod may reach. Without it the heartbeat only sleeps. |
 | `LEAD_AUTOSTART` | `true` lets the lead's requests start work by themselves where `policy.yml` allows ([lead.md](lead.md)). Anything else, or unset: every ticket the lead asks for is only proposed. Leave it unset until the lead runs and you have watched a few proposals (section 11). Without the account broker it does nothing. |
 | `AGENTS_ENABLED` | `true` to run. Anything else: everything stops. Set it last. |
 
 ```sh
 gh variable set AGENT_ACCOUNT_COUNT -R "$CONTROL" --body 2
-gh variable set AGENT_LANE -R "$CONTROL" --body bromigos-agents
-gh variable set AGENT_TIMER -R "$CONTROL" --body bromigos-agents-timer
-gh variable set AGENT_BROKER_URL -R "$CONTROL" --body http://agent-broker.agent-broker.svc.cluster.local:8080
-gh variable set AGENT_BROKER_WAKE_URL -R "$CONTROL" --body http://agent-broker.agent-broker.svc.cluster.local:8087
+gh variable set AGENT_LANE -R "$CONTROL" --body example-agents
+gh variable set AGENT_TIMER -R "$CONTROL" --body example-agents-timer
+gh variable set AGENT_BROKER_URL -R "$CONTROL" --body http://broker.fleet.svc.cluster.local:8080
+gh variable set AGENT_BROKER_WAKE_URL -R "$CONTROL" --body http://broker.fleet.svc.cluster.local:8087
 ```
 
 If `AGENT_LANE` is missing when the system is switched on, the tick falls back to a GitHub-hosted runner, fails its first step every 10 minutes, and uses a billed minute each time. Set it first.
@@ -110,12 +116,12 @@ The reviewers are reached through the model gateway named in `business.yml` (`re
 | --- | --- | --- | --- |
 | `review.prefilter_model` | `hive` (local) | `POST /v1/chat/completions` | Notes for the reviewer. Advisory; set it to `""` to do without. |
 | `review.gate_model` | `gpt-6.2-sol` (a frontier model the gateway forwards to) | `POST /v1/responses`, the prompt as one message in list form, `stream: true`, `store: false` | The verdict that gates every push. Required. |
-| `review.gate_fallback_models` | `gpt-5.6-sol` | The same call | Stands in for the gate model, in the order listed, only when the gateway says the model before it cannot serve right now: HTTP 429 or 5xx twice, no connection twice, or an HTTP 400 or 404 that says the model is unknown, not supported or not allowed for the key. Never after a model answered, whatever it answered. Optional; at most three. |
+| `review.gate_fallback_models` | `gpt-5.6-sol` | The same call | Stands in for the gate model, in the order listed, only when the gateway says the model before it cannot serve right now: HTTP 429 or 5xx twice, no connection twice, or an HTTP 400 or 404 that says the model is unknown, not supported or not allowed for the key. Never after a model answered, whatever it answered. Optional; at most four. |
 | `review.vision_model` | `gpt-6.2-sol` (the gate model unless named) | `POST /v1/responses` as above, with each picture as an `input_image` data URL (`review.vision_api: chat` for an OpenAI-compatible chat model: `image_url` parts) | The design judge: a visual ticket's renders ([media.md](media.md#the-design-judge)). Must be of another family than `agent_model`. The schedule jobs' gateway key (the broker's `gateway_key`, for `schedule-local`) must list it too, for the UI review's eyes. |
 
 The gate's answer is read from the stream (server-sent events). It counts only if the gateway answered HTTP 200, the stream holds exactly one `response.completed` event whose `response` has `"status": "completed"` and exactly one `output_text`, and the stream ended after that event: with `data: [DONE]`, or by ending. A `response.failed`, `response.incomplete` or `error` event, a stream over 8 MB or one that takes more than 10 minutes is no answer. The pieces of text the stream carries while the model writes are never put together. All gate models together get 18 minutes.
 
-The second reviewer can use the same authorized gateway: set `review.second_reviewer: gateway` and `review.second_models: [gpt-6.2-sol, gpt-5.6-sol, copilot-gemini-4-neon]`. These are fleet gateway aliases, not local CLI model names. The list must contain one to four distinct model names whose families are known. For a gated change with a GPT gate, only the different-family Gemini candidate is eligible. `copilot.on: false` removes Copilot candidates from this list as from the gate's fallbacks. Each second review is a new tool-free request with `store: false`; no author transcript or gate answer is included. The list falls back only on unavailable models, never after a rejection or malformed answer. The gate and second each have an 18-minute request budget inside a 45-minute workflow step.
+The second reviewer can use the same authorized gateway: set `review.second_reviewer: gateway` and `review.second_models: [copilot-gemini-4-neon, copilot-claude-sonnet-5.5, gpt-6.2-sol, gpt-5.6-sol]`. These are fleet gateway aliases, not local CLI model names. The list must contain one to five distinct model names whose families are known. Only candidates of another family than the gate that approved are asked, on every change (gated or not): with a GPT gate, Gemini then Claude. The model must be on the business's review key. `copilot.on: false` removes Copilot candidates from this list as from the gate's fallbacks. Each second review is a new tool-free request with `store: false`; no author transcript or gate answer is included. The list falls back only on unavailable models, never after a rejection or malformed answer. The gate and second each have an 18-minute request budget inside a 45-minute workflow step.
 
 `review.second_reviewer: claude` retains Claude Code with no tools on an `agent-account-<n>` subscription; `""` disables the second tier. `review.high_risk_paths` lists paths requiring it. `work_gpt.merge: after_review` and `work_local.merge: after_review` require the configured second reviewer for every change those writers make. Explicit `after_claude` retains the Claude requirement for either writer. Gated engine paths require known, different gate and second families in either mode; if the configured routes cannot supply that pair, the result is unavailable with the missing-family reason.
 
@@ -134,8 +140,8 @@ Nothing to do. The workflows create labels where they are first needed: `agent-r
 
 ## 6. The runners, and artifacts
 
-- Every repository, private and public: the lab lane, `runs-on: bromigos-agents` (`runners.lane` and `runners.public` in business.yml are the same label here). One throwaway machine per job, `sudo`, no Docker. The image needs git (2.40 or newer is best), tar, Python 3.10 or newer and time zone data (the `tzdata` package). Most jobs install the time zone data themselves if it is missing; the tick's job does not, because nothing is installed on a machine that holds the App's key and can ask GitHub for identity tokens: without it the tick fails at "Check the runner" and says so. The lab's lane image has it. No `gh` is needed: the scripts talk to the API themselves, and the agent has no GitHub access.
-- Two architectures: once the lab lets `bromigos-agents` land on an arm64 machine too, the work and review runs of a repository that projects.yml does not mark `arch: any` must ask for the amd64 lane instead, `bromigos-agents-amd64` (the variable `AGENT_LANE_AMD64`; [how-it-works.md](how-it-works.md#lanes-and-architectures)). Set the variable first, widen the lane after.
+- Every repository, private and public: the lab lane, `runs-on: example-agents` (`runners.lane` and `runners.public` in business.yml are the same label here). One throwaway machine per job, `sudo`, no Docker. The image needs git (2.40 or newer is best), tar, Python 3.10 or newer and time zone data (the `tzdata` package). Most jobs install the time zone data themselves if it is missing; the tick's job does not, because nothing is installed on a machine that holds the App's key and can ask GitHub for identity tokens: without it the tick fails at "Check the runner" and says so. The lab's lane image has it. No `gh` is needed: the scripts talk to the API themselves, and the agent has no GitHub access.
+- Two architectures: once the lab lets `example-agents` land on an arm64 machine too, the work and review runs of a repository that projects.yml does not mark `arch: any` must ask for the amd64 lane instead, `example-agents-amd64` (the variable `AGENT_LANE_AMD64`; [how-it-works.md](how-it-works.md#lanes-and-architectures)). Set the variable first, widen the lane after.
 - Why public repositories too: agent jobs are started only from this private repository, by an allowed person or the bot, and run no outside contributor's code. The ordinary pull-request CI of public repositories is unrelated to this repository and stays on GitHub's runners.
 - Egress the model's jobs need from the lab: Anthropic (api.anthropic.com and claude.ai), registry.npmjs.org (the pinned Claude Code CLI), GitHub's artifact service, and whatever each repository's own build needs. The other jobs need GitHub and, for reviews, the in-cluster model gateway (which in turn needs to reach the gate model's provider).
 - The ticket jobs, the model's jobs and the tick also need the account broker (`AGENT_BROKER_URL`), which is inside the lab and answers only the business lanes; that is why the ticket jobs run on the lane too. The ticket jobs need GitHub's identity-token endpoint as well (on the internet, at the address the runner is given). The broker in turn fetches GitHub's signing keys over HTTPS. Its image is built here by `.github/workflows/broker.yml` (`agent-broker:sha-<commit>` in the organisation's package registry; the run's summary has the digest the lab pins).
@@ -157,14 +163,14 @@ The dry run uses your own token to read; it changes nothing. It also shows which
 gh variable set AGENTS_ENABLED -R "$CONTROL" --body true
 ```
 
-None of the workflows can run before they are on `main`, and none has run with real credentials yet. So the first runs are the test. Do them in this order and read each run's summary:
+Once the workflows are on `main`, run these checks in order and read each run's summary.
 
 1. **The tick.** Start the heartbeat (section 10), which starts a tick at once, or wait for GitHub's schedule (or `gh workflow run tick.yml -R "$CONTROL"`). Its summary lists the repositories in scope, "Nothing to do" or the schedules it started. If it fails at "Preflight", the message says which variable is wrong; at "Mint a read-only token", the App secrets or the installation. Its step "Mirror the status feed into the lab" never fails the run: read its log. It says that the feed was left with the account broker, or carries a warning that says why not (the broker in the lab is older than this workflow, the broker refused the job's identity, the step before left no feed). That step is the first test of the mirror; the second is a read from a workload the lab lets in (section 9).
-2. **A schedule.** The tick starts one only within 3 hours after its time. To try one at once: `gh workflow run schedule.yml -R "$CONTROL" -f schedule=agent-summary -f runner=bromigos-agents -f account=1`. Expect an issue here labelled `digest`. A run you start by hand like this needs no line of the planner's in the run ledger: its first step says "Started by hand by <you>", and the ledger gets a line that says so. (A run started with a workflow's own token is another matter: it must find the planner's line for exactly its inputs, or it stops in that first step: [security.md](security.md), "A start the planner did not decide".) This is also the first test of the artifact hand-over, of the account broker (the `Ticket (schedule)` job, then the model job's step "Exchange this job's ticket at the account broker": if either fails, its message says whether the broker did not answer, refused, or has no token for the account, and the broker's log has the reason) and of a Claude token on a runner. If a model job fails and you want to run it again, use "Re-run all jobs", not "Re-run failed jobs": a ticket is single-use, and only the ticket job can get a new one. Keep debug logging off in this repository (it would print tickets into logs).
+2. **A schedule.** The tick starts one only within 3 hours after its time. To try one at once: `gh workflow run schedule.yml -R "$CONTROL" -f schedule=agent-summary -f runner=example-agents -f account=1`. Expect an issue here labelled `digest`. A run you start by hand like this needs no line of the planner's in the run ledger: its first step says "Started by hand by <you>", and the ledger gets a line that says so. (A run started with a workflow's own token is another matter: it must find the planner's line for exactly its inputs, or it stops in that first step: [security.md](security.md), "A start the planner did not decide".) This is also the first test of the artifact hand-over, of the account broker (the `Ticket (schedule)` job, then the model job's step "Exchange this job's ticket at the account broker": if either fails, its message says whether the broker did not answer, refused, or has no token for the account, and the broker's log has the reason) and of a Claude token on a runner. If a model job fails and you want to run it again, use "Re-run all jobs", not "Re-run failed jobs": a ticket is single-use, and only the ticket job can get a new one. Keep debug logging off in this repository (it would print tickets into logs).
 3. **One small issue** in a private repository with CI: a typo, a stale sentence. Label it `agent-ready`, and do not edit it afterwards. Follow the list in the README; this month's `Runs` and `Reviews` issues here show the start and the verdict before anything appears in the target repository. This is also the first test of the artifact hand-over by id and hash, and of the gate reviewer.
 4. **A fix run.** Easiest to see on an issue whose first attempt fails a check.
 
-What has not been proven until those runs happen is listed in the pull request that added this system, and the usage-limit hand-over stays unproven until a limit is really hit ([accounts.md](accounts.md)).
+These checks cover the first start. Verify the usage-limit hand-over when a run reaches its account limit ([accounts.md](accounts.md)).
 
 ## 9. The status feed's mirror (with the account broker)
 
@@ -177,7 +183,7 @@ Nothing to set at GitHub: the tick's step uses `AGENT_BROKER_URL`, and the broke
 Check, from a workload the lab's policy lets in:
 
 ```sh
-curl -s http://agent-broker.agent-broker.svc.cluster.local:8082/v1/feed
+curl -s http://broker.fleet.svc.cluster.local:8082/v1/feed
 ```
 
 `{"schema":1,"feeds":[]}` until the first tick after the broker started; then one entry per business, with `received_at` moving at every tick ([status-feed.md](status-feed.md#the-mirror-in-the-lab)).
@@ -233,7 +239,7 @@ In the lab, in this order:
 Check, from a pod the policy lets in (the lead's, for the broker):
 
 ```sh
-curl -s -H "Authorization: Bearer $(cat /tokens/broker/token)" http://agent-broker.agent-broker.svc.cluster.local:8083/v1/lead/results   # {"schema":1,"results":[],"next":0}
+curl -s -H "Authorization: Bearer $(cat /tokens/broker/token)" http://broker.fleet.svc.cluster.local:8083/v1/lead/results   # {"schema":1,"results":[],"next":0}
 curl -s http://<the lead's Service>:8090/healthz                                                                                         # {"status":"ok"}
 ```
 

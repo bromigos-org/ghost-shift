@@ -30,6 +30,16 @@ class Shape(unittest.TestCase):
         self.assertEqual(keeping.check_payload(notice()["payload"], "github:1#2", "keeper/notice/system_proposals/2026-12-02", keeping.NOTICE),
                          "keeper_notice_in_another_session")
 
+    def test_a_landing_on_a_persons_word_is_keyed_by_its_commit(self):
+        key = "keeper/notice/person_landed/2026-12-02/" + "a" * 40
+        payload = {"kind": "person_landed", "date": "2026-12-02", "of": "a" * 40, "line": "x"}
+        self.assertIsNone(keeping.check_payload(payload, keeping.ANCHOR, key, keeping.NOTICE))
+        self.assertTrue(keeping.SOURCE_KEY_RE.fullmatch(key))
+        for wrong in ({**payload, "of": "b" * 40}, {k: v for k, v in payload.items() if k != "of"}, {**payload, "date": "2026-12-03"}, {**payload, "kind": "tick_keeper"}):
+            self.assertEqual(keeping.check_payload(wrong, keeping.ANCHOR, key, keeping.NOTICE), "keeper_notice_key_not_its_kind_and_date", wrong)
+        self.assertIsNotNone(keeping.check_payload(payload, keeping.ANCHOR, "keeper/notice/person_landed/2026-12-02", keeping.NOTICE))
+        self.assertIsNotNone(keeping.check_payload({**notice()["payload"], "of": "a" * 40}, keeping.ANCHOR, "keeper/notice/system_proposals/2026-12-02", keeping.NOTICE))
+
 
 class Stored(base.MustSeeTest):
     def test_the_founders_channel_hears_it_once(self):
@@ -41,6 +51,28 @@ class Stored(base.MustSeeTest):
         self.relay([notice()])
         self.maker()
         self.assertEqual(self.company(), [], "the same day's notice is not told again")
+
+    def test_each_landing_on_a_persons_word_is_told_once(self):
+        def landed(sha):
+            found = notice(kind="person_landed", key=f"keeper/notice/person_landed/2026-12-02/{sha}")
+            found["payload"].update(of=sha, line=f"landed as {sha[:8]}")
+            return found
+        self.relay([landed("a" * 40), landed("b" * 40), landed("a" * 40)])
+        self.maker()
+        self.assertEqual(sorted(i["line"] for m in self.company() for i in m["message"]["items"]), ["landed as aaaaaaaa", "landed as bbbbbbbb"])
+
+    def test_many_landings_at_once_are_lines_and_never_a_count(self):
+        shas = [f"{n:040x}" for n in range(1, 24)]
+        for sha in shas:
+            found = notice(kind="person_landed", key=f"keeper/notice/person_landed/2026-12-02/{sha}")
+            found["payload"].update(of=sha, line=f"landed as {sha}")
+            self.relay([found])
+        seen = []
+        for _ in range(4):
+            self.maker()
+            seen += [m["message"] for m in self.company()]
+        self.assertEqual(sorted(i["line"] for m in seen for i in m["items"]), [f"landed as {s}" for s in shas])
+        self.assertTrue(all(len(m["items"]) <= 10 and not m["more"] for m in seen))
 
 
 for _name in [n for n in dir(base.MustSeeTest) if n.startswith("test_")]:

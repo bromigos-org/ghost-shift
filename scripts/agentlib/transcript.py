@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 
 from . import scrub
 
-__all__ = ["Lines", "Sender", "secrets_of_run", "MAX_SAY", "MAX_OUTPUT", "MAX_RUN_BYTES"]
+__all__ = ["Lines", "Sender", "secrets_of_run", "skill_text", "MAX_SAY", "MAX_OUTPUT", "MAX_RUN_BYTES"]
 
 MAX_SAY = 4000            # characters of one message of the model
 MAX_OUTPUT = 4000         # characters of one command's output: its head and its tail
@@ -85,6 +85,11 @@ def _one_line(text, limit: int) -> str:
 
 def _count(text) -> int:
     return len(str(text or "").splitlines()) if text else 0
+
+
+def skill_text(name) -> str:
+    """A skill tool's line: "skill: <name>" (the skills library's uses are read from it)."""
+    return f"skill: {_one_line(name, 64)}"
 
 
 def secrets_of_run(token: str, temp: str) -> tuple:
@@ -186,6 +191,9 @@ class Lines:
         if tool in OPENCODE_EDIT_TOOLS:
             return [{"kind": "edit", "tool": tool, "ref": ref, "path": self._path(args.get("filePath") or args.get("path")),
                      "text": "wrote the file" if tool == "write" else "changed the file"}]
+        if tool == "skill":
+            # OpenCode's skill tool (its input names the skill `id` in 2.4): the skill the model loaded (agentlib/skilllibrary.py `Uses`).
+            return [{"kind": "tool", "tool": "skill", "ref": ref, "text": skill_text(self._clean(args.get("id") or args.get("name")))}]
         try:
             summary = json.dumps(args, ensure_ascii=False, sort_keys=True)
         except (TypeError, ValueError):
@@ -299,6 +307,9 @@ class Lines:
             return {**line, "kind": "tool", "text": _one_line(self._clean(args.get("url") or args.get("query")), MAX_SUMMARY)}
         if tool == "Task":
             return {**line, "kind": "tool", "text": _one_line(self._clean(args.get("description")), MAX_SUMMARY)}
+        if tool == "Skill":
+            # Claude Code's Skill tool: the skill the model loaded (agentlib/skilllibrary.py `Uses`).
+            return {**line, "kind": "tool", "text": skill_text(self._clean(args.get("skill") or args.get("name")))}
         try:
             summary = json.dumps(args, ensure_ascii=False, sort_keys=True)
         except (TypeError, ValueError):
@@ -328,6 +339,13 @@ class Lines:
                 line["error"] = True
             out.append({k: v for k, v in line.items() if v is not None})
         return out
+
+
+def _mtime(path: str) -> float:
+    try:
+        return os.stat(path).st_mtime_ns / 1e9
+    except OSError:
+        return 0.0
 
 
 class Sender:
@@ -360,7 +378,31 @@ class Sender:
         if (not isinstance(grant, dict) or not isinstance(grant.get("grant"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", grant["grant"])
                 or not isinstance(grant.get("url"), str) or not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?", grant["url"])):
             return None
-        return cls(grant, **kwargs)
+        sender = cls(grant, **kwargs)
+        sender.grant_file = path
+        sender.grant_mtime = _mtime(path)
+        return sender
+
+    grant_file = ""
+    grant_mtime = 0.0
+
+    def _fresh(self) -> None:
+        """The always-on desk renews its grant while the call is on and
+        rewrites the file (docs/desk-always-on.md, "Renewing"): a newer file
+        with a grant of the same shape replaces the one held."""
+        if not self.grant_file:
+            return
+        mtime = _mtime(self.grant_file)
+        if mtime == self.grant_mtime:
+            return
+        self.grant_mtime = mtime
+        try:
+            with open(self.grant_file, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and isinstance(data.get("grant"), str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", data["grant"]):
+            self.grant["grant"] = data["grant"]
 
     def add(self, line: dict) -> None:
         if self.stopped:
@@ -379,6 +421,7 @@ class Sender:
         return dict(self.counts, stopped=self.stopped)
 
     def _post(self, body: bytes) -> tuple[int, dict]:
+        self._fresh()
         request = urllib.request.Request(self.grant["url"] + "/v1/session/transcript", data=body, method="POST",
                                          headers={"Authorization": f"Bearer {self.grant['grant']}", "Content-Type": "application/json",
                                                   "Accept": "application/json", "User-Agent": "ghost-transcript"})

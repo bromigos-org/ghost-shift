@@ -1,8 +1,8 @@
-"""Session events as OpenTelemetry spans in the lab's trace store (the related change;
+"""Session events as OpenTelemetry spans in the lab's trace store (ticket 986;
 docs/sessions.md, "One log, two views").
 
 The store's log is the owner's plain timeline; this sends the same log to
-the trace store's collector (infrastructure helm/traces), so an engineer reads it
+the trace store's collector (lab-infra helm/traces), so an engineer reads it
 as a trace tree beside the model calls: one log, two views.
 
 The shape is OpenTelemetry's for agents (the GenAI conventions):

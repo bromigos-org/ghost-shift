@@ -75,7 +75,8 @@ class CreatingPlane(FakePlane):
                           "description": "The engine and its session store."},
                          {"id": "66666666-6666-4666-8666-000000000002", "name": "Old", "archived_at": "2026-10-01T00:00:00Z"}])
         if route == base + "cycles/" and method == "GET":
-            return page([{"id": CYCLE_NOW, "name": "Week of 2026-11-30", "start_date": "2026-11-30", "end_date": "2026-12-06"},
+            return page([{"id": CYCLE_NOW, "name": "Week of 2026-11-30", "start_date": "2026-11-30", "end_date": "2026-12-06", "total_issues": 12,
+                          "completed_issues": 5},
                          {"id": CYCLE_NEXT, "name": "Week of 2026-12-07", "start_date": "2026-12-07", "end_date": "2026-12-13"},
                          {"id": "55555555-5555-4555-8555-000000000009", "name": "Week of 2026-11-23", "start_date": "2026-11-23", "end_date": "2026-11-29"}])
         # (No estimates: Plane 1.5.1 routes none to the API, so Plane151 answers 404 before this.)
@@ -102,7 +103,7 @@ class CreatingPlane(FakePlane):
             work_id = f"88888888-8888-4888-8888-{self.sequence:012d}"
             self.created[work_id] = dict(sent, sequence_id=self.sequence)
             return 201, json.dumps({"id": work_id, "sequence_id": self.sequence, "name": sent["name"]}).encode()
-        if route == base + "work-items/" and method == "GET" and "external_id" in query:
+        if route == base + "work-items/" and method == "GET" and "external_id" in urllib.parse.parse_qs(query):      # asked for by it, not only named in `fields`
             self.calls.append((method, url, dict(headers), body))
             wanted = dict(urllib.parse.parse_qsl(query))
             for work_id, held in self.created.items():
@@ -160,7 +161,8 @@ class PlaneCreate(test_broker.Case):
         self.assertIn("&lt;script&gt;", made["description_html"])
         self.assertEqual(made["assignees"], [MEMBER])
         names = {**{test_broker.OTHER_LABEL: "agent-filed"}, **self.fake.made_labels}
-        self.assertEqual(sorted(names[i] for i in made["labels"]), ["agent-filed", "board:todo", "meeting:2026-11-29"])
+        self.assertEqual(sorted(names[i] for i in made["labels"]), ["agent-filed", "board:todo", "kind:task", "meeting:2026-11-29"],
+                         "its kind as a label, made when missing")
         self.assertEqual(made["links"], [{"title": "Founders call 2026-11-29", "url": "https://linear.app/acme/document/call-2026-11-29"}])
         line = self.last()
         self.assertEqual((line["decision"], line["created"], line["present"], line["business"]), ("done", 1, 0, "example"))
@@ -173,7 +175,7 @@ class PlaneCreate(test_broker.Case):
         [made] = self.fake.created.values()
         self.assertEqual(made["name"], TRICKY_TITLE, "the name as written: no entity, nothing dropped")
         html_ = made["description_html"]
-        self.assertIn("&lt;b&gt;bold&lt;/b&gt; &amp; &quot;quotes&quot; &#x27;single&#x27; `code` \U0001F680 a &gt; b", html_)
+        self.assertIn("&lt;b&gt;bold&lt;/b&gt; &amp; \"quotes\" 'single' `code` \U0001F680 a &gt; b", html_)
         self.assertIn("&amp;amp; &amp;lt;", html_, "an entity the text really holds is shown as written")
         self.assertNotIn("&amp;lt;b", html_, "never escaped twice")
     def test_a_document_is_rendered_with_headings_escaped_once_and_the_key_last(self):
@@ -195,6 +197,27 @@ class PlaneCreate(test_broker.Case):
                     {"sections": [{"heading": "H", "text": "t"}] * 13, "details": []}, "text"):
             self.assertIsNone(broker.parse_create_request(json.dumps({"items": [item(doc=bad)]}).encode()), bad)
         self.assertIsNone(broker.parse_create_request(json.dumps({"items": [item()]}).encode())[0]["doc"], "a tick from before documents")
+
+    def test_every_item_carries_its_kind_as_a_label(self):
+        """ticket 369: Plane's work item types are paid, so the kind is a
+        `kind:` label, made when missing: a question is a decision, a
+        needs-owner item that asks nothing is the owner's step, else the
+        ticket's own Kind, else `task`."""
+        def kind(**changes):
+            [parsed] = broker.parse_create_request(json.dumps({"items": [item(**changes)]}).encode())
+            return [label for label in parsed["labels"] if label.startswith("kind:")]
+        question = {"sections": [{"heading": "The question", "text": "Which track?"}], "details": [{"label": "Kind", "text": "feature; about 40 changed lines"}]}
+        detailed = {"sections": [{"heading": "What this is", "text": "A fix."}], "details": [{"label": "Kind", "text": "fix; about 20 changed lines"}]}
+        self.assertEqual(kind(doc=question), ["kind:decision"])
+        self.assertEqual(kind(doc=question, labels=["needs-owner"]), ["kind:decision"], "a question is a decision, whoever answers it")
+        self.assertEqual(kind(labels=["needs-owner"]), ["kind:owner-step"])
+        self.assertEqual(kind(doc=detailed), ["kind:fix"])
+        self.assertEqual(kind(text="Why: it matters.\nKind: docs. May touch: docs/x.md."), ["kind:docs"])
+        self.assertEqual(kind(text="Why: it matters."), ["kind:task"])
+        self.assertEqual(kind(doc={**detailed, "details": [{"label": "Kind", "text": "<b>bad</b>; 3"}]}), ["kind:task"], "only a word of the shape")
+        self.assertEqual(kind(labels=["kind:feature"]), ["kind:feature"], "one the tick named is kept, never a second")
+        self.assertIsNone(broker.parse_create_request(json.dumps({"items": [item(labels=["kind:<b>"])]}).encode()), "the system's namespace, its shape only")
+        self.assertTrue(broker.system_label("kind:owner-step") and linear.SYSTEM_LABEL_RE.fullmatch("kind:decision"), "made when missing, in Plane and Linear")
 
     def test_the_same_key_twice_is_one_item(self):
         self.assertEqual(self.create([item()])[1]["results"][0]["result"], "created")
@@ -251,6 +274,18 @@ class PlaneCreate(test_broker.Case):
         self.now += broker.CREATE_DAY_SECONDS
         self.assertEqual(self.create([item(key=f"lead/{9:032x}")])[1]["results"][0]["result"], "created")
 
+    def test_with_nothing_allowed_a_failed_look_up_is_not_an_absent_item(self):
+        self.broker.creates = broker.CreateBudget(limit=0, clock=lambda: self.now)
+        said = {}
+        for status in (404, 429, 503, 200):
+            self.broker.plane._send = lambda method, url, headers, body, timeout, status=status: (
+                (status, b"{}") if method == "GET" and "external_id=" in url else self.fake(method, url, headers, body, timeout))
+            (result,) = self.create([item(key=f"lead/{status:032x}")])[1]["results"]
+            said[status] = (result["result"], result["why"])
+            self.now += 10
+        self.assertEqual(said, {404: ("refused", "daily_cap"), 429: ("failed", "ask_429"), 503: ("failed", "ask_503"), 200: ("failed", "ask_200")})
+        self.assertEqual(self.fake.created, {})
+
     def test_what_the_request_may_carry(self):
         bad = [
             item(labels=["ghost-ready"]), item(labels=["agent-ready"]), item(labels=["Ready"]), item(labels=["meeting:yesterday"]), item(labels=["agent-filed"]),
@@ -280,7 +315,7 @@ class PlaneCreate(test_broker.Case):
         [made] = self.fake.created.values()
         self.assertEqual((made["parent"], made["priority"], made["external_id"]), (test_broker.ITEM_A, "high", f"parts/{1:032x}/app"))
         names = {**{test_broker.OTHER_LABEL: "agent-filed", "44444444-4444-4444-8444-000000000001": "engine"}, **self.fake.made_labels}
-        self.assertEqual(sorted(names[i] for i in made["labels"]), ["agent-filed", "engine", "repo:app"])
+        self.assertEqual(sorted(names[i] for i in made["labels"]), ["agent-filed", "engine", "kind:task", "repo:app"])
 
     def test_a_priority_is_one_of_planes(self):
         self.assertEqual(self.create([item(fields={"priority": "medium"})])[1]["results"][0]["fields"], {"priority": "ok"})
@@ -343,7 +378,17 @@ class PlaneCreate(test_broker.Case):
         self.now += 10
         self.assertEqual(self.create([self.part(4)])[1]["results"][0]["result"], "refused")
         self.assertEqual(self.create([item(key=f"lead/{2:032x}")])[1]["results"][0]["result"], "refused")
-        self.assertEqual(broker.Broker.__dataclass_fields__["part_creates"].default_factory().limit, broker.MAX_PART_CREATES_PER_DAY)
+
+    def test_plane_has_no_cap_and_linear_has_its_own(self):
+        """2026-12-18: 341 items were asked for in a day against a cap of 120."""
+        self.broker.creates, self.broker.part_creates = broker.CreateBudget(clock=lambda: self.now), broker.CreateBudget(clock=lambda: self.now)
+        self.broker.creates.take("example", 5000)
+        self.assertEqual([r["result"] for r in self.create([item(key=f"lead/{9:032x}"), self.part(9)])[1]["results"]], ["created", "created"])
+        self.assertEqual(broker.linear_limits({"a", "b"}, {"b", "c"}), {"c": broker.MAX_CREATES_PER_DAY}, "one with both files to Plane")
+        budget = broker.CreateBudget(clock=lambda: self.now)
+        budget.limits = {"c": 3}
+        self.assertEqual((budget.take("c", 5), budget.take("a", 5000)), (3, 5000))
+        self.assertEqual((budget.observed("c")["limit"], budget.observed("a")["limit"], budget.observed("a")["created"]), (3, None, 5000), "still counted")
 
     def test_the_items_document_carries_each_projects_catalog(self):
         """docs/tickets.md, "The tracker's catalog": names, dates and refs,
@@ -358,6 +403,9 @@ class PlaneCreate(test_broker.Case):
         self.assertEqual(catalog["estimates"], [], "Plane 1.5.1 serves no estimates to the API")
         self.assertEqual(sorted(catalog["refs"]), ["ACME-10", "ACME-7", "ACME-8"], "open items only")
         self.assertEqual({c["name"]: c["when"] for c in catalog["cycles"]}, {"Week of 2026-11-30": "past", "Week of 2026-12-07": "past", "Week of 2026-11-23": "past"})
+        # A cycle's progress as Plane counts it, for the weekly recap; none when Plane gives no counts.
+        self.assertEqual([(c["name"], c.get("done"), c.get("total")) for c in catalog["cycles"]][:2],
+                         [("Week of 2026-11-30", 5, 12), ("Week of 2026-12-07", None, None)])
         for word in (MODULE, CYCLE_NOW, ESTIMATE, POINT_S):
             self.assertNotIn(word, payload.decode())
         self.assertEqual(broker.catalog_cycles([{"name": "a", "start": "2026-11-30", "end": "2026-12-06"}, {"name": "b", "start": "2026-12-07", "end": "2026-12-13"},
@@ -380,7 +428,7 @@ class PlaneCreate(test_broker.Case):
         self.assertEqual((rich["parent"], rich["target_date"]), (test_broker.ITEM_A, "2026-12-15"))
         self.assertFalse([c for c in self.fake.calls if "/estimates/" in c[1]], "never asks Plane for estimates")
         names = {**{test_broker.OTHER_LABEL: "agent-filed", "44444444-4444-4444-8444-000000000001": "engine"}, **self.fake.made_labels}
-        self.assertEqual(sorted(names[i] for i in rich["labels"]), ["agent-filed", "engine", "from:app#7", "roadmap"], "made-up is left off, never made")
+        self.assertEqual(sorted(names[i] for i in rich["labels"]), ["agent-filed", "engine", "from:app#7", "kind:task", "roadmap"], "made-up is left off, never made")
         self.assertNotIn("made-up", self.fake.made_labels.values())
         plain = made["lead/" + "b" * 32]
         self.assertFalse({"estimate_point", "parent", "target_date"} & set(plain))
@@ -488,11 +536,11 @@ class LinearCreate(test_broker.Case):
         self.assertEqual(ident, linear.issue_id("acme", "lead/" + "a" * 32))
         self.assertEqual(made["teamId"], TEAM)
         self.assertEqual(made["assigneeId"], LINEAR_MEMBER)
-        self.assertIn("\\[this\\]\\(https\\:", made["description"], "a link in the text is escaped, not a link")
+        self.assertIn("\\[this\\](https://evil.example)", made["description"], "a link in the text is escaped, not a link: its address shows")
         self.assertIn("\\@nick", made["description"])
-        self.assertIn("\\<script\\>", made["description"])
+        self.assertIn("\\<script>", made["description"])
         names = {i: n for i, (n, _t) in self.fake.made_labels.items()}
-        self.assertEqual(sorted(names[i] for i in made["labelIds"]), ["agent-filed", "board:todo", "meeting:2026-11-29"])
+        self.assertEqual(sorted(names[i] for i in made["labelIds"]), ["agent-filed", "board:todo", "kind:task", "meeting:2026-11-29"])
         self.assertEqual(set(t for _n, t in self.fake.made_labels.values()), {TEAM}, "labels are made in the team")
         self.assertEqual(list(self.fake.attachments[ident]), ["https://linear.app/acme/document/call-2026-11-29"])
 
@@ -502,16 +550,16 @@ class LinearCreate(test_broker.Case):
         [made] = self.fake.created.values()
         self.assertEqual(made["title"], TRICKY_TITLE)
         self.assertEqual(made["description"], linear.comment_markdown(TRICKY_TEXT, []))
-        self.assertIn("\\<b\\>bold\\</b\\>", made["description"])
+        self.assertIn("\\<b>bold\\</b>", made["description"])
         self.assertIn("\U0001F680", made["description"])
         self.assertNotIn("\\\\", made["description"], "never escaped twice")
     def test_a_document_is_linears_markdown_escaped_once(self):
         status, _answer = self.create([item(project="ENG", doc=DOC)])
         self.assertEqual(status, 200, self.lines[-1])
         [made] = self.fake.created.values()
-        self.assertEqual(made["description"].split("\n\n")[:3], ["### What this is", "The console's tests \\<wait\\> \\& hope\\.", "Second line\\."])
-        self.assertIn("- **Files:** tests/test\\_console\\.py", made["description"])
-        self.assertTrue(made["description"].endswith("For the system\\: key lead/" + "a" * 32))
+        self.assertEqual(made["description"].split("\n\n")[:3], ["### What this is", "The console's tests \\<wait> & hope.", "Second line."])
+        self.assertIn("- **Files:** tests/test_console.py", made["description"])
+        self.assertTrue(made["description"].endswith("For the system: key lead/" + "a" * 32))
 
     def test_fields_and_catalog_labels_land_only_where_the_team_has_them(self):
         """docs/tickets.md, "Creating items": the team's project, the current

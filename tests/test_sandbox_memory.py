@@ -12,6 +12,12 @@ import test_rounds
 import work
 from agentlib import doctor, markers, planner
 
+# Its tests that build a plan, the only ones tests/test_batched_reads.py runs again with batched reads
+# (fake_github.py: one that builds a plan and is not named here fails).
+BATCHED_READS_ONLY = (
+    "Parts.test_the_next_start_asks_for_the_bigger_size_once",
+)
+
 MEMORY = {"total": 6144, "peak": {"t": 300, "used": 6000, "cache": 900, "anon": 4800, "by": {}}}
 
 
@@ -28,6 +34,22 @@ class Parts(unittest.TestCase):
         text = markers.sandbox_line("app", 7, 601, "standard", MEMORY, killed=True)
         (seen,) = markers.sandbox_entries([{"body": text, "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(minutes=5)}], ACTIONS_BOT)
         self.assertEqual((seen["size"], seen["peak"], seen["total"], seen["killed"]), ("standard", 6000, 6144, True))
+
+    def test_a_command_killed_while_the_run_went_on_is_counted(self):
+        def entry(text):
+            return markers.sandbox_entries([{"body": text, "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(minutes=5)}], ACTIONS_BOT)[0]
+        text = markers.sandbox_line("app", 7, 601, "standard", {**MEMORY, "oom_kills": 5}, killed=False)
+        self.assertIn("5 process(es) the run started were killed for memory, and the run went on", text)
+        self.assertEqual((entry(text)["killed"], entry(text)["children"]), (False, 5))
+        # A line written before the count was there.
+        old = markers.sandbox_line("app", 8, 602, "standard", MEMORY, killed=False)
+        self.assertNotIn("children=", old)
+        self.assertEqual(entry(old)["children"], 0)
+        lines = [dict(entry(t), at=fx.ago(hours=1)) for t in (old, text)]
+        (finding,) = doctor.check_sandbox({"sandbox": lines, "control_repo": "control", "taken_at": markers.iso(NOW)})
+        self.assertIn("0 run(s) killed for memory, 1 whose commands were killed for memory while the run went on, 1 at 80% or more", finding.summary)
+        self.assertIn("5 of its commands' processes killed, the run went on", finding.ticket_body)
+        self.assertIn("first find what filled the machine", finding.ticket_body)
 
     def test_the_next_start_asks_for_the_bigger_size_once(self):
         gh = FakeGitHub()
@@ -59,7 +81,13 @@ class KilledInARun(test_rounds.Replay):
     CASE = "acme-admin-475"
 
     def author(self, binary, prompt_text, **kwargs):
-        super().author(binary, prompt_text, **kwargs)
+        try:
+            super().author(binary, prompt_text, **kwargs)
+        except test_rounds.subprocess.CalledProcessError:
+            # The second attempt carries on from the first one's pushed work (agentlib/stoppedwork.py):
+            # the same files again change nothing, so there is nothing to commit.
+            if test_rounds.sh(kwargs["workdir"], "status", "--porcelain"):
+                raise
         return {"ok": False, "text": "", "turns": None, "subtype": "", "limited": False, "error": "the CLI exited -9 without JSON output", "killed": True}
 
     def lines(self):
@@ -78,7 +106,10 @@ class KilledInARun(test_rounds.Replay):
         self.assertIn("killed for memory in its `standard` sandbox", record)
         self.assertIn("the next start runs once on the `large` sandbox", record)
         # Killed again on the bigger size: no second bump; a failure around the model, as before.
+        # It carries on from the work the killed attempt pushed, never from the default branch.
         self.finish_only(702, dict(inputs, sandbox="large"))
+        started = test_rounds.os.path.join(self.tmp.name, "702", "agent", "agent-area", work.STARTED_FROM_FILE)
+        self.assertEqual(work.read_text(started), "handed-on")
         entries, sandbox = self.lines()
         self.assertEqual([e["sandbox"] for e in entries if e["kind"] == "refund"][0], "large")
         self.assertEqual(len([e for e in entries if e["kind"] == "refund" and e["sandbox"]]), 1)

@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 import sessions as S  # noqa: E402
 import outbound  # noqa: E402
 import test_sessions as T  # noqa: E402
-from test_requests import ANSWER, ask  # noqa: E402
+from test_requests import ANSWER, ask, pass_on  # noqa: E402
 from test_sessions import DSN, KEYS, MEMBER, OWNER, VIEWER, DatabaseCase  # noqa: E402
 
 _BASE_CONFIG = T.config
@@ -188,6 +188,7 @@ class OutboundTest(DatabaseCase):
         self.set_outbound(OWNER, {"what": ["digest", "lead_decided"], "cadence": "digest"}, quiet={"from": "23:00", "to": "06:00", "tz": "UTC"})
         anchor = "github:42#9104"
         receipt = self.ghost_post([ask(key="d1", anchor=anchor)], anchor)[0]
+        pass_on(self, receipt)
         maker = self.maker()
         self.assertEqual([m for m in self.drain() if m["sub"] == OWNER], [], "digest only: nothing at once")
         # The lead answers it: a card for each owner, with the way to undo it.

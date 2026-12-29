@@ -30,7 +30,7 @@ control repository carries (`.engine.json`; `python3 scripts/engine.py version`)
 Which connection names a company takes is the lab's setting (`connect.businesses.<b>.tools` in
 the lab's session-store values, beside the broker's `admin.connections`); an unknown one is
 refused by name. The receiver writes each to the one path the broker reads
-(`fleet/arc/admin/<b>`, `fleet/arc/admin/<b>-<name>`), so nobody types a Vault path.
+(`fleet/admin/<b>`, `fleet/admin/<b>-<name>`), so nobody types a Vault path.
 
 ## To act
 
@@ -50,6 +50,7 @@ with that script as a person runs it:
 | `bromigos` (every command) | bromigOS | none of its own |
 | `bromigos shift doctor` | bromigOS | `python3 scripts/doctor.py local` |
 | `bromigos business engine take` | bromigOS | `python3 scripts/engine.py take` |
+| `bromigos defects check` | bromigOS | `python3 scripts/defects.py check` |
 
 Grooming reads this table itself (`agentlib/clitools.py`): a row is only what is written here. A ticket here
 whose "Done when" runs one of these is filed with the script in its place, and wiring the

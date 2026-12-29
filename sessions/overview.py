@@ -22,6 +22,7 @@ import re
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import asks  # beside this file: who holds a ghost's question (standard library only)
 import tracker  # beside this file: the tracker projection (standard library only, like this one)
 import calendar_feed  # beside this file: the business's own calendar (standard library only)
 import attention  # beside this file: when a session notifies, its card and its purpose line (standard library only)
@@ -58,10 +59,11 @@ TOOLS = ("github-read", "web", "lab-read", "tracker-read", "media-read")
 KINDS = ("digest", "doctor", "automation")
 # Keys a record may carry since the Schedules screen; kept only when sent, so
 # a record from before them keeps its digest (and is not written again).
+MAY_FILE_ALL = 50      # a job's `may_file: all` (scripts/agentlib/schedcatalog.py `STORE_MOST`); a number in a job's file is 10 at most
 SCREEN_KEYS = ("purpose", "category", "skip_unchanged", "quiet_hours", "runner", "note", "template", "trigger", "state", "fired_24h", "failed_24h",
                "last_fired", "page", "page_title")
 # What a run's record keeps beyond its result (schedule_run.detail).
-RUN_DETAIL = ("started_by", "model", "duration_s", "failed_step", "choice_id", "wrote", "filed", "plan", "late")
+RUN_DETAIL = ("started_by", "model", "duration_s", "failed_step", "reason", "choice_id", "wrote", "filed", "plan", "late")
 VISIBILITY = ("any", "private", "public")
 # What a job costs to run: a lab model, a frontier model through the
 # gateway (metered), or Claude on the company's accounts (plan tokens).
@@ -313,7 +315,7 @@ def mark_page_session(conn, tenant_id: str, payload: dict, session_of, told=None
     """An owners-only page job's page session made the owners', idempotently,
     on every record of the job, written or `unchanged` alike: a record first
     sent before the session existed is sent again, identical, every tick, and
-    the session is marked the tick it exists (2026-12-03, EXAMPLECO's
+    the session is marked the tick it exists (2026-12-03, NORTHWIND's
     money-check). Returns what it did (`marked`, `already`, `not_open`,
     `none_named`) or None for a job it does not concern; `told` hears it."""
     definition = definition_of(payload)
@@ -456,11 +458,24 @@ def _next_run(definition: dict, stored: datetime | None, now: datetime) -> datet
     return found[0] if found else stored
 
 
+def filed_output(filed) -> list | None:
+    """Schedule records can outlive a change to a Dossier's audience."""
+    if not isinstance(filed, list):
+        return None
+    return [dict(item, title="Dossier") if isinstance(item, dict) and item.get("kind") == "page" else item for item in filed]
+
+
+def run_output(run: dict | None) -> dict | None:
+    if run is None or "filed" not in run:
+        return run
+    return dict(run, filed=filed_output(run["filed"]))
+
+
 def _schedule(slug: str, row, now: datetime) -> dict:
     definition = row[2] or {}
     out = {"company": slug, **{k: definition.get(k) for k in ("id", "title", "when", "cron", "timezone", "kind", "ghost_role", "ghost", "tools",
                                                              "may_file", "auto_start", "visibility", "file_to", "model_tier", "model")}}
-    out.update(enabled=bool(row[3]), next_run=iso(_next_run(definition, row[4], now)), last_run=row[5], session_id=row[1], updated_at=iso(row[7]),
+    out.update(enabled=bool(row[3]), next_run=iso(_next_run(definition, row[4], now)), last_run=run_output(row[5]), session_id=row[1], updated_at=iso(row[7]),
                removed_at=iso(row[8]))
     out["kind"] = out["kind"] or "digest"
     out["tools"] = out["tools"] or []
@@ -567,13 +582,15 @@ def _calendar_one(conn, tenant, start: datetime, end: datetime, now: datetime, k
 
 def calendar(pool, tenants: list, start: datetime, end: datetime, now: datetime, kinds=CALENDAR_KINDS, limit: int = MAX_CALENDAR_ITEMS,
              sub: str | None = None) -> dict:
-    items = []
+    items, lists = [], []
     for tenant, role in tenants:
         with pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             items.extend(_calendar_one(conn, tenant, start, end, now, kinds, sub, role))
+            lists.extend(tracker.lists_of(conn, tenant, now))
     items.sort(key=lambda i: (i["at"], i["company"], i.get("schedule_id") or "", i["kind"]))
-    return {"schema": 1, "companies": company_rows(tenants), "from": iso(start), "to": iso(end), "items": items[:limit], "truncated": len(items) > limit}
+    return {"schema": 1, "companies": company_rows(tenants), "from": iso(start), "to": iso(end), "items": items[:limit], "truncated": len(items) > limit,
+            "ticket_lists": lists}
 
 
 def _crew_one(conn, tenant, now: datetime, days: int, viewer_role=None) -> list:
@@ -657,6 +674,28 @@ def _crew_one(conn, tenant, now: datetime, days: int, viewer_role=None) -> list:
             if at >= since and result != "missed":
                 entry["week"]["runs"] += 1
                 entry["week"]["runs_failed"] += result == "failed"
+    # Whom each ghost talks with (docs/sessions.md, "Ghost-to-ghost
+    # messages"): the notes and asks between two ghosts' sessions in the
+    # window, each side counted, the newest first. Metadata only, never a
+    # word of a message.
+    talks: dict = {}
+    for frm, to, frm_kind, to_kind, count, last in conn.execute(
+            "SELECT fs.ghost->>'id', ts.ghost->>'id', fs.kind, ts.kind, count(*), max(m.created_at) FROM message m "
+            "JOIN session fs ON fs.tenant_id = m.tenant_id AND fs.id = m.from_session "
+            "JOIN session ts ON ts.tenant_id = m.tenant_id AND ts.id = m.to_session "
+            "WHERE m.tenant_id = %s AND m.created_at >= %s AND m.from_actor->>'kind' = 'ghost' AND m.state NOT IN ('refused', 'declined') "
+            + ("" if owner_sees(viewer_role) else "AND fs.audience = 'members' AND ts.audience = 'members' ")
+            + "GROUP BY 1, 2, 3, 4", (tenant.id, since)).fetchall():
+        for me, other, other_kind, word in ((frm, to, to_kind, "sent"), (to, frm, frm_kind, "received")):
+            if not me:
+                continue
+            row = talks.setdefault(me, {}).setdefault((other, other_kind if not other else None),
+                                                      {"ghost": other, "kind": other_kind, "sent": 0, "received": 0, "last_at": None})
+            row[word] += count
+            if row["last_at"] is None or last > row["last_at"]:
+                row["last_at"] = last
+    for ghost, rows in talks.items():
+        member(ghost)["talks_with"] = [{**r, "last_at": iso(r["last_at"])} for r in sorted(rows.values(), key=lambda r: r["last_at"], reverse=True)][:12]
     # Each ghost's plate in the tracker: what it is assigned and has not
     # finished. A ghost with a plate and nothing else this month is crew too.
     found = tracker.entries(conn, tenant)
@@ -665,6 +704,7 @@ def _crew_one(conn, tenant, now: datetime, days: int, viewer_role=None) -> list:
     out = []
     for entry in members.values():
         entry.setdefault("plate", {"open": 0, "started": 0, "due_soon": 0, "items": []})
+        entry.setdefault("talks_with", [])
         month = entry.pop("month")
         tiers = entry.pop("tiers")
         if month["merged"] + month["closed"]:
@@ -689,7 +729,7 @@ def _crew_one(conn, tenant, now: datetime, days: int, viewer_role=None) -> list:
 def crew(pool, tenants: list, now: datetime, days: int = 7) -> dict:
     """The crew, and each company's tickets on the shared "any ghost"
     account (`any_ghost`: one plate per company that has some)."""
-    out, shared = [], []
+    out, shared, lists = [], [], []
     for tenant, role in tenants:
         with pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
@@ -697,7 +737,9 @@ def crew(pool, tenants: list, now: datetime, days: int = 7) -> dict:
             plate = tracker.pool(tenant.slug, tracker.entries(conn, tenant), now.date())
             if plate:
                 shared.append(plate)
-    return {"schema": 1, "companies": company_rows(tenants), "since": iso(now - timedelta(days=days)), "crew": out, "any_ghost": shared}
+            lists.extend(tracker.lists_of(conn, tenant, now))
+    return {"schema": 1, "companies": company_rows(tenants), "since": iso(now - timedelta(days=days)), "crew": out, "any_ghost": shared,
+            "ticket_lists": lists}
 
 
 # --------------------------------------------------------- Command Center
@@ -712,8 +754,26 @@ def _ghost(value, fallback: str | None = None):
     return {"id": fallback, "roster": "public", "assigned_by": None, "identity_version": None} if fallback else None
 
 
+# How far back the owner's messages that wait for a plan are looked for: the
+# lead's longest wait (lead.py PLAN_WAIT_MAX_SECONDS, a week) and a day.
+PLAN_WAIT_DAYS = 8
+
+
+def plan_waits(conn, tenant_id: str, now: datetime) -> int:
+    """How many of the owner's messages wait for a plan to be back (docs/lead.md,
+    "One reading is not two"): those whose newest `intake.outcome` is `kept`
+    on `one-reading`. Read again later, a message has a newer outcome."""
+    row = conn.execute(
+        "SELECT count(*) FROM (SELECT DISTINCT ON (e.payload->>'intake_id') e.payload->>'outcome' AS outcome, e.payload->>'agreement' AS agreement "
+        "FROM event e WHERE e.tenant_id = %s AND e.type = 'intake.outcome' AND e.occurred_at >= %s AND e.payload->>'intake_id' IS NOT NULL "
+        "ORDER BY e.payload->>'intake_id', e.occurred_at DESC, e.seq DESC) newest WHERE newest.outcome = 'kept' AND newest.agreement = 'one-reading'",
+        (tenant_id, now - timedelta(days=PLAN_WAIT_DAYS))).fetchone()
+    return int(row[0]) if row else 0
+
+
 def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows, sessions_sql: str, done_limit: int) -> dict:
     slug = tenant.slug
+    lead = waitwords.lead_words(slug)   # the tenant's lead in words: "VECTOR", or its business's own name (P1-7)
     needs, live, done, others, parked, gone = [], [], [], [], [], []
     # The last two ticks' carried sessions (docs/sessions.md, "Gone from the
     # feed"): a Needs-you or proposed card neither carried is gone.
@@ -743,6 +803,8 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
     rows = [r for r in rows if r[0] not in hidden]
     # Which model writes and reviews each (docs/sessions.md, "Which model").
     models = waitwords.models_of(conn, tenant.id, [r[0] for r in rows])
+    # The cards an open builder is on (docs/sessions.md, "VECTOR's builders"): "A builder is on it".
+    building = open_builder_cards(conn, tenant.id)
     for session_id, short, kind, title, snapshot, ghost, updated, last_seq, seen_seq, attempt_started, attempt_number, attempt_mode, purpose in rows:
         snap = snapshot or {}
         lane = snap.get("lane")
@@ -752,10 +814,18 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
                 # a person must choose, the question and the choices.
                 "plain": snap.get("plain"), "ask": snap.get("ask"),
                 # docs/sessions.md, "Purpose" and "Cards".
-                "purpose": attention.public(purpose), "card": attention.card_for_session(snap, purpose),
+                "purpose": attention.public(purpose, lead), "card": attention.card_for_session(snap, purpose, lead),
                 **({"writer": models[session_id]["writer"]} if (models.get(session_id) or {}).get("writer") else {}),
                 **({"reviewer": models[session_id]["reviewer"]} if (models.get(session_id) or {}).get("reviewer") else {})}
-        if lane == "not_yet":
+        if lane == "not_yet" and keeping.gone(carried, session_id, updated):
+            # Parked once, and its ticket left the feed a full tick ago: the
+            # GitHub-anchored twin of a Plane ticket's own session (made by a
+            # tick that could not read the tracker's ledger), or a ticket
+            # closed since. Gone, never "Waits for" (2026-12-16: 7 of the 25
+            # split cards were such twins, each its ticket's second card).
+            gone.append({**base, "kind": "gone", "why": "Gone from the fleet's feed: nothing waits on anyone here", "at": iso(updated),
+                         "due_at": None, "request": None, "was": lane, "waits_for": waitwords.GONE[0], "mover": waitwords.GONE[1]})
+        elif lane == "not_yet":
             # The card keeper parked it (docs/sessions.md, "The card keeper"):
             # it says what it waits for, listed apart from Needs you.
             words = waitwords.not_yet(snap.get("plain"))
@@ -777,7 +847,9 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
                 # a state from before it). The lead when it moves stopped work
                 # (docs/lead.md, "Moving stopped work on").
                 whose = ("lead" if snap.get("triage_lane") == "lead" else "coordinator") if word == "stuck" else None
-                words = waitwords.other({**card, "for": whose}, snap)
+                words = waitwords.other({**card, "for": whose}, snap, lead)
+                if words[1] == "builder" and session_id in building:
+                    words = (waitwords.BUILDER_ON, "builder")
                 others.append({**card, "for": whose, "waits_for": words[0], "mover": words[1], "held": questions.held_of(lane, snap, words[1])})
             else:
                 needs.append({**card, "held": questions.held_of(lane, snap)})
@@ -787,6 +859,15 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
                          "waits_for": words[0], "mover": words[1], **({"held": questions.held_of(lane, snap, words[1])} if lane in questions.WAITING_LANES else {}),
                          "since": iso(attempt_started or parse_time(snap.get("updated_at")) or updated),
                          "attempt": {"number": attempt_number, "mode": attempt_mode, "started_at": iso(attempt_started)} if attempt_started else None})
+    # A ghost's question nobody answered in an hour (docs/sessions.md, "A question is answered"): the coordinator's.
+    for _mid, words, since, sid, short, title, ghost, asked_short, asked_title in asks.cards(conn, tenant.id):
+        if sid in hidden:
+            continue
+        others.append({"company": slug, "session_id": sid, "short_id": f"GS-{short}", "schedule_id": None, "ghost": ghost, "open": _route(slug, sid),
+                       "kind": "ghost_ask", "for": "coordinator", "title": f"A ghost's question waits: {title}"[:200],
+                       "plain": f"It asked GS-{asked_short} ({asked_title}): {' '.join((words or '').split())}"[:600],
+                       "why": f"Nobody answered it. A note to GS-{short} answers it", "at": iso(since), "due_at": None, "request": None,
+                       "waits_for": "Waits for the coordinator to answer a ghost's question", "mover": "builder"})
     for row in _schedule_rows(conn, tenant, role=role):
         definition, last = row[2] or {}, row[5] or {}
         base = {"company": slug, "session_id": row[1], "title": definition.get("title") or row[0], "ghost": _ghost(None, definition.get("ghost")),
@@ -825,10 +906,11 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
         if session_id in hidden:
             continue
         done.append({"company": slug, "kind": "merged" if kind == "pr.merged" else "closed", "title": (payload or {}).get("title") or title,
+                     "project": (payload or {}).get("repo") or None,
                      "at": iso(occurred), "session_id": session_id, "short_id": f"GS-{short}", "seq": seq, "seen_seq": seen_seq if sub else None,
                      "ghost": ghost, "url": (payload or {}).get("url"), "schedule_id": None, "open": _route(slug, session_id)})
-    for job, at, result, words, url, digest_url, seq, session_id, definition, short, seen_seq in conn.execute(
-            "SELECT r.schedule_id, r.at, r.result, r.words, r.url, r.digest_url, r.seq, sc.session_id, sc.definition, s.short_id, rc.seen_seq "
+    for job, at, result, words, url, digest_url, tickets, seq, session_id, definition, short, seen_seq in conn.execute(
+            "SELECT r.schedule_id, r.at, r.result, r.words, r.url, r.digest_url, r.tickets, r.seq, sc.session_id, sc.definition, s.short_id, rc.seen_seq "
             "FROM schedule_run r JOIN schedule sc ON sc.tenant_id = r.tenant_id AND sc.id = r.schedule_id "
             "JOIN session s ON s.tenant_id = sc.tenant_id AND s.id = sc.session_id "
             "LEFT JOIN reader_cursor rc ON rc.tenant_id = s.tenant_id AND rc.session_id = s.id AND rc.sub = %s "
@@ -840,7 +922,10 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
         word = "failed" if result == "failed" else ("finding" if definition.get("kind") == "doctor" else "digest")
         done.append({"company": slug, "kind": word, "title": definition.get("title") or job, "at": iso(at), "session_id": session_id,
                      "short_id": f"GS-{short}", "seq": seq, "seen_seq": seen_seq if sub else None, "ghost": _ghost(None, definition.get("ghost")),
-                     "url": digest_url or url, "words": words, "schedule_id": job, "open": _route(slug, session_id)})
+                     "url": digest_url or url, "words": words, "schedule_id": job, "open": _route(slug, session_id),
+                     # How many findings the run filed as tickets, as the Schedules
+                     # screen says it (null when the tick did not know).
+                     "tickets": tickets})
     # The person's own last rating of each finished thing (a session, or a
     # job's session), so a card shows the thumb they gave. Never on the
     # service port, never anyone else's.
@@ -880,7 +965,9 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
     for card in tracker.others(slug, found):
         line = held.get(card.get("short_id") or "") if card.get("kind") == "tracker_item" else None
         if line is None:
-            words = waitwords.other(card)
+            words = waitwords.other(card, None, lead)
+            if words[1] == "builder" and card.get("short_id") in building:
+                words = (waitwords.BUILDER_ON, "builder")
             others.append({**card, "waits_for": words[0], "mover": words[1]})
         else:
             words = waitwords.parked(line)
@@ -899,20 +986,59 @@ def _command_one(conn, tenant, role, sub, now: datetime, days: int, request_rows
             if session_id in hidden:
                 continue
             payload = payload or {}
-            card = attention.decided_card(question, options or [], payload.get("choice"), (payload.get("evidence") or {}).get("why"))
+            card = attention.decided_card(question, options or [], payload.get("choice"), (payload.get("evidence") or {}).get("why"), lead)
             decided.append({"company": slug, "kind": "vector_decided", "title": question, "card": card, "why": card["decided"]["line"], "at": iso(occurred),
                             "session_id": session_id, "short_id": f"Q-{short}", "request_id": request_id, "waits_for": card["decided"]["line"],
                             "mover": "vector", "open": _route(slug, session_id, request_id)})
-    coming, later = tracker.next_up(slug, found), tracker.later_count(found)
+    said = tracker.next_said(conn, tenant.id)
+    coming, later = tracker.next_up(slug, found, said), tracker.later_count(found, said)
     yours = tracker.yours(slug, found, names)
     choice_cards(conn, tenant, needs)
+    with_project(conn, tenant.id, needs, live, done, others, parked, gone, decided)
     seen = conn.execute("SELECT adapter, last_ok_at, last_event_at FROM source_seen WHERE tenant_id = %s ORDER BY adapter", (tenant.id,)).fetchall()
     cleared = keeping.cleared(conn, tenant.id, now - timedelta(days=1)) if sub is None or role in ("owner", "member") else []
     lane = keeping.waiting_line(waits, now) if sub is None or role in ("owner", "member") else None
+    if sub is None or role in ("owner", "member"):
+        # Why the system starts fewer tickets of its own now (docs/lead.md, "The limits on self-starts"): the newest tick's sentence, for as long as ticks say it.
+        slowed = keeping.slowed_line(conn, tenant.id, now)
+        lane = " ".join(part for part in (slowed, lane) if part) or None
     return {"lane": lane, "needs": needs, "now": live, "done": done, "sources": seen, "yours": yours, "others": others, "next": coming, "later": later,
-            "gone": gone, "decided": decided,
+            "gone": gone, "decided": decided, "plan_waits": plan_waits(conn, tenant.id, now),
             "not_yet": parked, "cleared": [{"company": slug, **{k: (iso(v) if k == "at" else v) for k, v in item.items()},
                                             "open": _route(slug, item["session_id"])} for item in cleared]}
+
+
+def open_builder_cards(conn, tenant_id: str) -> set:
+    """Every card ref and card session an open builder is on (builders.py; migration 097)."""
+    out = set()
+    for card, session in conn.execute("SELECT card, card_session FROM builder WHERE tenant_id = %s AND ended_at IS NULL", (tenant_id,)).fetchall():
+        out.add(card)
+        if session:
+            out.add(session)
+    return out
+
+
+def repos_of(conn, tenant_id: str, session_ids: list) -> dict:
+    """Each session's repository: the `repo` of its newest event that names one
+    (the fleet's events all carry it), {session_id: repo}."""
+    ids_ = sorted({s for s in session_ids if s})
+    if not ids_:
+        return {}
+    return dict(conn.execute(
+        "SELECT DISTINCT ON (session_id) session_id, payload->>'repo' FROM event WHERE tenant_id = %s AND session_id = ANY(%s) "
+        "AND COALESCE(payload->>'repo', '') <> '' ORDER BY session_id, seq DESC", (tenant_id, ids_)).fetchall())
+
+
+def with_project(conn, tenant_id: str, *lists) -> None:
+    """Every Command Center row says where it belongs (`project`): a tracker
+    card its tracker project (as the tracker keeps it), any other row the
+    repository of its session's work, else None (a job's own run, which
+    belongs to no one project). A row that already says it keeps its own."""
+    rows = [row for rows in lists for row in rows]
+    repos = repos_of(conn, tenant_id, [row.get("session_id") for row in rows if not row.get("project")])
+    for row in rows:
+        if not row.get("project"):
+            row["project"] = repos.get(row.get("session_id"))
 
 
 def _kept(verdict: dict) -> dict:
@@ -999,7 +1125,7 @@ def command(pool, tenants: list, sub: str | None, now: datetime, days: int, done
     `tenants` ([(Tenant, role)]). `requests_of(tenant, role)` gives the
     open requests the person may answer, as the requests route has them."""
     needs, live, done, sources, yours, others, coming, later = [], [], [], {}, [], [], [], 0
-    parked, cleared, lanes, gone, decided = [], [], [], [], []
+    parked, cleared, lanes, gone, decided, findings, waits = [], [], [], [], [], {}, []
     for tenant, role in tenants:
         request_rows = requests_of(tenant, role)
         with pool.connection() as conn, conn.transaction():
@@ -1016,12 +1142,15 @@ def command(pool, tenants: list, sub: str | None, now: datetime, days: int, done
         gone.extend(part["gone"])
         decided.extend(part["decided"])
         cleared.extend(part["cleared"])
+        waits.append({"company": tenant.slug, "count": part["plan_waits"]})
         if part.get("lane"):
             lanes.append(f"{tenant.slug}: {part['lane']}" if len(tenants) > 1 else part["lane"])
         sources[tenant.slug] = [{"adapter": a, "last_ok_at": iso(ok), "last_event_at": iso(ev),
                                  "stale_after": iso(ok + timedelta(seconds=stale_after[a])) if stale_after.get(a) else None} for a, ok, ev in part["sources"]]
-    upcoming = calendar(pool, tenants, now, now + timedelta(days=days), now, kinds=("run", "deadline", "due", "cycle_end", "call", "meeting"), limit=MAX_CALENDAR_ITEMS,
-                        sub=sub)["items"]
+        findings[tenant.slug] = findings_feed(part["sources"], now, stale_after.get(FINDINGS_ADAPTER))
+    ahead = calendar(pool, tenants, now, now + timedelta(days=days), now, kinds=("run", "deadline", "due", "cycle_end", "call", "meeting"), limit=MAX_CALENDAR_ITEMS,
+                     sub=sub)
+    upcoming = ahead["items"]
     # Most urgent first; then the soonest due; then the newest (two stable sorts).
     needs.sort(key=lambda n: n["at"] or "", reverse=True)
     needs.sort(key=lambda n: (-n["urgency"], n["due_at"] is None, n["due_at"] or ""))
@@ -1051,25 +1180,83 @@ def command(pool, tenants: list, sub: str | None, now: datetime, days: int, done
         # system handed back or closed by itself (docs/lead.md, "What a ticket
         # waits on"), each company's.
         "waiting_line": " ".join(lanes) or None,
+        # The owner's messages the lead keeps until a plan is back, each company's: their decision would have rested on one
+        # reading (docs/lead.md, "One reading is not two"), and they are read again by themselves then.
+        "waits_for_plan": waits,
         # What starts next by itself (the lead's grooming found it ready; it
         # waits for a free place), and how many items wait in no one's lane.
         "next": coming[:MAX_NEEDS],
         "counts": {"needs_you": len(needs), "now": len(live), "upcoming_today": sum(1 for u in upcoming if parse_time(u["at"]) < tomorrow), "done": len(done),
                    "yours": len(yours), "others": len(others), "next": len(coming), "later": later, "not_yet": len(parked), "cleared": len(cleared),
-                   "gone": len(gone), "decided": len(decided)},
+                   "gone": len(gone), "decided": len(decided), "waits_for_plan": sum(w["count"] for w in waits)},
         "sources": sources,
+        # Whether each company's scheduler findings feed reaches the store at
+        # all (docs/sessions.md, "Command Center"): with none, `done` holds no
+        # job's findings because nothing was heard, and clients get an
+        # explicit "Findings feed unavailable" line.
+        "findings": findings,
+        # How old each project's ticket list is (docs/sessions.md, "The tracker"): a screen says so once it is `stale`.
+        "ticket_lists": ahead["ticket_lists"],
         # Cards waiting on the same person for the same decision, one group each with its count
         # (docs/sessions.md, "The question a card asks"); the cards above stay as they are.
         "held_groups": questions.groups(needs[:MAX_NEEDS] + others[:MAX_NEEDS] + parked[:MAX_NEEDS] + live[:MAX_NOW]),
+        # Every open card counted by who moves it next and what it waits for, over the whole
+        # lists, not the 50 shown: on 2026-12-16 `others` held 50 cards of which 17 were the
+        # builders', while 113 tracker items waited on the coordinator's lane.
+        "held_counts": held_counts({"now": live, "others": others, "not_yet": parked, "gone": gone}),
     }
+
+
+# The scheduler's findings feed is the tick's job catalog (`schedule.changed`
+# events, adapter `catalog`): a job's runs, and the findings each filed, reach
+# the Command Center's `done` only through it (control#4459).
+FINDINGS_ADAPTER = "catalog"
+FINDINGS_UNAVAILABLE = "Findings feed unavailable"
+
+
+def findings_feed(seen, now: datetime, stale_seconds: int | None) -> dict:
+    """The findings feed's state for one company, from its `source_seen` rows
+    (adapter, last_ok_at, last_event_at): `unavailable` when the catalog was
+    never heard, `stale` when it was
+    last heard longer ago than its stale line, else `live`. The first two
+    carry `line` "Findings feed unavailable"; `live` carries none."""
+    last_ok = next((ok for adapter, ok, _event in seen if adapter == FINDINGS_ADAPTER), None)
+    if last_ok is None:
+        state = "unavailable"
+    elif stale_seconds and last_ok + timedelta(seconds=stale_seconds) < now:
+        state = "stale"
+    else:
+        state = "live"
+    return {"state": state, "line": None if state == "live" else FINDINGS_UNAVAILABLE, "last_ok_at": iso(last_ok)}
+
+
+def held_counts(sections: dict) -> list:
+    """`{company, section, mover, waits_for, count, oldest}` for every card of
+    each section (its whole list, before any cut), the largest first.
+    `oldest`: the longest-waiting card's time, when it is working its own
+    `since`, else its last change (a held card gets no event while it waits),
+    for the desktop's Station Rings; left out when no card says."""
+    counts: dict = {}
+    oldest: dict = {}
+    for section, cards in sections.items():
+        for card in cards or []:
+            if not isinstance(card, dict):
+                continue
+            key = (card.get("company"), section, card.get("mover") or "unknown", card.get("waits_for") or card.get("plain") or "")
+            counts[key] = counts.get(key, 0) + 1
+            at = card.get("since") or card.get("at")
+            if isinstance(at, str) and at and (key not in oldest or at < oldest[key]):
+                oldest[key] = at
+    return [{"company": c, "section": sec, "mover": m, "waits_for": w, "count": n, **({"oldest": oldest[(c, sec, m, w)]} if (c, sec, m, w) in oldest else {})}
+            for (c, sec, m, w), n in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))]
 
 
 def tracker_view(pool, tenants: list, sub: str | None, assignee: str | None, open_only: bool) -> dict:
     """`GET /v1/tracker`: each company's tracker as the store holds it, side
     by side (each under its own row-level security): items, cycles and
-    modules with their progress, and each project's last pass. The roadmap
+    modules with their progress and grouped items, and each project's last pass. The roadmap
     read for VECTOR and the screens. `assignee` `me` needs a person."""
-    out = {"items": [], "cycles": [], "modules": [], "projects": []}
+    out = {"items": [], "cycles": [], "modules": [], "projects": [], "module_groups": []}
     for tenant, _role in tenants:
         with pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
@@ -1096,4 +1283,4 @@ def counts_only(answer: dict) -> dict:
     top = answer["needs_you"][0] if answer["needs_you"] else None
     return {"schema": 1, "generated_at": answer["generated_at"], "companies": answer["companies"], "counts": answer["counts"],
             "by_company": by_company, "top": {k: top.get(k) for k in ("company", "kind", "urgency", "title", "due_at", "short_id", "open")} if top else None,
-            "sources": answer["sources"]}
+            "sources": answer["sources"], "ticket_lists": answer["ticket_lists"]}

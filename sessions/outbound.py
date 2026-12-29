@@ -31,13 +31,17 @@ The company's must-see kinds (MUST_SEE), one message to the company's own
 channel, not per founder, on by default as soon as the company has a
 channel connected; only an owner turns one off, on the record:
   money   every model account of an engine out (work waits), a budget or
-          allowance spent, a provider's balance or quota alert, a money
-          alert from the event bus (never acted on)
+          the GitHub allowance spent (the tick's event, once a reset
+          window), a provider's balance, quota or budget alert (provider,
+          product, kind, threshold), a money alert from the event bus
+          (never acted on)
   stuck   work that stopped for a person after the engine's own retries,
           and that nothing, the lead included, moved in STUCK_GRACE_MINUTES
   alert   a lab alert the lab forwarded to a person rather than acted on
           (a credential its service refused or that expires soon; a cloud
-          alert the agents did not handle in time, from the event bus)
+          alert the agents did not handle in time, from the event bus; a
+          shift doctor's alert-level finding, or a lab alarm, unhandled past
+          its time, by its check's or alarm's name)
 Each line and step is made here from facts, in fixed words.
 
 And one fixed test message (`test`), which a founder asks for on a named
@@ -53,6 +57,7 @@ from datetime import datetime, timedelta, timezone
 KINDS = ("reserved", "tags", "lead_decided", "digest")
 CADENCES = ("now", "hourly", "digest")
 FOLD_SECONDS = 30
+FOLD_MOST = 10                    # must-see lines in one message: as many as Discord shows (broker/notify.py)
 DIGEST_TIMES = ("08:00", "18:00")
 BACKOFF_MINUTES = (1, 2, 5, 15, 60)
 TAKE_SECONDS = 300          # a message taken and not answered for this long is offered again
@@ -192,20 +197,63 @@ def budget_spent(entry: dict) -> str | None:
     return f"The {ident[len('budget.'):]} budget is spent: {spent} of {total} {unit} this {period}. Its acts are refused until more is added."[:160]
 
 
-def no_allowance(reset, zone) -> str:
-    """The engine's GitHub allowance is under its reserve (scripts/plan.py
-    `no_allowance`). Ready for the tick to send as an event; no event carries
-    it to the store yet."""
-    return f"The GitHub allowance is used up: the tick plans nothing until {_when(reset, zone)}."[:160]
+def no_allowance(reset, zone, remaining=None) -> str:
+    """The engine's GitHub allowance ran out or fell under its reserve
+    (scripts/plan.py `no_allowance`): the tick's `event.acted` money with
+    `alert: allowance` (agentlib/alertevents.py), at most once a reset
+    window by its delivery."""
+    left = f" ({remaining} calls left)" if isinstance(remaining, int) and not isinstance(remaining, bool) and 0 <= remaining < 10 ** 7 else ""
+    return f"The GitHub allowance is used up{left}: the tick plans nothing until {_when(reset, zone)}."[:160]
 
 
-def provider_alert(provider: str, what: str) -> str | None:
-    """A provider's balance or quota alert. Ready for when such alerts reach
-    the store as events; none does yet."""
-    if not (isinstance(provider, str) and _ID.fullmatch(provider)) or what not in ("balance", "quota"):
+# A provider's alert, by its kind (docs/events.md, "Provider alerts"): fixed words each.
+PROVIDER_ALERTS = ("balance", "quota", "budget")
+_PRODUCT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,59}")
+
+
+def provider_alert(provider: str, what: str, product=None, threshold=None) -> str | None:
+    """A provider's balance, quota or budget alert, from the facts the cloud
+    alert intake kept (broker/pubsub.py: provider, product, kind, threshold):
+    the line, or None when a fact is not one these words take."""
+    if not (isinstance(provider, str) and _ID.fullmatch(provider)) or what not in PROVIDER_ALERTS:
         return None
-    return {"balance": f"{provider} says its balance is low: add credit before work stops.",
-            "quota": f"{provider} says its quota is nearly used: work stops when it runs out."}[what][:160]
+    product = title_words(product) if isinstance(product, str) and _PRODUCT.fullmatch(product) else ""
+    at = f" ({threshold}%)" if isinstance(threshold, int) and not isinstance(threshold, bool) and 0 < threshold <= 1000 else ""
+    of = f" for {product}" if product else ""
+    return {"balance": f"{provider} says its balance{of} is low{at}: add credit before work stops.",
+            "quota": f"{provider} says its quota{of} is nearly used{at}: work stops when it runs out.",
+            "budget": f"{provider} says the budget{of} passed its threshold{at}: only a founder adds money."}[what][:160]
+
+
+# A shift doctor's finding at alert level, unhandled past its time
+# (scripts/agentlib/alertevents.py): named by its check, never its text.
+_CHECK = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# A lab alarm (Alertmanager's alertname, through the lab's Prometheus) and its severities.
+_ALARM = re.compile(r"[A-Za-z][A-Za-z0-9_:]{0,79}")
+ALARM_SEVERITIES = ("critical", "warning", "info", "none")
+
+
+def _hours(minutes) -> str:
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes <= 0:
+        return "a while"
+    return f"{minutes // 60} h" if minutes >= 60 else f"{minutes} min"
+
+
+def doctor_finding(check: str, after) -> str | None:
+    """A shift doctor's check that has found trouble for `after` minutes,
+    and nothing it or the ghosts did cleared it."""
+    if not (isinstance(check, str) and _CHECK.fullmatch(check)):
+        return None
+    return f"The shift doctor's check {check.replace('_', ' ')} has found trouble for {_hours(after)}, and nothing cleared it."[:160]
+
+
+def lab_alarm(alarm: str, severity: str, after) -> str | None:
+    """A lab alarm firing for `after` minutes, unresolved: its name, its
+    severity, from fixed words."""
+    if not (isinstance(alarm, str) and _ALARM.fullmatch(alarm)) or severity not in ALARM_SEVERITIES:
+        return None
+    level = "" if severity == "none" else f" ({severity})"
+    return f"The lab alarm {alarm}{level} has fired for {_hours(after)} and is not resolved. The lab did not fix it by itself."[:160]
 
 
 _EVENT_SOURCE = re.compile(r"[a-z][a-z0-9-]{0,30}")
@@ -241,6 +289,34 @@ def event_unhandled(payload: dict) -> str | None:
     when = f"in {after // 60} h" if isinstance(after, int) and after >= 60 and after % 60 == 0 else \
         f"in {after} min" if isinstance(after, int) and after > 0 else "at all"
     return (f"An alert from {source}" + (f" ({about})" if about else "") + f" was not handled {when}. The lab did not fix it by itself.")[:160]
+
+
+def event_line(payload: dict, zone) -> tuple | None:
+    """What an `event.acted` tells the company's channel: (kind, line), or
+    None. A money act with structured facts (`alert`: a provider's balance,
+    quota or budget, or the GitHub allowance) in its own fixed words, else
+    the bus's money line; an escalation of a shift doctor's finding or a lab
+    alarm by its check or alarm, else the bus's unhandled line."""
+    if not isinstance(payload, dict):
+        return None
+    act, alert = payload.get("act"), payload.get("alert")
+    if act == "money":
+        if alert == "allowance":
+            line = no_allowance(payload.get("resets_at"), zone, payload.get("remaining"))
+        elif alert in PROVIDER_ALERTS:
+            line = provider_alert(payload.get("provider"), alert, payload.get("product"), payload.get("threshold")) or event_money(payload)
+        else:
+            line = event_money(payload)
+        return ("money", line) if line else None
+    if act == "escalated":
+        if alert == "finding":
+            line = doctor_finding(payload.get("check"), payload.get("after"))
+        elif alert == "alarm":
+            line = lab_alarm(payload.get("alarm"), payload.get("severity"), payload.get("after"))
+        else:
+            line = event_unhandled(payload)
+        return ("alert", line) if line else None
+    return None
 
 
 def credential_alert(entry: dict) -> str | None:

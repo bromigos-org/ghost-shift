@@ -1,0 +1,17 @@
+
+PLAY [Installer and smoke check on the disposable VM] **************************
+
+TASK [Run the installer] *******************************************************
+[ERROR]: Task failed: Module failed: The command exited with a non-zero return code.
+Origin: /tmp/rec/pb.yml:5:7
+
+3   gather_facts: false
+4   tasks:
+5     - name: Run the installer
+        ^ column 7
+
+fatal: [disposable]: FAILED! => {"changed": true, "cmd": ["sh", "-c", "echo installing ubuntu-24.04; exit 3"], "delta": "0:00:00.004102", "end": "2026-12-23 10:27:18.566525", "msg": "The command exited with a non-zero return code.", "rc": 3, "start": "2026-12-23 10:27:18.562423", "stderr": "", "stderr_lines": [], "stdout": "installing ubuntu-24.04", "stdout_lines": ["installing ubuntu-24.04"]}
+
+PLAY RECAP *********************************************************************
+disposable                 : ok=0    changed=0    unreachable=0    failed=1    skipped=0    rescued=0    ignored=0
+

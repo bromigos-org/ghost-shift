@@ -83,6 +83,16 @@ class BrokerStore(Store):
             raise MediaError("this run's media grant has expired")
         with open(path, "rb") as handle:
             body = handle.read()
+        return self.put_bytes(body, name)
+
+    def put_bytes(self, body: bytes, name: str) -> dict:
+        """`body` stored as `name`: the exact bytes a caller already read and checked."""
+        check_name(name)
+        size = len(body)
+        if size > MAX_OBJECT_BYTES:
+            raise MediaError(f"{name} is {size // (1024 * 1024)} MiB; one stored file is at most {MAX_OBJECT_BYTES // (1024 * 1024)} MiB")
+        if self.grant.expired:
+            raise MediaError("this run's media grant has expired")
         headers = {"Authorization": f"Bearer {self.grant.value}", "Content-Type": content_type(name), "User-Agent": "shell-media"}
         status, _, raw = self._request(f"{self.grant.url}/v1/media/objects/{urllib.parse.quote(name)}", "PUT", body, headers, 600)
         try:

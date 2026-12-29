@@ -24,7 +24,7 @@ import act
 import lead_tick
 import plan as plan_script
 import test_ghost_tickets as tg
-from agentlib import ghosttickets, planner, ticketstyle
+from agentlib import config, ghosttickets, planner, ticketstyle
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "broker"))
 import relay  # noqa: E402  (the broker's own ticket for an alert, held to the tick's shape)
@@ -115,6 +115,21 @@ class TheTick(unittest.TestCase):
         self.assertEqual([a for a in planner.build_plan(fx.cfg(), other, NOW, 2, ())["actions"] if a["type"] == "file_ghost_ticket"], [],
                          "only a line in the control repository, by the tick")
 
+    def test_how_soon_goes_to_the_tracker_for_an_alert_only(self):
+        """An alert's words are the broker's own; how urgent a ghost's ticket
+        is isn't the ghost's to say."""
+        document = {"schema": 1, "workspace": "acme", "projects": [{"identifier": "OPS", "id": None, "items": [], "catalog": {
+            "modules": [], "cycles": [], "labels": [], "estimates": [], "refs": []}}]}
+        for source, repo, issue, expected in (("event", "control", 0, "urgent"), ("author", "app", 7, None)):
+            gh = FakeGitHub()
+            gh.add_repo("app")
+            request = (ghosttickets.request_comment("control", 0, 0, fx.TICK_RUN, "event", tg.items({**alert(False), "priority": "urgent"}))
+                       if source == "event" else tg.request_line(tg.items(tg.proposal(priority="urgent")))["body"])
+            gh.state_issue("Reviews", 4, [fx.comment(request, user=ACTIONS_BOT, at=fx.ago(minutes=5))])
+            p = planner.build_plan(config.parse(tg.TRACKER_BUSINESS), gh, NOW, 2, (), tickets={"plane": document})
+            found = [a for a in p["actions"] if a["type"] == "file_ghost_ticket"]
+            self.assertEqual([f["tracked"].get("fields", {}).get("priority") for f in found], [expected], source)
+
     def test_no_origin_cap_for_alerts(self):
         """Every alert's line has the same origin (control#0): the ghosts'
         per-origin cap of 3 would stop the fourth incident for good."""
@@ -128,12 +143,18 @@ class TheTick(unittest.TestCase):
         self.assertNotIn("per_origin", filed["rule"])
 
     def test_a_closed_incident_closes_or_notes_its_ticket(self):
+        self.gh.add_issue("app", 79, labels=("agent-ready", "agent-working"))         # a run works on it
+        self.gh.add_issue("app", 80, labels=("agent-ready",))                         # started, waiting for a slot
         closes = [{"key": KEY, "made": None, "ref": "app#78", "outcome": "proposed"}, {"key": OTHER, "made": None, "ref": "app#79", "outcome": "started"},
-                  {"key": "e" + "c" * 24, "made": None, "ref": "EXAMPLE-12", "outcome": "proposed"}]
+                  {"key": "e" + "c" * 24, "made": None, "ref": "ticket 12", "outcome": "proposed"},
+                  {"key": "e" + "d" * 24, "made": None, "ref": "app#80", "outcome": "started"}]
         p = self.plan({"tickets": [], "closes": closes})
-        acts = [(a["repo"], a["issue"], a["close"]) for a in p["actions"] if a["type"] == "event_ticket_close"]
-        self.assertEqual(acts, [("app", 78, True), ("app", 79, False)])
-        self.assertEqual([(r["key"], r["closed"]) for r in p["event_results"]], [(KEY, "closed"), (OTHER, "noted"), ("e" + "c" * 24, "noted")])
+        acts = [(a["repo"], a["issue"], a["close"], a["queued"]) for a in p["actions"] if a["type"] == "event_ticket_close"]
+        self.assertEqual(acts, [("app", 78, True, False), ("app", 79, False, False), ("app", 80, True, True)],
+                         "the alert cleared before a run began: no run starts, the ticket closes")
+        self.assertEqual([a for a in p["actions"] if a["type"] == "work" and a.get("issue") == 80], [], "not dispatched in the same tick")
+        self.assertEqual([(r["key"], r["closed"]) for r in p["event_results"]],
+                         [(KEY, "closed"), (OTHER, "noted"), ("e" + "c" * 24, "noted"), ("e" + "d" * 24, "closed")])
 
     def test_act_writes_the_line_and_closes(self):
         gh = FakeGitHub()
@@ -142,13 +163,15 @@ class TheTick(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": str(fx.TICK_RUN)}):
             actor.run({"actions": [{"type": "event_tickets_line", "repo": "control", "issue": 0, "items": entries, "keys": [KEY], "why": "an alert"},
                                    {"type": "event_ticket_close", "repo": "app", "issue": 78, "close": True, "why": "closed"},
-                                   {"type": "event_ticket_close", "repo": "app", "issue": 79, "close": False, "why": "noted"}]})
+                                   {"type": "event_ticket_close", "repo": "app", "issue": 79, "close": False, "why": "noted"},
+                                   {"type": "event_ticket_close", "repo": "app", "issue": 80, "close": True, "queued": True, "why": "cleared"}]})
         bodies = [e[3] for e in gh.did("comment")]
         [entry] = ghosttickets.request_entries([{"body": b, "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(minutes=1)} for b in bodies
                                                 if b.startswith("<!-- agent-ghost-tickets")], ACTIONS_BOT)
         self.assertEqual((entry["source"], entry["repo"], entry["issue"], entry["run"]), ("event", "control", 0, fx.TICK_RUN))
-        self.assertEqual([e[2] for e in gh.did("close_issue")], [78])
+        self.assertEqual([e[2] for e in gh.did("close_issue")], [78, 80])
         self.assertEqual(sum(1 for b in bodies if b.startswith("The alert this ticket was filed for has closed")), 2)
+        self.assertEqual(sum(1 for b in bodies if b.startswith("The alert this ticket was filed for cleared by itself before a run began")), 1)
 
 
 class TheSteps(unittest.TestCase):
@@ -163,7 +186,7 @@ class TheSteps(unittest.TestCase):
                 return 200, {"schema": 1, "tickets": []}
             if path == "/v1/events/tickets":
                 return 200, {"schema": 1, "tickets": [waiting()], "closes": [{"key": OTHER, "made": None, "ref": "app#3", "outcome": "proposed"}],
-                             "waiting": 0}
+                             "waiting": 0, "known": False, "private_reads": {"lab": ["7"], "company": []}, "left_out": {"ghost/8/event/1": {"why": "closed", "at": "2026-12-22T11:45:00Z", "x": 1}}}
             return 200, {"status": "recorded"}
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(lead_tick, "_call", side_effect=call), \
@@ -171,8 +194,12 @@ class TheSteps(unittest.TestCase):
                 mock.patch.object(lead_tick.config, "load", return_value=fx.cfg()):
             said = lead_tick.fetch(os.path.join(d, "lead.json"))
             self.assertIn("1 alert ticket(s) and 1 closed incident(s) from the event bus", said)
+            self.assertIn("The broker has not yet read what fires since it started", said)
             got = plan_script.event_ticket_inputs(os.path.join(d, "lead.json"))
             self.assertEqual((got["tickets"][0]["key"], got["closes"][0]["key"]), (KEY, OTHER))
+            self.assertEqual(got["private_reads"], {"lab": ["7"], "company": []}, "which runs were given private words")
+            self.assertEqual((got["known"], got["left_out"]), (False, {"ghost/8/event/1": {"why": "closed", "at": "2026-12-22T11:45:00Z"}}),
+                             "whether the broker knows what fires, and why each filed ticket is left out: its fields alone")
             with open(os.path.join(d, "plan.json"), "w") as handle:
                 json.dump({"event_results": [{"key": KEY, "outcome": "recorded", "rule": None, "ref": None, "url": None, "made": "ghost/9/event/1"},
                                              {"key": OTHER, "closed": "closed", "ref": "app#3"}]}, handle)
@@ -189,6 +216,16 @@ class TheSteps(unittest.TestCase):
                 mock.patch.object(lead_tick.config, "load", return_value=fx.cfg()):
             self.assertIn("keeps no alert tickets yet", lead_tick.fetch(os.path.join(d, "lead.json")))
             self.assertIsNone(plan_script.event_ticket_inputs(os.path.join(d, "lead.json")))
+
+    def test_one_that_does_not_answer_is_not_taken_for_one_that_names_no_run(self):
+        def call(broker, method, path, identity, body=None, max_bytes=0):
+            return (200, {"schema": 1, "requests": []}) if path == "/v1/lead/pending" else (503, {})
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(lead_tick, "_call", side_effect=call), \
+                mock.patch.object(lead_tick, "_identity", return_value="a.b.c"), mock.patch.object(lead_tick, "_broker", return_value="http://broker:8080"), \
+                mock.patch.object(lead_tick.config, "load", return_value=fx.cfg()):
+            self.assertIn("were not read (the broker answered 503)", lead_tick.fetch(os.path.join(d, "lead.json")))
+            self.assertEqual(plan_script.event_ticket_inputs(os.path.join(d, "lead.json")), {"tickets": [], "closes": [], "private_reads": None})
 
 
 if __name__ == "__main__":

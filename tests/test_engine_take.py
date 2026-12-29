@@ -52,7 +52,8 @@ class Take(unittest.TestCase):
                           (".github/workflows/tick.yml", "tick2"), ("docs/decisions/README.md", "how"),
                           ("docs/decisions/2026-engine-own.md", "the engine's business's decision"),
                           ("tests/test_this_business.py", "the engine's own business's values"), ("business.yml", "engine's own"),
-                          ("THIRD_PARTY_NOTICES.md", "notices"), ("ghosts/public-index.json", "{}")):
+                          ("THIRD_PARTY_NOTICES.md", "notices"), ("ghosts/cast.json", "{}"),
+                          ("ghosts/legacy-callsigns.json", "{}")):
             write(self.src, rel, text)
         # a business's control repository, a little behind
         for rel, text in (("business.yml", "theirs"), ("policy.yml", "theirs"), ("schedules/morning.md", "theirs"),

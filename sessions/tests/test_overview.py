@@ -34,7 +34,7 @@ def iso(moment):
 def job(id_="mission-control", when="weekdays 07:00", at=None, result=None, key=None, occurred=None, **more) -> dict:
     """A catalog event, as the tick's session step sends it."""
     payload = {"id": id_, "title": more.pop("title", id_.replace("-", " ").title()), "when": when, "timezone": PT, "kind": more.pop("kind", "digest"),
-               "ghost_role": more.pop("ghost_role", "analyst"), "ghost": more.pop("ghost", "tsarina"), "tools": more.pop("tools", ["github-read"]),
+               "ghost_role": more.pop("ghost_role", "analyst"), "ghost": more.pop("ghost", "gatekeeper"), "tools": more.pop("tools", ["github-read"]),
                "may_file": more.pop("may_file", 0), "auto_start": False, "visibility": "any", "model_tier": more.pop("model_tier", "subscription"),
                "enabled": more.pop("enabled", True), "next_run": more.pop("next_run", None),
                "last_run": ({"at": iso(at), "result": result, "words": more.pop("words", "digest only"), "url": "https://github.com/example-org/agents/actions/runs/1",
@@ -93,7 +93,7 @@ class CatalogCheckTest(unittest.TestCase):
 
         # Only the catalog adapter writes catalog events, and it writes nothing else.
         self.assertEqual(refused(lambda r: r["source"].update(adapter="gh-ledger", key="11/22")), "catalog_events_need_the_catalog_adapter")
-        self.assertEqual(refused(lambda r: r.update(type="ghost.assigned", payload={"id": "tsarina", "assigned_by": "role"})),
+        self.assertEqual(refused(lambda r: r.update(type="ghost.assigned", payload={"id": "gatekeeper", "assigned_by": "role"})),
                          "catalog_events_need_the_catalog_adapter")
         self.assertEqual(refused(lambda r: r["session"].update(anchor="github:42#7", kind="fleet_task")), "catalog_events_need_the_catalog_adapter")
         self.assertEqual(refused(lambda r: r["session"].update(kind="fleet_task")), "session_kind_does_not_match_anchor")
@@ -107,7 +107,7 @@ class CatalogCheckTest(unittest.TestCase):
             S.check_event(job(), self.tenant, S.Writer("ghosts", "ghost", "/g", ("bromigos",)))
 
     def test_payload_rules(self):
-        ghosts = frozenset({"tsarina"})
+        ghosts = frozenset({"gatekeeper"})
         raw = job()
         self.assertIsNone(O.check_payload("schedule.changed", raw["payload"], raw["session"]["anchor"], raw["source"]["key"], ghosts))
         self.assertEqual(O.check_payload("schedule.changed", {**raw["payload"], "id": "other"}, "schedule:mission-control", raw["source"]["key"], ghosts),
@@ -124,7 +124,7 @@ class CatalogCheckTest(unittest.TestCase):
     def test_page_session_is_an_owners_page_jobs_issue_only(self):
         """An owners-only job's page session (docs/pages.md, "A job's own page"): an issue's anchor, from an
         owners-only job that keeps a page, else refused; kept on its definition only then."""
-        ghosts = frozenset({"tsarina"})
+        ghosts = frozenset({"gatekeeper"})
         raw = job("money-week", audience="owners", page=True, page_session="github:42#9101")
         args = (raw["session"]["anchor"], raw["source"]["key"], ghosts)
         self.assertIsNone(O.check_payload("schedule.changed", raw["payload"], *args))
@@ -178,6 +178,30 @@ def _config_source(token_dir: str) -> dict:
 
 
 
+class HeldCountsTest(unittest.TestCase):
+    def test_every_card_is_counted_not_only_the_ones_shown(self):
+        """2026-12-16: `others` showed 50 cards, so the flow read 17 of the builders'
+        while 113 waited; the counts are over the whole lists."""
+        builders = [{"company": "acme", "mover": "builder", "waits_for": "A builder takes it"} for _ in range(80)]
+        lead = [{"company": "acme", "mover": "vector", "waits_for": "Lead decides"} for _ in range(40)]
+        counts = O.held_counts({"others": lead + builders, "now": [{"company": "acme", "mover": "ghost", "plain": "Checks running"}, "not a card"]})
+        self.assertEqual(counts, [
+            {"company": "acme", "section": "others", "mover": "builder", "waits_for": "A builder takes it", "count": 80},
+            {"company": "acme", "section": "others", "mover": "vector", "waits_for": "Lead decides", "count": 40},
+            {"company": "acme", "section": "now", "mover": "ghost", "waits_for": "Checks running", "count": 1}])
+        self.assertEqual(O.held_counts({"gone": []}), [])
+
+    def test_the_longest_wait_of_each_count(self):
+        cards = [{"company": "acme", "mover": "vector", "waits_for": "Lead decides", "at": "2026-12-20T10:00:00Z"},
+                 {"company": "acme", "mover": "vector", "waits_for": "Lead decides", "at": "2026-12-18T09:00:00Z"},
+                 # a working card's own since comes before its last change
+                 {"company": "acme", "mover": "ghost", "waits_for": "A ghost is on it", "since": "2026-12-21T08:00:00Z",
+                  "at": "2026-12-21T12:00:00Z"}]
+        counts = O.held_counts({"others": cards[:2], "now": cards[2:]})
+        self.assertEqual([(h["mover"], h["count"], h["oldest"]) for h in counts],
+                         [("vector", 2, "2026-12-18T09:00:00Z"), ("ghost", 1, "2026-12-21T08:00:00Z")])
+
+
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
 class OverviewTest(DatabaseCase):
     @classmethod
@@ -228,7 +252,7 @@ class OverviewTest(DatabaseCase):
                          ["session.opened", "schedule.registered", "schedule.changed", "schedule.changed", "schedule.removed"])
         self.assertNotIn("prompt", json.dumps(page))
         status, detail = self.get(f"/v1/t/bromigos/sessions/{session_id}")
-        self.assertEqual((detail["kind"], detail["ghost"]["id"]), ("schedule", "tsarina"))
+        self.assertEqual((detail["kind"], detail["ghost"]["id"]), ("schedule", "gatekeeper"))
         status, answer = self.get("/v1/schedules?include_removed=true")
         row = next(s for s in answer["schedules"] if s["id"] == "weekly-recap")
         self.assertIsNotNone(row["removed_at"])
@@ -320,6 +344,9 @@ class OverviewTest(DatabaseCase):
         working = fleet_event("state.changed", key=f"state/{working_id}/{'2' * 64}", anchor="github:43#9102",
                               payload={"lane": "working", "phrase": "Checks running", "next_actor": "ghost"})
         working["source"]["adapter"] = "feed"
+        # Recent: "now" is open work changed in the last 14 days, and the
+        # helper's fixed date (2026-11-28) fell out of it on 2026-12-12.
+        working["occurred_at"] = iso(now - timedelta(hours=1))
         merged = fleet_event("pr.merged", key="pr/42/9103/merged", anchor="github:42#9103",
                              payload={"repo": "app", "pr": 9103, "title": "Parser: empty input", "url": "https://github.com/example-org/app/pull/9103"})
         merged["source"]["adapter"] = "gh-pr"
@@ -335,7 +362,7 @@ class OverviewTest(DatabaseCase):
         vectors["source"]["adapter"] = "feed"
         self.receipts([stuck, theirs, vectors, merged, job("cc-watch", "wed 08:00", at=now - timedelta(hours=4), result="failed", words="failed",
                                                   occurred=iso(now - timedelta(hours=3)))])
-        self.receipts([working, job("cc-brief", "weekdays 11:00", at=now - timedelta(hours=1), result="filed", ghost="koschei",
+        self.receipts([working, job("cc-brief", "weekdays 11:00", at=now - timedelta(hours=1), result="filed", ghost="designer",
                                     occurred=iso(now - timedelta(minutes=50)))], tenant="example-co")
         status, cc = self.get("/v1/command")
         self.assertEqual(status, 200, cc)
@@ -348,6 +375,10 @@ class OverviewTest(DatabaseCase):
         self.assertNotIn(theirs_id, [n.get("session_id") for n in cc["needs_you"]], "the coordinator's, not the owner's")
         self.assertIn((theirs_id, "coordinator"), [(o["session_id"], o["for"]) for o in cc["others"]])
         self.assertEqual(cc["counts"]["others"], len(cc["others"]))
+        self.assertEqual(sum(h["count"] for h in cc["held_counts"] if h["section"] == "others"), cc["counts"]["others"])
+        self.assertIn({"company": "bromigos", "section": "others", "mover": "vector", "waits_for": "VECTOR is sorting this out", "count": 1},
+                      [{k: v for k, v in h.items() if k != "oldest"} for h in cc["held_counts"]])
+        self.assertTrue(all(h.get("oldest") for h in cc["held_counts"] if h["section"] == "others"), "every held card has a time")
         vectors_id = ids.session_id(self.bromigos.id, "github:42#9105")
         self.assertNotIn(vectors_id, [n.get("session_id") for n in cc["needs_you"]], "the lead's lane is never Needs you")
         self.assertNotIn(vectors_id, [n.get("session_id") for n in cc["now"]])
@@ -372,7 +403,7 @@ class OverviewTest(DatabaseCase):
         # The bar and Peek's half-minute poll: counts, each company's, the top item, no lists.
         status, counts = self.get("/v1/command?view=counts")
         self.assertEqual(status, 200)
-        self.assertEqual(set(counts), {"schema", "generated_at", "companies", "counts", "by_company", "top", "sources"})
+        self.assertEqual(set(counts), {"schema", "generated_at", "companies", "counts", "by_company", "top", "sources", "ticket_lists"})
         self.assertEqual(counts["counts"]["needs_you"], cc["counts"]["needs_you"])
         self.assertEqual(sum(c["needs_you"] for c in counts["by_company"].values()), min(cc["counts"]["needs_you"], 50))
         self.assertGreaterEqual(counts["by_company"]["bromigos"]["urgent"], 1)
@@ -401,7 +432,7 @@ class OverviewTest(DatabaseCase):
     def test_crew(self):
         now = self.now
         anchor = "github:42#9200"
-        start = fleet_event("ghost.assigned", key="3001/1/ghost", anchor=anchor, payload={"repo": "app", "issue": 9200, "id": "fandroid",
+        start = fleet_event("ghost.assigned", key="3001/1/ghost", anchor=anchor, payload={"repo": "app", "issue": 9200, "id": "builder",
                                                                                         "assigned_by": "role", "roster": "public"})
         start["occurred_at"] = iso(now - timedelta(days=1))
         attempt = fleet_event("attempt.started", key="3001/1", anchor=anchor, attempt={"native": "ghrun:9200", "mode": "new"})
@@ -409,16 +440,16 @@ class OverviewTest(DatabaseCase):
         merged = fleet_event("pr.merged", key="pr/42/9200/merged", anchor=anchor, payload={"repo": "app", "pr": 9200})
         merged["source"]["adapter"] = "gh-pr"
         merged["occurred_at"] = iso(now - timedelta(hours=20))
-        self.receipts([start, attempt, merged, job("crew-job", "daily 06:00", at=now - timedelta(hours=5), result="filed", ghost="revolver_lynx",
+        self.receipts([start, attempt, merged, job("crew-job", "daily 06:00", at=now - timedelta(hours=5), result="filed", ghost="reviewer",
                                                    ghost_role="scout", model_tier="local", occurred=iso(now - timedelta(hours=4)))])
         status, answer = self.get("/v1/crew?companies=bromigos")
         self.assertEqual(status, 200, answer)
-        fandroid = next(c for c in answer["crew"] if c["ghost"] == "fandroid")
+        fandroid = next(c for c in answer["crew"] if c["ghost"] == "builder")
         self.assertEqual((fandroid["company"], fandroid["roles"], fandroid["cost_tier"]), ("bromigos", ["coder"], "subscription"))
         self.assertGreaterEqual(fandroid["week"]["merged"], 1)
         self.assertGreaterEqual(fandroid["week"]["attempts"], 1)
         self.assertEqual(fandroid["success_rate"], 1.0)
-        scout = next(c for c in answer["crew"] if c["ghost"] == "revolver_lynx")
+        scout = next(c for c in answer["crew"] if c["ghost"] == "reviewer")
         self.assertIn("crew-job", scout["schedules"])
         self.assertIn("scout", scout["roles"])
         self.assertEqual((scout["week"]["runs"], scout["success_basis"]), (1, "1 of 1 runs filed, last 30 days"))

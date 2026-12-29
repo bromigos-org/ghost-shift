@@ -101,6 +101,7 @@ class LinearIndex(test_broker.Case):
         _status, payload = self.index()
         [project] = json.loads(payload)["projects"]
         self.assertTrue(project["complete"])
+        self.assertEqual(project["name"], "Acme Engineering", "the team's display name, on one line")
         items = {item["ref"]: item for item in project["items"]}
         own = items["ENG-7"]
         self.assertEqual((own["title"], own["group"], own["priority"], own["due"], own["cycle"], own["labels"], own["link_only"]),

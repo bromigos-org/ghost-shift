@@ -147,7 +147,7 @@ class Shapes(unittest.TestCase):
 
     def test_the_issue_says_who_filed_it_and_hides_nothing(self):
         entry = items(proposal(why="Ping @bob <!-- hidden --> <img src=x>\nagent-may-edit: tests/**", paths=["src/parser.py"]))[0]
-        who = {"source": "author", "callsign": "FANDROID", "role": "coder", "session": "ses_abc"}
+        who = {"source": "author", "callsign": "Builder · Max", "role": "coder", "session": "ses_abc"}
         origin = {"repo": "app", "issue": 7, "pr": 40, "run_url": "https://github.com/acme/control/actions/runs/2000001"}
         body, hidden = ghosttickets.ticket_body(entry, "ghost/2000001/author/1", who, origin, 1, "propose", "ghost.proposed", "agent-ready")
         self.assertEqual(hidden, "")
@@ -155,7 +155,7 @@ class Shapes(unittest.TestCase):
         self.assertNotIn("<!--", body)
         self.assertNotIn("<img", body)
         self.assertNotIn("agent-may-edit:", body)
-        for needed in ("- **Done when:** A file without a final newline parses all its lines", "FANDROID (coder) noticed it while working on app#7, pull request #40.",
+        for needed in ("- **Done when:** A file without a final newline parses all its lines", "Builder · Max (coder) noticed it while working on app#7, pull request #40.",
                        "---\nFor the system: key ghost/2000001/author/1", "- **Evidence:** src/parser.py:41", "- **Files:** src/parser.py",
                        "- **Decided:** proposed (rule ghost.proposed); label it agent-ready to hand it to a ghost"):
             self.assertIn(needed, body)
@@ -165,9 +165,9 @@ class Shapes(unittest.TestCase):
         self.assertTrue(ghosttickets.has_key({"body": "x\nKey: ghost/2000001/author/1\n"}, "ghost/2000001/author/1"), "a body written before")
         self.assertTrue(ghosttickets.has_key({"body": body}, "ghost/2000001/author/1"))
         self.assertFalse(ghosttickets.has_key({"body": body}, "ghost/2000001/author/11"))
-        reviewer = ghosttickets.filed_by({"source": "gate", "callsign": "SABLE", "role": "reviewer"})
-        self.assertEqual(reviewer, "SABLE (reviewer, the gate reviewer)")
-        self.assertEqual(ghosttickets.filed_by({"source": "author"}), "a ghost")
+        reviewer = ghosttickets.filed_by({"source": "gate", "callsign": "Planner · Owen", "role": "reviewer"})
+        self.assertEqual(reviewer, "Planner · Owen (reviewer, the gate reviewer)")
+        self.assertEqual(ghosttickets.filed_by({"source": "author"}), "Builder", "never a nameless ghost: the role's job")
 
     def test_titles_are_plain_and_bodies_escaped_exactly_once(self):
         """docs/ticket-style.md: a title is plain text in GitHub and every
@@ -181,7 +181,7 @@ class Shapes(unittest.TestCase):
         for title in (ghosttickets.ticket_title(items(proposal(title="Keep <!-- this --> visible"))[0]), prompts.title_line("Keep <!-- this --> visible")):
             self.assertNotIn("<!--", title)
             self.assertNotIn("&lt;", title)
-        who = {"source": "author", "callsign": "FANDROID", "role": "coder", "session": "ses_abc"}
+        who = {"source": "author", "callsign": "Builder · Max", "role": "coder", "session": "ses_abc"}
         origin = {"repo": "app", "issue": 7, "pr": 40}
         text = ghosttickets.tracker_text(entry, "ghost/2000001/author/1", who, origin, 1)
         self.assertIn("Why: " + tricky.replace("`", "`"), text)
@@ -338,14 +338,56 @@ class Planning(unittest.TestCase):
         rules = [(a["outcome"], a["rule"]) for a in self.filed(self.plan())]
         self.assertEqual(rules, [("never", "duplicate"), ("never", "duplicate"), ("propose", "ghost.proposed")])
 
-    def test_at_most_three_of_one_origin_and_ten_a_day(self):
+    def test_one_alarm_is_never_another_s_duplicate(self):
+        """2026-12-12 to 12-17: 61 of the lab's 63 alarms were "duplicates" of whichever alarm had a ticket."""
+        alarm = "Fix what the alert {} points at".format
+        self.gh.add_issue("app", 12, labels=())
+        self.gh.items["app"][-1]["title"] = alarm("PodLogsFailing")
+        self.gh.state_issue("Ghost tickets", 9, [ghost_line("ghost/1/author/1", title=alarm("KubePodNotReady"), origin=("app", 3))])
+        self.reviews(request_line(items(proposal(alarm("PodLogsFailing")), proposal(alarm("KubePodNotReady")), proposal(alarm("LokiStoresNothing")))))
+        rules = [(a["outcome"], a["rule"]) for a in self.filed(self.plan())]
+        self.assertEqual(rules, [("never", "duplicate"), ("never", "duplicate"), ("propose", "ghost.proposed")])
+        self.assertTrue(ghosttickets.titles_agree(alarm("LokiStoresNothing"), alarm("lokistoresnothing")))
+        self.assertFalse(ghosttickets.titles_agree(alarm("KubePodNotReady"), alarm("KubePodCrashLooping")))
+
+    def test_two_jobs_of_one_alarm_are_two_tickets(self):
+        """The broker names the job since 2026-12-18 (broker/labalerts.py): KubeJobFailed for a
+        backup and for a report are two failures, not one ticket and its duplicate."""
+        alarm = "Fix what the alert KubeJobFailed points at"
+        self.assertFalse(ghosttickets.titles_agree(f"{alarm}: db-backup", f"{alarm}: report"))
+        self.assertFalse(ghosttickets.titles_agree(f"{alarm}: db-backup", alarm))
+        self.assertTrue(ghosttickets.titles_agree(f"{alarm}: db-backup", f"{alarm}: db-backup"))
+        self.assertFalse(ghosttickets.titles_agree(f"{alarm}: db-backup", "Fix what the alert BackupMissing points at: db-backup"))
+
+    def test_the_brokers_workload_titles_are_alarms_too(self):
+        """Since 2026-12-22 the broker names the alert, the workload and the namespace
+        ("Fix KubeJobFailed: db-backup in gateway"): another workload or namespace is
+        another alarm, never a duplicate by the rule of words."""
+        agree = ghosttickets.titles_agree
+        self.assertEqual(ghosttickets.alert_of("Fix ArgoCDAppStuck: app litellm in litellm"), "argocdappstuck: app litellm in litellm")
+        self.assertEqual(ghosttickets.alert_of("Fix CIQueueStuck in arc-runners"), "ciqueuestuck in arc-runners")
+        self.assertEqual(ghosttickets.alert_of("Fix the parser's last line"), "")
+        self.assertFalse(agree("Fix ArgoCDAppStuck: app litellm in litellm", "Fix ArgoCDAppStuck: app brodec in brodec"))
+        self.assertFalse(agree("Fix BackupFailedTwice: db-backup in gateway", "Fix BackupFailedTwice: db-backup in other"))
+        self.assertTrue(agree("Fix BackupFailedTwice: db-backup in gateway", "Fix BackupFailedTwice: db-backup in gateway"))
+        self.assertFalse(agree("Fix BackupFailedTwice: db-backup in gateway", "Fix what the alert BackupFailedTwice points at: db-backup"))
+
+    def test_an_alarm_that_fires_again_after_a_day_is_filed_again(self):
+        title = "Fix what the alert LokiStoresNothing points at"
+        self.gh.state_issue("Ghost tickets", 9, [ghost_line("ghost/1/author/1", title=title, origin=("app", 3), at=NOW - timedelta(days=2))])
+        self.reviews(request_line(items(proposal(title))))
+        self.assertEqual([(a["outcome"], a["rule"]) for a in self.filed(self.plan())], [("propose", "ghost.proposed")])
+
+    def test_past_three_of_one_origin_and_past_ten_a_day_none_is_dropped(self):
         self.gh.state_issue("Ghost tickets", 9, [ghost_line(f"ghost/1/author/{n}", issue=50 + n, title=f"Earlier ticket {n} of app seven") for n in (1, 2)])
         self.reviews(request_line(items(proposal(), proposal("Another new thing to look at"))))
         rules = [a["rule"] for a in self.filed(self.plan())]
-        self.assertEqual(rules, ["ghost.proposed", "ghost.per_origin"])
+        self.assertEqual(rules, ["ghost.proposed", "ghost.proposed"], "both are filed; neither was going to start")
         lines = [ghost_line(f"ghost/{n}/author/1", issue=60 + n, origin=("app", 100 + n), title=f"Unrelated earlier {n} words") for n in range(10)]
         self.gh.state_issue("Ghost tickets", 9, lines)
-        self.assertEqual([a["rule"] for a in self.filed(self.plan())], ["ghost.per_day", "ghost.per_day"])
+        p = self.plan()
+        self.assertEqual(self.filed(p), [], "they wait for a tick with room; no line says never")
+        self.assertEqual(len([note for note in p["ghost_notes"] if "(ghost.per_day)" in note]), 2)
 
     def test_the_depth_of_a_chain(self):
         # app#7 is itself a ticket a ghost filed (depth 1): what a run on it files is depth 2.
@@ -367,7 +409,7 @@ class Planning(unittest.TestCase):
         tracked = first["tracked"]
         self.assertEqual((tracked["key"], tracked["project"], tracked["labels"]), (f"ghost/{self.run}/author/1", "OPS", []))
         self.assertEqual(tracked["link"], {"title": "app#40", "url": "https://github.com/acme/app/pull/40"})
-        self.assertIn("Who raised it\nA ghost noticed it while working on app#7, pull request #40.", tracked["text"])
+        self.assertIn("Who raised it\nBuilder noticed it while working on app#7, pull request #40.", tracked["text"])
         self.assertTrue(tracked["text"].endswith(f"For the system: key ghost/{self.run}/author/1"))
         self.assertNotIn("Depth", tracked["text"])
         self.assertEqual(self.plan(config.parse(TRACKER_BUSINESS))["write_repos"], [])
@@ -424,12 +466,12 @@ class Planning(unittest.TestCase):
     def test_who_filed_it_comes_from_the_ticks_own_data(self):
         base = ghosts.load(ROOT)
         reg = ghosts.Registry({"identity_version": base.identity_version, "ghosts": base.ghosts}, config.parse_ghosts("", base.ghosts))
-        coder = sorted(g for g, e in base.ghosts.items() if e["role"] == "coder")[0]
+        coder = sorted(g for g, e in base.ghosts.items() if "coder" in e["roles"])[0]
         self.gh.run_ledger(fx.comment(markers.run_marker("start", "app", 7, fx.EPOCH, "new", 1, "d" * 32, run=fx.TICK_RUN,
                                                          ghost={"id": coder, "assigned_by": "registry"}) + "\nnote", user=ACTIONS_BOT, at=fx.ago(hours=3)))
         self.reviews(request_line(items(proposal())))
         (found,) = self.filed(self.plan(reg=reg))
-        self.assertEqual(found["who"], {"source": "author", "ghost": coder, "callsign": base.callsign(coder), "role": "coder",
+        self.assertEqual(found["who"], {"source": "author", "ghost": coder, "callsign": base.callsign(coder), "role": base.ghosts[coder]["role"],
                                         "session": ghosts.session_ref(ghosts.tenant_slug(fx.cfg().business), "github:101#7")})
 
     def test_old_requests_are_left_alone(self):
@@ -445,7 +487,7 @@ class Acting(unittest.TestCase):
     def action(self, **over):
         a = {"type": "file_ghost_ticket", "key": "ghost/2000001/author/1", "repo": "app", "issue": 0, "item": self.entry, "outcome": "propose",
              "rule": "ghost.proposed", "origin": {"repo": "app", "issue": 7, "pr": 40, "run": 2000001}, "depth": 1,
-             "who": {"source": "author", "ghost": "fandroid", "callsign": "FANDROID", "role": "coder", "session": "ses_x"}, "where": "github",
+             "who": {"source": "author", "ghost": "builder", "callsign": "Builder · Max", "role": "coder", "session": "ses_x"}, "where": "github",
              "max_changed_lines": 30, "why": "a ghost proposed it"}
         a.update(over)
         return a
@@ -478,13 +520,13 @@ class Acting(unittest.TestCase):
         ((_, repo, title, body, labels, _),) = [entry for entry in self.gh.log if entry[0] == "create_issue"]
         self.assertEqual((repo, title, labels), ("app", "Parser drops the last line of a file", ("agent-filed", "from:app#7")))
         self.assertNotIn("agent-ready", labels)
-        self.assertIn("### Who raised it\n\nFANDROID (coder) noticed it while working on app#7, pull request #40.", body)
+        self.assertIn("### Who raised it\n\nBuilder · Max (coder) noticed it while working on app#7, pull request #40.", body)
         self.assertNotIn("ses_x", body, "the session is the ledger's, never the text's")
         self.assertEqual(self.gh.did("add_labels"), [])
         (line,) = self.ledger()
         self.assertEqual((line["key"], line["outcome"], line["origin"], line["depth"]), ("ghost/2000001/author/1", "propose", ("app", 7), 1))
         self.assertGreater(line["issue"], 0)
-        self.assertEqual((line["block"]["ghost"], line["block"]["role"], line["block"]["where"]), ("fandroid", "coder", "github"))
+        self.assertEqual((line["block"]["ghost"], line["block"]["role"], line["block"]["where"]), ("builder", "coder", "github"))
 
     def test_the_issue_gets_the_repositorys_labels_and_milestone(self):
         self.gh.labels_of = {"app": ["Engine", "agent-ready"]}
@@ -635,6 +677,16 @@ class Starting(unittest.TestCase):
         self.gh.trees = {"app": ["src/parser.py", "tests/test_parser.py"]}
         (found,) = [a for a in self.plan()["actions"] if a["type"] == "file_ghost_ticket"]
         self.assertEqual(found["outcome"], "start")
+
+    def test_a_part_of_a_split_may_name_a_file_it_makes(self):
+        """ticket 7559: the size check held it to the default branch when it was cut."""
+        import test_sizecheck as ts
+        self.gh.trees = {"app": ["src/other.py"]}
+        self.gh.state_issue("Split", 11, [ts.split_line(made=f"size/app/7/{ts.EPOCH}", at=fx.ago(minutes=20))])
+        self.reviews(request_line(items(self.small()), pr=0, run=fx.TICK_RUN, source="split", at=fx.ago(minutes=19)))
+        (found,) = [a for a in self.plan(policy=policies.parse(POLICY + ts.SPLIT.format(per_tick=2, per_day=6)))["actions"] if a["type"] == "file_ghost_ticket"]
+        self.assertEqual(found["key"], f"ghost/{fx.TICK_RUN}/split/1")
+        self.assertNotEqual(found["rule"], "ghost.not-on-default")
 
     def test_held_proposals_stay_within_the_daily_start_cap(self):
         lines = [ghost_line(f"ghost/{n}/author/1", issue=60 + n, outcome="start", rule="start_alone.fix", origin=("app", 100 + n),
@@ -799,6 +851,66 @@ class TheWorkRunsBounds(unittest.TestCase):
         self.assertEqual(found, {"paths": [], "max_changed_lines": 30, "request": ghosttickets.request_id("ghost/1/author/1")})
         self.assertEqual(work.lead_scope_of(control, fx.cfg(), {"repo": "app", "issue": 58}), work.NO_LEAD_SCOPE)
 
+    def bounds(self, **block):
+        """What the run of a ghost ticket with this ledger block is held to, as verify reads it."""
+        control = FakeGitHub()
+        control.add_repo(CONTROL)
+        block = {"kind": "fix", "max_changed_lines": 400, "paths": [], "size": 40, "title": "Fix what fires", "source": "event", "ghost": "", "role": "", "session": "",
+                 "where": "github", **block}
+        control.state_issue("Ghost tickets", 9, [fx.comment(ghosttickets.comment("ghost/1/event/1", "lab-infra", 57, "start", "queued.start_alone.fix", ("agents", 0), 1,
+                                                                                 fx.TICK_RUN, block, "a note"), user=ACTIONS_BOT, at=fx.ago(hours=2))])
+        scope, refused = work.read_lead_scope(work.lead_scope_of(control, fx.cfg(), {"repo": "lab-infra", "issue": 57}))
+        self.assertEqual(refused, "")
+        return scope
+
+    def test_the_bounds_hold_what_vector_opened_and_the_test_its_narrowing_names(self):
+        """control#6641, 26 and 27 December 2026: filed with one file. VECTOR opened its existing test, then narrowed the
+        ticket to the fix and a new test; four runs stopped at "may touch only `tests/run_suite.py`"."""
+        cfg = fx.cfg()
+        filed = json.dumps({"paths": ["src/parser.py"], "max_changed_lines": 40, "request": "c" * 32})
+        done = "src/parser.py keeps the last line, src/other.py stays, and a new tests/test_last_line.py fails before the fix and passes after it."
+
+        def refused(lead_scope, *paths, lines=9):
+            scope, why = work.read_lead_scope(lead_scope)
+            self.assertEqual(why, "")
+            return leadtickets.scope_refusal(scope, cfg, list(paths), lines)
+        self.assertIn("outside the paths it declared", refused(filed, "tests/test_last_line.py"))
+        wider = work.bounds_with(filed, ["tests/test_parser.py"], done)
+        self.assertEqual(json.loads(wider)["paths"], ["src/parser.py", "tests/test_parser.py", "tests/test_last_line.py"])
+        self.assertEqual(refused(wider, "src/parser.py", "tests/test_parser.py", "tests/test_last_line.py"), "")
+        self.assertIn("outside the paths it declared", refused(wider, "src/other.py"), "words name a test into the bounds, never other code")
+        self.assertIn("more than the 40", refused(wider, "src/parser.py", lines=41), "the size stays")
+        risky = work.bounds_with(filed, ["db/migrations/0001_users.sql"], "")
+        self.assertIn("may never change alone", refused(risky, "db/migrations/0001_users.sql"), "nor does it open what is asked about always")
+        self.assertEqual(work.bounds_with(filed, [], ""), filed)
+        for same in (work.NO_LEAD_SCOPE, work.UNREADABLE_LEAD_SCOPE, json.dumps({"paths": [], "max_changed_lines": 40, "request": "c" * 32, "alert": True})):
+            self.assertEqual(work.bounds_with(same, ["tests/test_parser.py"], done), same)
+
+    def test_an_alerts_fix_names_no_files_and_may_change_what_it_needs(self):
+        # lab-infra#2238, #2367 and #2393, 24 and 25 December 2026: each started by itself for a firing alert, with no paths as it should, and every
+        # file of its fix was refused as "outside the paths it declared (none)", seven runs in all.
+        scope, cfg = self.bounds(), fx.cfg()
+        for path in ("helm/prometheus/values.yaml", "docs/alerts.md", "src/parser.py"):
+            self.assertEqual(leadtickets.scope_refusal(scope, cfg, [path], 37), "", path)
+        for path in ("src/payments/charge.py", "config/credentials.py", ".github/workflows/ci.yml", "CODEOWNERS", "LICENSE", "db/one.sql"):
+            self.assertIn("unasked", leadtickets.scope_refusal(scope, cfg, ["docs/alerts.md", path], 37), path)
+        self.assertIn("binary file", leadtickets.scope_refusal(scope, cfg, ["a.png"], 1, ["a.png"]))
+        self.assertIn("more than the 400", leadtickets.scope_refusal(scope, cfg, ["docs/alerts.md"], 401))
+        said = work.lead_scope_words(scope)
+        self.assertIn("at most 400 changed lines", said)
+        self.assertNotIn("may touch only", said)
+
+    def test_any_other_start_with_no_paths_may_still_change_nothing(self):
+        for block in ({"source": "author"}, {"source": "schedule"}, {"kind": "ops"}, {"paths": ["docs/a.md"]}):
+            scope = self.bounds(**block)
+            self.assertNotIn("alert", scope)
+            self.assertIn("outside the paths it declared", leadtickets.scope_refusal(scope, fx.cfg(), ["docs/alerts.md"], 1), block)
+
+    def test_a_scope_that_claims_an_alert_and_names_paths_is_no_scope(self):
+        for more in ({"alert": True, "paths": ["docs/a.md"]}, {"alert": False}, {"alert": "yes"}, {"other": 1}):
+            text = json.dumps({"paths": [], "max_changed_lines": 9, "request": "r", **more})
+            self.assertEqual(work.read_lead_scope(text), (None, work.SCOPE_UNREADABLE_WHY), more)
+
     def test_a_bot_label_on_a_ghost_ticket_without_its_line_is_refused(self):
         control, gh = FakeGitHub(), FakeGitHub()
         gh.events[("app", 58)] = [fx.labeled("agent-ready", actor=BOT)]
@@ -811,14 +923,14 @@ class SessionEvents(unittest.TestCase):
         ctx = sessions.Context("tnt", "acme", CONTROL, "https://github.com", {"app": 101})
         comment = dict(ghost_line("ghost/1/author/1", issue=57, outcome="start", rule="start_alone.fix"), id=77,
                        issue_url="https://api.github.com/repos/acme/control/issues/9")
-        comment["body"] = comment["body"].replace('"ghost":""', '"ghost":"fandroid"').replace('"role":""', '"role":"coder"')
+        comment["body"] = comment["body"].replace('"ghost":""', '"ghost":"builder"').replace('"role":""', '"role":"coder"')
         (entry,) = ghosttickets.lines([comment], ACTIONS_BOT)
         (event,) = sessions.ghost_ticket_events(ctx, [(entry, comment)])
         self.assertEqual(event["type"], "ticket.filed")
         self.assertEqual(event["session"]["anchor"], "github:101#7", "the origin's session")
         payload = event["payload"]
         self.assertEqual({k: payload[k] for k in ("source", "ghost", "role", "seat", "kind", "depth", "outcome", "ref", "where")},
-                         {"source": "ghost", "ghost": "fandroid", "role": "coder", "seat": "author", "kind": "fix", "depth": 1, "outcome": "start",
+                         {"source": "ghost", "ghost": "builder", "role": "coder", "seat": "author", "kind": "fix", "depth": 1, "outcome": "start",
                           "ref": "app#57", "where": "github"})
         never = dict(comment, body=ghost_line("ghost/1/author/2", issue=0, outcome="never", rule="duplicate")["body"])
         self.assertEqual(sessions.ghost_ticket_events(ctx, [(ghosttickets.lines([never], ACTIONS_BOT)[0], never)]), [])

@@ -12,6 +12,28 @@ import test_scope_reconciliation as lifecycle
 from agentlib import effectivescope, keptverdict, markers, planner, scopeanchor, scopereconcile, unstick
 
 
+# Kept verdicts are GitHub's (keptverdict.none_here): these tests are of a job at
+# GitHub wherever they run, the lab forge's CI included. Set by hand, not by a
+# patcher: a test's `mock.patch.stopall` would end that.
+_AT_GITHUB = {"AGENT_RUN_PLACE": "", "GITHUB_SERVER_URL": "https://github.com"}
+_BEFORE = {}
+
+
+def setUpModule():
+    environ = __import__("os").environ
+    _BEFORE.update({name: environ.get(name) for name in _AT_GITHUB})
+    environ.update(_AT_GITHUB)
+
+
+def tearDownModule():
+    environ = __import__("os").environ
+    for name, value in _BEFORE.items():
+        if value is None:
+            environ.pop(name, None)
+        else:
+            environ[name] = value
+
+
 class Anchors(unittest.TestCase):
     def setUp(self):
         self.case = lifecycle.Reconciliation()
@@ -87,6 +109,41 @@ class Anchors(unittest.TestCase):
                     self.gh.comment_map[(fx.CONTROL, 2)] = []
                 with self.assertRaises(effectivescope.ScopeError):
                     scopeanchor.verify(self.gh, self.cfg, self.case.target, self.case.anchor)
+
+    def test_with_the_stores_copy_the_anchor_is_read_by_id_and_an_edit_on_github_still_holds(self):
+        """2026-12-21: verify and discover read the Reviews ledger whole, about 25 pages in every work
+        run's publish. With the store's copy they take it as an index only (ledgerread.matching): the
+        anchor line is GitHub's own, read by its id, so an edit made on GitHub after the copy holds
+        (#4507's rule: the store's text is never trusted for an edit-sensitive read)."""
+        from datetime import timedelta
+        from unittest import mock
+        from agentlib import ledgerread, ledgerstore, runtime
+
+        rows = self.gh.comment_map[(fx.CONTROL, 2)]
+        # As GitHub has them: each comment its own id, and the issue it is on (the fake gives neither).
+        for n, row in enumerate(rows):
+            row.update(id=7000 + n, issue_url=f"https://api.github.com/repos/acme/{fx.CONTROL}/issues/2")
+        title = next(i["title"] for i in self.gh.control_issues if i["number"] == 2)
+        lines = [dict(entry, seq=n + 1) for n, entry in enumerate(ledgerstore.mirror_lines(copy.deepcopy(rows), {2: title}))]
+        month = title.split()[-1]
+        months = ledgerstore.months_back(fx.NOW, 2)
+        part = {"schema": 1, "ledger": "reviews", "months": months, "fetched_at": markers.iso(fx.NOW), "lines": lines,
+                "complete": {"at": markers.iso(fx.NOW - timedelta(minutes=5)), "watermark": max(r["id"] for r in rows), "months": months, "refused": []}}
+        self.assertIn(month, months)
+        self.addCleanup(setattr, runtime, "STORE_LEDGERS", runtime.STORE_LEDGERS)
+        runtime.STORE_LEDGERS = {"reviews": part}
+        anchor_row = next(r for r in rows if effectivescope._PUBLISHED.fullmatch(r.get("body") or ""))
+        by_id = []
+        whole = mock.patch.object(runtime, "ledger_comments", side_effect=AssertionError("no whole read of the Reviews ledger"))
+        # GitHub's own comment by its id, as it is on GitHub at the time of the read.
+        github = mock.patch.object(ledgerread, "one_comment", side_effect=lambda gh, cfg, cid: by_id.append(cid) or copy.deepcopy(anchor_row))
+        with whole, github:
+            scopeanchor.verify(self.gh, self.cfg, self.case.target, self.case.anchor)
+            self.assertEqual(scopeanchor.discover(self.gh, self.cfg, self.case.target).run, self.case.anchor.run)
+            self.assertTrue(by_id, "the anchor line read again from GitHub by its id")
+            anchor_row["updated_at"] = fx.ago(seconds=1)       # edited on GitHub after the copy
+            with self.assertRaises(effectivescope.ScopeError):
+                scopeanchor.verify(self.gh, self.cfg, self.case.target, self.case.anchor)
 
     def test_receipt_parse_and_canonical_mapping_reject_arbitrary_card(self):
         fields = self.case.fields

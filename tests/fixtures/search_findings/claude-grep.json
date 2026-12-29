@@ -1,0 +1,81 @@
+{
+  "one": {
+    "input": {
+      "path": ".",
+      "pattern": "needle one",
+      "output_mode": "content",
+      "-n": true
+    },
+    "result": {
+      "tool_use_id": "tool_search",
+      "type": "tool_result",
+      "content": "src/example.txt:2:needle one"
+    }
+  },
+  "both": {
+    "input": {
+      "path": ".",
+      "pattern": "needle",
+      "output_mode": "content",
+      "-n": true
+    },
+    "result": {
+      "tool_use_id": "tool_search",
+      "type": "tool_result",
+      "content": "src/example.txt:2:needle one\nsrc/example.txt:3:needle two"
+    }
+  },
+  "single": {
+    "input": {
+      "path": "src/example.txt",
+      "pattern": "needle one",
+      "output_mode": "content",
+      "-n": true
+    },
+    "result": {
+      "tool_use_id": "tool_search",
+      "type": "tool_result",
+      "content": "2:needle one"
+    }
+  },
+  "empty": {
+    "input": {
+      "path": ".",
+      "pattern": "absent",
+      "output_mode": "content",
+      "-n": true
+    },
+    "result": {
+      "tool_use_id": "tool_search",
+      "type": "tool_result",
+      "content": "No matches found"
+    }
+  },
+  "files": {
+    "input": {
+      "path": ".",
+      "pattern": "needle",
+      "output_mode": "files_with_matches",
+      "-n": true
+    },
+    "result": {
+      "tool_use_id": "tool_search",
+      "type": "tool_result",
+      "content": "Found 1 file\nsrc/example.txt"
+    }
+  },
+  "error": {
+    "input": {
+      "path": "missing",
+      "pattern": "needle",
+      "output_mode": "content",
+      "-n": true
+    },
+    "result": {
+      "type": "tool_result",
+      "content": "Path does not exist: missing. Note: your current working directory is /checkout.",
+      "is_error": true,
+      "tool_use_id": "tool_search"
+    }
+  }
+}

@@ -14,6 +14,7 @@ from unittest import mock
 import fake_github as fx
 from fake_github import FakeGitHub
 from test_act_and_work import NEW, WorkBase
+from test_way_back import as_a_tick
 
 import doctor as doctor_steps
 import plan as plan_script
@@ -99,10 +100,10 @@ class Setting(unittest.TestCase):
                 lanes.check_amd64(cfg, bad)
             self.assertIn(AMD64, str(caught.exception))
 
-    def preflight(self, value):
+    def preflight(self, value, tick=""):
         cfg = fx.cfg()
         variables = {"AGENTS_ENABLED": "true", "GITHUB_REPOSITORY": f"{fx.ORG}/{fx.CONTROL}", "GITHUB_EVENT_NAME": "schedule", "AGENT_LANE": cfg.lane,
-                     "AGENT_BROKER_URL": "http://agent-broker.agent-broker.svc.cluster.local:8080", lanes.ENV: value}
+                     "AGENT_BROKER_URL": "http://agent-broker.agent-broker.svc.cluster.local:8080", lanes.ENV: value, lanes.TICK_ENV: tick}
         out = io.StringIO()
         with mock.patch.dict(os.environ, variables), mock.patch.object(plan_script.config, "load", lambda path=None: cfg), contextlib.redirect_stdout(out):
             try:
@@ -119,6 +120,35 @@ class Setting(unittest.TestCase):
         code, said = self.preflight("acme-lab-arm64")
         self.assertEqual(code, 1)
         self.assertIn("AGENT_LANE_AMD64", said)
+
+
+class TickRunner(unittest.TestCase):
+    """The tick's own runner (lab-infra helm/business `laneTick`, 2026-12-19): `<lane>-tick` by default, from tick.yml
+    itself; AGENT_TICK_LANE only overrides it, to that label or the lane."""
+
+    def test_the_default_and_the_only_overrides(self):
+        cfg = fx.cfg()
+        self.assertEqual(lanes.check_tick(cfg, ""), f"{cfg.lane}-tick")
+        self.assertEqual(lanes.check_tick(cfg, f" {cfg.lane}-tick "), f"{cfg.lane}-tick")
+        self.assertEqual(lanes.check_tick(cfg, cfg.lane), cfg.lane, "back on the lane, if ever needed")
+        for bad in ("ubuntu-latest", f"{cfg.lane}-amd64", "other-agents-tick", f"{cfg.lane}-ticker"):
+            with self.assertRaises(lanes.LaneError, msg=bad):
+                lanes.check_tick(cfg, bad)
+
+    def test_the_ticks_preflight_says_it_and_stops_on_a_wrong_one(self):
+        cfg = fx.cfg()
+        code, said = Setting.preflight(self, "")
+        self.assertEqual(code, 0)
+        self.assertIn(f"the tick on {cfg.lane}-tick", said, "the default, with no variable")
+        code, said = Setting.preflight(self, "", tick="ubuntu-latest")
+        self.assertEqual(code, 1)
+        self.assertIn("AGENT_TICK_LANE", said)
+
+    def test_tick_yml_asks_for_the_lanes_tick_runner_by_itself(self):
+        flow = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows", "tick.yml")).read()
+        flow = as_a_tick(flow)          # by hand with `way_back` it is no tick, and runs on the lane itself (tests/test_way_back.py)
+        self.assertIn("runs-on: ${{ vars.AGENT_TICK_LANE || (vars.AGENT_LANE && format('{0}-tick', vars.AGENT_LANE)) || 'ubuntu-latest' }}", flow)
+        self.assertIn("AGENT_TICK_LANE: ${{ vars.AGENT_TICK_LANE }}", flow)
 
 
 class Unset(unittest.TestCase):
@@ -226,8 +256,11 @@ class Workflows(unittest.TestCase):
         jobs = dict(re.findall(r"(?ms)^  ([a-z]+):\n(.*?)(?=^  [a-z]+:\n|\Z)", text.split("\njobs:\n", 1)[1]))
         runs_on = {name: re.search(r"(?m)^    runs-on: (.*)$", body).group(1) for name, body in jobs.items()}
         self.assertEqual(runs_on["agent"], "${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.runner }}")
-        # The second reviewer keeps the shell pool's own label.
-        self.assertEqual(runs_on["claude"], "${{ vars.AGENT_SHELL || inputs.review_runner }}")
+        # The second reviewer takes the run's own set too (the planner counts
+        # the run there), not every run's on AGENT_SHELL's one set; it needs
+        # prepare for that.
+        self.assertEqual(runs_on["claude"], "${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.review_runner }}")
+        self.assertIn("prepare", re.search(r"(?m)^    needs: \[(.*)\]$", jobs["claude"]).group(1).split(", "))
         self.assertIn("      arch: ${{ steps.prepare.outputs.arch }}\n", jobs["prepare"])
         self.assertIn("      shell: ${{ steps.prepare.outputs.shell }}\n", jobs["prepare"])
         self.assertIn("          AGENT_SHELL_SIZES: ${{ vars.AGENT_SHELL_SIZES }}\n", jobs["prepare"])
@@ -273,6 +306,9 @@ class ShellAny(unittest.TestCase):
         self.assertEqual(account_source.lane_runner(
             "${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.runner }}"), "${{ inputs.runner }}")
         self.assertEqual(account_source.lane_runner("${{ vars.AGENT_SHELL || inputs.review_runner }}"), "${{ inputs.review_runner }}")
+        # The second reviewer's ticket job, from work.yml's second reviewer.
+        self.assertEqual(account_source.lane_runner(
+            "${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.review_runner }}"), "${{ inputs.review_runner }}")
 
 
 class SandboxSize(unittest.TestCase):
@@ -431,7 +467,16 @@ class DoctorCollection(unittest.TestCase):
         # Nothing of the arch check's: the control repository's ledger issues
         # are the same_family check's, and the tick's and the heartbeat's
         # runs the tick_gaps check's (agents docs/shift-doctor.md).
-        theirs = (f"{fx.CONTROL}/issues", f"{fx.CONTROL}/actions/workflows/tick.yml/runs", f"{fx.CONTROL}/actions/workflows/heartbeat.yml/runs")
+        # And the runs listed by their status, the ghost_runs check's, and the
+        # workflows' states the planner_stopped check's. And the last commit of
+        # each path a decision record in force cites, the decision_records
+        # check's (doctor.py `decision_records`, from this checkout's
+        # docs/decisions): read since a record first cited code (20261216-210831).
+        # And the newest weekly run with the clock ahead, the clock_ahead check's (docs/clock-ahead.md).
+        theirs = (f"{fx.CONTROL}/issues", f"{fx.CONTROL}/actions/workflows/tick.yml/runs", f"{fx.CONTROL}/actions/workflows/heartbeat.yml/runs",
+                  f"{fx.CONTROL}/actions/workflows/clock-ahead.yml/runs",
+                  f"{fx.CONTROL}/actions/workflows/work.yml/runs",      # the failed ones, the early_deaths check's
+                  f"{fx.CONTROL}/actions/runs", f"{fx.CONTROL}/actions/workflows", f"{fx.CONTROL}/commits")
         self.assertFalse([path for path in self.api.asked if fx.CONTROL in path and not path.endswith(theirs)])
         self.assertEqual(doctor.check_arch(data), [])
 

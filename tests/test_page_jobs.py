@@ -55,7 +55,8 @@ class Narrowed(unittest.TestCase):
     def test_every_page_job_that_reads_the_tracker_names_its_tickets(self):
         folder = os.path.join(ROOT, "schedules")
         jobs = [schedules.load_one(folder, name[:-3]) for name in sorted(os.listdir(folder)) if name.endswith(".md")]
-        pages = [job for job in jobs if getattr(job, "page", False) and "tracker-read" in job.tools]
+        # On the lab's model; a frontier model reads the whole tracker (the call's agenda).
+        pages = [job for job in jobs if getattr(job, "page", False) and "tracker-read" in job.tools and job.model == "local"]
         if not pages:
             self.skipTest("this copy keeps no page job that reads the tracker")
         for job in pages:

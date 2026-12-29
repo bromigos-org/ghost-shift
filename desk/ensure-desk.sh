@@ -15,6 +15,15 @@
 #                   checked against Google's published fingerprint
 #   pulseaudio      virtual speakers and microphone (step 3)
 #   the media kit   ffmpeg, fonts, Playwright (shell/ensure-media.sh)
+#   the MCP SDK     for the desk's and the ghosts' MCP servers, in <prefix>/mcp
+#                   (scripts/ensure-mcp.sh)
+#   desk-model      the model's own user (desk/modeluser.py): VECTOR's brain
+#                   and its tools run as it and read nothing of deskd's. The
+#                   user that runs deskd may run commands as it (sudo, no
+#                   password) and gets no other right; desk-model has none.
+#   Chrome's policy the desk's browser opens no file dialog and no local
+#                   file, page source or DevTools page (a managed policy):
+#                   what the model clicks and types reaches no file of deskd's
 #
 #   desk/ensure-desk.sh <prefix>
 #
@@ -48,6 +57,7 @@ command -v xsetroot >/dev/null 2>&1 || packages+=(x11-xserver-utils)
 command -v pulseaudio >/dev/null 2>&1 || packages+=(pulseaudio pulseaudio-utils)
 command -v gpg >/dev/null 2>&1 || packages+=(gnupg)
 command -v curl >/dev/null 2>&1 || packages+=(curl)
+command -v sudo >/dev/null 2>&1 || packages+=(sudo)
 if [ "${#packages[@]}" -gt 0 ]; then
   echo "desk: installing ${packages[*]}"
   $sudo apt-get update -qq
@@ -80,7 +90,7 @@ GEIST_SHA256="f1194047382839bb3ad76a82b43694083cbb56201b2791d420282376fd592506"
 if [ ! -f "$prefix/fonts/Geist.woff2" ]; then
   command -v unzip >/dev/null 2>&1 || { $sudo apt-get update -qq; $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip >/dev/null; }
   work="$(mktemp -d)"
-  curl -fsSL --retry 3 "$GEIST_URL" -o "$work/geist.zip"
+  curl -fsSL --retry 3 "${GEIST_FROM:-$GEIST_URL}" -o "$work/geist.zip"
   echo "$GEIST_SHA256  $work/geist.zip" | sha256sum -c - >/dev/null
   unzip -q "$work/geist.zip" -d "$work"
   mkdir -p "$prefix/fonts" "$HOME/.local/share/fonts"
@@ -109,6 +119,35 @@ fi
 # The media kit: ffmpeg (screenshots and recordings of the display), fonts,
 # Playwright. One script, so the desk and a ghost's shell cannot drift.
 bash "$here/../shell/ensure-media.sh" "$prefix"
+
+# The official MCP SDK the desk's tools are served with (desk/desk_mcp.py,
+# scripts/ghosts_mcp.py): its own venv, every file checked against its hash.
+bash "$here/../scripts/ensure-mcp.sh" "$prefix/mcp"
+
+# The model's own user, and the one right of deskd's user over it. In the
+# desk's image this runs as root at build time, and deskd runs as `desk`.
+model_user="${DESK_MODEL_USER:-desk-model}"
+if [ -n "${DESK_USER:-}" ]; then
+  desk_user="$DESK_USER"
+elif [ "$(id -u)" = 0 ] && id -u desk >/dev/null 2>&1; then
+  desk_user=desk
+else
+  desk_user="$(id -un)"
+fi
+if ! id -u "$model_user" >/dev/null 2>&1; then
+  $sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$model_user"
+fi
+echo "$desk_user ALL=($model_user) NOPASSWD: ALL" | $sudo tee /etc/sudoers.d/desk-model >/dev/null
+$sudo chmod 0440 /etc/sudoers.d/desk-model
+$sudo visudo -cf /etc/sudoers.d/desk-model >/dev/null
+
+# The desk's Chrome: no file dialog (a page's file input, Save as, Print to
+# PDF would browse deskd's files) and no local file, page source or DevTools
+# page. Its DevTools for deskd is a pipe (desk/devtools.py), not a page.
+$sudo install -d -m 0755 /etc/opt/chrome/policies/managed
+$sudo tee /etc/opt/chrome/policies/managed/desk.json >/dev/null <<'POLICY'
+{"AllowFileSelectionDialogs": false, "URLBlocklist": ["file://*", "devtools://*", "view-source:*", "chrome://inspect", "chrome://inspect/*"]}
+POLICY
 
 google-chrome-stable --version
 x11vnc -version 2>/dev/null | head -1 || true

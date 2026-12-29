@@ -21,15 +21,15 @@ import re
 
 GOALS_KIND = "goal-change"
 GOALS_PATH = "goals.md"
-GOAL_KEYS = {"action", "section", "id", "text", "check", "goal", "quarter"}
-ACTIONS = ("add", "change", "remove", "approve", "quarter")
+GOAL_KEYS = {"action", "section", "id", "text", "check", "goal", "quarter", "order"}
+ACTIONS = ("add", "change", "remove", "approve", "quarter", "order")
 SECTIONS = ("north_star", "objectives", "non_goals", "priorities")
 _ID = re.compile(r"[GONP][1-9][0-9]?")
 _GOAL = re.compile(r"G[1-9][0-9]?")
 _QUARTER = re.compile(r"[0-9]{4}-Q[1-4]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 CARD_DAYS = 7
-VERBS = {"add": "Add", "change": "Change", "remove": "Remove", "approve": "Approve", "quarter": "Set the quarter of"}
+VERBS = {"add": "Add", "change": "Change", "remove": "Remove", "approve": "Approve", "quarter": "Set the quarter of", "order": "Put in order"}
 WORDS = {"north_star": "a north star", "objectives": "an objective", "non_goals": "a non-goal", "priorities": "a standing priority"}
 
 
@@ -88,9 +88,14 @@ def parse_goal_reading(data: dict | None, goals: dict) -> dict | None:
     if data["quarter"] is not None and (not isinstance(data["quarter"], str) or not _QUARTER.fullmatch(data["quarter"])):
         return None
     out["quarter"] = data["quarter"]
-    wants = {"add": {"section", "text"}, "change": {"id"}, "remove": {"id"}, "approve": set(), "quarter": {"quarter"}}[action]
+    order = data["order"]
+    if order is not None and (not isinstance(order, list) or not 1 <= len(order) <= 20 or len(set(map(str, order))) != len(order)
+                              or not all(isinstance(goal, str) and re.fullmatch(r"[GO][1-9][0-9]?", goal) and goal in goals["items"] for goal in order)):
+        return None
+    out["order"] = order
+    wants = {"add": {"section", "text"}, "change": {"id"}, "remove": {"id"}, "approve": set(), "quarter": {"quarter"}, "order": {"order"}}[action]
     allows = {"add": {"section", "text", "check", "goal"}, "change": {"id", "text", "check", "goal"}, "remove": {"id"}, "approve": set(),
-              "quarter": {"quarter"}}[action]
+              "quarter": {"quarter"}, "order": {"order"}}[action]
     given = {key for key in GOAL_KEYS - {"action"} if out[key] is not None}
     if wants - given or given - allows:
         return None
@@ -107,13 +112,13 @@ def agree(local: dict | None, frontier: dict | None) -> bool:
     frontier reading's is used)."""
     if local is None or frontier is None:
         return False
-    return all(local[key] == frontier[key] for key in ("action", "section", "id", "goal", "quarter"))
+    return all(local[key] == frontier[key] for key in ("action", "section", "id", "goal", "quarter", "order"))
 
 
 def edit_of(reading: dict) -> dict:
     """The goals edit the tick takes (scripts/agentlib/goalsdraft.py)."""
     edit = {"goals_edit": 1, "action": reading["action"]}
-    for key in ("section", "id", "text", "check", "goal", "quarter"):
+    for key in ("section", "id", "text", "check", "goal", "quarter", "order"):
         if reading[key] is not None:
             edit[key] = reading[key]
     return edit
@@ -127,6 +132,8 @@ def summary(edit: dict, goals: dict) -> str:
         return one_line(f"change {edit['id']}" + (f" to: {edit['text']}" if edit.get("text") else "") + (f" (check: {edit['check']})" if edit.get("check") else ""), 200)
     if action == "remove":
         return one_line(f"remove {edit['id']}: {goals['items'].get(edit['id'], {}).get('text', '')}", 200)
+    if action == "order":
+        return one_line("put the goals in this order: " + "; ".join(f"{n}. {goals['items'].get(goal, {}).get('text', goal)[:60]}" for n, goal in enumerate(edit["order"], 1)), 200)
     if action == "quarter":
         return f"set the quarter to {edit['quarter']}"
     return "approve the goals as they are"

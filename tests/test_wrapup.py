@@ -219,6 +219,87 @@ class Proposals(unittest.TestCase):
         self.assertNotEqual(wrapup.fingerprint(RECORD), wrapup.fingerprint(dict(RECORD, text=RECORD_TEXT + "\nedited")))
 
 
+class AlreadyOnTheTracker(unittest.TestCase):
+    """2026-12-07: the wrap-up proposed asks people had already filed by hand
+    from the same transcript (large uploads, brand-bible onboarding, the
+    agent pipeline). Synthetic items only."""
+
+    CALL = {"date": "2026-12-07", "title": "Founders call", "ref": "rec-07", "url": "https://tracker.example/doc/7", "text": "", "kind": "google"}
+
+    @staticmethod
+    def ask(title, quote, line, **more):
+        made = item("action", quote, line, title=title, text=more.pop("text", quote), **more)
+        made["lines"] = [line]
+        return made
+
+    @staticmethod
+    def snapshot(*items):
+        return {"schema": 1, "trackers": [{"kind": "linear", "projects": [{"identifier": "NOL", "items": list(items)}]}]}
+
+    @staticmethod
+    def tracked(ref, title, text="", labels=()):
+        return {"ref": ref, "title": title, "text": text, "labels": list(labels), "state": "Todo", "url": None}
+
+    def setUp(self):
+        self.uploads = self.ask("Make large video uploads work", "large uploads keep failing, we need uploads over two gigs to work", 120,
+                                speaker="Founder A")
+        self.brand = self.ask("Onboard new accounts with a brand bible", "every new account should start with a brand bible onboarding", 310)
+        self.pipeline = self.ask("Build the agent pipeline for drafts", "let's get the agent pipeline going for the drafts", 455)
+        self.fresh = self.ask("Send the investor update on Friday", "send the investor update on Friday", 520)
+        self.snap = self.snapshot(
+            self.tracked("ticket 41", "Large video uploads fail over 2 GB", "Uploads over two gigs fail. From the founders call.", ["meeting:2026-12-07"]),
+            self.tracked("ticket 42", "Brand bible onboarding for new accounts", "Start every new account with its brand bible."),
+            self.tracked("ticket 43", "Draft pipeline", "Agents write the drafts in a pipeline; someone reviews them."),
+            self.tracked("ticket 9", "Fix the billing page footer", "The footer overlaps on mobile."))
+
+    def test_a_repeat_becomes_a_comment_and_an_uncertain_one_says_may_repeat(self):
+        built = {"items": [self.uploads, self.brand, self.pipeline, self.fresh], "uncaptured": [self.uploads, self.brand, self.pipeline, self.fresh],
+                 "unverified": []}
+        notes = []
+        comments = wrapup.repeats(self.CALL, built, self.snap, notes)
+        self.assertEqual([(c["ref"], c["identity"]) for c in comments],
+                         [("ticket 41", "meeting/2026-12-07/L0120"), ("ticket 42", "meeting/2026-12-07/L0310")])
+        self.assertTrue(comments[0]["text"].startswith('Also raised in the 2026-12-07 call: Founder A: "large uploads keep failing'), comments[0]["text"])
+        self.assertIn("line 120 of its record, https://tracker.example/doc/7", comments[0]["text"])
+        self.assertEqual([i["title"] for i in built["uncaptured"]], ["Build the agent pipeline for drafts", "Send the investor update on Friday"],
+                         "a repeat is not proposed again")
+        self.assertEqual(self.pipeline.get("may_repeat"), "ticket 43", "an uncertain match is proposed, saying what it may repeat")
+        self.assertIsNone(self.fresh.get("may_repeat"))
+        entries = wrapup.tracker_entries(self.CALL, built, 5)
+        self.assertEqual([e["title"] for e in entries], ["Build the agent pipeline for drafts", "Send the investor update on Friday"])
+        self.assertIn("may repeat ticket 43", entries[0]["text"])
+        self.assertNotIn("may repeat", entries[1]["text"])
+        digest = wrapup.render(self.CALL, built, entries)
+        self.assertIn("## Already on the tracker", digest)
+        self.assertIn("(ticket ticket 41)", digest)
+        self.assertIn("may repeat ticket 43", digest)
+        # The comments go in the digest as a request the tick reads, keyed by the call, the line and the item.
+        block = trackeritems.comment_block("call-wrapup", 4000001, [{k: v for k, v in c.items() if k != "line"} for c in comments])
+        [(schedule_id, run, wanted)] = trackeritems.comment_requests("digest\n" + block)
+        self.assertEqual((schedule_id, run, [w["ref"] for w in wanted]), ("call-wrapup", 4000001, ["ticket 41", "ticket 42"]))
+        self.assertEqual(trackeritems.comment_key(wanted[0]), "repeat/2026-12-07/L0120/ticket 41")
+
+    def test_the_same_call_counts_for_more(self):
+        loose = self.tracked("ticket 50", "Uploads for large videos", "Raised by Founder A.")
+        self.assertEqual(wrapup.repeat_score(self.uploads, loose, self.CALL)[0], "maybe")
+        self.assertEqual(wrapup.repeat_score(self.uploads, dict(loose, labels=["meeting:2026-12-07"]), self.CALL)[0], "sure")
+        self.assertEqual(wrapup.repeat_score(self.fresh, self.tracked("ticket 9", "Fix the billing page footer"), self.CALL)[0], "")
+
+    def test_an_item_this_calls_wrap_up_filed_is_neither_proposed_nor_commented_again(self):
+        own = self.tracked("ticket 60", "Make large video uploads work",
+                           "What this is\\. ...\n\nFor the system\\: key meeting/2026\\-12\\-07/L0118", ["meeting:2026-12-07"])
+        built = {"items": [self.uploads], "uncaptured": [self.uploads], "unverified": []}
+        notes = []
+        self.assertEqual(wrapup.repeats(self.CALL, built, self.snapshot(own), notes), [])
+        self.assertEqual(built["uncaptured"], [])
+        self.assertIn("already proposed from this call as ticket 60", notes[0])
+
+    def test_without_a_snapshot_everything_is_proposed_as_before(self):
+        built = {"items": [self.uploads], "uncaptured": [self.uploads], "unverified": []}
+        self.assertEqual(wrapup.repeats(self.CALL, built, None), [])
+        self.assertEqual(built["uncaptured"], [self.uploads])
+
+
 class CarryForward(unittest.TestCase):
     def test_the_block_carries_every_standing_item_and_reads_back(self):
         built = wrapup.build(answer(PART_1, PART_2), RECORD_TEXT, {"ABC-3"})

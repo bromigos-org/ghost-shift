@@ -1,7 +1,7 @@
 """The owner's GitHub Copilot plan, behind the lab's model gateway
 (docs/copilot.md).
 
-The gateway serves the plan's models as `copilot-<id>` (infrastructure
+The gateway serves the plan's models as `copilot-<id>` (lab-infra
 helm/litellm-wrapper, "Copilot"). The plan is a monthly allowance of AI
 credits billed per token and shared with the owner's own editor use, so the
 engine uses it as a fallback and a second opinion only, never as the only
@@ -38,7 +38,14 @@ PLAN_CREDITS = 20000
 THRESHOLDS = (0.5, 0.8)
 
 _SPENT = re.compile(r"quota|exceed|allowance|billing|payment|budget|insufficient|usage limit|premium", re.I)
+# "Rate limit exceeded" says too many at once, not that the month is spent: read as spent it held a change until the next month.
+_RATE = re.compile(r"rate.?limit|too many requests", re.I)
+_PLAN = re.compile(r"quota|allowance|billing|payment|budget|insufficient|usage limit|premium", re.I)
 _SIGNIN = re.compile(r"unauthori[sz]ed|authenticat|token (?:is )?(?:invalid|expired)|sign.?in|forbidden|not enabled|access denied", re.I)
+
+
+# The words of a refusal for a spent plan (agentlib/spentplans.py reads them back).
+ALLOWANCE_SPENT = "the Copilot plan's allowance is spent (or its budget refused the call)"
 
 
 def is_copilot(model: str) -> bool:
@@ -62,8 +69,10 @@ def refusal(code: int, body: str = "") -> str:
     text = body or ""
     # The gateway may pass GitHub's answer on as it was or wrap it (a 400 or
     # a 5xx whose message carries GitHub's words): the words decide.
+    if code == 429 and _RATE.search(text) and not _PLAN.search(text):
+        return "the Copilot plan's rate limit answered"
     if code == 402 or (code in (400, 403, 429) or code >= 500) and _SPENT.search(text):
-        return "the Copilot plan's allowance is spent (or its budget refused the call)"
+        return ALLOWANCE_SPENT
     if code == 401 or (code == 403 or code >= 500) and _SIGNIN.search(text):
         return "the gateway's Copilot sign-in was refused"
     if code == 403:

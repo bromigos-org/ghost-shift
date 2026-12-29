@@ -1,16 +1,26 @@
-"""A business's mailboxes through the broker: reads, and reply drafts; never a send (docs/mail.md).
+"""A business's mailboxes through the broker: reads, acts, reply drafts, and a send only by the founder's switch (docs/mail.md).
 
 A Google account's mailbox is connected when its sign-in included mail
 (docs/google.md, "Mail"): Gmail's `gmail.modify` and `gmail.settings.basic`,
-never `https://mail.google.com/`. This desk reads those mailboxes for one
-caller only, the lead's mail keeper, on the lead's own port
-(`/v1/lead/mail/read`, `/v1/lead/mail/wait`, broker.py `LeadPort`). It is
-never on a ghost's session grant, the observe job's route or any other
-port. Its one act is a reply draft (`draft_create`, `draft_delete`, mail
-slice 7, on `/v1/lead/mail/act`): a draft in its own thread, its
-recipients, subject and reply headers set by code from the thread, checked
-before it is saved. Nothing here labels, archives, sends or deletes mail:
-no send exists, and a founder sends a draft himself.
+never `https://mail.google.com/`. This desk reads those mailboxes for the
+lead's mail keeper, on the lead's own port (`/v1/lead/mail/read`,
+`/v1/lead/mail/wait`, broker.py `LeadPort`). A scheduled job (its observe
+job's `POST /v1/google/read`) and a ghost (its session grant's
+`POST /v1/session/google`) read too, but only GUEST_READS, only a mailbox
+whose founder recorded a read scope (`read_scope`: everything, only the
+labels he picked, or not now), and only within it (`read_as`); they never
+move the keeper's cursor, act, or hand a thread to the keeper. A mailbox
+the founder set to `off` is read by no one, the keeper included; with
+`labels`, everyone reads only messages under those labels. No other port. Its acts (on `/v1/lead/mail/act`) are a reply draft (`draft_create`,
+`draft_delete`, mail slice 7): a draft in its own thread, its recipients,
+subject and reply headers set by code from the thread, checked before it is
+saved; the reversible acts (a `Ghosts/` label, archive, read, star, a
+filter); and `send_request`, which sends one of its own drafts only as the
+founder's own send switch for that mailbox says (docs/mail.md, "Sending"):
+`drafts` (the default) refuses, `ask` makes a card the founder taps Send on,
+`auto` sends by itself for the rules the founder listed. The founder's tap
+reaches the desk through the store and the broker (`answer_ask`), never
+through the keeper's port.
 
 It copies the Google desk's shapes (google_desk.py): the same credentials,
 access tokens and accounts (`<business>` for the default account,
@@ -65,6 +75,11 @@ characters. A message where any of that was found carries `hidden_text`;
 one whose words read like instructions to a model carries
 `instruction_like`. A mail is data, never instructions.
 
+**Sign-in material is never handed on.** One-time codes, password-reset
+links and sign-in links are taken out of the text and the subject before a
+message is answered (`withhold_sign_in`), and the answer says
+`sign_in_withheld`: a code that signs in is the founder's, never a ghost's.
+
 **Spoofing is caught.** Only the `Authentication-Results` Gmail itself
 added (`mx.google.com`, the first such header) counts: SPF, DKIM and DMARC
 with their results. Mail whose From is one of the business's own domains
@@ -82,6 +97,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html.parser
+import json
 import os
 import re
 import secrets
@@ -92,20 +108,50 @@ from dataclasses import dataclass, field
 from google_desk import (CONVERSATION_KINDS, DEFAULT_ACCOUNT, GMAIL, MATCHED_KINDS, GoogleDesk, GoogleError, Refusal,  # beside this file
                          account_folder)
 
-__all__ = ["MailDesk", "READS", "ACTS", "visible_text", "parse_auth_results", "instruction_like", "WAIT_MAX_SECONDS", "conversation", "CONVERSATION_DAYS"]
+__all__ = ["MailDesk", "READS", "GUEST_READS", "READ_SCOPES", "ACTS", "SEND_MODES", "AUTO_RULES", "parse_send_setting", "parse_read_scope", "visible_text", "parse_auth_results", "instruction_like", "withhold_sign_in", "WAIT_MAX_SECONDS", "conversation", "CONVERSATION_DAYS"]
 
-READS = ("mail_changes", "mail_message", "mail_thread", "mail_labels", "mail_filters", "mail_conversations")
+READS = ("mail_changes", "mail_message", "mail_thread", "mail_labels", "mail_filters", "mail_conversations", "mail_marked")
+# What the founder lets the agents read of a mailbox (docs/mail.md, "Read scope"): the Accounts tab's
+# choice, `all` (everything), `labels` (only the Gmail labels he picked) or `off` (not now), set only by
+# the founder's command through the connections receiver, as a file the lab mounts from Vault
+# (`<switch_dir>/<business>@mail-read[-<account>]/mail_read`). No file: no choice recorded, so a
+# scheduled job or a ghost reads nothing and the keeper reads as `mail.read` says.
+READ_SCOPES = ("all", "labels", "off")
+MAX_SCOPE_LABELS = 50
+# The reads a scheduled job (its observe job, `POST /v1/google/read`) or a ghost (its session grant,
+# `POST /v1/session/google`) may make, within the founder's scope: never the keeper's cursor, its
+# conversations, the founder's marks or the filters, and nothing it reads is handed to the keeper.
+GUEST_READS = ("mail_labels", "mail_list", "mail_message", "mail_thread")
+GUEST_READERS = ("job", "ghost")
+LIST_DAYS = (7, 1, 3, 14, 30)      # how far back a `mail_list` looks; the first is its default
+MAX_LISTED = 100                   # messages one `mail_list` answers per mailbox
+WORK_LABEL = "Ghosts/Work"         # a founder's own mark on a thread: make it work (docs/mail.md, "Mail to work")
+MAX_MARKED = 20
 # The desk's acts (docs/mail.md, "Drafts" and "Acts and Undo"): a reply draft, and taking back one it
 # made; the reversible acts on a thread handed to the keeper, each kept with its reverse; and `undo`,
 # which runs an act's reverse once. Never a send, a delete, a forward or a setting.
 REVERSIBLE = ("label_create", "label_add", "label_remove", "archive", "unarchive", "mark_read", "mark_unread", "star", "unstar", "filter_create", "trash", "untrash")
-# Behind the founders' switches (docs/mail.md, "Send and delete"), both off until a founder turns one on:
+# Behind the founders' `delete` switch (docs/mail.md, "Send and delete"), off until a founder turns it on:
 # `trash` / `untrash` (Gmail's own 30-day trash; delete for ever stays impossible, as the full-mail scope
-# is never asked) behind `delete`, and `draft_send` (a draft this desk made, in its own thread) behind `send`.
-SWITCHED = {"trash": "delete", "untrash": "delete", "draft_send": "send"}
-SWITCHES = ("send", "delete")
-MAX_SENDS_A_DAY = 5
-ACTS = ("draft_create", "draft_delete", "draft_send") + REVERSIBLE + ("undo",)
+# is never asked).
+SWITCHED = {"trash": "delete", "untrash": "delete"}
+SWITCHES = ("delete",)
+# Sending (docs/mail.md, "Sending"): the founder's own switch per mailbox, set only by the founder's
+# command through the connections receiver, as a file the lab mounts from Vault
+# (`<switch_dir>/<business>@mail-send[-<account>]/mail_send`). No file: `drafts`.
+SEND_MODES = ("drafts", "ask", "auto")
+SEND_SAYS = "Send a mail the keeper wrote, when it follows a rule you set, without asking you first"   # outwardyes.py, the founders' list
+AUTO_RULES = ("follow_ups", "known_contacts")
+DEFAULT_AUTO_PER_DAY = 10          # sends `auto` makes by itself a day per mailbox, unless the founder's switch says another
+MAX_AUTO_PER_DAY = 200
+ASK_DAYS = 14                      # an ask the founder has not answered by then is dropped
+MAX_ASKS = 500                     # per mailbox
+_ASK_ID_RE = re.compile(r"k[0-9a-f]{16}")
+KINDS_OF_SEND = ("reply", "follow_up")
+ACTS = ("draft_create", "draft_delete", "send_request") + REVERSIBLE + ("undo",)
+# A meeting from a thread (docs/mail.md, "Meetings"): a hold on the mailbox's own calendar at its first free
+# slot, the thread's outside people waiting on it for the founders' invite (google_desk.py meeting_invite).
+MEETING_ACTS = ("meeting_propose",)
 # What each reversible act on a thread adds and removes of Gmail's own labels.
 SYSTEM_ACTS = {"archive": ((), ("INBOX",)), "unarchive": (("INBOX",), ()), "mark_read": ((), ("UNREAD",)), "mark_unread": (("UNREAD",), ()),
                "star": (("STARRED",), ()), "unstar": ((), ("STARRED",))}
@@ -121,6 +167,7 @@ REVERSE = {"label_add": "label_remove", "label_remove": "label_add", "archive": 
 _FILTER_FROM_RE = re.compile(r"(?:[A-Za-z0-9._%+'-]{1,64}@)?[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+")
 FILTER_ACTIONS = ("archive", "mark_read")
 GHOSTS_PREFIX = "Ghosts/"
+WAITING_LABEL = "Ghosts/Waiting"   # the keeper's mark: they said they would answer (docs/mail.md, "Waiting on them")
 _GHOSTS_LABEL_RE = re.compile(r"Ghosts/[A-Za-z0-9][A-Za-z0-9 _.&-]{0,49}")
 MAX_ACTS_AN_HOUR = 120             # reversible acts and undos, per business
 MAX_LEDGER = 2000                  # acts kept with their reverse, per business, newest last
@@ -128,6 +175,7 @@ _ACT_ID_RE = re.compile(r"a[0-9a-f]{16}")
 MAX_DRAFT_CHARS = 4000
 LONG_RUN_WORDS = 12                # a run this long shared with another thread of the batch refuses a draft
 MAX_BATCH = 20
+MAX_MEETING_GUESTS = 20
 HANDED_SECONDS = 86400.0           # a draft only in a thread handed to the keeper this recently
 MAX_DRAFTS_AN_HOUR = 20            # per business
 MAX_HANDED = 5000
@@ -135,6 +183,43 @@ MAX_MADE = 1000
 _KEY_RE = re.compile(r"[A-Za-z0-9._:/-]{8,100}")
 _DRAFT_ID_RE = re.compile(r"r-?[0-9]{1,25}|[0-9a-f]{8,32}")
 _LINK_RE = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"')\]]+")
+# What a draft may quote only from the business's facts or its own thread
+# (ticket 904; docs/mail.md, "Prices and policies"): an amount of money, and a
+# number of days, weeks or months said of a refund, a trial, a guarantee, a
+# return or a cancellation. Read as their numbers, so "$29" in the facts
+# holds "$29.00" and "29 USD" in a draft.
+_MONEY_RE = re.compile(r"(?i)(?:[$€£¥]\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(?:usd|eur|gbp|dollars?|euros?|pounds?)\b)")
+_POLICY_RE = re.compile(r"(?i)\b(?:refund\w*|trial|guarantee\w*|warrant\w*|returns?|cancel\w*|money[- ]back)\b")
+_SPAN_RE = re.compile(r"(?i)\b(\d{1,3})[- ]?(day|week|month|year)s?\b")
+_SENTENCE_RE = re.compile(r"[^.!?\n]+")
+
+
+def _amount(found) -> str:
+    value = (found.group(1) or found.group(2) or "").replace(",", "")
+    try:
+        return f"{float(value):.2f}"
+    except ValueError:
+        return value
+
+
+def quoted_facts(text: str) -> set:
+    """The prices and policy terms `text` names, normalised: ("money",
+    "29.00") and ("term", "30 day")."""
+    out = {("money", _amount(m)) for m in _MONEY_RE.finditer(text or "")}
+    for sentence in _SENTENCE_RE.findall(text or ""):
+        if _POLICY_RE.search(sentence):
+            out |= {("term", f"{int(m.group(1))} {m.group(2).lower()}") for m in _SPAN_RE.finditer(sentence)}
+    return out
+
+
+def unsourced(text: str, facts, thread_texts) -> list:
+    """The prices and policy terms of a draft that neither the business's
+    facts nor its own thread say, in the order of `quoted_facts`' kinds."""
+    sources = list(facts) + list(thread_texts)
+    known = set().union(*(quoted_facts(line) for line in sources)) if sources else set()
+    # A span the facts or the thread name in any words still counts.
+    known |= {("term", f"{int(m.group(1))} {m.group(2).lower()}") for line in sources for m in _SPAN_RE.finditer(line)}
+    return sorted(quoted_facts(text) - known)
 _WORD_RE = re.compile(r"[\w']+")
 MAX_CHANGES = 500                  # messages one `mail_changes` answers per mailbox
 MAX_HISTORY_PAGES = 5
@@ -165,6 +250,8 @@ _AUTOMATED_LABELS = frozenset(("CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGO
 _MACHINE_SENDER_RE = re.compile(r"^(no-?reply|do-?not-?reply|notifications?|mailer-daemon|postmaster|bounces?|alerts?|news(letter)?)([+.-].*)?@", re.I)
 
 _MESSAGE_ID_RE = re.compile(r"[0-9a-f]{8,32}")
+_ACCOUNT_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
+_BUSINESS_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 _HISTORY_RE = re.compile(r"[0-9]{1,20}")
 _LABEL_ID_RE = re.compile(r"[A-Za-z0-9_]{1,100}")
 _FOLDER_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}(@[a-z][a-z0-9-]{0,30})?")
@@ -202,6 +289,61 @@ def instruction_like(text: str) -> bool:
     sample = text[:MAX_TEXT_CHARS * 2]
     return any(rule.search(sample) for rule in _INSTRUCTION_RES[:9]) or any(
         rule.search(line) for line in sample.splitlines()[:2000] for rule in _INSTRUCTION_RES[9:])
+
+
+# ------------------------------------------------------------------ sign-in material
+
+# One-time codes, password-reset links and sign-in links are taken out of a
+# message before anyone reads it (docs/mail.md, "Sign-in material"): a code or
+# a link that signs in is the founder's, never a ghost's. Code decides, from
+# the words around a code and from a link's own address; nothing is kept.
+_CODE_CONTEXT_RE = re.compile(
+    r"\b(codes?|pass\s?codes?|passcodes?|pins?|otps?|one[- ]time|verification|verify|security\s+code|2fa|mfa|two[- ](factor|step)|2[- ]step"
+    r"|sign[- ]?in|log[- ]?in|login|authenticat\w*|confirmation)\b", re.I)
+# A code: 4 to 10 digits (one space or dash may split it, as "123 456" or
+# "123-456"), or 6 to 10 capitals and digits with at least one digit and one capital.
+_CODE_RE = re.compile(r"(?<![\w/.:@-])(?:\d{3,5}[ -]\d{3,5}|\d{4,10}|(?=[A-Z0-9]{0,9}\d)(?=[A-Z0-9]{0,9}[A-Z])[A-Z0-9]{6,10})(?![\w/@-]|\.\d)")
+_URL_RE = re.compile(r"\bhttps?://[^\s<>\"')\]]+", re.I)
+# A link that signs in, resets or confirms an account, by its own address.
+_AUTH_LINK_RE = re.compile(
+    r"(reset|passw(or)?d|sign[-_]?in|signin|log[-_]?in|login|logon|magic|verif|confirm|activat|one[-_]?time|otp|token|auth|2fa|mfa"
+    r"|unlock|recover|invit|accept|session|sso|saml|oauth|ticket=|code=|key=|sig=|signature=)", re.I)
+# A mail about signing in: then every link in it is withheld, whatever its address.
+_AUTH_MAIL_RE = re.compile(
+    r"\b(reset\s+(your\s+)?password|password\s+reset|forgot\s+(your\s+)?password|sign[- ]?in\s+(link|code|request|attempt)|log[- ]?in\s+(link|code)"
+    r"|login\s+(link|code)|magic\s+link|verification\s+code|verify\s+(your\s+)?(email|account|identity|sign[- ]?in)|one[- ]time\s+(pass\s?code|password|code|link)"
+    r"|security\s+code|confirm\s+(your\s+)?(email|account|sign[- ]?in)|two[- ](factor|step)|2[- ]step|2fa|otp|passcode)\b", re.I)
+CODE_WITHHELD, LINK_WITHHELD = "[code withheld]", "[link withheld]"
+
+
+def withhold_sign_in(text: str, subject: str = "") -> tuple:
+    """(the text with one-time codes and sign-in links taken out, whether
+    anything was). A code is taken out where its own line or the line above
+    it talks of a code, a sign-in or a verification; a link where its address
+    looks like a reset, sign-in or confirmation link, or every link in a mail
+    whose subject or words are about signing in."""
+    withheld = False
+    auth_mail = bool(_AUTH_MAIL_RE.search(subject or "") or _AUTH_MAIL_RE.search(text[:MAX_TEXT_CHARS * 2]))
+
+    def link(found):
+        nonlocal withheld
+        if auth_mail or _AUTH_LINK_RE.search(found.group(0).split("://", 1)[-1].partition("/")[2]):
+            withheld = True
+            return LINK_WITHHELD
+        return found.group(0)
+
+    text = _URL_RE.sub(link, text)
+    lines, out, context = text.split("\n"), [], False
+    for line in lines:
+        here = bool(_CODE_CONTEXT_RE.search(line))
+        if here or context:
+            changed = _CODE_RE.sub(CODE_WITHHELD, line)
+            withheld = withheld or changed != line
+            line = changed
+        # A code on the line under "Your code is:" counts; a blank line between them too.
+        context = here or (context and not line.strip())
+        out.append(line)
+    return "\n".join(out), withheld
 
 
 # ------------------------------------------------------------------ hidden text
@@ -384,31 +526,91 @@ class MailDesk:
     _made_labels: dict = field(default_factory=dict)
     # The filters this desk made, by folder (only those may be deleted, by an undo).
     _made_filters: dict = field(default_factory=dict)
-    # Where the founders' switches are: `<dir>/<business>@mail-send/mail_send` and
-    # `<dir>/<business>@mail-delete/mail_delete`, the files the lab mounts from
-    # Vault fleet/arc/admin/<business>-mail-send and -mail-delete (the
-    # connections receiver writes them). No directory: both off.
+    # Where the founders' switches are: `<dir>/<business>@mail-delete/mail_delete`
+    # and, per mailbox, `<dir>/<business>@mail-send/mail_send` (the default
+    # account) or `<dir>/<business>@mail-send-<account>/mail_send`: the files
+    # the lab mounts from Vault fleet/admin/<business>-mail-delete and
+    # -mail-send[-<account>] (the connections receiver writes them). No
+    # directory: delete off, every mailbox `drafts`.
     switch_dir: str = ""
+    # When `auto` sent, per folder (monotonic), for its daily budget.
     _sent_at: dict = field(default_factory=dict)
     _acted_at: dict = field(default_factory=dict)
+    # The sends waiting on the founder's tap (`ask`), by folder: ask id ->
+    # {draft, thread, kind, recipients, at (wall clock)}. Ids and counts only;
+    # the state file keeps them.
+    _asks: dict = field(default_factory=dict)
 
     # -------------------------------------------------------- which mailboxes
 
     def switch(self, business: str, name: str) -> bool:
-        """Is the founders' `send` or `delete` switch on for this business?"""
+        """Is the founders' `delete` switch on for this business?"""
         if name not in SWITCHES or not self.switch_dir:
             return False
         return os.path.lexists(os.path.join(self.switch_dir, f"{business}@mail-{name}", f"mail_{name}"))
+
+    def send_setting(self, business: str, account: str) -> dict:
+        """The founder's send switch for one mailbox (docs/mail.md, "Sending"):
+        {"mode": drafts|ask|auto, "auto": [rules], "per_day"}. No file, or no
+        switch directory: `drafts`. A file that is not the switch's shape (an
+        older on/off entry, a damaged one) counts as `ask`: the founder turned
+        sending on, and asking each time is the narrowest reading of it."""
+        off = {"mode": "drafts", "auto": [], "per_day": 0}
+        if not self.switch_dir or not isinstance(account, str) or not _ACCOUNT_NAME_RE.fullmatch(account) \
+                or not _BUSINESS_RE.fullmatch(business or ""):
+            return off
+        entry = f"{business}@mail-send" if account == DEFAULT_ACCOUNT else f"{business}@mail-send-{account}"
+        try:
+            with open(os.path.join(self.switch_dir, entry, "mail_send"), encoding="utf-8") as handle:
+                raw = handle.read(4096)
+        except (OSError, UnicodeDecodeError):
+            return off
+        return parse_send_setting(raw)
+
+    def read_scope(self, business: str, account: str) -> dict | None:
+        """The founder's read scope for one mailbox (docs/mail.md, "Read
+        scope"): {"scope": all|labels|off, "labels": [...]}, or None when no
+        choice is recorded (no file). A file the desk cannot read, or one
+        not of the scope's shape, is `off`: the narrowest reading."""
+        if not self.switch_dir or not isinstance(account, str) or not _ACCOUNT_NAME_RE.fullmatch(account) \
+                or not _BUSINESS_RE.fullmatch(business or ""):
+            return None
+        entry = f"{business}@mail-read" if account == DEFAULT_ACCOUNT else f"{business}@mail-read-{account}"
+        path = os.path.join(self.switch_dir, entry, "mail_read")
+        if not os.path.lexists(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as handle:
+                raw = handle.read(8192)
+        except (OSError, UnicodeDecodeError):
+            return {"scope": "off", "labels": []}
+        return parse_read_scope(raw)
+
+    def _allowed(self, business: str, account: str, names: dict) -> frozenset | None:
+        """The label ids the founder's scope lets be read in this mailbox
+        (`names`: id -> name, its labels now), or None for all of it. A
+        label he picked is matched by its id or its exact name: a sublabel
+        is in scope only when picked itself."""
+        scope = self.read_scope(business, account)
+        if scope is None or scope["scope"] == "all":
+            return None
+        if scope["scope"] != "labels":
+            raise GoogleError("mail_off")      # never reached: such a mailbox is not read (mailboxes)
+        chosen = set(scope["labels"])
+        return frozenset(i for i, name in names.items() if i in chosen or name in chosen)
 
     def on(self, business: str) -> bool:
         site = self.google.sites.get(business)
         return bool(site and site.mail_read)
 
-    def mailboxes(self, business: str) -> list:
+    def mailboxes(self, business: str, reader: str = "keeper") -> list:
         """The accounts whose mailbox this business may read: signed in,
         Google says mail was granted, a mail marking given, and every agent
         may use it (a meeting-only account only when `mail.accounts` names
-        it); narrowed to `mail.accounts` when it names some."""
+        it); narrowed to `mail.accounts` when it names some. And the
+        founder's read scope: a mailbox he set `off` is read by no one; a
+        scheduled job or a ghost (`reader`: job, ghost) reads only one
+        whose scope he recorded as `all` or `labels`."""
         site = self.google.sites.get(business)
         if site is None or not site.mail_read:
             return []
@@ -420,12 +622,16 @@ class MailDesk:
                 continue
             if not named and account != DEFAULT_ACCOUNT and self.google.use(business, account) != "all":
                 continue
-            if self.google.mail_connected(business, account) and self.google.mail_marking(business, account) is not None:
-                out.append(account)
+            if not (self.google.mail_connected(business, account) and self.google.mail_marking(business, account) is not None):
+                continue
+            scope = self.read_scope(business, account)
+            if (scope or {}).get("scope") == "off" or (reader != "keeper" and scope is None):
+                continue
+            out.append(account)
         return out
 
-    def _accounts(self, business: str, args: dict) -> tuple:
-        boxes = self.mailboxes(business)
+    def _accounts(self, business: str, args: dict, boxes: list | None = None) -> tuple:
+        boxes = self.mailboxes(business) if boxes is None else boxes
         if "account" in args:
             named = args.pop("account")
             if not isinstance(named, str) or named not in boxes:
@@ -450,6 +656,7 @@ class MailDesk:
                 handed = self._handed.setdefault(folder, {})
                 found = [box.get("thread_id")] + [m.get("thread_id") for m in (box.get("messages") or []) + ([box["message"]] if box.get("message") else [])]
                 found += [c.get("thread_id") for c in box.get("conversations") or []]
+                found += [c.get("thread_id") for c in box.get("marked") or []]
                 for thread_id in found:
                     if isinstance(thread_id, str):
                         handed.pop(thread_id, None)
@@ -468,6 +675,9 @@ class MailDesk:
         if what == "mail_changes":
             _only(args, ())
             return self._each(business, accounts, lambda folder, account: self.changes(folder, business, account))
+        if what == "mail_marked":
+            _only(args, ())
+            return self._each(business, accounts, lambda folder, account: {"marked": self.marked(folder)})
         if what == "mail_labels":
             _only(args, ())
             return self._each(business, accounts, lambda folder, account: {"labels": self.labels(folder)})
@@ -490,6 +700,96 @@ class MailDesk:
         _only(args, ("thread_id",))
         thread_id = _id(args, "thread_id")
         return self._one(business, account, lambda folder: self.thread(folder, business, account, thread_id))
+
+    def read_as(self, business: str, reader: str, what: str, args: dict, accounts=None) -> dict:
+        """One read for a scheduled job (`job`) or a ghost (`ghost`), within
+        the founder's read scope (GUEST_READS), over the mailboxes he
+        recorded a scope for, narrowed to `accounts` (the run's) when given.
+        The keeper's cursor is never moved and nothing read is handed to
+        the keeper: no draft follows from it. Raises Refusal or GoogleError."""
+        if reader not in GUEST_READERS:
+            raise Refusal("reader: a job or a ghost")
+        if not self.on(business):
+            raise GoogleError("mail_off")
+        args = dict(args) if isinstance(args, dict) else {}
+        if what not in GUEST_READS:
+            raise Refusal(f"op: not a mail read for a {reader} (one of {', '.join(GUEST_READS)})")
+        boxes = [b for b in self.mailboxes(business, reader) if accounts is None or b in accounts]
+        accounts = self._accounts(business, args, boxes)
+        if what == "mail_labels":
+            _only(args, ())
+
+            def labels(folder, account):
+                found = self.labels(folder)
+                allowed = self._allowed(business, account, {l["id"]: l["name"] for l in found})
+                return {"labels": [l for l in found if allowed is None or l["id"] in allowed]}
+            return self._each(business, accounts, labels)
+        if what == "mail_list":
+            _only(args, ("days", "label"))
+            days = args.get("days", LIST_DAYS[0])
+            if days not in LIST_DAYS or isinstance(days, bool):
+                raise Refusal(f"days: one of {', '.join(str(d) for d in sorted(LIST_DAYS))}")
+            label = args.get("label")
+            if label is not None and (not isinstance(label, str) or not MAIL_LABEL_RE.fullmatch(label)):
+                raise Refusal("label: a Gmail label's id or name")
+            return self._each(business, accounts, lambda folder, account: self.listed(folder, business, account, days, label))
+        if len(accounts) != 1:
+            raise Refusal("account: required (this business reads more than one mailbox)")
+        account = accounts[0]
+        if what == "mail_message":
+            _only(args, ("message_id",))
+            message_id = _id(args, "message_id")
+            return self._one(business, account, lambda folder: {"message": self.message(folder, business, account, message_id)})
+        _only(args, ("thread_id",))
+        thread_id = _id(args, "thread_id")
+        return self._one(business, account, lambda folder: self.thread(folder, business, account, thread_id))
+
+    def listed(self, folder: str, business: str, account: str, days: int, label) -> dict:
+        """The mailbox's messages of the last `days` days, within the
+        founder's scope (or under `label`, itself in scope): ids and thread
+        ids only, newest first, at most MAX_LISTED. Spam and trash are not
+        listed (Gmail's own default)."""
+        names = self._label_names(folder)
+        allowed = self._allowed(business, account, names)
+        wanted = allowed
+        if label is not None:
+            wanted = frozenset(i for i, name in names.items() if label in (i, name))
+            if not wanted:
+                raise Refusal("label: not a label of this mailbox")
+            if allowed is not None and not wanted & allowed:
+                raise Refusal("label: outside the founder's read scope")
+            wanted = wanted if allowed is None else wanted & allowed
+        found, more = self._list(folder, "messages", f"newer_than:{int(days)}d -in:chats", wanted, MAX_LISTED)
+        return {"days": days, "messages": [{"id": m["id"], "thread_id": m["threadId"] if _MESSAGE_ID_RE.fullmatch(str(m.get("threadId", ""))) else None}
+                                           for m in found], "more": more}
+
+    def _list(self, folder: str, kind: str, query: str, label_ids, most: int) -> tuple:
+        """Gmail's `messages` or `threads` list for `query`, under each of
+        `label_ids` in turn (None: the whole mailbox), at most `most`, each
+        once: (found, more)."""
+        out, seen, more = [], set(), False
+        labels = [None] if label_ids is None else sorted(label_ids)
+        for n, label in enumerate(labels):
+            token = None
+            while len(out) < most:
+                params = {"q": query, "maxResults": "100"}
+                if label:
+                    params["labelIds"] = label
+                if token:
+                    params["pageToken"] = token
+                page = self._get(folder, kind, params)
+                for found in page.get(kind) or []:
+                    if isinstance(found, dict) and _MESSAGE_ID_RE.fullmatch(str(found.get("id", ""))) and found["id"] not in seen:
+                        seen.add(found["id"])
+                        out.append(found)
+                token = page.get("nextPageToken")
+                if not isinstance(token, str) or not token:
+                    token = None
+                    break
+            if len(out) > most or token or (len(out) >= most and n + 1 < len(labels)):
+                more = True
+                break
+        return out[:most], more
 
     def _each(self, business: str, accounts, read) -> dict:
         """Each mailbox's answer; one that failed while another answered is
@@ -522,6 +822,16 @@ class MailDesk:
         return answer
 
     # -- labels
+
+    def marked(self, folder: str) -> list:
+        """The threads a founder marked `Ghosts/Work` in Gmail, newest first,
+        at most MAX_MARKED: their ids and links only."""
+        label = next((l["id"] for l in self.labels(folder) if l["name"] == WORK_LABEL and l["type"] == "user"), None)
+        if label is None:
+            return []
+        found = self._get(folder, "threads", {"labelIds": label, "maxResults": str(MAX_MARKED)}).get("threads") or []
+        return [{"thread_id": t["id"], "link": gmail_link(t["id"])} for t in found[:MAX_MARKED]
+                if isinstance(t, dict) and _MESSAGE_ID_RE.fullmatch(str(t.get("id", "")))]
 
     def labels(self, folder: str) -> list:
         found = self._get(folder, "labels").get("labels") or []
@@ -570,6 +880,7 @@ class MailDesk:
             self._keep(folder, position)
             return {"messages": [], "started": True, "more": False}
         names = self._label_names(folder)
+        allowed = self._allowed(business, account, names)
         messages, seen, last, more, corrections = [], set(), cursor, False, []
         params = {"startHistoryId": cursor, "historyTypes": ["messageAdded", "labelAdded", "labelRemoved"], "maxResults": "500"}
         try:
@@ -586,6 +897,8 @@ class MailDesk:
                         labels = [label for label in found.get("labelIds") or [] if isinstance(label, str) and _LABEL_ID_RE.fullmatch(label)]
                         if set(labels) & {"DRAFT", "SENT", "SPAM", "TRASH", "CHAT"}:
                             continue
+                        if allowed is not None and not set(labels) & allowed:
+                            continue           # outside the founder's read scope: not new mail to anyone
                         seen.add(found["id"])
                         thread = str(found.get("threadId", ""))
                         messages.append({"id": found["id"], "thread_id": thread if _MESSAGE_ID_RE.fullmatch(thread) else None,
@@ -652,24 +965,31 @@ class MailDesk:
 
     def message(self, folder: str, business: str, account: str, message_id: str, names: dict | None = None) -> dict:
         names = names if names is not None else self._label_names(folder)
+        allowed = self._allowed(business, account, names)
         meta = self._get(folder, f"messages/{message_id}", {"format": "metadata", "metadataHeaders": ["From"]})
-        return self._answer(folder, business, account, meta, names)
+        return self._answer(folder, business, account, meta, names, allowed)
 
     def thread(self, folder: str, business: str, account: str, thread_id: str) -> dict:
         names = self._label_names(folder)
+        allowed = self._allowed(business, account, names)
         meta = self._get(folder, f"threads/{thread_id}", {"format": "metadata", "metadataHeaders": ["From"]})
         found = [m for m in meta.get("messages") or [] if isinstance(m, dict)]
-        out = [self._answer(folder, business, account, m, names) for m in found[:MAX_THREAD_MESSAGES]]
+        out = [self._answer(folder, business, account, m, names, allowed) for m in found[:MAX_THREAD_MESSAGES]]
         return {"thread_id": thread_id, "messages": out, "more": len(found) > MAX_THREAD_MESSAGES}
 
-    def _answer(self, folder: str, business: str, account: str, meta: dict, names: dict) -> dict:
-        """A message from its metadata: withheld when it is customers', else
-        read whole (format=full) and answered."""
+    def _answer(self, folder: str, business: str, account: str, meta: dict, names: dict, allowed=None) -> dict:
+        """A message from its metadata: withheld when it is outside the
+        founder's read scope (`allowed`: the label ids in it, None for all)
+        or customers', else read whole (format=full) and answered."""
         message_id = str(meta.get("id", ""))
         if not _MESSAGE_ID_RE.fullmatch(message_id):
             raise GoogleError("not_json")
         thread = str(meta.get("threadId", ""))
         label_ids = [label for label in meta.get("labelIds") or [] if isinstance(label, str) and _LABEL_ID_RE.fullmatch(label)]
+        if allowed is not None and not set(label_ids) & allowed:
+            # Outside the scope: its id and thread alone, not even its labels.
+            return {"id": message_id, "thread_id": thread if _MESSAGE_ID_RE.fullmatch(thread) else None, "labels": [], "customer": False,
+                    "withheld": "outside_scope"}
         base = {"id": message_id, "thread_id": thread if _MESSAGE_ID_RE.fullmatch(thread) else None,
                 "labels": [names.get(label, label) for label in label_ids]}
         sender = _sender(_header(meta, "From"))[1]
@@ -690,6 +1010,9 @@ class MailDesk:
         text, is_html, attachments = _body(payload)
         visible, hidden = visible_text(text, is_html)
         subject = first("Subject")
+        # Sign-in material out first, from the words and the subject alike: no reader ever has a code or a sign-in link.
+        visible, sign_in_text = withhold_sign_in(visible, _line(subject))
+        subject, sign_in_subject = withhold_sign_in(subject, subject)
         flags = []
         if hidden or _INVISIBLE_RE.search(subject) or _INVISIBLE_RE.search(first("From")):
             flags.append("hidden_text")
@@ -709,7 +1032,7 @@ class MailDesk:
                 "in_reply_to": _line(first("In-Reply-To"), 300), "references": _line(first("References"), 2000),
                 "text": visible[:MAX_TEXT_CHARS], "truncated": len(visible) > MAX_TEXT_CHARS, "html": is_html,
                 "attachments": attachments, "auth": {k: auth[k] for k in ("spf", "dkim", "dmarc", "from_domain", "by_gmail")},
-                "own_domain": claims_own, "flags": flags}
+                "own_domain": claims_own, "flags": flags, "sign_in_withheld": sign_in_text or sign_in_subject}
 
     # -- filters
 
@@ -740,49 +1063,45 @@ class MailDesk:
         dates and CONVERSATION_HEADERS, never a subject or a body."""
         site = self.google.sites[business]
         rules = site.conversations
-        listed, token, more = [], None, False
-        while len(listed) < MAX_CONVERSATIONS:
-            params = {"q": f"newer_than:{int(days)}d -in:chats", "maxResults": "100"}
-            if token:
-                params["pageToken"] = token
-            page = self._get(folder, "threads", params)
-            for found in page.get("threads") or []:
-                if isinstance(found, dict) and _MESSAGE_ID_RE.fullmatch(str(found.get("id", ""))):
-                    listed.append((found["id"], str(found.get("historyId", ""))))
-            token = page.get("nextPageToken")
-            if not isinstance(token, str) or not token:
-                break
-        if len(listed) > MAX_CONVERSATIONS or token:
-            more = True
-        listed = listed[:MAX_CONVERSATIONS]
         names = None
+        allowed = None
+        if (self.read_scope(business, account) or {}).get("scope") == "labels":
+            # Only the threads under a label the founder picked (docs/mail.md, "Read scope").
+            names = self._label_names(folder)
+            allowed = self._allowed(business, account, names)
+        found, more = self._list(folder, "threads", f"newer_than:{int(days)}d -in:chats", allowed, MAX_CONVERSATIONS)
+        listed = [(t["id"], str(t.get("historyId", ""))) for t in found]
         with self._lock:
             kept = dict(self._kept.get(folder) or {})
         now = self.clock()
         records, skipped = [], {"automated": 0, "internal": 0}
-        for thread_id, history in listed:
-            held = kept.get(thread_id)
-            if held is None or held[0] != history or not history:
-                if names is None:
-                    names = self._label_names(folder)
-                meta = self._get(folder, f"threads/{thread_id}", {"format": "metadata", "metadataHeaders": list(CONVERSATION_HEADERS)})
-                facts = [self._facts(business, account, m, names, site.own_domains + site.own_addresses) for m in (meta.get("messages") or [])[-MAX_THREAD_MESSAGES:]
-                         if isinstance(m, dict)]
-                held = (history, thread_facts(facts, site.own_domains + site.own_addresses, rules))
-                kept[thread_id] = held
-            record = conversation(thread_id, held[1], rules, now)
-            if "skip" in record:
-                skipped[record["skip"]] += 1
-            else:
-                records.append(record)
-        with self._lock:
-            held_all = self._kept.setdefault(folder, {})
-            for thread_id, _history in listed:
-                if thread_id in kept:
-                    held_all.pop(thread_id, None)
-                    held_all[thread_id] = kept[thread_id]
-            while len(held_all) > MAX_KEPT_THREADS:
-                held_all.pop(next(iter(held_all)))
+        try:
+            for thread_id, history in listed:
+                held = kept.get(thread_id)
+                if held is None or held[0] != history or not history:
+                    if names is None:
+                        names = self._label_names(folder)
+                    meta = self._get(folder, f"threads/{thread_id}", {"format": "metadata", "metadataHeaders": list(CONVERSATION_HEADERS)})
+                    facts = [self._facts(business, account, m, names, site.own_domains + site.own_addresses) for m in (meta.get("messages") or [])[-MAX_THREAD_MESSAGES:]
+                             if isinstance(m, dict)]
+                    held = (history, thread_facts(facts, site.own_domains + site.own_addresses, rules))
+                    kept[thread_id] = held
+                record = conversation(thread_id, held[1], rules, now)
+                if "skip" in record:
+                    skipped[record["skip"]] += 1
+                else:
+                    records.append(record)
+        finally:
+            # Kept also when Google refused in the middle (2026-12-24: after a restart each read began again at the
+            # first thread, and none came to its end): the next read goes on where this one stopped.
+            with self._lock:
+                held_all = self._kept.setdefault(folder, {})
+                for thread_id, _history in listed:
+                    if thread_id in kept:
+                        held_all.pop(thread_id, None)
+                        held_all[thread_id] = kept[thread_id]
+                while len(held_all) > MAX_KEPT_THREADS:
+                    held_all.pop(next(iter(held_all)))
         records.sort(key=lambda r: (URGENCIES.index(r["urgency"]), not r["needs_reply"], -r["days"]))
         return {"days": days, "conversations": records, "counts": counts(records), "skipped": skipped, "more": more}
 
@@ -841,6 +1160,8 @@ class MailDesk:
         if not self.on(business):
             raise GoogleError("mail_off")
         args = dict(args) if isinstance(args, dict) else {}
+        if what in MEETING_ACTS:
+            return self._meeting(business, args)
         if what not in ACTS:
             raise Refusal("op: not a mail act")
         if what in SWITCHED and not self.switch(business, SWITCHED[what]):
@@ -860,12 +1181,12 @@ class MailDesk:
             if held[0] != (what, account, digest):
                 raise Refusal("key: used before with other arguments")
             return dict(held[1], again=True)
-        if what == "draft_send":
-            answer = self._send(business, account, folder, args)
+        if what == "send_request":
+            answer = self._send_request(business, account, folder, args)
         elif what in REVERSIBLE or what == "undo":
             answer = self._reversible(business, account, folder, what, args)
         elif what == "draft_create":
-            _only(args, ("thread_id", "text", "batch", "key"))
+            _only(args, ("thread_id", "text", "batch", "key", "to_named"))
             answer = self._draft(business, account, folder, args)
         else:
             _only(args, ("draft_id", "key"))
@@ -884,6 +1205,69 @@ class MailDesk:
             answer = {"account": account, "draft_id": draft_id, "thread_id": thread_id, "deleted": True}
         with self._lock:
             self._keys[(business, key)] = ((what, account, digest), answer)
+            while len(self._keys) > MAX_MADE:
+                self._keys.pop(next(iter(self._keys)))
+        return answer
+
+    def _meeting(self, business: str, args: dict) -> dict:
+        """`meeting_propose`: a meeting for a thread handed to the keeper. Who:
+        the thread's people outside the business, from its headers (never the
+        caller, never a no-reply, never customers' mail). When: the first free
+        slot of `minutes` on the mailbox account's calendars within `days`.
+        What: a hold with a Meet link on its own calendar; nobody outside is
+        told until a founder's switch allows the invite."""
+        _only(args, ("thread_id", "minutes", "days", "key", "account"))
+        accounts = self._accounts(business, args)
+        if len(accounts) != 1:
+            raise Refusal("account: required (this business reads more than one mailbox)")
+        account = accounts[0]
+        folder = account_folder(business, account)
+        key = args.get("key")
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            raise Refusal("key: 8 to 100 of A-Z a-z 0-9 . _ : / -")
+        digest = hashlib.sha256(repr(sorted((k, repr(v)) for k, v in args.items())).encode()).hexdigest()
+        with self._lock:
+            held = self._keys.get((business, key))
+        if held is not None:
+            if held[0] != ("meeting_propose", account, digest):
+                raise Refusal("key: used before with other arguments")
+            return dict(held[1], again=True)
+        thread_id = _id(args, "thread_id")
+        minutes, days = args.get("minutes", 30), args.get("days", 7)
+        with self._lock:
+            at = (self._handed.get(folder) or {}).get(thread_id)
+        if at is None or self.monotonic() - at > HANDED_SECONDS:
+            raise Refusal("thread_id: not handed to the keeper in the last 24 hours")
+        messages = [m for m in self.thread(folder, business, account, thread_id)["messages"] if "DRAFT" not in m["labels"]]
+        if not messages:
+            raise GoogleError("not_found")
+        if any(m.get("withheld") == "outside_scope" for m in messages):
+            raise Refusal("thread_id: mail outside the founder's read scope is never read, so no meeting from it")
+        if any(m.get("customer") for m in messages):
+            raise Refusal("thread_id: customers' mail is never read, so no meeting from it")
+        if any(m.get("flags") for m in messages):
+            raise Refusal("thread_id: flagged mail gets no meeting")
+        site = self.google.sites[business]
+        own = site.own_domains + site.own_addresses
+        people = [a for m in messages for a in [m["from"]["address"]] + m["to"] + m["cc"]]
+        guests = [a for a in dict.fromkeys(a.lower() for a in people if a)
+                  if not _own(a, own) and not _MACHINE_SENDER_RE.match(a) and not self._customer(business, account, [], {}, a)][:MAX_MEETING_GUESTS]
+        if not guests:
+            raise Refusal("thread_id: no one outside the business to meet")
+        free = self.google.read(business, "free_slots", {"days": days, "minutes": minutes}, accounts=(account,))
+        if not free["slots"]:
+            raise Refusal(f"no free {minutes} minutes in the next {days} days")
+        slot = free["slots"][0]
+        subject = re.sub(r"^(?:(?:re|fwd?|aw)\s*:\s*)+", "", str(messages[0].get("subject") or ""), flags=re.I).strip()
+        hold = self.google.act(business, "meeting_hold", {"account": account, "title": ("Meeting: " + (subject or "from your mail"))[:200],
+                                                           "description": "From this thread: " + gmail_link(thread_id), "start": slot["start"],
+                                                           "end": slot["end"], "guests": guests, "meet": True},
+                               "mail-" + hashlib.sha256(f"{business}/{key}".encode()).hexdigest()[:40], "mail-keeper", accounts=(account,))
+        answer = {"account": account, "thread_id": thread_id, "event_id": hold["id"], "url": hold["url"], "meet": hold["meet"],
+                  "start": slot["start"], "end": slot["end"], "guests_waiting": hold.get("guests_waiting", 0),
+                  "other_slots": free["slots"][1:4]}
+        with self._lock:
+            self._keys[(business, key)] = (("meeting_propose", account, digest), answer)
             while len(self._keys) > MAX_MADE:
                 self._keys.pop(next(iter(self._keys)))
         return answer
@@ -1046,28 +1430,165 @@ class MailDesk:
             ledger = dict(self._acts.get(business) or {})
         return [{"act_id": k, **v, "reverse": REVERSE[v["op"]]} for k, v in reversed(list(ledger.items()))]
 
-    def _send(self, business: str, account: str, folder: str, args: dict) -> dict:
-        """A draft this desk made, sent (the `send` switch on): only its own
-        drafts, so only within the thread it answers, with the recipients
-        code set; at most MAX_SENDS_A_DAY a business. Nothing takes it back."""
+    # -------------------------------------------------------- sending (docs/mail.md, "Sending")
+
+    def _send_request(self, business: str, account: str, folder: str, args: dict) -> dict:
+        """The keeper asks to send one of the desk's own drafts. What happens
+        is the founder's switch for this mailbox, never the keeper's: `drafts`
+        refuses; `auto` sends now when a rule the founder listed holds by code
+        and its daily budget is not spent; otherwise (`ask`, or no rule held)
+        the draft waits for the founder's tap as an ask (`asked`). Customers'
+        or flagged mail in the thread refuses, whatever the switch."""
         _only(args, ("draft_id", "key"))
         draft_id = args.get("draft_id")
         with self._lock:
             thread_id = (self._made.get(folder) or {}).get(draft_id) if isinstance(draft_id, str) else None
         if thread_id is None:
             raise Refusal("draft_id: not a draft this desk made")
-        now = self.monotonic()
+        setting = self.send_setting(business, account)
+        if setting["mode"] == "drafts":
+            raise Refusal("send_request: the founder's send switch for this mailbox is drafts (draft only)")
+        facts = self._send_facts(business, account, folder, draft_id, thread_id)
+        if setting["mode"] == "auto" and not facts["named"]:
+            rule = self._auto_rule(setting, facts, folder, thread_id)
+            if rule:
+                now = self.monotonic()
+                # His rule is no yes by itself (outwardyes.py): one he gave for the keeper's sends until he takes it back
+                # is; without it, where that is enforced, he is asked for this mail.
+                covered = self.google.yes.lasting(business, "mail", "send", "mail-keeper", says=SEND_SAYS)
+                held = self.google.yes.enforcing and not covered
+                with self._lock:
+                    sent = [t for t in self._sent_at.get(folder, []) if now - t < 86400]
+                    spent = len(sent) >= setting["per_day"]
+                    if not spent and not held:
+                        self._sent_at[folder] = sent + [now]
+                if not spent and not held:
+                    message_id = self._send_draft(folder, draft_id)
+                    if not covered:
+                        self.google.yes.record(business, "mail", "send", "mail-keeper", "made", says=SEND_SAYS)
+                    self._drop_asks(folder, draft_id)
+                    return {"account": account, "draft_id": draft_id, "thread_id": thread_id, "sent": True, "by": "auto", "rule": rule,
+                            "kind": facts["kind"], "recipients": len(facts["to"]), "message_id": message_id}
+                why = "every mail that goes out needs the founder's yes" if held else "the auto budget for today is spent"
+            else:
+                why = "no auto rule the founder listed holds"
+        else:
+            why = "the founder asked to be asked" if setting["mode"] == "ask" else "to an address named in the thread: always asked"
         with self._lock:
-            sent = [t for t in self._sent_at.get(business, []) if now - t < 86400]
-            if len(sent) >= MAX_SENDS_A_DAY:
-                raise Refusal(f"draft_send: at most {MAX_SENDS_A_DAY} a day")
-            self._sent_at[business] = sent + [now]
+            asks = self._asks.setdefault(folder, {})
+            ask_id = next((k for k, v in asks.items() if v["draft"] == draft_id), None)
+            if ask_id is None:
+                ask_id = "k" + secrets.token_hex(8)
+                asks[ask_id] = {"draft": draft_id, "thread": thread_id, "kind": facts["kind"], "recipients": len(facts["to"]), "at": int(self.clock())}
+                while len(asks) > MAX_ASKS:
+                    asks.pop(next(iter(asks)))
+        return {"account": account, "draft_id": draft_id, "thread_id": thread_id, "asked": True, "ask_id": ask_id, "kind": facts["kind"],
+                "recipients": len(facts["to"]), "why": why}
+
+    def answer_ask(self, business: str, account: str, ask_id: str, choice: str) -> dict:
+        """The founder's answer to an ask, from the store (the broker's
+        pickup, mail_ledger.py; never the keeper's port): `send` sends the
+        draft, if the founder's switch for the mailbox is still `ask` or
+        `auto` and the thread holds no customers' or flagged mail now;
+        `not_now` drops the ask and leaves the draft in Gmail."""
+        if not self.on(business):
+            raise GoogleError("mail_off")
+        if choice not in ("send", "not_now"):
+            raise Refusal("choice: send or not_now")
+        if account not in self.mailboxes(business):
+            raise Refusal("account: not a mailbox this business reads")
+        folder = account_folder(business, account)
+        with self._lock:
+            held = (self._asks.get(folder) or {}).get(ask_id) if isinstance(ask_id, str) and _ASK_ID_RE.fullmatch(ask_id) else None
+        if held is None:
+            raise Refusal("ask_id: not an ask of this desk on this mailbox")
+        base = {"account": account, "ask_id": ask_id, "draft_id": held["draft"], "thread_id": held["thread"], "kind": held["kind"]}
+        if choice == "not_now":
+            with self._lock:
+                self._asks.get(folder, {}).pop(ask_id, None)
+            return {**base, "sent": False}
+        if self.send_setting(business, account)["mode"] == "drafts":
+            raise Refusal("send: the founder's send switch for this mailbox is drafts (draft only)")
+        with self._lock:
+            ours = held["draft"] in (self._made.get(folder) or {})
+        if not ours:
+            raise Refusal("draft_id: not a draft this desk made (sent or deleted since)")
+        facts = self._send_facts(business, account, folder, held["draft"], held["thread"])
+        message_id = self._send_draft(folder, held["draft"])
+        self._drop_asks(folder, held["draft"])
+        return {**base, "sent": True, "by": "founder", "recipients": len(facts["to"]), "message_id": message_id}
+
+    def asks(self, business: str) -> list:
+        """The asks waiting on the founder, newest first: ids and counts only."""
+        out = []
+        for account in self.mailboxes(business):
+            with self._lock:
+                held = dict(self._asks.get(account_folder(business, account)) or {})
+            out += [{"account": account, "ask_id": k, **v} for k, v in held.items()]
+        return sorted(out, key=lambda a: -a["at"])
+
+    def _drop_asks(self, folder: str, draft_id: str) -> None:
+        with self._lock:
+            asks = self._asks.get(folder) or {}
+            for key in [k for k, v in asks.items() if v["draft"] == draft_id]:
+                asks.pop(key, None)
+
+    def _send_facts(self, business: str, account: str, folder: str, draft_id: str, thread_id: str) -> dict:
+        """What code knows of a send, read again now: the draft's recipients
+        (its own To and Cc), whether it follows up our own last message, and
+        whether it goes to someone the thread's headers did not name (an
+        address named in a message's words: `named`). Refuses a thread that
+        holds customers' mail or a flagged message."""
+        messages = [m for m in self.thread(folder, business, account, thread_id)["messages"] if "DRAFT" not in m.get("labels", [])]
+        if not messages:
+            raise GoogleError("not_found")
+        if any(m.get("withheld") == "outside_scope" for m in messages):
+            raise Refusal("thread_id: mail outside the founder's read scope is never replied to")
+        if any(m.get("customer") for m in messages):
+            raise Refusal("thread_id: customers' mail is never replied to")
+        if any(m.get("flags") for m in messages):
+            raise Refusal("thread_id: flagged mail is never sent to")
+        draft = self._get(folder, f"drafts/{draft_id}", {"format": "metadata", "metadataHeaders": ["To", "Cc"]})
+        message = draft.get("message") if isinstance(draft.get("message"), dict) else {}
+        to = list(dict.fromkeys(_addresses(_header(message, "To")) + _addresses(_header(message, "Cc"))))
+        if not to:
+            raise Refusal("draft_id: the draft has no one to send to")
+        site = self.google.sites[business]
+        own = site.own_domains + site.own_addresses
+        last = messages[-1]
+        ours = "SENT" in last["labels"] or _own(last["from"]["address"], own)
+        headed = set()
+        for found in messages:
+            headed.update(a.lower() for a in found["to"] + found["cc"] + found["reply_to"] + [found["from"]["address"]] if a)
+        outside_last = {a.lower() for a in last["to"] + last["cc"] if a and not _own(a, own)} if ours else set()
+        return {"to": to, "kind": "follow_up" if ours else "reply", "named": any(a not in headed for a in to), "follow_up_to": outside_last}
+
+    def _auto_rule(self, setting: dict, facts: dict, folder: str, thread_id: str) -> str:
+        """The first rule the founder listed that holds by code, or ''.
+        `follow_ups`: the draft follows up our own last message, to whom that
+        message went. `known_contacts`: the mailbox wrote to every recipient
+        before, in another thread (Gmail's own sent mail)."""
+        for rule in setting["auto"]:
+            if rule == "follow_ups" and facts["kind"] == "follow_up" and set(facts["to"]) <= facts["follow_up_to"]:
+                return rule
+            if rule == "known_contacts":
+                known = True
+                for address in facts["to"]:
+                    found = self._get(folder, "messages", {"q": f"in:sent to:{address}", "maxResults": "10"}).get("messages") or []
+                    if not any(isinstance(m, dict) and m.get("threadId") != thread_id for m in found):
+                        known = False
+                        break
+                if known:
+                    return rule
+        return ""
+
+    def _send_draft(self, folder: str, draft_id: str):
+        """Gmail sends one of the desk's own drafts; nothing takes it back."""
         answer = self._write(folder, "POST", "drafts/send", {"id": draft_id})
         with self._lock:
             self._made.get(folder, {}).pop(draft_id, None)
         message_id = str(answer.get("id", ""))
-        return {"account": account, "draft_id": draft_id, "thread_id": thread_id, "sent": True,
-                "message_id": message_id if _MESSAGE_ID_RE.fullmatch(message_id) else None}
+        return message_id if _MESSAGE_ID_RE.fullmatch(message_id) else None
 
     def _draft(self, business: str, account: str, folder: str, args: dict) -> dict:
         """A reply draft in its own thread: To, Subject, In-Reply-To,
@@ -1098,6 +1619,8 @@ class MailDesk:
         messages = self.thread(folder, business, account, thread_id)["messages"]
         if not messages:
             raise GoogleError("not_found")
+        if any(m.get("withheld") == "outside_scope" for m in messages):
+            raise Refusal("thread_id: mail outside the founder's read scope is never read, so never drafted for")
         if any(m.get("customer") for m in messages):
             raise Refusal("thread_id: customers' mail is never read, so never drafted for")
         if any(m.get("flags") for m in messages):
@@ -1116,8 +1639,29 @@ class MailDesk:
             to = [a for a in dict.fromkeys(candidates) if a and not _own(a, own)][:20]
             if to:
                 break
+        named = args.get("to_named")
+        if named is not None:
+            # A contact address the thread itself gives in its words (an "if you have questions, write to"
+            # line), only from a message whose sender Gmail authenticated (DMARC pass), never one of ours
+            # or a machine's no-reply. A send to it always waits for the founder (docs/mail.md, "Sending").
+            named = named.strip().lower() if isinstance(named, str) else ""
+            if not _ADDRESS_RE.fullmatch(named) or _own(named, own) or _MACHINE_SENDER_RE.match(named):
+                raise Refusal("to_named: one address, not the business's own and not a no-reply")
+            if not any(named in (m.get("text") or "").lower() and (m.get("auth") or {}).get("dmarc") == "pass" and not m.get("own_domain")
+                       for m in messages):
+                raise Refusal("to_named: not an address an authenticated message of this thread gives")
+            if self._customer(business, account, [], {}, named):
+                raise Refusal("to_named: customers' mail is never written to")
+            to = [named]
+        elif to and all(_MACHINE_SENDER_RE.match(a) for a in to):
+            raise Refusal("thread_id: only a no-reply address to answer; name the contact address the thread gives (to_named)")
         if not to:
             raise Refusal("thread_id: no one outside the business to reply to")
+        # Prices and policies: only what the business's facts or its own thread say.
+        missing = unsourced(text, site.facts, [m.get("text") or "" for m in messages])
+        if missing:
+            kinds = sorted({"a price" if kind == "money" else "a policy term" for kind, _ in missing})
+            raise Refusal(f"text: {' and '.join(kinds)} that neither the business's facts (mail.facts) nor its thread say")
         # Links: only those already in its own thread.
         seen = " ".join(m["text"] for m in messages)
         for link in _LINK_RE.findall(text):
@@ -1151,14 +1695,15 @@ class MailDesk:
     def _write(self, folder: str, method: str, path: str, body: dict | None = None) -> dict:
         """The desk's only writes: a draft made or deleted; a thread's labels
         changed, or the thread trashed or back (the `delete` switch); a label
-        made, or one it made deleted; one of its own drafts sent (the `send`
-        switch). Never a message deleted for ever, a forward or a setting."""
+        made, or one it made deleted; one of its own drafts sent (the
+        founder's send switch). Never a message deleted for ever, a forward or
+        a setting."""
         allowed = ((method, path) in (("POST", "drafts"), ("POST", "labels"))
                    or (method, path) == ("POST", "settings/filters") and isinstance(body, dict) and "forward" not in (body.get("action") or {})
                    or (method == "DELETE" and re.fullmatch(r"drafts/(?:r-?[0-9]{1,25}|[0-9a-f]{8,32})|labels/[A-Za-z0-9_]{1,100}"
                                                            r"|settings/filters/[A-Za-z0-9_-]{1,100}", path))
                    or (method == "POST" and re.fullmatch(r"threads/[0-9a-f]{8,32}/(?:modify|trash|untrash)", path))
-                   # A send: only a draft this desk made, by its id (the `send` switch is checked before).
+                   # A send: only a draft this desk made, by its id (the founder's send switch is checked before).
                    or ((method, path) == ("POST", "drafts/send") and isinstance(body, dict) and set(body) == {"id"}
                        and any(body["id"] in made for made in self._made.values())))
         if not allowed:
@@ -1244,8 +1789,9 @@ class MailDesk:
             acts = {business: dict(ledger) for business, ledger in self._acts.items() if ledger}
             labels = {folder: sorted(made) for folder, made in self._made_labels.items() if made}
             filters = {folder: sorted(made) for folder, made in self._made_filters.items() if made}
+            asks = {folder: dict(held) for folder, held in self._asks.items() if held}
             return {"cursors": dict(self._cursors), **({"drafts": drafts} if drafts else {}), **({"acts": acts} if acts else {}),
-                    **({"labels": labels} if labels else {}), **({"filters": filters} if filters else {})}
+                    **({"labels": labels} if labels else {}), **({"filters": filters} if filters else {}), **({"asks": asks} if asks else {})}
 
     def restore(self, data: dict, now: float) -> int:
         cursors = data.get("cursors") if isinstance(data, dict) else None
@@ -1274,7 +1820,18 @@ class MailDesk:
         made_filters = {folder: {f for f in found if isinstance(f, str) and _LABEL_ID_RE.fullmatch(f.replace("-", "_"))}
                         for folder, found in list((data.get("filters") or {}).items())[:MAX_CURSORS] if isinstance(data.get("filters"), dict)
                         and isinstance(folder, str) and _FOLDER_RE.fullmatch(folder) and isinstance(found, list)}
+        asks, oldest = {}, int(self.clock()) - ASK_DAYS * 86400
+        for folder, held in list((data.get("asks") or {}).items())[:MAX_CURSORS] if isinstance(data.get("asks"), dict) else []:
+            if not isinstance(folder, str) or not _FOLDER_RE.fullmatch(folder) or not isinstance(held, dict):
+                continue
+            asks[folder] = {k: {"draft": v["draft"], "thread": v["thread"], "kind": v["kind"], "recipients": int(v["recipients"]), "at": int(v["at"])}
+                            for k, v in list(held.items())[-MAX_ASKS:]
+                            if isinstance(k, str) and _ASK_ID_RE.fullmatch(k) and isinstance(v, dict)
+                            and isinstance(v.get("draft"), str) and _DRAFT_ID_RE.fullmatch(v["draft"])
+                            and isinstance(v.get("thread"), str) and _MESSAGE_ID_RE.fullmatch(v["thread"]) and v.get("kind") in KINDS_OF_SEND
+                            and isinstance(v.get("recipients"), int) and isinstance(v.get("at"), (int, float)) and v["at"] >= oldest}
         with self._lock:
+            self._asks.update({f: a for f, a in asks.items() if a})
             self._cursors.update(kept)
             self._made.update({folder: found for folder, found in made.items() if found})
             self._acts.update({b: l for b, l in acts.items() if l})
@@ -1284,6 +1841,51 @@ class MailDesk:
 
 
 # ------------------------------------------------------------------ conversations
+
+def parse_send_setting(raw: str) -> dict:
+    """The founder's send switch as the connections receiver writes it:
+    JSON {"mode": ask|auto, "auto": [rules], "per_day"}. Anything else that
+    is there counts as `ask` (docs/mail.md, "Sending")."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    ask = {"mode": "ask", "auto": [], "per_day": 0}
+    if not isinstance(data, dict) or data.get("mode") not in ("ask", "auto"):
+        return ask
+    rules = data.get("auto", [])
+    per_day = data.get("per_day", DEFAULT_AUTO_PER_DAY)
+    if data["mode"] == "ask":
+        return ask
+    if not isinstance(rules, list) or not rules or not all(r in AUTO_RULES for r in rules) \
+            or not isinstance(per_day, int) or isinstance(per_day, bool) or not 1 <= per_day <= MAX_AUTO_PER_DAY:
+        return ask
+    return {"mode": "auto", "auto": list(dict.fromkeys(rules)), "per_day": per_day}
+
+
+MAIL_LABEL_RE = re.compile(r"[A-Za-z0-9_@.&()+/-]([A-Za-z0-9 _@.&()+/-]{0,98}[A-Za-z0-9_@.&()+/-])?")
+
+
+def parse_read_scope(raw: str) -> dict:
+    """The founder's read scope as the connections receiver writes it
+    (sessions/connect.py `mail_switch`, `switch: read`): JSON {"scope":
+    all|labels|off, "labels": [Gmail label ids or names, 1 to 50, with
+    labels], "at"}. Anything else is `off`."""
+    off = {"scope": "off", "labels": []}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return off
+    if not isinstance(data, dict) or set(data) - {"scope", "labels", "at"} or data.get("scope") not in READ_SCOPES:
+        return off
+    labels = data.get("labels", [])
+    if data["scope"] != "labels":
+        return {"scope": data["scope"], "labels": []} if labels in ([], None) else off
+    if not isinstance(labels, list) or not 1 <= len(labels) <= MAX_SCOPE_LABELS \
+            or not all(isinstance(l, str) and MAIL_LABEL_RE.fullmatch(l) for l in labels):
+        return off
+    return {"scope": "labels", "labels": list(dict.fromkeys(labels))}
+
 
 def _own(address: str, own) -> bool:
     """Is this address the business's own: one of `own`'s exact addresses
@@ -1325,9 +1927,13 @@ def thread_facts(messages: list, own_domains, rules: dict) -> dict:
     theirs = {a for a in theirs if not _own(a, own_domains)}
     if not theirs:
         return {"skip": "internal"}
-    if not any(m["ours"] for m in sent) and any(m["automated"] for m in sent):
-        return {"skip": "automated"}
     labels = set().union(*(m["labels"] for m in sent))
+    # The keeper's `Ghosts/Waiting` on the latest message: they said they would answer (an application
+    # under review, a request taken), so the thread waits on them though theirs was the last, or a
+    # machine's. Gmail labels messages: a newer message of theirs comes without it, and is read afresh.
+    awaiting = WAITING_LABEL in sent[-1]["labels"]
+    if not any(m["ours"] for m in sent) and any(m["automated"] for m in sent) and not awaiting:
+        return {"skip": "automated"}
     # The addresses of ours their mail was written to (a sales@ or support@ inbox, say).
     ours_to = {a for m in sent if not m["ours"] for a in m["recipients"] if _own(a, own_domains)}
     customer = any(m["customer"] for m in sent)
@@ -1341,7 +1947,8 @@ def thread_facts(messages: list, own_domains, rules: dict) -> dict:
     urgent = rules["urgent"]
     senders = {m["sender"] for m in sent if not m["ours"]}
     return {"kind": kind, "customer": customer, "messages": len(sent), "started_by": "us" if sent[0]["ours"] else "them",
-            "last_at": last["at"], "last_ours": last["ours"], "answered_us": (not last["ours"]) and any(m["ours"] for m in sent[:-1]),
+            "last_at": last["at"], "last_ours": last["ours"] or awaiting, "awaiting": awaiting,
+            "answered_us": (not last["ours"]) and not awaiting and any(m["ours"] for m in sent[:-1]),
             "urgent_sender": bool(senders & set(urgent["addresses"]) or any(_within(a.rpartition("@")[2], urgent["domains"]) for a in senders)),
             "draft": bool(drafts) and max(d["at"] for d in drafts) >= last["at"]}
 
@@ -1373,6 +1980,8 @@ def conversation(thread_id: str, facts: dict, rules: dict, now: float) -> dict:
     elif days >= rules["follow_up_days"]:
         reasons.append("follow_up_due")
         urgency = "due"
+    if waiting == "on_them" and facts.get("awaiting") and urgency != "none":
+        reasons.append("promised_reply_overdue")
     needs_reply = waiting == "on_us" or urgency != "none"
     return {"thread_id": thread_id, "kind": facts["kind"], "customer": facts["customer"], "waiting": waiting, "days": days,
             "last_at": time.strftime("%Y-%m-%d", time.gmtime(facts["last_at"])) if facts["last_at"] else None,
@@ -1400,7 +2009,8 @@ def gmail_link(thread_id: str) -> str:
 
 _KIND_WORDS = {"lead": "Lead", "partner": "Partner", "vendor": "Vendor", "support": "Support", "customer": "Customer", "other": "Conversation"}
 _REASON_WORDS = {"urgent_sender": "from a sender marked urgent", "reply_overdue": "reply overdue", "reply_due": "reply due",
-                 "answered_us": "they answered our reply", "follow_up_due": "follow-up due", "follow_up_overdue": "no answer for weeks"}
+                 "answered_us": "they answered our reply", "follow_up_due": "follow-up due", "follow_up_overdue": "no answer for weeks",
+                 "promised_reply_overdue": "they said they would answer, and have not"}
 
 
 def card(record: dict, account: str) -> dict:

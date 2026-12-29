@@ -2,3 +2,4 @@
 !deskview/deskview.py
 !deskview/requirements.txt
 !deskview/static/
+!deskview/check/deskcheck.py

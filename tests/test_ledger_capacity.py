@@ -3,7 +3,7 @@ from unittest import mock
 
 import fake_github as fx
 from test_ledger_lookup import LaggingList
-from agentlib import runtime, ledgerread, ledgerstore
+from agentlib import runtime, ledgerread, ledgerstore, ledgerwrite
 from agentlib.github import ACTIONS_BOT, GitHubError
 import act
 
@@ -53,8 +53,58 @@ class Capacity(unittest.TestCase):
         actor = self.actor()
         actor.ledger('first', 'note')
         self.gh.counts[319] = 2400
-        actor.ledger('second', 'note')
+        with mock.patch.object(ledgerwrite, 'LIST_SECONDS', 0):
+            actor.ledger('second', 'note')
         self.assertEqual(self.gh.counts, {319: 2400, 500: 1})
+
+    def listings(self):
+        """Counts the listings of the control repository's issues from here on."""
+        count, original = [0], self.gh.issues
+        def issues(*args, **kwargs):
+            count[0] += 1
+            return original(*args, **kwargs)
+        patch = mock.patch.object(self.gh, 'issues', side_effect=issues)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return count
+
+    def test_a_steps_writes_list_the_issues_once(self):
+        titles = ('Runs', 'Reviews', 'Choices')
+        self.gh.state_issue('Reviews', 320)
+        self.gh.state_issue('Choices', 321)
+        listed = self.listings()
+        for title in titles * 3:
+            ledgerwrite.append(self.gh, self.cfg, title, 'line')
+        self.assertEqual((listed[0], self.gh.counts), (1, {319: 3, 320: 3, 321: 3}))
+        self.assertEqual([e for e in self.gh.log if e[0] == 'create_issue'], [])
+
+    def test_a_ledger_not_in_the_held_list_is_looked_for_before_it_is_made(self):
+        listed = self.listings()
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        self.gh.state_issue('Reviews', 320)  # another run's, a second ago
+        ledgerwrite.append(self.gh, self.cfg, 'Reviews', 'line')
+        self.assertEqual((listed[0], self.gh.counts), (2, {319: 1, 320: 1}))
+
+    def test_full_by_the_held_list_looks_for_the_next_one_before_it_makes_one(self):
+        self.gh.counts[319] = 2399
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        self.gh.state_issue('Runs', 320)  # another run's, a second ago
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        self.assertEqual(self.gh.counts, {319: 2400, 320: 1})
+        self.assertEqual([e for e in self.gh.log if e[0] == 'create_issue'], [])
+
+    def test_a_refusal_for_a_held_issue_lists_again(self):
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        self.gh.counts[319] = 2500
+        self.gh.state_issue('Runs', 320)
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        self.assertEqual(self.gh.counts, {319: 2500, 320: 1})
+
+    def test_a_read_after_a_write_lists_for_itself(self):
+        ledgerwrite.append(self.gh, self.cfg, 'Runs', 'line')
+        listed = self.listings()
+        self.assertEqual([c['body'] for c in runtime.ledger_comments(self.gh, self.cfg, 'Runs', fx.NOW)], ['line'])
+        self.assertEqual(listed[0], 1)
 
     def test_lagging_shard_is_reused_without_closing_history(self):
         self.gh.counts[319] = 2500
@@ -151,3 +201,20 @@ class Capacity(unittest.TestCase):
         self.actor().ledger('marker', 'note')
         self.assertEqual(self.gh.counts, {319: 2500, 320: 1})
         self.assertEqual([e for e in self.gh.log if e[0] in ('close_issue', 'create_issue')], [])
+
+    def test_on_the_forge_none_is_made_over_one_that_lost_its_label(self):
+        """#5143's guard, in the one place a month's issue is made: a second one would hide the first one's lines."""
+        self.gh.counts[319] = 2500
+        asked = []
+        self.gh.lives_on_forge, self.gh.lost_record = lambda _repo: True, lambda _org, _repo, title: asked.append(title) or lost
+        for place, lost, made in (("forge", 320, False), ("", 320, True), ("forge", None, True)):
+            gh_log = len(self.gh.log)
+            with self.subTest(place=place, lost=lost), mock.patch.dict("os.environ", {"AGENT_RUN_PLACE": place}):
+                if made:
+                    self.assertIsNotNone(ledgerwrite.issue(self.gh, self.cfg, runtime.ledger_title("Runs", fx.NOW), "text"))
+                else:
+                    with self.assertRaisesRegex(GitHubError, "#320 .* is the engine's own, but its label"):
+                        ledgerwrite.append(self.gh, self.cfg, "Runs", "marker")
+                self.assertEqual([e[0] for e in self.gh.log[gh_log:] if e[0] in ("create_issue", "comment")], ["create_issue"] if made else [])
+            self.gh.counts.update({i["number"]: 2500 for i in self.gh.control_issues})
+        self.assertEqual(asked, [runtime.ledger_title("Runs", fx.NOW)] * 2, "asked in a job on the forge, and never else")

@@ -1,4 +1,4 @@
-"""Grooming does not hand a ghost a ticket it cannot finish (EXAMPLE-1243;
+"""Grooming does not hand a ghost a ticket it cannot finish (ticket 1243;
 docs/lead.md, "What a ghost cannot finish"). On 3 Dec 2026, 46 tickets were
 blocked, 20 and more of them "the agent said it cannot be done honestly as
 asked", each after a run. The texts here are paraphrased from those tickets:
@@ -104,6 +104,8 @@ class Builders(unittest.TestCase):
         self.assertIn("not ghost-ready", groom.builder_why(fields(tg.GOOD + gated), "app", "agents"), "in any repository")
         said = "<p>Gated and closed files (sizecheck.py is closed, sizeplan.py and planner.py gated): a builder's.</p>"
         self.assertEqual(groom.builder_why(fields(tg.GOOD + said), "agents", "agents"), "its own text says it is a builder's")
+        workstation = "<p>The file is on the owner's workstation only: this is a builder's, not a ghost's.</p>"      # memory_rules_sync.py's own words
+        self.assertEqual(groom.builder_why(fields(tg.GOOD + workstation), "agents", "agents"), "its own text says it is a builder's")
         self.assertEqual(groom.builder_why(fields(tg.GOOD + "<p>This needs a builder with the lab's keys.</p>"), "app", "agents"),
                          "its own text says it is a builder's")
 
@@ -115,13 +117,17 @@ class Builders(unittest.TestCase):
                       "<p>It reads scripts/agentlib/sizecheck.py's ledger.</p>"):
             self.assertEqual(groom.builder_why(fields(tg.GOOD + extra), "agents", "agents"), "", extra)
 
-    def test_a_closed_folder_or_the_shared_brief_in_the_control_repository(self):
-        for named, what in (("the workflows in .github/workflows/", "`.github/workflows/`"), ("the broker/ service", "`broker/`"),
-                            ("the brief in prompts/house-rules.md", "`prompts/house-rules.md`")):
+    def test_a_workflow_folder_or_the_shared_brief_in_the_control_repository(self):
+        for named, what in (("the workflows in .github/workflows/", "`.github/workflows/`"),
+                            ("the brief in prompts/house-rules.md", "`prompts/house-rules.md`"), ("the forms in .github/", "`.github/`"),
+                            ("the bots in .github/bots/", "`.github/bots/`")):
             f = fields(tg.GOOD + f"<p>It changes {named}.</p>")
-            self.assertEqual(groom.builder_why(f, "agents", "agents"), f"it names {what}, which no ghost changes", named)
-            self.assertEqual(groom.builder_why(f, "app", "agents"), "", "only the control repository's")
-        self.assertEqual(groom.builder_why(fields(tg.GOOD + "<p>It adds tests/ and docs/.</p>"), "agents", "agents"), "")
+            wait = groom.file_wait(f["plain"], "agents", "agents")
+            self.assertIn(what.strip("`/"), wait["line"], named)
+            self.assertEqual(groom.builder_why(f, "agents", "agents"), "", "a file is a wait, not a builder's work")
+            self.assertEqual(bool(groom.file_wait(f["plain"], "app", "agents")), "workflows" in what, "a workflow anywhere, the rest only there")
+        for named in ("tests/ and docs/", "the broker/ service", "broker/broker.py and scripts/agentlib/controlpaths.py"):
+            self.assertIsNone(groom.file_wait(fields(tg.GOOD + f"<p>It changes {named}.</p>")["plain"], "agents", "agents"), named)
 
     def test_a_stop_that_asks_for_a_builder_names_its_closed_file(self):
         """preflight.said_closed: a blocked ticket's own stop, read for the closed file that stopped it."""
@@ -158,13 +164,13 @@ class Planned(tp.Base):
         self.assertIn("asked about 1", line)
         self.assertIn("1 its \"Done when\" runs another repository's command", line)
 
-    def test_a_ticket_its_filer_says_is_not_ghost_ready_goes_to_a_builder(self):
+    def test_a_ticket_its_filer_says_is_not_ghost_ready_goes_to_the_lead(self):
         p = self.plan(tg.row(description_html=tg.GOOD + NOT_READY))
         self.assertEqual(self.filed(p), [])
         (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
-        self.assertEqual((lane["lane"], lane["key"][:13]), ("for:coordinator", "lane/builder/"))
-        self.assertIn("needs a builder: its own text says it is not ghost-ready", lane["text"])
-        self.assertIn("1 needs a builder", self.note(p))
+        self.assertEqual((lane["lane"], lane["key"][:13]), ("for:lead", "lane/builder/"))
+        self.assertIn("its own text says it is not ghost-ready", lane["text"])
+        self.assertIn("1 its own text says no ghost can take it", self.note(p))
 
     def test_a_normal_ticket_is_still_promoted(self):
         p = self.plan(tg.row())

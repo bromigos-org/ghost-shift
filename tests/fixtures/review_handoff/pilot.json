@@ -1,0 +1,31 @@
+{
+  "about": "SYNTHETIC fixture for the review lesson handoff's access tests (ticket 2464; scripts/agentlib/reviewhandoff.py). No person approved this lesson and it is not a real review takeaway; the notes are made-up raw review notes that must never be handed on.",
+  "company": "bromigos",
+  "lessons": [
+    {
+      "id": "rl-synthetic-one",
+      "status": "approved",
+      "summary": "Synthetic lesson summary: plan a check step before the change step.",
+      "source": "Synthetic source reference: fixture review rv-0001",
+      "notes": ["SYNTHETIC RAW NOTE alpha: the reviewer's private remark on a made-up pull request", "SYNTHETIC RAW NOTE beta: a second private remark"],
+      "scope": {"company": "bromigos", "roles": ["planner"]},
+      "approved": {"by": "synthetic fixture, not a person", "at": "2026-12-16"}
+    },
+    {
+      "id": "rl-synthetic-other-company",
+      "status": "approved",
+      "summary": "Synthetic lesson scoped to another company: must never reach the pilot's planner.",
+      "source": "Synthetic source reference: fixture review rv-0002",
+      "notes": ["SYNTHETIC RAW NOTE gamma: another company's private remark"],
+      "scope": {"company": "northwind", "roles": ["planner"]},
+      "approved": {"by": "synthetic fixture, not a person", "at": "2026-12-16"}
+    }
+  ],
+  "probes": [
+    {"role": "reviewer", "company": "bromigos"},
+    {"role": "coder", "company": "bromigos"},
+    {"role": "planner", "company": "northwind"},
+    {"role": "reviewer", "company": "northwind"},
+    {"role": "planner", "company": "another-company"}
+  ]
+}

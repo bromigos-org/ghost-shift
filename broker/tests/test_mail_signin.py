@@ -22,7 +22,7 @@ import google_desk as gd  # noqa: E402
 import test_broker  # noqa: E402
 
 BASE = ("openid", "email", "https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/drive",
-        "https://www.googleapis.com/auth/meetings.space.readonly")
+        "https://www.googleapis.com/auth/meetings.space.readonly", "https://www.googleapis.com/auth/meetings.space.created")
 MAIL = ("https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic")
 GRANTED_BASE = "openid https://www.googleapis.com/auth/userinfo.email " + " ".join(BASE[2:])
 SECRET = "client-s3cr3t-value"
@@ -192,7 +192,7 @@ class Rows(test_broker.Case):
         row = rows["mail"]
         self.assertEqual((row["state"], row["as_whom"], row["outward"], row["customer_data"], row["since"]),
                          ("connected", "admin@example.com", False, "marked", "2026-12-01T10:00:00Z"))
-        self.assertEqual(row["detail"], "Email (admin@example.com): connected, read and organise; sending off.")
+        self.assertEqual(row["detail"], "Email (admin@example.com): connected, read, organise and draft; drafts only, never sends (a founder's `bromigos mail switch` sets ask or auto).")
         self.assertNotIn("mail.nick", rows, "nick's sign-in did not include mail")
         self.assertEqual(set(row), set(connections.entry("x", "mail", "x", "google", "connected")), "the row's shape is every row's")
         for value in (REFRESH, SECRET):
@@ -206,7 +206,7 @@ class Rows(test_broker.Case):
         self.assertNotIn("mail", rows, "the default account has no mailbox here; nick's row stands for mail")
         row = rows["mail.nick"]
         self.assertEqual((row["name"], row["state"], row["as_whom"]), ("Email (nick)", "connected", "nick@example.com"))
-        self.assertEqual(row["detail"], "Email (nick@example.com): connected, read and organise; sending off.")
+        self.assertEqual(row["detail"], "Email (nick@example.com): connected, read, organise and draft; drafts only, never sends (a founder's `bromigos mail switch` sets ask or auto).")
 
     def test_the_store_takes_the_mail_rows(self):
         """The store's allowlist (sessions/connection_feed.py ENTRY) refuses a key it does not know."""

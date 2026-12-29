@@ -47,6 +47,7 @@ FLEET_KEY_RE = re.compile(r"wakes/tick/([1-9][0-9]{0,18})/fleet")
 FLEET_SETS = ("lane", "amd64", "public")
 FLEET_ACTS = ("success", "failure", "skipped", "cancelled")
 MAX_FLEET_RUNNERS = 12
+MAX_LEAD_MAY = 400                 # the stopped tickets a tick says the Lead may move (scripts/agentlib/unstickplan.py MAX_MAY)
 # The event bus (docs/events.md): one thing that happened at an outside source,
 # and what the broker's router did for it (a ticket filed, closed or noted, a
 # money notice, an escalation to the founders), keyed by the alert's own
@@ -65,7 +66,7 @@ KINDS = {"accounts": "accounts", "release": "release", "wakes": "wakes", "events
 # `accounts/<engine>/<account>/<sha256 of the reading>`; a reading that comes
 # back to one the account had before is keyed `…#<seq>`, as the feed's.
 # The engines: each Claude account, the ChatGPT plan (`codex`), each Copilot
-# account and the lab's models (sessions/plans.py, the related change).
+# account and the lab's models (sessions/plans.py).
 USAGE_ENGINES = ("claude", "codex", "copilot", "lab")
 USAGE_KEY_RE = re.compile(r"accounts/(claude|codex|copilot|lab)/([0-9a-z][0-9a-z_-]{0,19})/[0-9a-f]{64}")
 # `release/<repository number>/<release|deploy>/<tag or run id>`.

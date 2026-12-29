@@ -26,7 +26,8 @@ what it is and what "healthy" means for it (docs/projects.md).
         words: [phone, watch face]     # optional: the words it is known by; the lead's grooming settles a tracker item's repository from them
         test: "npm ci && npm test"     # optional: the command that runs its tests, in the sandbox, before the gate
         test_minutes: 15               # optional, with `test`: its time limit (1 to 60, default 15)
-        uncounted:                     # optional: files that do not count toward max_changed_lines (the related change)
+        targeted_test: "npx vitest run {path}"   # optional: how a ghost runs only the tests for what it changed, for its brief
+        uncounted:                     # optional: files that do not count toward max_changed_lines
           apigen:                      # a name of the entry's own
             paths: ["internal/apigen/*.gen.go", "api/templates/**"]
             kind: generated            # generated | lock | golden
@@ -36,7 +37,16 @@ what it is and what "healthy" means for it (docs/projects.md).
           go: "."                      # an ecosystem (go: go.mod, go.sum; pnpm: pnpm-lock.yaml, package.json) and the folder of its lock file
         lab_charts:                    # optional: the lab charts that run an image built from it, and the paths that go into that image
           app-api: ["api/**", "go.sum"]   # a chart of the lab repository (helm/<chart>/values.yaml) -> 1 to 20 globs (docs/plane.md, "Shipping")
+        deployed_paths:                # optional: paths a deploy workflow puts out on its own, whatever `shipped_by` says for the rest
+          deploy-web.yml: ["web/**"]   # a workflow file -> 1 to 20 globs: live once its run on the default branch after the merge succeeded
+        left_on_branch: ["data/refresh: share/catalog.toml"]   # optional: what a workflow leaves on a branch at GitHub for somebody to bring in ("branch: file")
         merge_queue: true              # optional: the coordinator's merge queue serves it; approved, green pull requests are queued, not merged (agentlib/mergequeue.py)
+        forge_review: true             # optional: its ghosts' approved changes go to GitHub through the lab forge (a lab PR, then one pull request; docs/merge-queue.md, "The lab forge's lane")
+        home: github                   # optional: github (the default) | forge: where its code and pull requests live
+        left_on_github: [1]            # optional, with `home: forge`: nothing is to be brought over from GitHub; the open tickets that stay there ([] for none)
+        github_id: 1234567             # optional: GitHub's number of it, for a round in which GitHub doesn't answer
+        lab_checks:                    # optional: the lab forge's checks a commit must pass before it is reviewed (docs/how-it-works.md, "The full suite before review")
+          Unit tests (lab amd64): "bash tests/run_suite.sh tests"   # 1 to 12: the check's job name there -> how the writer runs the same; none: off
 
 `arch` says whether a ghost run for the repository may use the lane that
 lands on either architecture (docs/how-it-works.md, "Lanes and
@@ -44,6 +54,22 @@ architectures"): `any` only once a real model job of it has started its CLI on
 an arm64 machine of the lab (CI alone never starts the CLI). Left
 out, or the file missing or unreadable, it is `amd64`: the run's lane jobs
 ask for the amd64 lane (`AGENT_LANE_AMD64`) once the lab has one.
+
+`home` says where the repository's code and pull requests live: `github`
+(the default), or `forge`, the lab's Forgejo, once it has moved there and
+GitHub holds only a copy. For a moved one everything about a change is on the
+forge: its labels, comments, reviews, checks and merge. One place at a time,
+never both. Set back to `github` it is a move back; the entry is never taken
+out instead. Nothing reads `forge` yet: no entry may say it before the planner
+does (tests/test_projects.py holds that). A reader asks `home(registry, name)`, which says None, not known,
+when this file could not be read: never GitHub, which could be the old copy.
+
+`left_on_github` says that a repository on the forge has nothing to bring over
+from GitHub, for one that was made on the forge or left no work behind: the
+open tickets that stay there, by number, at most MAX_LEFT_THERE. The tick then
+keeps the repository's last row without moving a ticket, unless something
+speaks against it (scripts/reopen.py). It is not for a repository whose tickets
+have to come over.
 
 `sandbox` says which size of work sandbox its model's job asks for
 (docs/how-it-works.md, "Sandbox sizes"): `small` for a repository whose
@@ -57,6 +83,12 @@ has no set for falls back to `standard`.
 out, the gate reads `docs/decisions/` on its default branch, else
 `.agents/decisions/`. A path from the repository's root, at most 120
 characters, no `.` or `..` parts.
+
+`targeted_test` is how a ghost runs only the tests for what it changed (a
+test file or folder in place of `{path}`, or words saying where): one line,
+at most 300 characters, put in the writer's brief as written. The engine
+never runs it; full builds and end-to-end tests are left to CI
+(agentlib/sandboxguard.py).
 
 `test` is the repository's own test command. When it is there, a work run
 runs it on the change in a job of its own before the gate (docs/how-it-works.md,
@@ -93,13 +125,16 @@ from dataclasses import dataclass
 
 from . import decisions as decisions_mod
 from . import globs as globs_mod
-from . import miniyaml
+from . import miniyaml, pullkeys
 from .config import NAME_RE, repo_root
+from .repohome import DEFAULT_HOME, HOMES, ProjectsError, home, home_of, read
 
 __all__ = ["Project", "Registry", "ProjectsError", "parse", "load", "rota", "day_of", "release_desk_item", "is_release_prep", "STATUSES", "HEALTH", "RELEASE_BY", "DAYS", "ROTA_STATUSES",
-           "SHIPPED_BY", "ARCHS", "DEFAULT_ARCH", "trial_refusals"]
+           "SHIPPED_BY", "ARCHS", "DEFAULT_ARCH", "trial_refusals", "HOMES", "DEFAULT_HOME", "home", "load_homes"]
 
 STATUSES = ("active", "maintained", "paused", "retired", "fork", "trial")
+# Nobody works on these: no tick reads them.
+LEFT_ALONE = ("retired", "fork")
 # Only these get a slot in the keeper's rota; paused, retired and forks are
 # listed for people and never looked at by a job. A `trial` repository
 # (business.yml `scope.trial_repos`, docs/how-it-works.md "Trial
@@ -126,7 +161,8 @@ DEFAULT_SANDBOX = "standard"
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 KEYS = ("status", "about", "visibility", "healthy", "release_by", "release_flow", "release_every_days", "release_tool", "release_files",
         "watched_by", "public_rules", "keeper_day", "module", "inferred", "note", "shipped_by", "deploy_workflow", "shipped_where", "arch", "model", "sandbox",
-        "test", "test_minutes", "qa_profile", "qa_image", "uncounted", "decisions", "words", "cache", "lab_charts", "merge_queue")
+        "test", "test_minutes", "targeted_test", "qa_profile", "qa_image", "uncounted", "decisions", "words", "cache", "lab_charts", "merge_queue", "try_url",
+        "forge_review", "deployed_paths", "lab_checks", "home", "github_id", "left_on_branch", "left_on_github")
 # The dependency caches a repository asks for (docs/caches.md): each
 # ecosystem once, with the folder of its lock file. Built from that folder's lock files only, on the
 # default branch, by cache.yml; never by a model's job.
@@ -147,6 +183,7 @@ CODE_SUFFIXES = (".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".r
                  ".rb", ".php", ".cs", ".sh", ".bash", ".zsh", ".lua", ".dart", ".scala", ".sql", ".yml", ".yaml", ".json", ".toml", ".md", ".html", ".css", ".vue",
                  ".svelte")
 MAX_TEST_CHARS = 500
+MAX_TARGETED_CHARS = 300
 DEFAULT_TEST_MINUTES = 15
 # How the session store learns that a project's merged work reached people
 # (agentlib/shipments.py): a published GitHub release (not a draft), or a
@@ -160,10 +197,6 @@ _JOB = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 MAX_PROJECTS = 200
 MAX_RULES = 10
-
-
-class ProjectsError(ValueError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -214,6 +247,31 @@ class Project:
     merge_queue: bool = False
     qa_profile: str = ""
     qa_image: str = ""
+    # How a ghost runs only the tests for what it changed, for its brief; "" for none.
+    targeted_test: str = ""
+    # The running product's address for a change, which the user session
+    # opens before merge (agentlib/usersession.py; docs/how-it-works.md,
+    # "The user session"): {pr}, {sha}, {branch} and {repo} filled in; "" for none.
+    try_url: str = ""
+    # Its ghosts' approved changes go to GitHub through the lab forge (F4,
+    # control#2863; docs/merge-queue.md, "The lab forge's lane"): the run's
+    # finish job records the change on its issue instead of pushing, and the
+    # lab merge queue's lane opens the lab PR, ships one pull request and lands it.
+    forge_review: bool = False
+    # Paths a deploy workflow of its own puts out, whatever `shipped_by` says
+    # for the rest (docs/plane.md, "Shipping"): (("deploy-web.yml", ("brodec.ai/**",)), ...).
+    deployed_paths: tuple = ()
+    # The lab forge's checks a commit must pass before it is reviewed, and how
+    # the writer runs each (control#2863; docs/how-it-works.md, "The full suite
+    # before review"): (("Unit tests (lab amd64)", "bash tests/run_suite.sh tests"), ...). () is off.
+    lab_checks: tuple = ()
+    # Where its code and pull requests live (HOMES).
+    home: str = DEFAULT_HOME
+    github_id: int = 0          # GitHub's number of it; 0: not said
+    # What a workflow leaves on a branch at GitHub for somebody to bring in (the doctor's `left_on_branch`): ((branch, file), ...).
+    left_on_branch: tuple = ()
+    # The open tickets that stay at GitHub, when nothing is to be brought over from there; None: not said, and all of them move.
+    left_on_github: tuple | None = None
 
     @property
     def kept(self) -> bool:
@@ -268,6 +326,17 @@ class Registry:
         """(the repository's test command, its minutes); ("", 0) for none."""
         project = self.get(name)
         return (project.test, project.test_minutes) if project is not None and project.test else ("", 0)
+
+    def targeted_test(self, name: str) -> str:
+        """How a ghost runs only the tests for what it changed ("" for none)."""
+        project = self.get(name)
+        return project.targeted_test if project is not None else ""
+
+    def lab_checks(self, name: str) -> tuple:
+        """((check, the writer's command), ...) a commit must pass on the lab
+        forge before its review, or () when that is off."""
+        project = self.get(name)
+        return project.lab_checks if project is not None else ()
 
     def uncounted(self, name: str) -> tuple:
         """The repository's uncounted entries ({paths, kind, check}), or ()."""
@@ -460,6 +529,10 @@ def _project(name: str, data) -> Project:
         raise ProjectsError(f"{where}: `test_minutes` goes with `test`")
     if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= 60:
         raise ProjectsError(f"{where}.test_minutes must be a whole number from 1 to 60")
+    targeted = data.get("targeted_test", "")
+    if (not isinstance(targeted, str) or len(targeted) > MAX_TARGETED_CHARS or any(c in targeted for c in "\n\r\x00")
+            or targeted != targeted.strip()):
+        raise ProjectsError(f"{where}.targeted_test must be one line of at most {MAX_TARGETED_CHARS} characters")
     qa_profile, qa_image = data.get("qa_profile", ""), data.get("qa_image", "")
     if qa_profile not in ("", "board", "flutter"):
         raise ProjectsError(f"{where}.qa_profile must be board or flutter (or omitted)")
@@ -472,19 +545,54 @@ def _project(name: str, data) -> Project:
         raise ProjectsError(f"{where}.decisions must be a folder's path from the repository's root, like .agents/decisions")
     caches = _caches(data.get("cache", []), f"{where}.cache")
     charts = _lab_charts(data.get("lab_charts", {}), f"{where}.lab_charts")
+    deployed = _deployed_paths(data.get("deployed_paths", {}), f"{where}.deployed_paths")
 
     queue = data.get("merge_queue", False)
     if not isinstance(queue, bool):
         raise ProjectsError(f"{where}.merge_queue must be true or false")
+    forge_review = data.get("forge_review", False)
+    if not isinstance(forge_review, bool):
+        raise ProjectsError(f"{where}.forge_review must be true or false")
+    lab_checks = _lab_checks(data.get("lab_checks", {}), f"{where}.lab_checks")
+    home_ = home_of(where, data)
+    left_there = _left_on_github(data["left_on_github"], f"{where}.left_on_github") if "left_on_github" in data else None
+    if left_there is not None and home_ != "forge":
+        raise ProjectsError(f"{where}: `left_on_github` goes with `home: forge`: nothing is brought over while the repository lives at GitHub")
+    number = data.get("github_id", 0)
+    if "github_id" in data and (type(number) is not int or not 0 < number < 2 ** 53):
+        raise ProjectsError(f"{where}.github_id must be GitHub's number of the repository")
+    try_url = data.get("try_url", "")
+    if try_url != "":
+        from . import usersession
+        if not usersession.valid_template(try_url):
+            raise ProjectsError(f"{where}.try_url must be one http(s) address of at most 300 characters, with only {{pr}}, {{sha}}, {{branch}} and {{repo}} in it")
     words = data.get("words", [])
     if not isinstance(words, list) or len(words) > 40 or any(not isinstance(w, str) or not 2 <= len(w) <= 40 or "\n" in w for w in words):
         raise ProjectsError(f"{where}.words is a list of at most 40 short words or phrases")
     return Project(name, status, about, visibility, tuple(healthy), release_by, flow, every, tuple(watched), tuple(rules), day, module,
                    tuple(inferred), note, tool, tuple(files), shipped_by, workflow, place, arch, model, sandbox, test, minutes, uncounted,
-                   folder.rstrip("/") if isinstance(folder, str) else "", tuple(w.strip().lower() for w in words), caches, charts, queue, qa_profile, qa_image)
+                   folder.rstrip("/") if isinstance(folder, str) else "", tuple(w.strip().lower() for w in words), caches, charts, queue, qa_profile, qa_image,
+                   targeted_test=targeted, try_url=try_url, forge_review=forge_review, deployed_paths=deployed, lab_checks=lab_checks, home=home_, github_id=number,
+                   left_on_branch=_left_on_branch(data.get("left_on_branch", []), f"{where}.left_on_branch"), left_on_github=left_there)
 
 
 MAX_LAB_CHARTS = 20
+MAX_LAB_CHECKS = 12
+
+
+def _lab_checks(value, where: str) -> tuple:
+    """`lab_checks`, as ((job name, the writer's command), ...): never an
+    empty mapping written out, which would read as on and ask for nothing."""
+    if value == {}:
+        return ()
+    if not isinstance(value, dict) or len(value) > MAX_LAB_CHECKS:
+        raise ProjectsError(f"{where} maps 1 to {MAX_LAB_CHECKS} check names to how the writer runs them")
+    for name, command in value.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ()._-]{0,79}", name):
+            raise ProjectsError(f"{where}: {name!r} is not a check's job name")
+        if not isinstance(command, str) or not 1 <= len(command) <= 200 or "\n" in command or "`" in command:
+            raise ProjectsError(f"{where}.{name} is the one line that runs it, at most 200 characters")
+    return tuple(value.items())
 
 
 def _lab_charts(value, where: str) -> tuple:
@@ -501,6 +609,58 @@ def _lab_charts(value, where: str) -> tuple:
             raise ProjectsError(f"{where}.{chart} must be 1 to 20 valid globs")
         found.append((str(chart), tuple(paths)))
     return tuple(found)
+
+
+MAX_LEFT = 5
+
+
+def _left_on_branch(value, where: str) -> tuple:
+    """`left_on_branch:` read strictly: 1 to MAX_LEFT lines "branch: file", each an exact name, no line twice."""
+    found = []
+    for line in _list(value, where):
+        branch, colon, path = str(line).partition(": ")
+        if not colon or "/" not in path or any(len(part) > 200 or not _RELEASE_PATH.match(part) or {".", ".."} & set(part.split("/")) for part in (branch, path)):
+            raise ProjectsError(f"{where}: {str(line)[:60]!r} is not `branch: file`, an exact branch and the exact path of a file in a folder")
+        found.append((branch, path))
+    if len(found) > MAX_LEFT or len(set(found)) != len(found):
+        raise ProjectsError(f"{where} lists at most {MAX_LEFT}, each once")
+    return tuple(found)
+
+
+MAX_LEFT_THERE = 3
+
+
+def _left_on_github(value, where: str) -> tuple:
+    """`left_on_github:` read strictly: a list of at most MAX_LEFT_THERE numbers of GitHub's, each once; empty for none. The
+    file says it in a list always, so that "none" is written out and never the lack of an answer."""
+    if not isinstance(value, list) or not all(type(number) is int and 0 < number < pullkeys.FIRST - 1 for number in value):
+        raise ProjectsError(f"{where} is a list of the open tickets that stay at GitHub, by their numbers there, or [] for none")
+    if len(value) > MAX_LEFT_THERE or len(set(value)) != len(value):
+        raise ProjectsError(f"{where} lists at most {MAX_LEFT_THERE}, each once: with more, its tickets are to be brought over")
+    return tuple(sorted(value))
+
+
+MAX_DEPLOYED = 5
+
+
+def _deployed_paths(value, where: str) -> tuple:
+    """`deployed_paths:` read strictly: a mapping of a workflow file's name
+    to the globs of the paths its successful run on the default branch puts
+    out (1 to 20, valid), at most MAX_DEPLOYED workflows. 2026-12-16: brodec
+    ships by release, but brodec.ai deploys on every merge (deploy-web.yml),
+    and its site changes waited at the publish for the next app release."""
+    if not isinstance(value, dict) or len(value) > MAX_DEPLOYED:
+        raise ProjectsError(f"{where} must map at most {MAX_DEPLOYED} workflow files to the paths each deploys")
+    found = []
+    for workflow, paths in value.items():
+        if not isinstance(workflow, str) or not _WORKFLOW.match(workflow):
+            raise ProjectsError(f"{where}: {str(workflow)[:40]} is not a workflow file's name, like deploy.yml")
+        paths = _list(paths, f"{where}.{workflow}")
+        if not 1 <= len(paths) <= 20 or not all(isinstance(p, str) and len(p) <= 200 and globs_mod.valid(p) for p in paths):
+            raise ProjectsError(f"{where}.{workflow} must be 1 to 20 valid globs")
+        found.append((workflow, tuple(paths)))
+    return tuple(found)
+
 
 def _caches(value, where: str) -> tuple:
     """`cache:` read strictly: a mapping of ecosystem to the folder that holds
@@ -535,6 +695,9 @@ def parse(text: str) -> Registry:
     if len(set(lowered)) != len(lowered):
         raise ProjectsError("projects.yml: a repository is listed twice (names are compared without case)")
     registry = Registry(tuple(_project(name, entry) for name, entry in projects.items()))
+    numbers = [project.github_id for project in registry.projects if project.github_id]
+    if len(set(numbers)) != len(numbers):
+        raise ProjectsError("projects.yml: two entries have the same `github_id`")
     for project in registry.projects:
         if project.release_tool and registry.get(project.release_tool) is None:
             raise ProjectsError(f"projects.{project.name}.release_tool names no project in this file: {project.release_tool}")
@@ -561,6 +724,14 @@ def load(path: str | None = None) -> Registry | None:
         return None
     with open(path, encoding="utf-8") as handle:
         return parse(handle.read())
+
+
+def load_homes(path: str | None = None) -> Registry:
+    """projects.yml for `home`, all of it checked: as agentlib/repohome.py's,
+    which reads that field alone, but a key nobody knows raises too, so a
+    misspelt `home` is never taken for none."""
+    text = read(path or os.path.join(repo_root(), "projects.yml"))
+    return Registry(()) if text is None else parse(text)
 
 
 def rota(registry: Registry) -> dict[str, tuple[str, ...]]:

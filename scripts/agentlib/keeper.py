@@ -42,8 +42,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-__all__ = ["TITLE", "BODY", "MONTHS", "VERDICTS", "BY", "LANES", "KIND", "PROVENANCE", "card_ok", "key", "window", "comment", "lines", "latest",
+__all__ = ["TITLE", "BODY", "MONTHS", "VERDICTS", "BY", "LANES", "KIND", "PROVENANCE", "card_ok", "key", "window", "words_read", "comment", "read_comment", "lines", "reads", "latest",
            "owner_reason", "never_reason", "line_shape", "evidence_ref", "words_of", "overlap", "evidence_for", "settled_words", "agent_words",
+           "intake_words", "INTAKE_UNDO",
            "card_line", "settles_refs", "settles_check"]
 
 TITLE = "Keeper"
@@ -51,7 +52,8 @@ BODY = ("The card keeper's verdicts (docs/lead.md, \"Keeping the cards true\"): 
         "written by the tick before the card or the item changes. Written by the tick only. Do not edit.")
 MONTHS = 2
 VERDICTS = ("done", "agent", "owner", "not_yet")
-BY = ("lead", "fact", "settles", "rule")
+# `intake`: a member's intake proposal VECTOR accepted by code (keepplan `accept_intake`).
+BY = ("lead", "fact", "settles", "rule", "intake")
 # Whose lane a card the owner needn't hold goes to: the coordinator's, the
 # lead's (a proposal only: the lead accepts or declines routine proposals),
 # or a person who took it already (a fact).
@@ -67,9 +69,21 @@ _TRACKER_CARD = r"[A-Z0-9]{1,12}-[0-9]{1,9}"
 CARD_RE = re.compile(rf"(?:{_GITHUB_CARD}|{_TRACKER_CARD})")
 KEY_RE = re.compile(rf"keep/({_GITHUB_CARD}|{_TRACKER_CARD})/([0-9]{{8}}T[0-9]{{2}})")
 _EVIDENCE = re.compile(rf"(?:{_GITHUB_CARD}|{_TRACKER_CARD})")
-_LINE = re.compile(rf"\A<!-- agent-keep card=({_GITHUB_CARD}|{_TRACKER_CARD}) verdict=(done|agent|owner|not_yet) by=(lead|fact|settles|rule) "
+_LINE = re.compile(rf"\A<!-- agent-keep card=({_GITHUB_CARD}|{_TRACKER_CARD}) verdict=(done|agent|owner|not_yet) by=(lead|fact|settles|rule|intake) "
                    rf"evidence=({_GITHUB_CARD}|{_TRACKER_CARD}|-) lane=(coordinator|lead|person|queue|-) request=([0-9a-f]{{32}}|-) run=([0-9]{{1,15}}) -->"
                    r"\n([^\n]{0,400})")
+# A reading that changed nothing (2026-12-22), in the same ledger: `split`, the two models differ; `unread`, one of them gave
+# no answer that can be used; `same`, it says what the card's last line says; `refused`, code did not take it. `read` is
+# what was read (`words_read`), "-" when the card changed after it. Until then such a reading was only in the lead's own log,
+# so the card came back an hour later as one never read: one was read 47 times in a week, 735 of 1,059 readings were
+# of a card read in the last 24 hours.
+READ_OUTCOMES = ("split", "unread", "same", "refused")
+_READ = re.compile(rf"\A<!-- agent-keep-read card=({_GITHUB_CARD}|{_TRACKER_CARD}) outcome=(split|unread|same|refused) read=([0-9a-f]{{16}}|-) request=([0-9a-f]{{32}}|-) run=([0-9]{{1,15}}) -->"
+                   r"\n([^\n]{0,400})")
+# How the keeper says that one fact would settle a card (lead/keeping.py): the question on the ticket.
+ONE_FACT = "Waits for one fact:"
+# A verdict the lead's best model gave after the two readings differed twice on the same words: under the ledger's line.
+_SETTLED = re.compile(r"\n<!-- agent-keep-settled read=([0-9a-f]{16})(?: sided=(own|other|neither))? -->")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _EDIT_SLACK_SECONDS = 2
 
@@ -102,22 +116,39 @@ def clean_line(text, most: int = MAX_LINE) -> str:
     return " ".join(text.split())[:most]
 
 
-def comment(card: str, verdict: str, by: str, evidence: str, lane: str, request_id: str, run: int, line: str) -> str:
-    """One line of the Keeper ledger."""
+def words_read(card: dict) -> str:
+    """What a reading reads of a card, as 16 hex: the same while its title,
+    its text and its lane are the same."""
+    import hashlib
+    parts = (str(card.get("title") or ""), str(card.get("text") or ""), str(card.get("lane_now") or ""))
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def comment(card: str, verdict: str, by: str, evidence: str, lane: str, request_id: str, run: int, line: str, settled: str = "", sided: str = "") -> str:
+    """One line of the Keeper ledger; `settled` (`words_read`), when the
+    lead's best model decided after two readings differed twice; `sided`,
+    which of the two it took, when one was its own."""
+    if (settled and not re.fullmatch(r"[0-9a-f]{16}", settled)) or sided not in ("", "own", "other", "neither") or (sided and not settled):
+        raise ValueError("bad Keeper ledger line")
     if (not card_ok(card) or verdict not in VERDICTS or by not in BY or (evidence and not _EVIDENCE.fullmatch(evidence))
             or (lane and lane not in LANES) or (request_id and not re.fullmatch(r"[0-9a-f]{32}", request_id))
             or (verdict == "agent") != bool(lane) or (verdict == "done" and not evidence)):
         raise ValueError("bad Keeper ledger line")
     return (f"<!-- agent-keep card={card} verdict={verdict} by={by} evidence={evidence or '-'} lane={lane or '-'} request={request_id or '-'} "
-            f"run={int(run)} -->\n{clean_line(line)}")
+            f"run={int(run)} -->\n{clean_line(line)}"
+            + (f"\n<!-- agent-keep-settled read={settled}{f' sided={sided}' if sided else ''} -->\nThe two readings differed twice; the lead's best model read both answers and decided." if settled else ""))
 
 
-def lines(comments: list, author: str) -> list:
-    """Every well-formed line written by `author` and never edited, oldest
-    first: {card, verdict, by, evidence, lane, request, run, at, line}. A
-    card may have several (one per reading that changed something); the
-    newest is what holds (`latest`). Whether the run that wrote a line
-    checks out is the caller's to ask."""
+def read_comment(card: str, outcome: str, read: str, request_id: str, run: int, line: str) -> str:
+    """The ledger's line of a reading that changed nothing."""
+    if not card_ok(card) or outcome not in READ_OUTCOMES or (read and not re.fullmatch(r"[0-9a-f]{16}", read)) or (request_id and not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+        raise ValueError("bad Keeper ledger line")
+    return f"<!-- agent-keep-read card={card} outcome={outcome} read={read or '-'} request={request_id or '-'} run={int(run)} -->\n{clean_line(line)}"
+
+
+def _written(comments: list, author: str, shape) -> list:
+    """[(the match, when)] of the ledger's comments of this shape by
+    `author`, never edited."""
     from . import markers
     out = []
     for entry in comments:
@@ -130,14 +161,37 @@ def lines(comments: list, author: str) -> list:
             at = markers.parse_time(created)
         except (TypeError, ValueError):
             continue
-        match = _LINE.match(str(entry.get("body") or "").replace("\r\n", "\n"))
-        if not match:
-            continue
+        match = shape.match(str(entry.get("body") or "").replace("\r\n", "\n"))
+        if match:
+            out.append((match, at))
+    return out
+
+
+def reads(comments: list, author: str) -> list:
+    """The readings that changed nothing, oldest first: {card, outcome,
+    read, request, run, at, line}."""
+    out = [{"card": match.group(1), "outcome": match.group(2), "read": "" if match.group(3) == "-" else match.group(3),
+            "request": "" if match.group(4) == "-" else match.group(4), "run": int(match.group(5)), "at": at, "line": clean_line(match.group(6))} for match, at in _written(comments, author, _READ)]
+    out.sort(key=lambda line: line["at"])
+    return out
+
+
+def lines(comments: list, author: str) -> list:
+    """Every well-formed line written by `author` and never edited, oldest
+    first: {card, verdict, by, evidence, lane, request, run, at, line,
+    settled, sided}. A
+    card may have several (one per reading that changed something); the
+    newest is what holds (`latest`). Whether the run that wrote a line
+    checks out is the caller's to ask."""
+    out = []
+    for match, at in _written(comments, author, _LINE):
         verdict, evidence, lane = match.group(2), "" if match.group(4) == "-" else match.group(4), "" if match.group(5) == "-" else match.group(5)
         if (verdict == "agent") != bool(lane) or (verdict == "done" and not evidence):
             continue
         out.append({"card": match.group(1), "verdict": verdict, "by": match.group(3), "evidence": evidence, "lane": lane,
-                    "request": "" if match.group(6) == "-" else match.group(6), "run": int(match.group(7)), "at": at, "line": clean_line(match.group(8))})
+                    "request": "" if match.group(6) == "-" else match.group(6), "run": int(match.group(7)), "at": at, "line": clean_line(match.group(8)),
+                    "settled": settled.group(1) if (settled := _SETTLED.match(match.string, match.end())) else "",
+                    "sided": (settled.group(2) or "") if settled else ""})
     out.sort(key=lambda line: line["at"])
     return out
 
@@ -285,18 +339,41 @@ def settled_words(evidence: str, line: str, by: str) -> str:
     return f"Settled by {evidence}: {why}. The keeper re-read this card and checked that {evidence} is merged. Reopen it if not."
 
 
-def agent_words(lane: str, line: str) -> str:
-    """The comment a card handed on gets."""
-    return f"Moved off the owner's list to {_LANE_WORDS.get(lane, lane)}: {clean_line(line).rstrip('.')}."
+def agent_words(lane: str, line: str, was: str = "") -> str:
+    """The comment a card handed on gets. `was`: the lane it left, when
+    that was not the owner's list."""
+    whence = f"{_LANE_WORDS.get(was, was)}'s lane" if was else "the owner's list"
+    return f"Moved off {whence} to {_LANE_WORDS.get(lane, lane)}: {clean_line(line).rstrip('.')}."
 
 
-def card_line(verdict: str, line: str) -> str:
+INTAKE_UNDO = ("A founder undoes it in one click: move this item to Cancelled, and it is closed as declined (with any issue a ghost "
+               "was given for it).")
+
+
+def intake_words(line: str) -> str:
+    """The note on an intake proposal VECTOR accepted by code."""
+    return f"VECTOR accepted (by code): {clean_line(line).rstrip('.')}. {INTAKE_UNDO}"
+
+
+def item_key(verdict: str, at: datetime) -> str:
+    """The key of the comment a verdict leaves on a tracker item."""
+    return f"keep/{verdict}/{window(at, 1)}"
+
+
+def asks_a_fact(verdict: str, line) -> bool:
+    """Is this the one question that settles a card (ONE_FACT)? It is
+    asked on the ticket itself."""
+    return verdict == "not_yet" and str(line or "").startswith(ONE_FACT) and str(line).rstrip().endswith("?")
+
+
+def card_line(verdict: str, line: str, most: int = 160) -> str:
     """The card's own words after a verdict that keeps it (`owner`,
-    `not_yet`), at most 160 characters: what a screen shows first."""
-    text = clean_line(line, 160)
+    `not_yet`), at most 160 characters: what a screen shows first. On the
+    ticket itself a question is whole."""
+    text = clean_line(line, most)
     if verdict == "not_yet":
         text = text if text.lower().startswith("not yet") else f"Not yet: {text[0].lower() + text[1:] if text[1:2].islower() else text}"
-    return clean_line(text, 160)
+    return clean_line(text, most)
 
 
 # ------------------------------------------------------------ "Also settles"

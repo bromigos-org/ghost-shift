@@ -1,5 +1,5 @@
 """The event bus's alerting policies, wired by the system (docs/events.md,
-"What the system sets up"; the related change).
+"What the system sets up").
 
 The Pub/Sub plumbing is infrastructure, and for a company whose project the
 lab manages (`managed: lab`) its infrastructure as code is its file in the
@@ -25,7 +25,7 @@ custom role's `monitoring.alertPolicies.update`):
     labelled `events: off` is left alone; `flapping` is never inferred.
 
 A company with its own infrastructure as code (`managed: external`, like
-EXAMPLECO) wires its policies there, and the broker leaves its project alone.
+NORTHWIND) wires its policies there, and the broker leaves its project alone.
 Every step is one log line (`event_setup`) with fixed words and short names.
 Standard library only.
 """

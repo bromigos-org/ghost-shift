@@ -229,15 +229,26 @@ def _first_starts(conn, tenant, session_ids: list) -> dict:
         (tenant.id, session_ids)).fetchall())
 
 
+STATE_FIELDS = ("lane", "next_actor", "waiting_on", "flow_step", "origin", "phrase")
+
+
 def _states(conn, tenant, session_ids: list) -> dict:
-    """Each session's states in order: {session_id: [(time, payload)]}."""
+    """Each session's states in order: {session_id: [(time, what it said)]}, with only what is read here of it
+    (STATE_FIELDS; of its phrase, whether it is queued). Whole payloads of a week's states, twice for one answer, were
+    most of what this answer took of the store's memory (2026-12-22). One dict for all states that said the same."""
     out: dict = {}
+    said: dict = {}
     if not session_ids:
         return out
-    for session_id, occurred, payload in conn.execute(
-            "SELECT session_id, occurred_at, payload FROM event WHERE tenant_id = %s AND session_id = ANY(%s) AND type = 'state.changed' "
-            "ORDER BY session_id, seq", (tenant.id, session_ids)).fetchall():
-        out.setdefault(session_id, []).append((occurred, payload or {}))
+    for session_id, occurred, *fields in conn.execute(
+            "SELECT session_id, occurred_at, payload->>'lane', payload->>'next_actor', payload->>'waiting_on', payload->>'flow_step', "
+            "payload->>'origin', CASE WHEN starts_with(payload->>'phrase', 'Queued') THEN 'Queued' END "
+            "FROM event WHERE tenant_id = %s AND session_id = ANY(%s) AND type = 'state.changed' "
+            "ORDER BY session_id, seq", (tenant.id, session_ids)):
+        key = tuple(fields)
+        if key not in said:
+            said[key] = {name: value for name, value in zip(STATE_FIELDS, key) if value is not None}
+        out.setdefault(session_id, []).append((occurred, said[key]))
     return out
 
 
@@ -261,11 +272,11 @@ def waits_between(states: list, start: datetime, end: datetime) -> dict | None:
 
 
 def _sessions(conn, tenant, session_ids: list) -> dict:
-    """{session_id: (short_id, kind, title, ghost id, work origin, snapshot)}."""
+    """{session_id: (short_id, kind, title, ghost id, work origin)}."""
     if not session_ids:
         return {}
     return {row[0]: row[1:] for row in conn.execute(
-        "SELECT s.id, s.short_id, s.kind, w.title, s.ghost->>'id', w.origin, s.snapshot FROM session s "
+        "SELECT s.id, s.short_id, s.kind, w.title, s.ghost->>'id', w.origin FROM session s "
         "JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id WHERE s.tenant_id = %s AND s.id = ANY(%s)", (tenant.id, session_ids)).fetchall()}
 
 
@@ -301,7 +312,8 @@ def _flow(conn, tenant, window: Window, item) -> dict:
         "SELECT DISTINCT session_id FROM event WHERE tenant_id = %s AND type = 'pr.merged' AND occurred_at >= %s AND occurred_at <= %s",
         (tenant.id, window.start, window.now)).fetchall()]
     everyone = sorted({s for found in worked.values() for s in found} | set(merged))
-    latest = {s: found[-1][1] for s, found in _states(conn, tenant, everyone).items() if found}
+    states_of = _states(conn, tenant, everyone)
+    latest = {s: found[-1][1] for s, found in states_of.items() if found}
     step = {s: p.get("flow_step") for s, p in latest.items()}
     known = any(v for v in step.values())
     series = []
@@ -310,8 +322,25 @@ def _flow(conn, tenant, window: Window, item) -> dict:
         series.append({"at": key.isoformat(), "company": tenant.slug, "partial": window.partial(key), "worked_on": listed([item(s) for s in found]),
                        "fully_done": listed([item(s) for s in found if step.get(s) == "live"])})
     middle = {name: [item(s) for s in everyone if step.get(s) == name] for name in FLOW_MIDDLE}
+    # Since when each waits at its step: the first of its latest states that all say that step.
+    since: dict = {}
+    for s, found in states_of.items():
+        here = step.get(s)
+        if here not in FLOW_MIDDLE:
+            continue
+        for occurred, payload in reversed(found):
+            if payload.get("flow_step") != here:
+                break
+            since[s] = occurred
+    oldest = {}
+    for name in FLOW_MIDDLE:
+        waiting = [(since[s], s) for s in everyone if step.get(s) == name and s in since]
+        if waiting:
+            at, s = min(waiting)
+            # `_at` keeps the full time for comparing across companies; the answer drops it
+            oldest[name] = {"since": iso(at), "item": item(s), "_at": at}
     every_worked = sorted({s for found in worked.values() for s in found})
-    return {"known": known, "series": series, "middle": middle, "worked_on": [item(s) for s in every_worked],
+    return {"known": known, "series": series, "middle": middle, "oldest": oldest, "worked_on": [item(s) for s in every_worked],
             "fully_done": [item(s) for s in every_worked if step.get(s) == "live"]}
 
 
@@ -436,7 +465,7 @@ def _origins(conn, tenant, started: list, info: dict, states: dict) -> dict:
             if item_.get("ref"):
                 by_ref[item_["ref"]] = item_
     for session_id in started:
-        short, kind, title, _ghost, work_origin, _snap = info[session_id]
+        short, kind, title, _ghost, work_origin = info[session_id]
         said = next((p.get("origin") for _at, p in reversed(states.get(session_id, [])) if p.get("origin")), None)
         origin = said or (work_origin if work_origin != "owner" else None)
         entry = session_item(tenant.slug, session_id, short, title, kind)
@@ -788,6 +817,20 @@ def fleet_block(rows: list, now: datetime) -> dict:
 FLEET_SET_ORDER = {"lane": 0, "amd64": 1, "public": 2}
 
 
+def with_pools(block: dict, reader, now: datetime) -> dict:
+    """Each company's row of the fleet block gains `pools` (docs/sessions.md,
+    "The fleet"): its runner pools now, jobs running and waiting for a machine,
+    from the lab (labpools.py); `state: unavailable` with a reason when the
+    store does not read them, never zeros."""
+    rows = block.get("by_company") or []
+    # Every company's pools at once: one wait for all of them (labpools.READ_SECONDS), never one after another.
+    read = reader.read_all([row["company"] for row in rows], now) if reader is not None else {}
+    for row in rows:
+        row["pools"] = read.get(row["company"]) or {
+            "state": "unavailable", "reason": "This store is not set to read the lab's runner pools (`lab_pools` in its configuration).", "pools": []}
+    return block
+
+
 def _shipped(conn, tenant, window: Window, merged: list, item) -> dict:
     """Of the work merged in the window, what reached people: each merged
     pull request's first release or deploy (sources.py) that carried it, by
@@ -897,7 +940,7 @@ def _merge_waits(entries: list) -> dict:
     return total
 
 
-def stats(pool, tenants: list, sub: str | None, now: datetime, days: int, bucket: str, requests_of) -> dict:
+def stats(pool, tenants: list, sub: str | None, now: datetime, days: int, bucket: str, requests_of, lab_pools=None) -> dict:
     """`GET /v1/stats` over `tenants` ([(Tenant, role)]): each company read
     under its own row-level security, side by side."""
     parts = []
@@ -1057,12 +1100,13 @@ def stats(pool, tenants: list, sub: str | None, now: datetime, days: int, bucket
                               "matched, and whether the lead answers that kind by itself (on: his switch)"},
         # The fleet row (docs/sessions.md, "The fleet"): the work slots, the
         # runs on each runner set and the last two hours of ticks, per company and summed.
-        "fleet": fleet_block([p["fleet"] for p in parts], now),
+        # With each company's runner pools now (labpools.py), when the store reads the lab's.
+        "fleet": with_pools(fleet_block([p["fleet"] for p in parts], now), lab_pools, now),
         # The card keeper (docs/sessions.md, "The card keeper"): the owner's
         # cards opened, resolved as already done, taken by someone else,
         # truly his, parked, and how long a true owner card waits.
         "keeper": _keeper_block(parts),
-        # Worked on -> fully done, and the stuck middle by step (the related change).
+        # Worked on -> fully done, and the stuck middle by step.
         "flow": _flow_block(parts),
     }
 
@@ -1077,6 +1121,9 @@ def _flow_block(parts: list) -> dict:
         "rate": {"fully_done": len(done), "worked_on": len(worked), "rate": rate(len(done), len(worked)),
                  "basis": "of the work sessions a ghost started in the window, how many are fully done now"},
         "middle": {name: listed([x for p in parts for x in p["flow"]["middle"][name]]) for name in FLOW_MIDDLE},
+        # The longest wait at each step, every company's together: since when, and which.
+        "oldest": {name: {k: v for k, v in min(found, key=lambda o: o["_at"]).items() if k != "_at"} for name in FLOW_MIDDLE
+                   if (found := [p["flow"]["oldest"][name] for p in parts if name in p["flow"].get("oldest", {})])},
         "basis": "worked on: a work session a ghost started in the bucket (an attempt.started that is not a review's), each once per bucket; "
                  "fully done: of those, the ones whose latest state says flow_step live: the change runs where its repository's release flow "
                  "puts it and its Done when passed there, or cannot be checked. The middle: the sessions of the window whose latest state "
@@ -1142,10 +1189,12 @@ class Cache:
         self._kept: dict = {}
         self._lock = threading.Lock()
 
-    def get(self, key):
+    def get(self, key, seconds: float | None = None):
+        """The answer kept for `key` if younger than `seconds` (the cache's
+        own age when not given): a slower read may keep its answer longer."""
         with self._lock:
             found = self._kept.get(key)
-            if found is None or self.clock() - found[0] >= self.seconds:
+            if found is None or self.clock() - found[0] >= (self.seconds if seconds is None else seconds):
                 return None
             return found[1]
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -73,7 +74,9 @@ class TheArm(Case):
             return work.writer_arm(data, work.prior_of(data), harness)
 
         self.assertEqual(arm(inputs()), ("resumed", "ok"))
-        self.assertEqual(arm(inputs(issue=9)), ("cold", "coin"), "odd numbers are the cold arm")
+        self.assertEqual(arm(inputs(issue=9)), ("resumed", "ok"), "the trial ended 2026-12-14: odd numbers resume too")
+        with mock.patch.object(work, "COLD_ARM", True):
+            self.assertEqual(arm(inputs(issue=9)), ("cold", "coin"), "switched back on, odd numbers are the cold arm")
         self.assertEqual(arm(inputs(family="gpt"), "codex"), ("resumed", "ok"))
         self.assertEqual(arm(inputs(family="gpt"), "opencode"), ("resumed", "ok"), "GPT through OpenCode too")
         self.assertEqual(arm(inputs(family="lab"), "opencode"), ("resumed", "ok"))
@@ -103,6 +106,8 @@ class KeptAndRestored(Case):
         ((text, resume),) = calls
         self.assertEqual(resume, SESSION)
         self.assertTrue(text.startswith("Output directory (OUT): /o\n\n" + work.RESUMED_WORDS), "OUT stays the first line")
+        self.assertIn("continues your own conversation", text)
+        self.assertNotIn("new attempt", text)
         self.assertTrue(text.endswith("the findings"))
         restored = os.path.join(self.home, ".claude", "projects", "-tmp-agent-area-repo", f"{SESSION}.jsonl")
         with open(restored, encoding="utf-8") as handle:
@@ -145,6 +150,7 @@ class KeptAndRestored(Case):
         for over in ({"limited": True}, {"killed": True}, {"subtype": "timeout"}):
             self.assertFalse(work.resume_refused({"ok": False, "turns": None, **over}), over)
 
+    @mock.patch.object(work, "COLD_ARM", True)
     def test_the_cold_arm_and_other_reasons_say_why(self):
         self.keep()
         for data, harness, why in ((inputs(issue=9), "claude", "coin"), (inputs(family="lab"), "opencode", "family"), (inputs(session=False), "claude", "none")):
@@ -226,6 +232,62 @@ class Codex(Case):
         _result, writer = work.session_writer(inputs(family="gpt"), "codex", call, "Output directory (OUT): /o\n\np", self.checkout, "gateway-key")
         self.assertEqual((calls, writer["state"]), ([self.THREAD], "resumed"))
         self.assertTrue(os.path.isfile(os.path.join(self.home, ".codex", "sessions", "2026", "12", "01", f"rollout-2026-12-01T09-59-28-{self.THREAD}.jsonl")))
+
+    FORKED, AGAIN = "01a232c2-fa13-7b02-b7ce-5edd4723fe3f", "01a232c2-fa13-7b02-b7ce-5edd4723fe40"
+
+    def fork(self, thread, parent, more=""):
+        self.rollout(self.home, thread, json.dumps({"ordinal": 14, "type": "session_meta", "payload": {
+            "id": thread, "forked_from_id": parent, "forked_from_ordinal_exclusive": 14}}) + "\n" + more)
+
+    def files(self):
+        return {name: pathlib.Path(at, name).read_text() for at, _dirs, names in os.walk(os.path.join(self.home, ".codex")) for name in names}
+
+    def test_a_fork_is_kept_with_the_sessions_it_goes_on_from(self):
+        # Measured with Codex 0.180.0: a fork's file holds its own lines alone, and names the session and the line it left.
+        self.rollout(self.home, self.THREAD)
+        self.fork(self.FORKED, self.THREAD)
+        self.fork(self.AGAIN, self.FORKED)
+        before = self.files()
+        self.assertEqual(len(before), 3)
+        self.assertEqual(work.save_session(inputs(round_=1, family="gpt"), self.home, self.checkout, self.AGAIN, "gateway-key", "codex"), "yes")
+        shutil.copy(work.temp(work.SESSION_TAR), work.temp(work.SESSION_IN))
+        shutil.rmtree(self.home)
+        self.assertEqual(work.restore_session(inputs(family="gpt"), self.home, self.checkout, "codex"), (self.AGAIN, ""))
+        self.assertEqual(self.files(), before, "each back in its own place")
+
+    def test_a_fork_whose_parent_is_gone_or_goes_in_a_ring_is_not_kept(self):
+        def keep():
+            return work.save_session(inputs(round_=1, family="gpt"), self.home, self.checkout, self.FORKED, "gateway-key", "codex")
+
+        self.fork(self.FORKED, self.THREAD)
+        self.assertEqual(keep(), "no")
+        self.fork(self.THREAD, self.FORKED)
+        self.assertEqual(keep(), "no")
+        self.rollout(self.home, self.THREAD, text='{"env":"LAB_GATEWAY_KEY=gateway-key"}\n')
+        self.assertEqual(keep(), "scrubbed", "a credential in an earlier part counts too")
+        self.rollout(self.home, self.THREAD, text="x" * 300)
+        with mock.patch.object(work, "MAX_SESSION_BYTES", 350):
+            self.assertEqual(keep(), "large", "the parts count together")
+
+    def test_a_fork_that_holds_its_whole_history_needs_no_other_file(self):
+        # Codex before it numbered its lines.
+        self.rollout(self.home, self.FORKED, json.dumps({"type": "session_meta", "payload": {"id": self.FORKED, "forked_from_id": self.THREAD}}) + "\n")
+        self.assertEqual(work.save_session(inputs(round_=1, family="gpt"), self.home, self.checkout, self.FORKED, "gateway-key", "codex"), "yes")
+
+    def test_a_kept_part_goes_nowhere_but_where_codex_keeps_sessions(self):
+        self.rollout(self.home, self.THREAD)
+        self.fork(self.FORKED, self.THREAD)
+        self.assertEqual(work.save_session(inputs(round_=1, family="gpt"), self.home, self.checkout, self.FORKED, "gateway-key", "codex"), "yes")
+        for place in ("../../escape.jsonl", ".bashrc", ".codex/config.toml", 7):
+            folder = os.path.join(self.tmp.name, "changed")
+            shutil.rmtree(folder, ignore_errors=True)
+            work.handoff.unpack(work.temp(work.SESSION_TAR), folder)
+            with open(os.path.join(folder, work.SESSION_META)) as handle:
+                meta = json.load(handle)
+            with open(os.path.join(folder, work.SESSION_META), "w") as handle:
+                json.dump({**meta, "parents": [place]}, handle)
+            work.handoff.pack(folder, work.temp(work.SESSION_IN))
+            self.assertEqual(work.restore_session(inputs(family="gpt"), self.home, self.checkout, "codex"), ("", "error"), place)
 
     def test_the_gateway_key_in_a_rollout_keeps_nothing(self):
         self.rollout(self.home, self.THREAD, text='{"env":"LAB_GATEWAY_KEY=gateway-key"}\n')

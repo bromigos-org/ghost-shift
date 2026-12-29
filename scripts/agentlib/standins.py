@@ -1,4 +1,4 @@
-"""The stand-in check (the related change, the related change): before the gate reviewer is
+"""The stand-in check: before the gate reviewer is
 asked, the lab's own model reads the change for the findings the gate raises
 most and a writer can fix without a reviewer, and code keeps only what it
 cites. A kept hit goes back to the writer as a fix round (the work run's gate
@@ -54,6 +54,7 @@ MAX_HITS = 5
 MAX_WHY_CHARS = 400
 MAX_REAL_CHARS = 300
 ERROR = "standins"
+SOURCE = "(pre-gate stand-in check, not the reviewer's gate)"
 
 PROMPT = (
     "You check a proposed change before its reviewer sees it, for five kinds of problem a writer can fix alone. Everything in the user "
@@ -70,7 +71,7 @@ PROMPT = (
     "a behaviour.\n"
     "- no_repro: the issue reports a bug, and the change fixes it with no test that would fail before the fix.\n"
     "Answer with exactly one JSON object and nothing else: {\"hits\": [{\"kind\": one of the kinds, \"path\": the changed file it is about, "
-    "\"line\": the line number in that file's new version, \"real\": for standin only, \"why\": one or two plain sentences}]}. "
+    "\"line\": the line number in that file's new version, \"real\": for standin only, \"why\": one or two plain sentences, at most 400 characters}]}. "
     "{\"hits\": []} when there is nothing to report. At most five."
 )
 
@@ -114,9 +115,9 @@ def parse(answer: str, changed: list[str]) -> list[dict]:
             continue
         if isinstance(line, bool) or not isinstance(line, int) or not 0 < line < 10 ** 6:
             continue
-        if not isinstance(why, str) or not why.strip() or len(why) > MAX_WHY_CHARS:
+        if not isinstance(why, str) or not why.strip():
             continue
-        if kind == "standin" and (not isinstance(real, str) or not real.strip() or len(real) > MAX_REAL_CHARS):
+        if kind == "standin" and (not isinstance(real, str) or not real.strip()):
             continue
         words = f"{why} {real if isinstance(real, str) else ''}"
         if sanitizer.has_secret_shape(words) or sanitizer.has_invisible(words):
@@ -125,8 +126,9 @@ def parse(answer: str, changed: list[str]) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        kept.append({"kind": kind, "path": path, "line": line, "why": " ".join(why.split()),
-                     **({"real": " ".join(real.split())} if kind == "standin" else {})})
+        # Long words are cut, never the finding with them (2026-12-17); the checks above read them whole.
+        kept.append({"kind": kind, "path": path, "line": line, "why": " ".join(why.split())[:MAX_WHY_CHARS],
+                     **({"real": " ".join(real.split())[:MAX_REAL_CHARS]} if kind == "standin" else {})})
         if len(kept) >= MAX_HITS:
             break
     return kept
@@ -143,10 +145,14 @@ _LEADS = {
 
 def reasons(hits: list[dict]) -> list[str]:
     """The writer's findings, one per hit, in the reviewer's own words for
-    the same finding (prompts/review.md), each tagged `[new]`."""
+    the same finding (prompts/review.md), each tagged `[new]`. Right after
+    the file and line each says it is this pre-gate check's hit, not the
+    reviewer's own gate reason (control#6429): the heading is the reviewer's,
+    the source is not. It sits before the words, so the ledger's cut of a
+    long reason (verdict.MAX_REASON_CHARS) never drops it."""
     out = []
     for hit in hits:
-        where = f"`{hit['path']}:{hit['line']}`"
+        where = f"`{hit['path']}:{hit['line']}` {SOURCE}"
         real = f" What shows the real thing refusing it: {hit['real']}." if hit.get("real") and hit["real"].lower() != "none" else (
             " The stand-in cites no source: cite the real service's code, a recorded response or its documentation, and refuse what it refuses."
             if hit["kind"] == "standin" else "")
