@@ -10,15 +10,28 @@
 </head>
 <body>
 <header>
-  <div class="emitter" id="emitter" role="img" aria-label="VECTOR"><img src="vector.svg" alt=""><span class="dot"></span></div>
+  <div class="emitter" id="emitter" role="img" aria-label="VECTOR"><img src="vector.webp" alt=""><span class="dot"></span></div>
   <div class="who">
     <span class="callsign">VECTOR</span>
     <span class="sub" id="call">Connecting to the desk</span>
   </div>
   <div class="tools">
     <span class="chip" id="state" data-hint="What VECTOR's desk is doing now">…</span>
-    <button class="ib" id="wheel" hidden aria-label="Take the wheel" data-hint="Take the wheel: use the desk's keyboard and mouse (owners), for example to sign VECTOR in. Click again to hand it back.">
+    <button class="ib" id="wheel" hidden aria-label="Take over" data-hint="Take over: the desk's keyboard and mouse are yours (owners), for example to sign VECTOR in, and VECTOR pauses (no screenshots, it stops presenting in Meet). Click again, or Done, to hand it back.">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+    </button>
+    <button class="ib" id="paste" hidden aria-label="Paste into the desk" data-hint="Types what's on your clipboard into the desk (Ctrl+V or Cmd+V on the screen does the same). It goes only to the desk, never kept.">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 14h6M12 11v6"/></svg>
+    </button>
+    <form id="paste-box" class="paste-box" hidden autocomplete="off">
+      <input id="paste-text" type="password" autocomplete="off" spellcheck="false" aria-label="Paste here to type it into the desk" placeholder="Paste here (Ctrl+V)">
+      <button class="pill" type="submit" data-hint="Type this into the desk, then forget it">Type it</button>
+      <button class="ib small" id="paste-cancel" type="button" aria-label="Close" data-hint="Close without typing anything">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </form>
+    <button class="ib" id="doctor-open" aria-label="Check the desk" data-hint="Check the desk: one green or red line per part (display, screens, Chrome, its profile, the seat's account, Meet, sound), with the fix for each red one">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/><rect x="9" y="2" width="6" height="4" rx="1"/><path d="m9 13 2 2 4-4"/></svg>
     </button>
     <button class="ib" id="share" aria-label="Share in the call" data-hint="Share this in the call: in Meet, Present now, then A tab, then this tab. Everyone sees VECTOR's desk live.">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="3"/><path d="M8 21h8M12 17v4M12 13V8M9.5 10.5 12 8l2.5 2.5"/></svg>
@@ -32,23 +45,58 @@
 <section id="signin" hidden>
   <div class="card">
     <div class="top">
-      <div class="emitter"><img src="vector.svg" alt=""><span class="dot"></span></div>
+      <div class="emitter"><img src="vector.webp" alt=""><span class="dot"></span></div>
       <div><span class="callsign">VECTOR</span><h2>Sign in to the desk</h2></div>
     </div>
-    <p>For the company's own people, with your Bromigos account. Nothing to paste: you get a code, approve it on the account's site, and this browser stays signed in until you sign out. In the BRODEC app the desk opens with the app's own sign-in.</p>
-    <button class="pill" id="signin-code" type="button" data-hint="Sign in with the code on the Bromigos website">Sign in with Bromigos</button>
+    <p>For the company's own people, with your Bromigos account. A browser already signed in to Bromigos goes straight through; otherwise you sign in on the account's site and come straight back. This browser then stays signed in until you sign out. In the BRODEC app the desk opens with the app's own sign-in.</p>
+    <button class="pill" id="signin-web" type="button" hidden data-hint="Sign in on the Bromigos account's site and come straight back here">Sign in with Bromigos</button>
+    <button class="pill" id="signin-code" type="button" data-hint="Get a code and approve it on the Bromigos website: its page opens by itself with the code filled in">Sign in with a code</button>
     <div id="code-box" hidden>
-      <p>Open <a id="code-link" href="#" target="_blank" rel="noopener noreferrer"></a> and enter</p>
+      <p>Approve this code on <a id="code-link" href="#" target="_blank" rel="noopener noreferrer"></a></p>
       <p class="code" id="code" aria-live="polite"></p>
+      <button class="pill" id="code-open" type="button" hidden data-hint="Open the account's page with the code filled in">Open the account page</button>
       <p class="muted" id="code-wait">Waiting for you to approve it…</p>
     </div>
     <p class="error" id="signin-error" role="alert"></p>
   </div>
 </section>
 
+<p class="hello" id="hello" role="status" hidden></p>
+<div class="typein" id="typein" hidden>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2M17 6l3 3M15 8l2 2"/></svg>
+  <input type="password" id="typein-text" maxlength="512" autocomplete="off" spellcheck="false" aria-label="Type into the desk"
+         placeholder="Type into the desk: a password or a code" data-hint="Paste or type a password or a 2-step code here: it is typed into the field that has the focus on the desk. Enter types it and presses Enter. It is never kept, logged or shown to VECTOR.">
+  <button class="pill" id="typein-go" type="button" data-hint="Type it into the field that has the focus on the desk, without pressing Enter">Type</button>
+  <span class="muted" id="typein-said" role="status" aria-live="polite"></span>
+</div>
+<div class="seatbar" id="seat" role="status" aria-live="polite" hidden>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+  <div><b id="seat-title"></b><span id="seat-text"></span></div>
+  <button class="pill" id="seat-go" type="button" hidden data-hint="Take over (VECTOR pauses) and open Google's sign-in on the desk with the seat's address filled in">Take over and sign in</button>
+  <button class="pill" id="seat-again" type="button" hidden data-hint="Open Google's sign-in on the desk again, with the seat's address filled in">Open it again</button>
+</div>
+<div class="seatbar hold" id="handback" role="status" aria-live="polite" hidden>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+  <div><b>You have the wheel</b><span id="handback-text"></span></div>
+  <button class="pill" id="handback-done" type="button" data-hint="Hand the desk back to VECTOR: it checks the screen first, then carries on">Done</button>
+  <button class="pill" id="handback-failed" type="button" data-hint="Hand the desk back without finishing: VECTOR is told it wasn't done">Couldn't do it</button>
+</div>
+
+<section class="doctor" id="doctor" aria-label="The desk doctor" hidden>
+  <div class="doctor-head">
+    <b id="doctor-title">Checking the desk…</b>
+    <button class="pill" id="doctor-again" type="button" data-hint="Run every check again now">Check again</button>
+    <button class="pill" id="doctor-meet" type="button" hidden data-hint="Join a new meeting of the seat's own, listen-only (camera and microphone off), and leave at once. Never while VECTOR is in a call.">Test join Meet</button>
+    <button class="ib" id="doctor-close" type="button" aria-label="Close the checks" data-hint="Close the checks">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+  </div>
+  <ul id="doctor-lines" aria-live="polite"></ul>
+</section>
+
 <main id="main" hidden>
   <div class="stage" id="screen" aria-label="VECTOR's desk, live">
-    <div class="away" id="away"><b>VECTOR's desk is not running</b><span>Start it from the Desk workflow. This page connects by itself once it is up.</span></div>
+    <div class="away" id="away" role="status"><b id="away-title">Looking for VECTOR's desk</b><span id="away-text">This page connects by itself.</span></div>
   </div>
   <aside>
     <div class="head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.2L4 21l1.8-5.4A8 8 0 1 1 21 12z"/></svg>The call's chat</div>

@@ -1,0 +1,18 @@
+{
+  "refreshed_at": "2026-12-17T14:00:00Z",
+  "sources": [
+    {"name": "Plane", "kind": "tickets", "status": "ok", "fetched_at": "2026-12-17T13:58:00Z",
+     "items": [
+       {"title": "Add the weekday morning refresh", "state": "open"},
+       {"title": "Show the hub on the desktop", "state": "open"},
+       {"title": "Index the  ghost   project", "state": "done"},
+       {"title": "Mirror Linear comments into the internal workspace without copying any customer names or addresses", "state": "blocked"}
+     ]},
+    {"name": "Calendar", "kind": "calendar", "status": "ok", "fetched_at": "2026-12-15T09:00:00Z",
+     "items": [
+       {"title": "Founders' weekly call", "state": "open"},
+       {"title": "Design review", "state": "done"}
+     ]},
+    {"name": "GitHub", "kind": "pull_requests", "status": "failed", "error": "timeout", "items": []}
+  ]
+}

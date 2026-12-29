@@ -1,7 +1,7 @@
 """The event bus's direct acts (docs/events.md, "Direct acts"): a few known,
 reversible reactions to a cloud alert that the broker carries out itself,
 through the company's own cloud identity and its acts' caps (gcp.py
-`act`, the related change), alongside the ticket the alert files.
+`act`), alongside the ticket the alert files.
 
 A source's registry entry may list them (`direct`), each a `when` (the
 event's type and exact facts, as a rule's) and an `act`:
@@ -19,7 +19,7 @@ event's type and exact facts, as a rule's) and an `act`:
 
 The targets come from the incident's own resource labels and its condition
 (service, revision, region, job, policy number), never from its text, and
-never reach the store. A business's `defer_minutes` (EXAMPLECO 15: its own
+never reach the store. A business's `defer_minutes` (NORTHWIND 15: its own
 automation goes first) holds each act until the alert has been open that
 long; before acting then, the broker reads the incident's state again
 through the identity, and an alert that closed, or whose state cannot be

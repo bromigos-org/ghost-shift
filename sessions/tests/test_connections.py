@@ -55,6 +55,32 @@ def usage(account="1", state="resting", used=104) -> dict:
             "source": {"adapter": "accounts", "key": f"accounts/claude/{account}/{sha}"}, "class": "index", "payload": reading}
 
 
+class StoredRowsTest(unittest.TestCase):
+    """A value a founder stored that no report names (2026-12-16, the paid Gemini key the model
+    gateway reads): the store shows it `stored`, "stored, not in use yet", never nothing."""
+
+    SYNCED = __import__("datetime").datetime(2026, 12, 16, 22, 30, tzinfo=__import__("datetime").timezone.utc)
+
+    def change(self, action, at="2026-12-16T22:00:00Z"):
+        return {"at": at, "by": "sub", "connection": "tool.gemini_api", "action": action, "as_whom": None, "words": "w", "surface": "cli"}
+
+    def test_recorded_stored_is_a_stored_row_at_once(self):
+        (row,) = C.stored_rows({"tool.gemini_api": self.change("stored", "2026-12-16T22:29:00Z")}, set(), self.SYNCED)
+        self.assertEqual((row["id"], row["group"], row["name"], row["state"], row["pending"]), ("tool.gemini_api", "tools", "gemini_api", "stored", False))
+        self.assertIn("not in use yet", row["detail"])
+
+    def test_connected_but_left_out_of_reports_becomes_stored(self):
+        self.assertEqual(C.stored_rows({"tool.gemini_api": self.change("connected", "2026-12-16T22:25:00Z")}, set(), self.SYNCED), [],
+                         "the lab may still be copying it to the broker")
+        (row,) = C.stored_rows({"tool.gemini_api": self.change("connected")}, set(), self.SYNCED)
+        self.assertEqual(row["state"], "stored")
+
+    def test_a_reported_row_a_disconnect_or_another_kind_adds_nothing(self):
+        self.assertEqual(C.stored_rows({"tool.gemini_api": self.change("stored")}, {"tool.gemini_api"}, self.SYNCED), [])
+        self.assertEqual(C.stored_rows({"tool.gemini_api": self.change("disconnected")}, set(), self.SYNCED), [])
+        self.assertEqual(C.stored_rows({"google.nick": dict(self.change("stored"), connection="google.nick")}, set(), self.SYNCED), [])
+
+
 class CheckTest(unittest.TestCase):
     def setUp(self):
         self.tenant = S.Tenant("bromigos", ids.tenant_id("bromigos"), (), dict(S.DEFAULT_RETENTION))
@@ -93,6 +119,16 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(found.kind, "connections")
         self.assertIn("not_known", self.refused(synced([entry("fleet", group="code", state="on", fleet=dict(fleet, egress="open"))])))
         self.assertIn("key_not_allowed", self.refused(synced([entry("fleet", group="code", state="on", fleet=dict(fleet, token="x"))])))
+        # ticket 1541: the reviews waiting for their reviewers' plan to reset, each ticket and when.
+        waits = [{"repo": "app", "issue": 7, "until": "2026-12-11T00:13:00Z"}]
+        # Their own stamps: the shared counter (`_SECONDS`) is spent by the other files' cases.
+        found = S.check_event(synced([entry("fleet", group="code", state="on", fleet=dict(fleet, review_waits=waits))], "20261130T160001Z"),
+                              self.tenant, self.relay)
+        self.assertEqual(found.kind, "connections")
+        self.assertIn("not_a_time", self.refused(synced([entry("fleet", group="code", state="on",
+                                                               fleet=dict(fleet, review_waits=[dict(waits[0], until="soon")]))], "20261130T160002Z")))
+        self.assertIn("key_not_allowed", self.refused(synced([entry("fleet", group="code", state="on",
+                                                                     fleet=dict(fleet, review_waits=[dict(waits[0], why="x")]))], "20261130T160003Z")))
 
     def test_a_google_accounts_row_says_default_and_who_may_use_it(self):
         found = S.check_event(synced([entry(), entry("google.nick", default=False, use="meeting")]), self.tenant, self.relay)

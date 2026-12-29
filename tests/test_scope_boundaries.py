@@ -88,7 +88,7 @@ class WorkAcceptanceBoundaries(unittest.TestCase):
 
         def job(run, name, inputs, step, **env):
             if step == ('finish' if route == 'claude' else 'review'):
-                case.control.comment_map[(fx.CONTROL, 90)].append(scopes.decision('open', '2026-11-27T19:01:00Z'))
+                case.control.comment_map[(fx.CONTROL, 90)].append(scopes.decision('rule', '2026-11-27T19:01:00Z'))
             if step == 'review':
                 env['SCOPE_DIGEST'] = case.scope_outputs[run]
                 if route == 'gateway':

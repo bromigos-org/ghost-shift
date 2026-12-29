@@ -1,4 +1,4 @@
-"""The shift doctor's `tick_gaps` check (docs/shift-doctor.md; EXAMPLE-1209):
+"""The shift doctor's `tick_gaps` check (docs/shift-doctor.md):
 gaps of more than 15 minutes between the tick runs' starts in the last day,
 and who started the ticks again."""
 
@@ -45,7 +45,7 @@ class TickGaps(unittest.TestCase):
         """The chain broke at 00:26; events started a tick at 03:12; a
         person dispatched the heartbeat at 03:32, whose beat started one at 03:35."""
         ticks = [run(1, at(0, 3)), run(2, at(0, 13)), run(3, at(3, 12)), run(4, at(3, 35)), run(5, at(3, 45)), run(6, at(3, 55))]
-        beats = [run(50, at(0, 13)), run(51, at(3, 32), by="blackflame", by_type="User")]
+        beats = [run(50, at(0, 13)), run(51, at(3, 32), by="pat", by_type="User")]
         first, second = check(ticks, beats)
         (event,) = [f for f in (first, second) if f.facts["to"] == at(3, 12)]
         (person,) = [f for f in (first, second) if f.facts["to"] == at(3, 35)]
@@ -54,9 +54,9 @@ class TickGaps(unittest.TestCase):
         self.assertEqual(event.severity, "info")
         self.assertIn("from 2026-12-03T00:13:00Z to 2026-12-03T03:12:00Z (179 min)", event.summary)
         self.assertIn("a review or work run that ended", event.summary)
-        self.assertEqual(person.facts, {"from": at(3, 12), "to": at(3, 35), "minutes": 23, "restarted_by": "person", "actor": "blackflame"})
+        self.assertEqual(person.facts, {"from": at(3, 12), "to": at(3, 35), "minutes": 23, "restarted_by": "person", "actor": "pat"})
         self.assertEqual(person.severity, "slow", "nothing automatic brought it back")
-        self.assertIn("a person (`blackflame`) started them again ([the heartbeat run](https://github.com/acme/agents/actions/runs/51))", person.summary)
+        self.assertIn("a person (`pat`) started them again ([the heartbeat run](https://github.com/acme/agents/actions/runs/51))", person.summary)
         self.assertNotIn("@", person.summary, "no mention of a person")
 
     def test_the_keeper_restarted_it(self):
@@ -125,7 +125,9 @@ class TheCollector(unittest.TestCase):
         self.assertEqual([a[0] for a in asked], ["repos/acme/agents/actions/workflows/tick.yml/runs", "repos/acme/agents/actions/workflows/heartbeat.yml/runs"])
         self.assertEqual(asked[0][1], {"created": ">=2026-12-02T04:00:00Z"})
         self.assertEqual((asked[0][2], asked[0][3]), ("workflow_runs", doctor_steps.MAX_TICK_RUN_PAGES))
-        self.assertEqual(found["tick"], [{"id": 7, "created_at": "2026-12-03T03:32:31Z", "event": "workflow_dispatch", "url": "u", "by": "someone", "by_type": "User"}])
+        self.assertEqual(found["tick"], [{"id": 7, "created_at": "2026-12-03T03:32:31Z", "event": "workflow_dispatch", "url": "u", "by": "someone", "by_type": "User",
+                                          "status": None, "conclusion": None, "updated_at": None}])
+        self.assertIsNone(found["heartbeat_failed"], "no finished beat failed: nothing more is read")
 
     def test_a_list_that_cannot_be_read_leaves_the_check_out(self):
         gh = mock.Mock()

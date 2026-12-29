@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "about": "Reviewed decision notes for scout proposals that were turned down (ticket 2354, ticket 4250; docs/schedules.md, \"Decision notes for rejected scout proposals\"). Each note says why an idea was rejected, what shows it, which later proposals it covers, and what makes such a proposal worth another look. Read by scripts/agentlib/scoutnotes.py; replayed offline by scripts/scout_note_replay.py. The live scout filing path does not read it yet.",
+  "notes": [
+    {
+      "id": "reviewer-change-without-experiment",
+      "rejected": {
+        "title": "Test whether one frozen reviewer beats a panel of reviewers",
+        "job": "ideas-scout",
+        "proposed_in": "control#2083",
+        "proposed_run": 48215883436,
+        "key": "schedule/ideas-scout/48215883436/3",
+        "declined_by": "ideas-filer",
+        "declined_in": "control#2094",
+        "declined_run": 48223529479,
+        "date": "2026-12-08"
+      },
+      "reason": "It changes the reviewer's decision, which no system proposal may touch; a founder or builder decides that, and a change to how the reviewer judges is scored on the replay suite before it is kept.",
+      "evidence": [
+        "control#2094",
+        "control#3296",
+        "docs/decisions/20261202-170000-the-fleet-builds-what-published-research-proved.md",
+        "docs/schedules.md"
+      ],
+      "covers": {
+        "changes": ["reviewer"],
+        "paths": ["prompts/review.md"]
+      },
+      "reopen_when": {
+        "experiment_targets": ["prompts/review.md"],
+        "text": "The proposal comes as an experiment the experiments job accepts (agentlib/experiments.py parse): the exact change to the reviewer's rubric and the replay set it should improve, so the replay suite scores it and keeps it only if it helps."
+      }
+    }
+  ]
+}

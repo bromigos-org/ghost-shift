@@ -75,6 +75,23 @@ class DispatchStatus(unittest.TestCase):
         self.assertEqual([e["phrase"] for e in document["waiting"]], ["Queued · awaiting workflow", "Queued · awaiting workflow"])
         self.assertEqual(document["ready_held"]["started"], 1)
 
+    def test_starts_refused_for_the_allowance_give_their_slots_back(self) -> None:
+        """2026-12-23: 22 starts planned and 21 of them refused, and the line said "40 of 40 in use", 5 at the work-slot limit."""
+        starts = [dict(act_tests.Act().work_action(attempt=1), number=n, issue=n) for n in range(7, 11)]
+        self.plan["status"]["items"] = [status_tests.ThisTick().item(n) for n in range(7, 11)]
+        self.plan.update(actions=starts, fleet={"slots": {"in_use": 6, "capacity": 6}}, active_runs={"work": ["app#1", "app#2"], "review": []},
+                         ready_held={"ready": 12, "started": 4, "held": {"queued-slots": 5, "queued-model": 3}, "line": "x"})
+        with mock.patch.object(act.Actor, "allowance_kept", side_effect=["", "nearly gone", "nearly gone", "nearly gone"]):
+            self.run_act()
+
+        found = self.build_feed()["ready_held"]
+        self.assertEqual((found["selected"], found["started"]), (4, 1))
+        self.assertEqual(found["held"], {"queued-slots": 2, "queued-model": 3, "allowance": 6}, "3 refused, and 3 of the 5 have a free slot")
+        self.assertEqual(sum(found["held"].values()) + found["started"], 12, "each ready ticket once")
+        self.assertIn("12 ready, 4 selected, 1 dispatched this tick", found["line"])
+        self.assertIn("6 not started: what is left of GitHub's allowance is kept for the runs going", found["line"])
+        self.assertIn("Work slots after Act: 3 of 6 in use", found["line"])
+
     def test_observed_active_workflows_win_over_failed_selection(self) -> None:
         self.gh.fail["comment"] = GitHubError(403, "POST", "fixture", "ledger full")
         self.run_act()
@@ -96,7 +113,9 @@ class DispatchStatus(unittest.TestCase):
 
         self.assertEqual(document["working"], [])
         self.assertEqual([(e["issue"], e["phrase"], e["run_url"]) for e in document["waiting"]],
-                         [(7, "Queued · awaiting runner", "https://github.com/acme/control/actions/runs/7001")])
+                         [(7, "Queued · awaiting runner", "https://github.com/acme/control/actions/runs/7001"),
+                          # Its pull request is open and this plan did nothing with it: on a screen all the same.
+                          (8, "Waiting · its pull request #12: this tick said nothing of it", None)])
 
     def test_working_label_without_active_run_waits_without_closing_work(self) -> None:
         self.plan["actions"] = []

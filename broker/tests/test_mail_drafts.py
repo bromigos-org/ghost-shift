@@ -50,6 +50,12 @@ class DraftGmail(FakeGmail):
         self.messages["a000000000000009"] = message("a000000000000009", "a000000000000009", "Nick <nick@example.com>", "Enrolment case",
                                                     plain="Any news on our case?", labels=("SENT",))
         self.messages["a000000000000009"]["payload"]["headers"][1] = {"name": "To", "value": "Cases <cases@vendor.example>, ann@example.com"}
+        notice = "We received your application. We will be in touch. If you have questions, write to programs@vendor.example."
+        self.messages["a00000000000000a"] = message("a00000000000000a", "a00000000000000a", "Programs <no-reply@vendor.example>", "Application received",
+                                                    plain=notice, auth=["mx.google.com; dmarc=pass header.from=vendor.example"])
+        self.messages["a00000000000000b"] = message("a00000000000000b", "a00000000000000b", "Programs <no-reply@vendor.example>", "Application received",
+                                                    plain=notice)
+        self.threads.update({"a00000000000000a": ["a00000000000000a"], "a00000000000000b": ["a00000000000000b"]})
         self.threads.update({"a000000000000008": ["a000000000000008"], "a000000000000009": ["a000000000000009"],
                              "a000000000000003": ["a000000000000003"], "a000000000000002": ["a000000000000002"]})
         self.drafts, self.writes = {}, []
@@ -131,6 +137,52 @@ class Drafts(unittest.TestCase):
         self.refused("batch: a thread not handed", batch=["a000000000000002"])
         self.assertEqual(self.draft(text="Thanks, " + BODY, batch=["a000000000000008"])["draft_id"], "r-100", "quoting its own thread is fine")
 
+    def test_prices_and_policy_terms_only_from_the_facts_or_the_thread(self):
+        """ticket 904: a draft names a price or a refund, trial or guarantee
+        term only when the business's facts (`mail.facts`) or its own thread
+        say it; nothing invented reaches a customer's inbox for a founder to
+        miss."""
+        self.hand("a000000000000001")
+        self.refused("a price that neither the business's facts", text="Thanks Bob, the plan is $49 a month.")
+        self.refused("a policy term that neither", text="Thanks Bob, you can have a refund within 60 days.")
+        self.refused("a policy term", text="Thanks Bob, we offer a 14-day trial.")
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.draft(text="Thanks Bob, see you in 3 days.")["draft_id"], "r-100", "a span that is no policy is fine")
+        config = {"businesses": {"example": {"own_domains": ["example.com"],
+                                             "mail": {"read": True, "facts": ["Pro: $49.00 a month", "Refunds within 60 days of purchase"]}}}}
+        desk = make(self.tmp.name, self.fake, config)
+        desk.read("example", "mail_thread", {"thread_id": "a000000000000001"})
+        made = desk.act("example", "draft_create", {"thread_id": "a000000000000001", "key": "draft/0002",
+                                                     "text": "Thanks Bob, Pro is $49 a month, and refunds take up to 60 days."})
+        self.assertTrue(made["draft_id"])
+        with self.assertRaises(gd.Refusal) as caught:
+            desk.act("example", "draft_create", {"thread_id": "a000000000000001", "key": "draft/0003", "text": "Thanks Bob, Pro is $39 a month."})
+        self.assertIn("a price that neither the business's facts", caught.exception.why)
+
+    def test_the_facts_are_read_strictly(self):
+        for bad in ("Pro is $49", ["x" * 301], [""], [7], ["a"] * 101):
+            with self.subTest(bad=bad), self.assertRaises(gd.GoogleConfigError):
+                gd.parse_google_config(json.dumps({"businesses": {"example": {"own_domains": ["example.com"], "mail": {"facts": bad}}}}), {"example"})
+        site = gd.parse_google_config(json.dumps({"businesses": {"example": {"own_domains": ["example.com"],
+                                                                            "mail": {"facts": ["Pro:  $49 a month"]}}}}), {"example"})["example"]
+        self.assertEqual(site.facts, ("Pro: $49 a month",))
+        self.assertEqual(md.quoted_facts("Pro is $49/month or 49 USD. Refunds within 30 days; a 14-day trial. Meet in 3 days."),
+                         {("money", "49.00"), ("term", "30 day"), ("term", "14 day")})
+
+    def test_a_no_reply_thread_goes_to_the_contact_it_names(self):
+        self.hand("a00000000000000a", "a00000000000000b")
+        follow_up = "Following up on our application of last month: could you tell us where it stands?"
+        self.refused("only a no-reply address", thread="a00000000000000a", text=follow_up)
+        self.refused("not an address an authenticated message", thread="a00000000000000a", text=follow_up, to_named="someone@vendor.example")
+        self.refused("not an address an authenticated message", thread="a00000000000000b", text=follow_up, to_named="programs@vendor.example")
+        self.refused("not the business's own", thread="a00000000000000a", text=follow_up, to_named="nick@example.com")
+        self.refused("not the business's own and not a no-reply", thread="a00000000000000a", text=follow_up, to_named="no-reply@vendor.example")
+        self.refused("one address", thread="a00000000000000a", text=follow_up, to_named=["programs@vendor.example"])
+        answer = self.draft(thread="a00000000000000a", text=follow_up, to_named="Programs@Vendor.example")
+        mime = self.fake.mime(answer["draft_id"])
+        self.assertEqual((mime["To"], mime["Subject"], mime["In-Reply-To"]), ("programs@vendor.example", "Re: Application received", "<a00000000000000a@mail.example>"),
+                         "in the thread, to the address its authenticated notice gives")
+
     def test_customers_and_flagged_mail_get_no_draft(self):
         self.hand("a000000000000002", "a000000000000003")
         self.refused("customers' mail", thread="a000000000000002")
@@ -166,7 +218,7 @@ class Drafts(unittest.TestCase):
         self.assertTrue(fresh.act("example", "draft_delete", {"draft_id": made["draft_id"], "key": "delete/0003"})["deleted"])
 
     def test_no_send_exists(self):
-        self.assertEqual(md.SWITCHED["draft_send"], "send", "a send only behind the founders' switch (test_mail_switches.py)")
+        self.assertNotIn("draft_send", md.ACTS, "a send only by send_request, behind the founder's own switch (test_mail_switches.py)")
         with open(md.__file__, encoding="utf-8") as handle:
             source = handle.read()
         for word in ("messages/send", "batchDelete", '"PUT"', '"PATCH"'):
@@ -193,8 +245,11 @@ class LeadPortActs(LeadCase):
         status, answer = self.call("/v1/lead/mail/act", {"schema": 1, "op": "draft_create",
                                                           "args": {"thread_id": "a000000000000001", "text": DRAFT, "key": "draft/port1"}})
         self.assertEqual((status, answer["draft_id"]), (200, "r-100"), answer)
-        status, answer = self.call("/v1/lead/mail/act", {"schema": 1, "op": "draft_send", "args": {}})
-        self.assertEqual((status, answer["why"]), (422, "draft_send: the founders' send switch is off"), "no send while the switch is off")
+        status, answer = self.call("/v1/lead/mail/act", {"schema": 1, "op": "draft_send", "args": {"draft_id": "r-100", "key": "send/port1"}})
+        self.assertEqual(status, 400, "the keeper has no send of its own")
+        status, answer = self.call("/v1/lead/mail/act", {"schema": 1, "op": "send_request", "args": {"draft_id": "r-100", "key": "send/port2"}})
+        self.assertEqual((status, answer["why"]), (422, "send_request: the founder's send switch for this mailbox is drafts (draft only)"),
+                         "no send while the founder's switch is drafts")
         status, answer = self.call("/v1/lead/mail/act", {"schema": 1, "op": "draft_create",
                                                           "args": {"thread_id": "a000000000000001", "text": "https://evil.example", "key": "draft/port2"}})
         self.assertEqual((status, answer["why"]), (422, "text: a link not already in its thread"))

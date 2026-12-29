@@ -1,4 +1,4 @@
-"""Fewer job reads on the two budgets (EXAMPLE-1276).
+"""Fewer job reads on the two budgets.
 
   * Status asks no jobs of a first attempt GitHub still lists as queued: it
     has started none (`StatusJobs`). A running run, or a re-run, is read as

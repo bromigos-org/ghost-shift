@@ -25,6 +25,7 @@ ffmpeg reads.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import struct
 import zlib
@@ -207,18 +208,32 @@ def inspect(path: str, data: bytes) -> tuple[str, int, int]:
 
 
 def _decodes(path: str, picture: Still) -> None:
-    """The checked bytes decode to one picture of the declared size: one
-    gray byte a pixel out, exactly, and not one decoding error logged."""
+    """Require one decoded frame of the declared dimensions and no errors."""
     try:
-        pixels, log = ffmpeg.pipe(["-xerror", "-f", picture.demuxer, "-i", "pipe:0", "-frames:v", "1",
-                                   "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"], picture.data, timeout=300)
+        # framecrc writes dimensions and frame records to stdout. The pipe
+        # helper captures FFmpeg's error-level stderr separately.
+        # Stop after two frames, enough to detect an extra one.
+        report, stderr = ffmpeg.pipe(["-xerror", "-f", picture.demuxer, "-i", "pipe:0",
+                                   "-frames:v", "2", "-fps_mode", "passthrough",
+                                   "-f", "framecrc", "-pix_fmt", "gray", "pipe:1"], picture.data, timeout=300)
     except MediaError as error:
         if "not installed" in str(error):
             raise
         raise MediaError(f"{path}: the picture does not decode ({str(error)[:200]})") from None
-    if log or len(pixels) != picture.width * picture.height:
-        why = log.splitlines()[-1][:200] if log else f"{len(pixels)} pixels out of {picture.width * picture.height}"
-        raise MediaError(f"{path}: the picture does not decode ({why})")
+    if stderr:
+        raise MediaError(f"{path}: the picture does not decode ({stderr.splitlines()[-1][:200]})")
+    lines = report.splitlines()
+    frames = sum(bool(line) and not line.startswith(b"#") for line in lines)
+    if frames != 1:
+        raise MediaError(f"{path}: the picture does not decode (expected one frame, got {frames})")
+    dimensions = re.search(rb"^#dimensions[ \t]+0:[ \t]*([0-9]+)x([0-9]+)[ \t\r]*$", report, re.MULTILINE)
+    if dimensions is None:
+        raise MediaError(f"{path}: the picture does not decode (missing decoded dimensions)")
+    width, height = map(int, dimensions.groups())
+    if width != picture.width:
+        raise MediaError(f"{path}: the picture does not decode (decoded width {width}, expected {picture.width})")
+    if height != picture.height:
+        raise MediaError(f"{path}: the picture does not decode (decoded height {height}, expected {picture.height})")
 
 
 def load(path: str) -> Still:

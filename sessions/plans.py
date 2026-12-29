@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import sources  # beside this file: the accounts' readings
 from overview import as_tenant, company_rows, parse_time
@@ -116,6 +116,37 @@ def _readings(conn, tenant) -> list:
         if plan_id:
             out.append((plan_id, ENGINE_FAMILY[payload["engine"]], payload))
     return out
+
+
+def _history(conn, tenant, now: datetime) -> list:
+    """Every weekly reading of a Claude account or the ChatGPT plan in the
+    last week and a bit, in this company: [(plan id, when it was read, used %)]."""
+    out = []
+    for occurred, payload in conn.execute(
+            "SELECT occurred_at, payload FROM event WHERE tenant_id = %s AND type = 'account.usage' AND occurred_at > %s AND occurred_at <= %s "
+            "AND payload->>'engine' IN ('claude', 'codex') ORDER BY occurred_at, recorded_at", (tenant.id, now - WEEK - timedelta(hours=1), now)).fetchall():
+        payload = payload or {}
+        plan_id = _id_of(payload.get("engine"), str(payload.get("account") or ""))
+        used = payload.get("used_pct")
+        if plan_id and isinstance(used, (int, float)) and not isinstance(used, bool):
+            out.append((plan_id, parse_time(payload.get("as_of")) or occurred, round(used)))
+    return out
+
+
+def readings_of(history: list, resets_at: str | None, now: datetime) -> list:
+    """The week's readings of one plan for its pace (the desktop's Pace Ghost):
+    from the window's start (its reset less a week) to now, the last reading
+    of each hour, oldest first: [{at, used_pct}]. Empty without a reset time."""
+    reset = parse_time(resets_at)
+    if reset is None:
+        return []
+    start = reset - WEEK
+    hours: dict = {}
+    # in time order, a later reading at the same moment after an earlier one (a stable sort), in UTC
+    for at, used in sorted(((a.astimezone(timezone.utc), u) for a, u in history), key=lambda r: r[0]):
+        if start <= at <= now:
+            hours[at.replace(minute=0, second=0, microsecond=0)] = (at, used)
+    return [{"at": _iso(at), "used_pct": used} for at, used in (hours[h] for h in sorted(hours))]
 
 
 def _activity(conn, tenant, now: datetime) -> list:
@@ -211,6 +242,7 @@ def plans(pool, tenants: list, now: datetime) -> dict:
     read on its own under its row-level security."""
     readings: dict = {}
     activity = []
+    history: dict = {}
     for tenant, _role in tenants:
         with pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
@@ -219,6 +251,8 @@ def plans(pool, tenants: list, now: datetime) -> dict:
                 if held is None or str(payload.get("as_of") or "") > str(held[1].get("as_of") or ""):
                     readings[plan_id] = (family, payload)
             activity += [(tenant, *row) for row in _activity(conn, tenant, now)]
+            for plan_id, at, used in _history(conn, tenant, now):
+                history.setdefault(plan_id, []).append((at, used))
     # Every plan both companies use is listed, read or not; a Claude account
     # appears once anything names it.
     rows = {CHATGPT: "gpt", LAB: "lab"}
@@ -254,6 +288,10 @@ def plans(pool, tenants: list, now: datetime) -> dict:
                "fallbacks": [{"from": _name(source, rows.get(source, "claude"), readings.get(source, (None, None))[1]), "why": why, "count": count}
                              for (source, why), count in
                              sorted(Counter((r[4], r[5]) for r in mine if r[4]).items(), key=lambda kv: (-kv[1], kv[0]))]}
+        # the week's readings, for its pace against an even week (both companies' ticks read the same account)
+        for window in row["windows"]:
+            if window["kind"] == "week" and family in ("claude", "gpt"):
+                window["readings"] = readings_of(history.get(plan_id, []), window.get("resets_at"), now)
         if family == "lab":
             row["windows"] = [{"kind": "week", "unit": "runs", "used": len(mine)}]
             if isinstance((payload or {}).get("load_pct"), int):

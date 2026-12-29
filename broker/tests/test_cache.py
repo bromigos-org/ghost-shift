@@ -62,6 +62,15 @@ class FakeStore:
             return 200, {}
         raise AssertionError(method)
 
+    def fetch(self, url, headers, limit, timeout):
+        self.calls.append(("GET", url, dict(headers), None))
+        if self.down:
+            raise OSError("refused")
+        path = urllib.parse.urlsplit(url).path
+        if path in self.objects:
+            return 200, self.objects[path][:limit + 1]
+        return 404, b""
+
 
 def manifest(**changes) -> dict:
     base = {"schema": 1, "repo": "app", "ecosystem": "go", "arch": "amd64", "key": KEY, "sha256": SHA, "bytes": 10, "unpacked_bytes": 40,
@@ -70,7 +79,7 @@ def manifest(**changes) -> dict:
     return base
 
 
-class Caches(Case):
+class CacheCase(Case):
     def setUp(self):
         super().setUp()
         keys = os.path.join(self.dir.name, "cache-keys", "example")
@@ -80,7 +89,8 @@ class Caches(Case):
                 handle.write(value)
         self.store_ = FakeStore()
         config = cache.parse_cache_config(json.dumps(CONFIG), {"example", "empty"})
-        self.broker.cache = cache.CacheDesk(config, os.path.dirname(keys), send=self.store_, sign=broker.sigv4_headers, clock=lambda: self.now)
+        self.broker.cache = cache.CacheDesk(config, os.path.dirname(keys), send=self.store_, fetch=self.store_.fetch, sign=broker.sigv4_headers,
+                                            clock=lambda: self.now)
 
     def post(self, what, data, token=None):
         headers = {"authorization": f"Bearer {token if token is not None else sign(cache_claims())}"}
@@ -91,6 +101,8 @@ class Caches(Case):
         base.update(changes)
         return base
 
+
+class Caches(CacheCase):
     def test_only_cache_yml_by_its_identity_asks(self):
         self.assertEqual(self.post("status", self.where())[0], 200)
         for other in (claims(), cache_claims(environment="agent-account-1"), cache_claims(event_name="schedule"),
@@ -165,6 +177,100 @@ class Caches(Case):
         text = json.dumps(self.lines)
         self.assertNotIn("s" * 64, text)
         self.assertNotIn("X-Amz-Signature", text)
+
+
+
+WORK = f"{REPO}/.github/workflows/work.yml@refs/heads/main"
+PIP_KEY = "d" * 64
+
+
+def work_claims(**changes) -> dict:
+    """work.yml's job in the environment `agents` (its ledgers job)."""
+    return cache_claims(**{"workflow": "Work", "workflow_ref": WORK, "job_workflow_ref": WORK, **changes})
+
+
+class Lookups(CacheCase):
+    """POST /v1/cache/lookup: the hash and size of the archives a trusted
+    job names by their keys, for it to announce to a sandbox."""
+
+    def lookup(self, entries, token=None, repo="agents", ecosystem="pip"):
+        headers = {"authorization": f"Bearer {token if token is not None else sign(work_claims())}"}
+        body = json.dumps({"repo": repo, "ecosystem": ecosystem, "entries": entries}).encode()
+        return self.broker.handle("POST", "/v1/cache/lookup", headers, "192.0.2.61", body)
+
+    def keep(self, arch="amd64", key=PIP_KEY, **changes):
+        kept = manifest(repo="agents", ecosystem="pip", arch=arch, key=key, toolchain="python3.12", **changes)
+        self.store_.objects[f"/sandbox-cache-example/agents/pip/{arch}/{key}/manifest.json"] = json.dumps(kept).encode()
+        return kept
+
+    def test_the_kept_entries_answer_with_their_hash_and_size(self):
+        self.keep()
+        other = "e" * 64
+        status, answer = self.lookup([{"arch": "amd64", "key": PIP_KEY}, {"arch": "arm64", "key": PIP_KEY}, {"arch": "amd64", "key": other}])
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer, {"found": [{"arch": "amd64", "key": PIP_KEY, "sha256": SHA, "bytes": 10}]})
+        gets = [c for c in self.store_.calls if c[0] == "GET"]
+        self.assertEqual(len(gets), 3)
+        self.assertTrue(all(c[1].endswith("/manifest.json") for c in gets), "only manifests are read")
+        self.assertTrue(gets[0][2]["authorization"].startswith("AWS4-HMAC-SHA256 Credential=sandbox-cache-example-writer/"))
+
+    def test_work_yml_and_cache_yml_in_agents_may_look_up_no_one_else(self):
+        self.keep()
+        entry = [{"arch": "amd64", "key": PIP_KEY}]
+        self.assertEqual(self.lookup(entry)[0], 200)
+        self.assertEqual(self.lookup(entry, token=sign(cache_claims()))[0], 200)
+        review = WORK.replace("work.yml", "review.yml")
+        for other in (claims(), work_claims(environment="agent-account-1"), work_claims(environment=None), work_claims(event_name="schedule"),
+                      work_claims(workflow_ref=review, job_workflow_ref=review), work_claims(runner_environment="github-hosted"),
+                      work_claims(job_workflow_ref=WORK.replace("main", "feature"), workflow_ref=WORK.replace("main", "feature")),
+                      work_claims(workflow_ref=review)):
+            self.assertEqual(self.lookup(entry, token=sign(other))[0], 403, other)
+        self.assertEqual(self.broker.handle("GET", "/v1/cache/lookup", {}, "192.0.2.61", b"")[0], 405)
+
+    def test_work_yml_may_never_write(self):
+        token = sign(work_claims())
+        for what, body in (("status", self.where()), ("upload", {**self.where(), "sha256": SHA, "bytes": 10}), ("commit", manifest())):
+            self.assertEqual(self.post(what, body, token=sign(work_claims()))[0], 403, what)
+        self.assertEqual(self.lookup([{"arch": "amd64", "key": PIP_KEY}], token=token)[0], 200)
+        self.assertEqual(self.lookup([{"arch": "amd64", "key": PIP_KEY}], token=token)[0], 403, "a token is used once")
+
+    def test_a_lookup_is_read_strictly(self):
+        good = {"arch": "amd64", "key": PIP_KEY}
+        for entries, repo, ecosystem in (([], "agents", "pip"), ([good] * 17, "agents", "pip"), ([{**good, "x": 1}], "agents", "pip"),
+                                         ([{"arch": "x86", "key": PIP_KEY}], "agents", "pip"), ([{"arch": "amd64", "key": "A" * 64}], "agents", "pip"),
+                                         ([good], "..", "pip"), ([good], "agents", "npm"), ("amd64", "agents", "pip")):
+            self.assertEqual(self.lookup(entries, repo=repo, ecosystem=ecosystem)[0], 400, (entries, repo, ecosystem))
+        headers = {"authorization": f"Bearer {sign(work_claims())}"}
+        self.assertEqual(self.broker.handle("POST", "/v1/cache/lookup", headers, "192.0.2.61",
+                                            json.dumps({"repo": "agents", "ecosystem": "pip", "entries": [good], "front": "x"}).encode())[0], 400)
+        # The same entry twice is read once.
+        self.assertEqual(self.lookup([good, good])[0], 200)
+        self.assertEqual(len([c for c in self.store_.calls if c[0] == "GET"]), 1)
+
+    def test_a_manifest_that_names_another_object_or_is_not_ours_is_not_there(self):
+        kept = self.keep()
+        self.store_.objects[f"/sandbox-cache-example/agents/pip/arm64/{PIP_KEY}/manifest.json"] = json.dumps({**kept, "arch": "amd64"}).encode()
+        other = "e" * 64
+        self.store_.objects[f"/sandbox-cache-example/agents/pip/amd64/{other}/manifest.json"] = json.dumps({**kept, "key": other, "sha256": "x"}).encode()
+        third = "f" * 64
+        self.store_.objects[f"/sandbox-cache-example/agents/pip/amd64/{third}/manifest.json"] = b"not json"
+        status, answer = self.lookup([{"arch": "amd64", "key": PIP_KEY}, {"arch": "arm64", "key": PIP_KEY}, {"arch": "amd64", "key": other},
+                                      {"arch": "amd64", "key": third}])
+        self.assertEqual((status, [(f["arch"], f["key"]) for f in answer["found"]]), (200, [("amd64", PIP_KEY)]))
+
+    def test_no_store_and_no_keys_are_unavailable_never_an_empty_answer(self):
+        self.store_.down = True
+        self.assertEqual(self.lookup([{"arch": "amd64", "key": PIP_KEY}])[0], 503)
+        self.store_.down = False
+        os.remove(os.path.join(self.dir.name, "cache-keys", "example", "s3_access_key"))
+        self.assertEqual(self.lookup([{"arch": "amd64", "key": PIP_KEY}])[0], 503)
+        self.broker.cache = cache.CacheDesk()
+        self.assertEqual(self.lookup([{"arch": "amd64", "key": PIP_KEY}])[0], 404)
+
+    def test_pip_is_an_ecosystem_of_the_publish_routes_too(self):
+        status, answer = self.post("upload", {**self.where(repo="agents", ecosystem="pip"), "sha256": SHA, "bytes": 10})
+        self.assertEqual(status, 200, answer)
+        self.assertIn("/sandbox-cache-example/agents/pip/amd64/", answer["url"])
 
 
 if __name__ == "__main__":

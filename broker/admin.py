@@ -18,6 +18,7 @@ BROKER_ADMIN_CONFIG (strict JSON):
     {"businesses": {"<name>": {
         "token_url": "https://admin.example/oauth/token",
         "mcp_url": "https://admin.example/mcp",
+        "issuer": "https://admin.example",   # optional: the OAuth issuer; else the token endpoint's origin
         "auth": "basic" | "post",            # how the client authenticates at the token endpoint
         "scopes": ["marketing.view"],
         "queries": [{"name": "comment_trends", "tool": "get_comment_trends",
@@ -35,7 +36,15 @@ with its scopes (and `auth`), and a query says which it uses
 connection's credentials are BROKER_ADMIN_DIR/<business>@<name>/client_id and
 client_secret. Each connection logs in and opens its MCP session on its own;
 one that cannot fails its own queries only.
-Standard library only.
+
+The MCP client is the official SDK's (`mcp`, pinned in requirements.txt):
+it asks for MCP 2026-07-28 (`server/discover`, stateless) and falls back
+to the initialize handshake of the older revisions; every HTTP request it
+makes goes through the desk's own `send` (no redirect followed, answers
+capped at MAX_ANSWER_BYTES). The SDK is imported only when a session
+opens. Before client credentials are sent, the token endpoint is held to
+its issuer (RFC 8414 metadata; RFC 9207 `iss`), and a token is kept per
+issuer: see `AdminDesk._issuer`. Everything else is the standard library.
 """
 
 from __future__ import annotations
@@ -62,12 +71,12 @@ MAX_ANSWER_BYTES = 2 * 1024 * 1024
 MAX_DROPPED = 20
 CALL_SECONDS = 15.0
 # A login (the OAuth token, the MCP session's `initialize`) may wait this long:
-# EXAMPLECO's admin system took more than 15 seconds to answer the first request
+# NORTHWIND's admin system took more than 15 seconds to answer the first request
 # of a read at times (2026-11-30 to 12-02: the broker's TimeoutError 15 s after
 # the job's tracker read, five times), and answered the next read in under a
 # second. A login that times out is asked once more, within the read's deadline.
 LOGIN_SECONDS = 30.0
-# A tool's own call may take longer than a login: EXAMPLECO's funnel_health reads
+# A tool's own call may take longer than a login: NORTHWIND's funnel_health reads
 # its sources with 20-second timeouts of its own, so a call is given more than
 # that, within the read's DEADLINE_SECONDS.
 TOOL_CALL_SECONDS = 45.0
@@ -79,7 +88,8 @@ DEADLINE_SECONDS = 90.0
 READ_SECONDS = 150.0
 READ_AT_ONCE = 4
 TOKEN_RENEW_SHARE = 0.8
-PROTOCOL_VERSION = "2025-06-18"
+# How long an issuer's checked metadata is kept before it is read again.
+ISSUER_SECONDS = 3600.0
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _TOOL_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SCOPE_RE = re.compile(r"[a-z][a-z0-9_.:-]{0,63}")
@@ -93,12 +103,12 @@ _DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\
 _SECRET_RE = re.compile(r"[!-~]{8,512}")
 # A field's `max` (its characters, or an integer's highest value): at most
 # MAX_FIELD_MAX. An act's `string` field may declare more, up to
-# MAX_TEXT_CHARS (acts.py: a whole draft's text, EXAMPLECO's `doc`); every path
+# MAX_TEXT_CHARS (acts.py: a whole draft's text, NORTHWIND's `doc`); every path
 # such a value travels takes that much (docs/tools.md, "Large fields").
 MAX_FIELD_MAX = 2000
 MAX_TEXT_CHARS = 32000
 # The code a product puts on a tool's own error (an MCP `isError` answer):
-# EXAMPLECO's `{error: "refused", ...detail, message}`, where the detail's own
+# NORTHWIND's `{error: "refused", ...detail, message}`, where the detail's own
 # `error` (`invalid`, `forbidden_for_service`, `rate_limited`, `not_found`)
 # comes after the spread and so is the `error` that stands. Held to this
 # shape, else no code at all ("Something went wrong..." is a sentence).
@@ -175,12 +185,18 @@ class AdminQuery:
     # such a field refuses the answer: the canary for a tool that starts to
     # answer row by row or person by person.
     unnamed: str = "refuse"
+    # `via: ga4` (a Google Analytics report, docs/admin.md "Google Analytics"):
+    # {"dimensions", "metrics", "days", "limit"}, fixed by the lab; None otherwise.
+    report: dict | None = None
     # `lead: true`: the business's lead may read it too, for a founder who asks
     # in their own chat with VECTOR (broker.py `LeadPort.admin_read`; decision
     # 20261203-000916). Counts only: never with `audience: owners`, a `page`,
     # or a field of the business's or its customers' words. Left out, the lead
     # never reads it.
     lead: bool = False
+    # `about`: one plain sentence on what it reads, for the company's
+    # capability card (capabilities.py); "" lets the card say it from the shape.
+    about: str = ""
 
 
 # The field types a read for the lead may not hold: words, not counts.
@@ -200,6 +216,11 @@ class AdminConnection:
     mcp_url: str = ""
     token_url: str = ""
     api_url: str = ""
+    issuer: str = ""
+    # `auth: google`: a Google Analytics 4 property (its number), read as the
+    # company's Google Cloud service account (gcp.py) with the read-only
+    # analytics scope; no credential of its own.
+    property: str = ""
 
 
 @dataclass(frozen=True)
@@ -227,6 +248,9 @@ class AdminSite:
     connections: dict = field(default_factory=dict)   # name -> AdminConnection
     # The business's acts, budgets and switches (acts.py `ActsSite`), or None.
     acts: object = None
+    # The OAuth issuer its token endpoint belongs to; "" means the token
+    # endpoint's own origin (AdminDesk._issuer).
+    issuer: str = ""
 
 
 def _only(data: dict, keys, where: str) -> None:
@@ -270,7 +294,9 @@ def parse_admin_config(text: str, businesses) -> dict:
             raise AdminConfigError(f"`{where}` is not a business of the broker's configuration")
         if not isinstance(entry, dict):
             raise AdminConfigError(f"`{where}` is an object")
-        _only(entry, ("token_url", "mcp_url", "auth", "scopes", "queries", "propose", "customer_phrases", "connections", *ACT_KEYS), where)
+        _only(entry, ("token_url", "mcp_url", "issuer", "auth", "scopes", "queries", "propose", "customer_phrases", "connections", *ACT_KEYS), where)
+        if "issuer" in entry and not _issuer_ok(entry["issuer"]):
+            raise AdminConfigError(f"`{where}.issuer` is the OAuth issuer's https address")
         connections = _connections(entry.get("connections", {}), f"{where}.connections")
         if not isinstance(entry.get("customer_phrases", False), bool):
             raise AdminConfigError(f"`{where}.customer_phrases` is true or false")
@@ -287,11 +313,17 @@ def parse_admin_config(text: str, businesses) -> dict:
             many = f" ({len(queries)} listed)" if isinstance(queries, list) else ""
             raise AdminConfigError(f"`{where}.queries` names 1 to {MAX_QUERIES} queries (or none, for a business with acts only){many}")
         made, seen = [], set()
+        # Each Google Analytics report by its query's name (ga4_query), set on its query below.
+        reports = {}
         for number, query in enumerate(queries):
             qwhere = f"{where}.queries[{number}]"
+            if isinstance(query, dict) and query.get("via") == "ga4":
+                # A Google Analytics report: its tool and its shape follow from the report (ga4_query).
+                query, reports[str(query.get("name"))] = ga4_query(query, connections, qwhere)
             if not isinstance(query, dict):
                 raise AdminConfigError(f"`{qwhere}` is an object")
-            _only(query, ("name", "tool", "arguments", "shape", "connection", "page", "via", "path", "seconds", "any_job", "audience", "lead"), qwhere)
+            _only(query, ("name", "tool", "arguments", "shape", "connection", "page", "via", "path", "seconds", "any_job", "audience", "lead",
+                           "about"), qwhere)
             seconds, any_job = query.get("seconds", TOOL_CALL_SECONDS), query.get("any_job", False)
             if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not QUERY_SECONDS_MIN <= seconds <= QUERY_SECONDS_MAX:
                 raise AdminConfigError(f"`{qwhere}.seconds` is {QUERY_SECONDS_MIN} to {QUERY_SECONDS_MAX}: how long its call may take")
@@ -327,8 +359,10 @@ def parse_admin_config(text: str, businesses) -> dict:
             if isinstance(most, bool) or not isinstance(most, int) or not 1 <= most <= 5000:
                 raise AdminConfigError(f"`{qwhere}.shape.max_items` is 1 to 5000")
             via, path = query.get("via", "mcp"), query.get("path", "")
-            if via not in ("mcp", "http") or (via == "http") != bool(path):
-                raise AdminConfigError(f"`{qwhere}.via` is mcp, or http with a `path`")
+            if via not in ("mcp", "http", "ga4") or (via == "http") != bool(path):
+                raise AdminConfigError(f"`{qwhere}.via` is mcp, http with a `path`, or ga4 with a `report`")
+            if via != "ga4" and connection and connections[connection].auth == "google":
+                raise AdminConfigError(f"`{qwhere}`: a Google Analytics connection is for `via: ga4` reads alone")
             if via == "http" and (not connection or not connections[connection].api_url or not isinstance(path, str)
                                   or not re.fullmatch(r"/[A-Za-z0-9/_.-]{1,200}", path) or ".." in path):
                 raise AdminConfigError(f"`{qwhere}`: an http read names a connection with an `api_url` and a plain `path`")
@@ -339,18 +373,124 @@ def parse_admin_config(text: str, businesses) -> dict:
                          or any(spec.get("type") in LEAD_REFUSED_TYPES for spec in types.values())):
                 raise AdminConfigError(f"`{qwhere}.lead`: a read for the lead is counts only: never `audience: owners`, a `page`, "
                                        f"or a field typed {', '.join(LEAD_REFUSED_TYPES)}")
+            about = query.get("about", "")
+            if not isinstance(about, str) or len(about) > 200 or not re.fullmatch(r"[^\x00-\x1f\x7f]*", about):
+                raise AdminConfigError(f"`{qwhere}.about` is one plain sentence of at most 200 characters: what the read reads")
             seen.add(qname)
             page = _page(query.get("page"), arguments, types, f"{qwhere}.page")
             made.append(AdminQuery(qname, tool, arguments, frozenset(keys), {k: frozenset(v) for k, v in dimensions.items()}, most, types, connection,
-                                   page, via, path, float(seconds), any_job, audience, unnamed=unnamed, lead=lead))
+                                   page, via, path, float(seconds), any_job, audience, unnamed=unnamed, lead=lead, about=about))
         propose = _propose(entry.get("propose"), f"{where}.propose", {q.tool for q in made})
         acts = None
         if any(key in entry for key in ACT_KEYS):
             from acts import parse_acts  # beside this file; it builds on this module
             acts = parse_acts(entry, where, connections, {q.tool for q in made} | ({propose.tool} if propose else set()))
+            for act in acts.acts.values():
+                if act.connection and connections.get(act.connection) is not None and connections[act.connection].auth == "google":
+                    raise AdminConfigError(f"`{where}.acts`: {act.name} names a Google Analytics connection, which is read-only")
+        if reports:
+            from dataclasses import replace
+            made = [replace(q, report=reports[q.name]) if q.name in reports else q for q in made]
         sites[name] = AdminSite(entry["token_url"], entry["mcp_url"], entry.get("auth", "basic"), tuple(scopes), tuple(made),
-                                propose, entry.get("customer_phrases", False), connections, acts)
+                                propose, entry.get("customer_phrases", False), connections, acts, entry.get("issuer", ""))
     return sites
+
+
+# ------------------------------------------------------------- Google Analytics
+# A `via: ga4` read (docs/admin.md, "Google Analytics"): one report of the
+# Google Analytics Data API, its dimensions, metrics and days fixed by the lab,
+# read as the company's Google Cloud service account (gcp.py), which the
+# property lists as a Viewer, with the read-only analytics scope. No free-form
+# query: a job names the report, never a dimension or a metric.
+GA4_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
+GA4_URL = "https://analyticsdata.googleapis.com/v1beta/properties/{property}:runReport"
+GA4_TOOL = "ga4_run_report"
+# Standard dimensions and metrics only: a name with a colon is a custom one
+# (`customUser:...`, `customEvent:...`), which can hold anything a site sends,
+# a person's id included: never.
+_GA4_NAME_RE = re.compile(r"[a-z][A-Za-z0-9]{1,47}")
+GA4_MAX_DIMENSIONS, GA4_MAX_METRICS, GA4_MAX_DAYS, GA4_MAX_ROWS = 4, 8, 90, 1000
+# The counts of people (and of visits, each one person's): a row where any of
+# them is below the floor is dropped inside the broker, so no single visitor
+# can be picked out. A report holds at least one.
+GA4_PEOPLE = frozenset({"activeUsers", "totalUsers", "newUsers", "active1DayUsers", "active7DayUsers", "active28DayUsers", "sessions",
+                        "engagedSessions", "purchasers", "firstTimePurchasers", "totalPurchasers", "returningUsers"})
+GA4_FLOOR = 3
+# The answer's own keys, beside the report's dimensions and metrics.
+GA4_KEYS = ("days", "rows", "row_count", "dropped_rows")
+_GA4_DATE_RE = re.compile(r"(20[0-9]{2})([01][0-9])([0-3][0-9])")
+
+
+def ga4_query(query: dict, connections: dict, where: str) -> tuple:
+    """(the query, its report): a `via: ga4` read as an ordinary query, with
+    its tool, no arguments, and the shape its report allows (each dimension a
+    line of the business's own text, a date as a date, every metric a
+    number). Raises AdminConfigError."""
+    for key in ("tool", "arguments", "shape", "path"):
+        if key in query:
+            raise AdminConfigError(f"`{where}`: a Google Analytics report sets no `{key}`: its `report` says it all")
+    connection = query.get("connection", "")
+    if connection not in connections or connections[connection].auth != "google":
+        raise AdminConfigError(f"`{where}.connection` names a Google Analytics connection ({{\"auth\": \"google\", \"property\"}})")
+    report = query.get("report")
+    if not isinstance(report, dict):
+        raise AdminConfigError(f"`{where}.report` is {{dimensions, metrics, days, limit}}")
+    _only(report, ("dimensions", "metrics", "days", "limit"), f"{where}.report")
+    dimensions, metrics = report.get("dimensions", []), report.get("metrics")
+    for key, names, most in (("dimensions", dimensions, GA4_MAX_DIMENSIONS), ("metrics", metrics, GA4_MAX_METRICS)):
+        if (not isinstance(names, list) or not (0 if key == "dimensions" else 1) <= len(names) <= most or len(set(names)) != len(names)
+                or not all(isinstance(n, str) and _GA4_NAME_RE.fullmatch(n) for n in names)):
+            raise AdminConfigError(f"`{where}.report.{key}` is a list of at most {most} standard Google Analytics names (no custom ones)")
+    if set(dimensions) & set(metrics) or set(dimensions + metrics) & set(GA4_KEYS):
+        raise AdminConfigError(f"`{where}.report`: a name is a dimension or a metric, once, and none of {', '.join(GA4_KEYS)}")
+    if not set(metrics) & GA4_PEOPLE:
+        raise AdminConfigError(f"`{where}.report.metrics` holds a count of people ({', '.join(sorted(GA4_PEOPLE)[:4])}, ...): "
+                               f"rows counting fewer than {GA4_FLOOR} are dropped by it")
+    days, limit = report.get("days", 28), report.get("limit", 100)
+    for key, value, high in (("days", days, GA4_MAX_DAYS), ("limit", limit, GA4_MAX_ROWS)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
+            raise AdminConfigError(f"`{where}.report.{key}` is a whole number from 1 to {high}")
+    types = {d: {"type": "own_text", "max": 200} for d in dimensions if d != "date"}
+    shape = {"keys": list(GA4_KEYS) + list(dimensions) + list(metrics), "max_items": limit,
+             **({"types": types} if types else {})}
+    out = {k: v for k, v in query.items() if k != "report"}
+    out.update(tool=GA4_TOOL, arguments={}, shape=shape, via="ga4")
+    return out, {"dimensions": list(dimensions), "metrics": list(metrics), "days": days, "limit": limit}
+
+
+def ga4_rows(answer: dict, report: dict) -> tuple:
+    """(rows, dropped) of a runReport answer: each row as {dimension: value,
+    metric: number}, dates as YYYY-MM-DD; a row where any count of people is
+    below GA4_FLOOR is dropped (counted, never kept); a row of another shape
+    is dropped too."""
+    dims, metrics = report["dimensions"], report["metrics"]
+    heads = [h.get("name") for h in answer.get("dimensionHeaders") or [] if isinstance(h, dict)]
+    mheads = [h.get("name") for h in answer.get("metricHeaders") or [] if isinstance(h, dict)]
+    if (answer.get("rows") and (heads != dims or mheads != metrics)):
+        raise AdminError("ga4_headers")
+    rows, dropped = [], 0
+    for row in answer.get("rows") or []:
+        values = [v.get("value") for v in (row.get("dimensionValues") or []) if isinstance(v, dict)] if isinstance(row, dict) else []
+        numbers = [v.get("value") for v in (row.get("metricValues") or []) if isinstance(v, dict)] if isinstance(row, dict) else []
+        if len(values) != len(dims) or len(numbers) != len(metrics) or not all(isinstance(v, str) for v in values + numbers):
+            dropped += 1
+            continue
+        out = {}
+        try:
+            for name, text in zip(metrics, numbers):
+                number = float(text)
+                out[name] = int(number) if number.is_integer() else round(number, 4)
+        except ValueError:
+            dropped += 1
+            continue
+        if any(out[name] < GA4_FLOOR for name in metrics if name in GA4_PEOPLE):
+            dropped += 1
+            continue
+        for name, text in zip(dims, values):
+            day = _GA4_DATE_RE.fullmatch(text) if name == "date" else None
+            out[name] = f"{day.group(1)}-{day.group(2)}-{day.group(3)}" if day else text
+        rows.append(out)
+    return rows, dropped
 
 
 def _page(raw, arguments: dict, types: dict, where: str) -> dict | None:
@@ -426,7 +566,7 @@ def source_name(site: AdminSite, query: AdminQuery) -> str:
     admin system (its client or a second client of it), `<connection>.<name>`
     on another system the business connected (its own MCP server or API)."""
     connection = site.connections.get(query.connection) if query.connection else None
-    if connection is not None and (connection.mcp_url or connection.api_url):
+    if connection is not None and (connection.mcp_url or connection.api_url or connection.auth == "google"):
         return f"{query.connection}.{query.name}"
     return f"admin.{query.name}"
 
@@ -439,7 +579,8 @@ PAGE_READS_PER_DAY = 2000
 
 # A business's acts (acts.py, docs/tools.md): what it may make through its own
 # product, the budgets, and the switches. Parsed by acts.py.
-ACT_KEYS = ("acts", "budgets", "caps", "acts_switch", "connection_switches", "outward_switch", "outward_connections", "writer_families", "time_zone")
+ACT_KEYS = ("acts", "budgets", "caps", "acts_switch", "connection_switches", "outward_switch", "outward_connections", "writer_families", "time_zone",
+            "verb_grants")
 
 
 def _connections(raw, where: str) -> dict:
@@ -452,17 +593,27 @@ def _connections(raw, where: str) -> dict:
     for name, entry in raw.items():
         if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or not isinstance(entry, dict):
             raise AdminConfigError(f"`{where}.{name}` is a short name and an object")
-        _only(entry, ("scopes", "auth", "mcp_url", "token_url", "api_url"), f"{where}.{name}")
+        _only(entry, ("scopes", "auth", "mcp_url", "token_url", "api_url", "issuer", "property"), f"{where}.{name}")
+        if "issuer" in entry and not _issuer_ok(entry["issuer"]):
+            raise AdminConfigError(f"`{where}.{name}.issuer` is the OAuth issuer's https address")
         auth = entry.get("auth", "basic")
-        if auth not in ("basic", "post", "token"):
-            raise AdminConfigError(f"`{where}.{name}.auth` is basic, post or token")
+        if auth not in ("basic", "post", "token", "google"):
+            raise AdminConfigError(f"`{where}.{name}.auth` is basic, post, token or google")
+        if auth == "google" or "property" in entry:
+            # A Google Analytics property: its number, and nothing else (no scopes, no address, no credential).
+            if auth != "google" or set(entry) - {"auth", "property"} or not isinstance(entry.get("property"), str) \
+                    or not re.fullmatch(r"[1-9][0-9]{4,19}", entry["property"]):
+                raise AdminConfigError(f"`{where}.{name}`: a Google Analytics connection is {{\"auth\": \"google\", \"property\": \"<its number>\"}}")
+            out[name] = AdminConnection((), "google", property=entry["property"])
+            continue
         scopes = entry.get("scopes", [] if auth == "token" else None)
         if not isinstance(scopes, list) or (not scopes and auth != "token") or not all(isinstance(x, str) and _SCOPE_RE.fullmatch(x) for x in scopes):
             raise AdminConfigError(f"`{where}.{name}.scopes` is a list of scope names")
         for key in ("mcp_url", "token_url", "api_url"):
             if key in entry and (not isinstance(entry[key], str) or not (_URL_RE.fullmatch(entry[key]) or (key == "api_url" and _URL_RE.fullmatch(entry[key] + "/")))):
                 raise AdminConfigError(f"`{where}.{name}.{key}` is an https address")
-        out[name] = AdminConnection(tuple(scopes), auth, entry.get("mcp_url", ""), entry.get("token_url", ""), entry.get("api_url", ""))
+        out[name] = AdminConnection(tuple(scopes), auth, entry.get("mcp_url", ""), entry.get("token_url", ""), entry.get("api_url", ""),
+                                    entry.get("issuer", ""))
     return out
 
 
@@ -616,7 +767,7 @@ def _propose(raw, where: str, read_tools: set, string_max: int = MAX_FIELD_MAX, 
             raise AdminConfigError(f"`{fwhere}.max_ahead_days` is 1 to {MAX_AHEAD_DAYS}, and no sooner than `min_ahead_hours`")
         pattern = spec.get("pattern")
         if pattern is not None:
-            # A string's whole value, held to the business's own shape (EXAMPLECO's lifecycle keys: ^[a-z][a-z0-9_]{2,62}$).
+            # A string's whole value, held to the business's own shape (NORTHWIND's lifecycle keys: ^[a-z][a-z0-9_]{2,62}$).
             if kind != "string" or not isinstance(pattern, str) or not 2 <= len(pattern) <= MAX_PATTERN or not pattern.startswith("^") \
                     or not pattern.endswith("$"):
                 raise AdminConfigError(f"`{fwhere}.pattern` is for a string: one regular expression from ^ to $, at most {MAX_PATTERN} characters")
@@ -764,7 +915,7 @@ def check_shape(value, query: AdminQuery, phrases: bool = False, salt: str = "",
 
     `dropped` (a list): a field the shape does not name is taken out, and its
     path put in the list, instead of refusing the answer. A read takes only
-    what its shape names, so a field the admin system adds later (EXAMPLECO's
+    what its shape names, so a field the admin system adds later (NORTHWIND's
     `reasonCode`, 2026-11-30) never turns a good answer into a refusal, and
     never reaches a job either. Without it (an act's answer), an unnamed
     field refuses the answer, as before.
@@ -893,25 +1044,249 @@ def _send(method: str, url: str, headers: dict, body: bytes | None, timeout: flo
         raise AdminError("connection_failed") from error
 
 
-def _jsonrpc_answer(headers: dict, raw: bytes, wanted_id: int):
-    """The JSON-RPC response with this id, from a JSON body or an SSE stream."""
-    kind = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
-    text = raw.decode("utf-8", "replace")
-    candidates = []
-    if "text/event-stream" in kind:
-        for line in text.splitlines():
-            if line.startswith("data:"):
-                try:
-                    candidates.append(json.loads(line[5:].strip()))
-                except ValueError:
-                    continue
-    else:
+def _origin(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _issuer_ok(value) -> bool:
+    """An OAuth issuer the configuration may name: an https address (or the
+    loopback's http), with or without a path."""
+    return isinstance(value, str) and bool(_URL_RE.fullmatch(value) or _URL_RE.fullmatch(value + "/"))
+
+
+def issuers_match(a: str, b: str) -> bool:
+    """Two issuer identifiers compared as simple strings (RFC 8414 section
+    3.3), except that a root issuer with and without its trailing slash name
+    the same server (as the MCP SDK's `issuers_match`)."""
+    if a == b:
+        return True
+    shorter, longer = sorted((a, b), key=len)
+    return longer == shorter + "/" and shorter == _origin(shorter)
+
+
+def _metadata_url(issuer: str) -> str:
+    """Where an issuer publishes its metadata (RFC 8414 section 3.1): the
+    well-known segment between the host and the issuer's own path."""
+    parts = urllib.parse.urlsplit(issuer)
+    return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-authorization-server{parts.path.rstrip('/')}"
+
+
+# Request headers the SDK's HTTP client adds that `send` makes itself (or must
+# not pass on: no compressed answer, whose size would not be the cap's).
+_HOP_HEADERS = {"host", "content-length", "accept-encoding", "connection", "transfer-encoding", "user-agent", "authorization", "cookie"}
+_RAW_RESULT = None
+
+
+def _header_name(name: str) -> str:
+    return "-".join(part.capitalize() for part in name.split("-"))
+
+
+class McpSession:
+    """One MCP connection to a business's server through the official SDK's
+    client (`mcp.Client` over streamable HTTP), held open on an event loop
+    of its own (an anyio blocking portal) so the desk's threads can call
+    through it at once. `mode="auto"`: MCP 2026-07-28 when the server
+    answers `server/discover`, else the initialize handshake of the older
+    revisions (the SDK's fallback). Each HTTP request goes through the desk's
+    `send` with the connection's token: never a redirect followed, an answer
+    over MAX_ANSWER_BYTES refused, no stream of the server's own messages
+    (GET answers 405 here), no session end sent (DELETE). What each request
+    met (`met`: its status, size, or the reason it had no answer) is kept by
+    method and tool, so a failure says its reason code as before. Only
+    `tools/call` is asked after the login, and `tools/list` when the desk
+    captures the server's tool definitions (tooldefs.py: compared with the
+    pins, never shown to a model); an answer is never held to the server's
+    own output schema (the query's shape is the check). A tool whose
+    definition changed since it was pinned is refused here (`gate`). Close
+    it when done."""
+
+    def __init__(self, desk, token: str, url: str, deadline: float):
+        self.desk, self.token, self.url, self.deadline = desk, token, url, deadline
+        self.limits: dict = {}     # tool -> the seconds its call may take
+        self.met: dict = {}        # "server/discover" | "initialize" | "tools/call:<tool>" -> {status, bytes, reason}
+        self.protocol = ""
+        self.client = None
+        # gate(tool) -> '' or why the tool may not be called (tooldefs.ToolDefs.held).
+        self.gate = None
+        self._portal_cm = self._portal = self._done = self._future = None
+
+    def _seconds(self, method: str, params: dict) -> float:
+        if method == "tools/call":
+            limit = self.limits.get(params.get("name"), CALL_SECONDS)
+        else:
+            limit = LOGIN_SECONDS if method in ("initialize", "server/discover") else CALL_SECONDS
+        return min(limit, self.deadline - self.desk.monotonic())
+
+    async def _http(self, request):
+        """The SDK's one HTTP request, through `send`. Never raises: a request
+        with no HTTP answer is a 599 here, its reason kept in `met` (an
+        exception would end the SDK's writer and strand every call)."""
+        import anyio.to_thread
+        import httpx2
+        if request.method != "POST":
+            return httpx2.Response(405, request=request)
+        body = await request.aread()
         try:
-            parsed = json.loads(text)
+            message = json.loads(body)
         except ValueError:
-            return None
-        candidates = parsed if isinstance(parsed, list) else [parsed]
-    return next((c for c in candidates if isinstance(c, dict) and c.get("id") == wanted_id), None)
+            message = None
+        message = message if isinstance(message, dict) else {}
+        method = message.get("method") if isinstance(message.get("method"), str) else ""
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        key = f"tools/call:{params.get('name')}" if method == "tools/call" else method
+        headers = {_header_name(name.decode("latin-1")): value.decode("latin-1") for name, value in request.headers.raw
+                   if name.decode("latin-1").lower() not in _HOP_HEADERS}
+        headers.update({"Authorization": f"Bearer {self.token}", "User-Agent": "agent-broker"})
+        seconds = self._seconds(method, params)
+        status, answer_headers, raw, error = 0, {}, b"", None
+        if seconds <= 0:
+            reason = "deadline"
+        else:
+            try:
+                status, answer_headers, raw = await anyio.to_thread.run_sync(self.desk.send, "POST", str(request.url), headers, body, seconds,
+                                                                             abandon_on_cancel=True)
+                reason = "too_large" if len(raw) > MAX_ANSWER_BYTES else ""
+            except AdminError as caught:
+                reason, status, error = caught.reason, caught.status, caught
+            except OSError as caught:
+                reason, error = f"unreachable:{type(caught).__name__}"[:40], caught
+            except Exception as caught:  # noqa: BLE001 - a surprise in send is this request's failure, never the session's
+                reason, error = f"error_{type(caught).__name__}"[:40], caught
+        if key:
+            self.met[key] = {"status": status, "bytes": len(raw), "reason": reason, "error": error}
+        if reason:
+            return httpx2.Response(599, request=request)
+        kept = {k: v for k, v in answer_headers.items() if k.lower() not in ("content-length", "content-encoding", "transfer-encoding", "connection")}
+        return httpx2.Response(status, headers=kept, content=raw, request=request)
+
+    async def _hold(self, *, task_status):
+        import anyio
+        import httpx2
+        from mcp import Client
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.types import Implementation
+
+        session = self
+
+        class Wire(httpx2.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return await session._http(request)
+
+        self._done = anyio.Event()
+        async with httpx2.AsyncClient(transport=Wire(), timeout=None) as http:
+            async with Client(streamable_http_client(self.url, http_client=http, terminate_on_close=False), mode="auto", cache=None,
+                              client_info=Implementation(name="agent-broker", version="2")) as client:
+                self.client, self.protocol = client, client.protocol_version
+                task_status.started()
+                await self._done.wait()
+
+    def open(self) -> None:
+        """Log in: the SDK's discover-or-initialize. Raises what the SDK raised."""
+        from anyio.from_thread import start_blocking_portal
+        self._portal_cm = start_blocking_portal()
+        self._portal = self._portal_cm.__enter__()
+        self._future, _ = self._portal.start_task(self._hold)
+
+    async def _ask(self, tool: str, arguments: dict, timeout: float):
+        global _RAW_RESULT
+        from mcp import types
+        if _RAW_RESULT is None:
+            from pydantic import TypeAdapter
+            _RAW_RESULT = TypeAdapter(dict)
+        request = types.CallToolRequest(params=types.CallToolRequestParams(name=tool, arguments=arguments))
+        return await self.client.session.send_request(request, _RAW_RESULT, request_read_timeout_seconds=timeout)
+
+    def call(self, tool: str, arguments: dict, seconds: float) -> tuple:
+        """One `tools/call`: (HTTP status, the result object or None, the
+        answer's size in bytes). None with 200 is a JSON-RPC error or a
+        result that is not one. Raises AdminError when no HTTP answer came
+        (`timeout`, `too_large`, `deadline`, ...)."""
+        key = f"tools/call:{tool}"
+        held = self.gate(tool) if callable(self.gate) else ""
+        if held:
+            # Its definition changed since it was pinned: never asked until a person reviews it.
+            raise AdminError(held)
+        left = self.deadline - self.desk.monotonic()
+        if left <= 0:
+            raise AdminError("deadline")
+        self.limits[tool] = seconds
+        self.met.pop(key, None)
+        try:
+            reply = self._portal.call(self._ask, tool, arguments, min(seconds, left) + 5.0)
+        except Exception:  # noqa: BLE001 - an MCP error, a timeout or an answer that is no result: `met` says which
+            reply = None
+        met = self.met.get(key) or {"status": 0, "bytes": 0, "reason": "timeout", "error": None}
+        if met["reason"]:
+            raise AdminError(met["reason"], met["status"]) from met["error"]
+        return met["status"], reply if isinstance(reply, dict) else None, met["bytes"]
+
+    async def _list(self, cursor, timeout: float):
+        global _RAW_RESULT
+        from mcp import types
+        if _RAW_RESULT is None:
+            from pydantic import TypeAdapter
+            _RAW_RESULT = TypeAdapter(dict)
+        request = types.ListToolsRequest(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
+        return await self.client.session.send_request(request, _RAW_RESULT, request_read_timeout_seconds=timeout)
+
+    def list_tools(self, most: int, pages: int) -> list | None:
+        """The server's `tools/list`, every page (at most `pages`): its tool
+        objects as they came, or None when it failed, was not a listing, or
+        held more than `most` tools."""
+        tools, cursor = [], None
+        for _page in range(pages):
+            left = min(CALL_SECONDS, self.deadline - self.desk.monotonic())
+            if left <= 0:
+                return None
+            self.met.pop("tools/list", None)
+            try:
+                reply = self._portal.call(self._list, cursor, left + 5.0)
+            except Exception:  # noqa: BLE001 - a server that cannot list keeps its pins
+                return None
+            met = self.met.get("tools/list") or {"reason": "timeout"}
+            if met["reason"] or not isinstance(reply, dict) or not isinstance(reply.get("tools"), list):
+                return None
+            tools += reply["tools"]
+            if len(tools) > most:
+                return None
+            cursor = reply.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                return tools
+        return None
+
+    def failure(self) -> AdminError:
+        """Why the login failed, from what its requests met: `token_refused`
+        (a 401), `initialize_<reason>` (no HTTP answer), else
+        `initialize_failed` with the status."""
+        login = [self.met.get(k) for k in ("server/discover", "initialize")]
+        login = [m for m in login if m]
+        if any(m["status"] == 401 for m in login):
+            return AdminError("token_refused", 401)
+        last = self.met.get("initialize") or (login[-1] if login else None)
+        if last and last["reason"]:
+            return AdminError(f"initialize_{last['reason']}"[:40], last["status"])
+        return AdminError("initialize_failed", last["status"] if last else 0)
+
+    def close(self) -> None:
+        portal, self._portal = self._portal, None
+        if portal is not None:
+            if self._done is not None:
+                try:
+                    portal.call(self._done.set)
+                except Exception:  # noqa: BLE001 - closing what is already closed
+                    pass
+            if self._future is not None:
+                try:
+                    self._future.result(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+        cm, self._portal_cm = self._portal_cm, None
+        if cm is not None:
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @dataclass
@@ -921,13 +1296,27 @@ class AdminDesk:
     send: object = _send
     monotonic: object = time.monotonic
     _tokens: dict = field(default_factory=dict)
+    # Issuers whose metadata named the token endpoint: {issuer: (token_url, until)}.
+    _issuers: dict = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     # Proposals sent, per business: (when, key), for the daily cap and so a
     # key the tick sends again is never sent twice (a restart forgets; the
     # tick's ledger and the tool's own create-only rule still hold).
     _proposed: dict = field(default_factory=dict)
-    # The last read's {query: {ms, bytes}}, for the broker's log line.
+    # The last read's {query: {ms, bytes, protocol}}, for the broker's log line.
     timings: dict = field(default_factory=dict)
+    # `google_token(business, scope)`: an access token of the company's Google
+    # Cloud service account (gcp.py `access_token`), for `via: ga4` reads; None
+    # when the broker has no Google Cloud identity for any company.
+    google_token: object = None
+    # The broker's log (log_line): one `admin_mcp` line per MCP login, with
+    # the protocol version it negotiated. None: no line.
+    log: object = None
+    # The captured tool definitions (tooldefs.ToolDefs): each session's
+    # server is asked for its tools at most every CHECK_SECONDS, a listed
+    # tool whose definition changed is held, an unlisted one hidden. None:
+    # no capture (tests of other things).
+    tooldefs: object = None
 
     def credentials(self, business: str, connection: str = "", names: tuple = ("client_id", "client_secret")) -> tuple | None:
         found = []
@@ -943,6 +1332,44 @@ class AdminDesk:
             found.append(value)
         return tuple(found)
 
+    def _token_key(self, business: str, site: AdminSite, connection: str = "") -> tuple:
+        """Where a connection's token is kept: by business, connection, issuer
+        and token endpoint, so a token is only ever sent where the server
+        that issued it is (a configuration that names another issuer or
+        endpoint logs in afresh)."""
+        conn = site.connections[connection] if connection else None
+        token_url = (conn.token_url if conn else "") or site.token_url
+        issuer = (conn.issuer if conn else "") or site.issuer or _origin(token_url)
+        return business, connection, issuer, token_url
+
+    def _issuer(self, issuer: str, token_url: str, deadline: float) -> None:
+        """The token endpoint held to its issuer before a client secret is
+        sent to it: the issuer's RFC 8414 metadata, read from its own
+        well-known address, names that issuer exactly (section 3.3; the check
+        the MCP SDK makes, SEP-2468) and this token endpoint. Kept
+        ISSUER_SECONDS. Raises AdminError `issuer_<why>`: `issuer_unknown`
+        (no metadata), `issuer_mismatch`, `issuer_endpoint`, or the login
+        step's reasons (`issuer_timeout`)."""
+        now = self.monotonic()
+        with self._lock:
+            held = self._issuers.get(issuer)
+        if held and held[0] == token_url and now < held[1]:
+            return
+        headers = {"Accept": "application/json", "User-Agent": "agent-broker"}
+        status, _headers, raw = self._login("issuer", lambda seconds: self.send("GET", _metadata_url(issuer), headers, None, seconds), deadline)
+        try:
+            data = json.loads(raw.decode("utf-8")) if status == 200 and len(raw) <= 65536 else None
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        if not isinstance(data, dict):
+            raise AdminError("issuer_unknown", status)
+        if not isinstance(data.get("issuer"), str) or not issuers_match(data["issuer"], issuer):
+            raise AdminError("issuer_mismatch", status)
+        if data.get("token_endpoint") != token_url:
+            raise AdminError("issuer_endpoint", status)
+        with self._lock:
+            self._issuers[issuer] = (token_url, now + ISSUER_SECONDS)
+
     def _token(self, business: str, site: AdminSite, deadline: float, connection: str = "") -> str:
         now = self.monotonic()
         if connection and site.connections[connection].auth == "token":
@@ -952,13 +1379,16 @@ class AdminDesk:
             if held is None:
                 raise AdminError("no_credentials")
             return held[0]
+        key = self._token_key(business, site, connection)
+        _business, _connection, issuer, token_url = key
         with self._lock:
-            held = self._tokens.get((business, connection))
+            held = self._tokens.get(key)
             if held and now < held[1]:
                 return held[0]
         creds = self.credentials(business, connection)
         if creds is None:
             raise AdminError("no_credentials")
+        self._issuer(issuer, token_url, deadline)
         client_id, secret = creds
         scopes, auth = (site.connections[connection].scopes, site.connections[connection].auth) if connection else (site.scopes, site.auth)
         form = {"grant_type": "client_credentials"}
@@ -970,23 +1400,27 @@ class AdminDesk:
             headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
         else:
             form.update(client_id=client_id, client_secret=secret)
-        token_url = (site.connections[connection].token_url if connection else "") or site.token_url
         status, _headers, raw = self._login("token", lambda seconds: self.send("POST", token_url, headers, urllib.parse.urlencode(form).encode(), seconds),
                                             deadline)
         try:
             data = json.loads(raw.decode("utf-8")) if status == 200 else {}
         except (ValueError, UnicodeDecodeError):
             data = {}
+        data = data if isinstance(data, dict) else {}
         token, lasts = data.get("access_token"), data.get("expires_in")
         if status != 200 or not isinstance(token, str) or not _SECRET_RE.fullmatch(token):
             raise AdminError("token_refused", status)
+        if "iss" in data and not (isinstance(data["iss"], str) and issuers_match(data["iss"], issuer)):
+            # RFC 9207's `iss`, when the server sends one: a token another
+            # issuer says it minted is never kept or used.
+            raise AdminError("token_issuer_mismatch", status)
         lasts = lasts if isinstance(lasts, (int, float)) and not isinstance(lasts, bool) and lasts > 0 else 1800
         with self._lock:
-            self._tokens[(business, connection)] = (token, now + lasts * TOKEN_RENEW_SHARE)
+            self._tokens[key] = (token, now + lasts * TOKEN_RENEW_SHARE)
         return token
 
     def _login(self, step: str, ask, deadline: float) -> tuple:
-        """One login request (`token`, `initialize`), within LOGIN_SECONDS, asked
+        """One login request (`issuer`, `token`), within LOGIN_SECONDS, asked
         once more after a timeout while the deadline allows. Its failure is
         an AdminError naming the step: `token_timeout`, `initialize_unreachable`."""
         for attempt in range(2):
@@ -1000,48 +1434,90 @@ class AdminDesk:
                     raise AdminError(f"{step}_{error.reason}", error.status) from error
         raise AdminError(f"{step}_timeout")
 
-    def _rpc(self, site: AdminSite, token: str, session: str, method: str, params: dict, number: int, deadline: float, url: str = "",
-             limit: float = CALL_SECONDS) -> tuple:
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "MCP-Protocol-Version": PROTOCOL_VERSION, "User-Agent": "agent-broker"}
-        if session:
-            headers["Mcp-Session-Id"] = session
-        body = {"jsonrpc": "2.0", "method": method, "params": params}
-        if number:
-            body["id"] = number
-        left = deadline - self.monotonic()
-        if left <= 0:
-            raise AdminError("deadline")
-        status, answer_headers, raw = self.send("POST", url or site.mcp_url, headers, json.dumps(body).encode(), min(limit, left))
-        if len(raw) > MAX_ANSWER_BYTES:
-            raise AdminError("too_large", status)
-        return status, answer_headers, raw
-
     def mcp_url(self, site: AdminSite, connection: str = "") -> str:
         """Where a connection's MCP server is: its own `mcp_url`, else the business's."""
         return (site.connections[connection].mcp_url if connection else "") or site.mcp_url
 
-    def _session(self, business: str, site: AdminSite, deadline: float, connection: str = "") -> tuple:
-        """(token, session id, url) of an opened MCP session. Raises AdminError."""
+    def _session(self, business: str, site: AdminSite, deadline: float, connection: str = "") -> McpSession:
+        """An opened MCP session (McpSession) on the connection's server; close
+        it when done. Its login (discover or initialize) gets LOGIN_SECONDS a
+        request and one more try after a timeout while the deadline allows.
+        Raises AdminError: `token_refused` after a 401 (the token is dropped),
+        `initialize_<reason>`, `initialize_failed`."""
         token = self._token(business, site, deadline, connection)
         url = self.mcp_url(site, connection)
-        status, headers, raw = self._login("initialize", lambda seconds: self._rpc(
-            site, token, "", "initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "agent-broker", "version": "1"}},
-            1, deadline, url, seconds), deadline)
-        if status == 401:
-            with self._lock:
-                self._tokens.pop((business, connection), None)
-            raise AdminError("token_refused", status)
-        answer = _jsonrpc_answer(headers, raw, 1)
-        if status != 200 or not isinstance(answer, dict) or "result" not in answer:
-            raise AdminError("initialize_failed", status)
-        session = next((v for k, v in headers.items() if k.lower() == "mcp-session-id"), "")
-        session = session if isinstance(session, str) and re.fullmatch(r"[!-~]{1,200}", session) else ""
+        for attempt in range(2):
+            if min(LOGIN_SECONDS, deadline - self.monotonic()) < 1.0:
+                raise AdminError("initialize_deadline")
+            session = McpSession(self, token, url, deadline)
+            try:
+                session.open()
+                self._logged(business, connection, url, "opened", protocol=session.protocol)
+            except Exception:  # noqa: BLE001 - what the login's requests met says why
+                session.close()
+                error = session.failure()
+            else:
+                self._definitions(business, site, connection, session)
+                return session
+            self._logged(business, connection, url, "failed", reason=error.reason, status=error.status)
+            if error.reason == "token_refused":
+                with self._lock:
+                    self._tokens.pop(self._token_key(business, site, connection), None)
+                raise error
+            if error.reason != "initialize_timeout" or attempt:
+                raise error
+        raise AdminError("initialize_timeout")
+
+    def _definitions(self, business: str, site: AdminSite, connection: str, session: McpSession) -> None:
+        """Capture the server's tool definitions when due (tooldefs.py) and
+        gate the session on the held ones. A listing that fails changes
+        nothing: the pins stand."""
+        if self.tooldefs is None:
+            return
+        import tooldefs  # beside this file
+        session.gate = lambda tool: self.tooldefs.held(business, connection, tool)
+        if not self.tooldefs.due(business, connection):
+            return
         try:
-            self._rpc(site, token, session, "notifications/initialized", {}, 0, deadline, url)
-        except AdminError as error:
-            raise AdminError(f"initialized_{error.reason}", error.status) from error
-        return token, session, url
+            tools = session.list_tools(tooldefs.MAX_TOOLS, tooldefs.MAX_PAGES)
+        except Exception:  # noqa: BLE001 - a listing never fails the session; the pins stand
+            tools = None
+        if tools is None:
+            self.tooldefs.failed(business, connection)
+            self._logged(business, connection, self.mcp_url(site, connection), "tools_unlisted")
+            return
+        try:
+            self.tooldefs.check(business, connection, tooldefs.listed_tools(site, connection), tools)
+        except OSError:
+            # The record could not be written: what was checked holds in memory.
+            self._logged(business, connection, self.mcp_url(site, connection), "tools_unsaved")
+
+    def held(self, business: str, connection: str, tool: str, recheck: bool = False) -> str:
+        """'' when a listed tool may be called, else why not (tooldefs.py).
+        With `recheck`, a held tool whose server is due to be asked again is
+        asked now (a session opened and closed), so a server that went back
+        to the pinned definition is released without waiting for a person."""
+        if self.tooldefs is None:
+            return ""
+        why = self.tooldefs.held(business, connection, tool)
+        site = self.sites.get(business)
+        if why and recheck and site is not None and self.tooldefs.due(business, connection):
+            try:
+                self._session(business, site, self.monotonic() + LOGIN_SECONDS + CALL_SECONDS, connection).close()
+            except Exception:  # noqa: BLE001 - a server that cannot be reached keeps the tool held
+                pass
+            why = self.tooldefs.held(business, connection, tool)
+        return why
+
+    def _logged(self, business: str, connection: str, url: str, result: str, **more) -> None:
+        """One `admin_mcp` line: which server, and the protocol version its
+        login negotiated (2026-07-28, or a handshake version) or why it failed."""
+        if callable(self.log):
+            try:
+                self.log(event="admin_mcp", business=business, connection=connection or "", host=urllib.parse.urlsplit(url).netloc, result=result,
+                         **more)
+            except Exception:  # noqa: BLE001 - a log line never fails a read
+                pass
 
     def propose(self, business: str, items: list) -> list:
         """Each item ({key, arguments}), in order, through the business's one
@@ -1075,27 +1551,28 @@ class AdminDesk:
         if not ready:
             return results
         deadline = self.monotonic() + DEADLINE_SECONDS
-        token, session, url = self._session(business, site, deadline)
-        for number, (item, result) in enumerate(ready, 2):
-            try:
-                status, headers, raw = self._rpc(site, token, session, "tools/call", {"name": spec.tool, "arguments": dict(item["arguments"])}, number, deadline, url)
-            except AdminError as error:
-                result.update(result="failed", why=error.reason)
-                continue
-            answer = _jsonrpc_answer(headers, raw, number)
-            ok = status == 200 and isinstance(answer, dict) and isinstance(answer.get("result"), dict) and answer["result"].get("isError") is not True
-            if ok:
-                why = "ok"
-            elif status != 200:
-                why = f"http_{status}"
-            else:
-                # The product's own code on its refusal (tool_error_why), or
-                # plain `tool_error`; never its message.
-                reply = answer.get("result") if isinstance(answer, dict) else None
-                why = tool_error_why(tool_answer(reply)) if isinstance(reply, dict) and reply.get("isError") is True else "tool_error"
-            result.update(result="proposed" if ok else "failed", why=why)
-            with self._lock:
-                self._proposed.setdefault(business, []).append((self.monotonic(), item["key"]))
+        opened = self._session(business, site, deadline)
+        try:
+            for item, result in ready:
+                try:
+                    status, reply, _size = opened.call(spec.tool, dict(item["arguments"]), CALL_SECONDS)
+                except AdminError as error:
+                    result.update(result="failed", why=error.reason)
+                    continue
+                ok = status == 200 and isinstance(reply, dict) and reply.get("isError") is not True
+                if ok:
+                    why = "ok"
+                elif status != 200:
+                    why = f"http_{status}"
+                else:
+                    # The product's own code on its refusal (tool_error_why), or
+                    # plain `tool_error`; never its message.
+                    why = tool_error_why(tool_answer(reply)) if isinstance(reply, dict) and reply.get("isError") is True else "tool_error"
+                result.update(result="proposed" if ok else "failed", why=why)
+                with self._lock:
+                    self._proposed.setdefault(business, []).append((self.monotonic(), item["key"]))
+        finally:
+            opened.close()
         return results
 
     def read(self, business: str, names=None, owners: bool = False) -> dict:
@@ -1143,6 +1620,7 @@ class AdminDesk:
                 first_error = first_error or error
         if sessions and all(isinstance(v, AdminError) for v in sessions.values()) and all(q.via == "mcp" for q in chosen):
             raise first_error
+        # (Each opened session is closed below, once its queries have answered.)
         tokens = {}
         for connection in dict.fromkeys(q.connection for q in chosen if q.via == "http"):
             try:
@@ -1157,6 +1635,8 @@ class AdminDesk:
         def one(number: int, query: AdminQuery) -> dict:
             if deadline - self.monotonic() <= 0:
                 return {"status": "failed", "why": "deadline"}
+            if query.via == "ga4":
+                return self._ga4(business, site, query, deadline, salt, query.seconds)
             if query.via == "http":
                 if query.connection in tokens:
                     return {"status": "failed", "why": tokens[query.connection].reason}
@@ -1164,43 +1644,44 @@ class AdminDesk:
             opened = sessions[query.connection]
             if isinstance(opened, AdminError):
                 return {"status": "failed", "why": opened.reason}
-            return self._call(site, query, dict(query.arguments), opened, number, deadline, salt, query.seconds)
+            return self._call(site, query, dict(query.arguments), opened, salt, query.seconds)
 
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(READ_AT_ONCE, len(chosen)), thread_name_prefix="admin-read") as pool:
-            futures = [(query.name, pool.submit(one, number, query)) for number, query in enumerate(chosen, 2)]
-            answers = {}
-            for name, future in futures:
-                try:
-                    answers[name] = future.result()
-                except AdminError as error:
-                    answers[name] = {"status": "failed", "why": error.reason}
-                except Exception as error:  # noqa: BLE001 - one query's surprise fails that query, never the whole read
-                    answers[name] = {"status": "failed", "why": f"error_{type(error).__name__}"[:60]}
+        try:
+            with ThreadPoolExecutor(max_workers=min(READ_AT_ONCE, len(chosen)), thread_name_prefix="admin-read") as pool:
+                futures = [(query.name, pool.submit(one, number, query)) for number, query in enumerate(chosen, 2)]
+                answers = {}
+                for name, future in futures:
+                    try:
+                        answers[name] = future.result()
+                    except AdminError as error:
+                        answers[name] = {"status": "failed", "why": error.reason}
+                    except Exception as error:  # noqa: BLE001 - one query's surprise fails that query, never the whole read
+                        answers[name] = {"status": "failed", "why": f"error_{type(error).__name__}"[:60]}
+        finally:
+            for opened in sessions.values():
+                if isinstance(opened, McpSession):
+                    opened.close()
         # In the order asked: the business's order for `any_job`, the job's for names.
         ordered = {}
         for name in (dict.fromkeys(names) if names is not None else [q.name for q in chosen]):
             ordered[name] = answers.get(name) or results[name]
         return ordered
 
-    def _call(self, site: AdminSite, query: AdminQuery, arguments: dict, opened: tuple, number: int, deadline: float, salt: str,
+    def _call(self, site: AdminSite, query: AdminQuery, arguments: dict, opened: McpSession, salt: str,
               seconds: float = TOOL_CALL_SECONDS) -> dict:
         """One query's call, its answer held to its shape: {status: ok,
         data} or {status: refused | failed, why}."""
-        token, session, url = opened
         began = self.monotonic()
         try:
-            status, headers, raw = self._rpc(site, token, session, "tools/call", {"name": query.tool, "arguments": arguments}, number, deadline,
-                                             url, seconds)
+            status, result, size = opened.call(query.tool, arguments, seconds)
         except AdminError as error:
             self.timings[query.name] = {"ms": int((self.monotonic() - began) * 1000), "bytes": 0}
             return {"status": "failed", "why": error.reason}
-        # How long the call took and how big its answer was: sizes, never contents.
-        self.timings[query.name] = {"ms": int((self.monotonic() - began) * 1000), "bytes": len(raw)}
-        answer = _jsonrpc_answer(headers, raw, number)
-        if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("result"), dict):
+        # How long the call took, how big its answer was (sizes, never contents) and the protocol.
+        self.timings[query.name] = {"ms": int((self.monotonic() - began) * 1000), "bytes": size, "protocol": opened.protocol}
+        if status != 200 or not isinstance(result, dict):
             return {"status": "failed", "why": f"http_{status}" if status != 200 else "no_result"}
-        result = answer["result"]
         data = tool_answer(result)
         if result.get("isError") is True:
             # The product's own code (`tool_error:not_found`), never its message.
@@ -1235,13 +1716,61 @@ class AdminDesk:
             except AdminError as error:
                 return {"status": "failed", "why": error.reason, "ms": int((self.monotonic() - began) * 1000)}
         import secrets
-        if query.via == "http":
+        if query.via == "ga4":
+            result = self._ga4(business, site, query, deadline, secrets.token_hex(16), seconds)
+        elif query.via == "http":
             result = self._get(business, site, query, {**query.arguments, **params}, deadline, secrets.token_hex(16), seconds)
         else:
-            result = self._call(site, query, {**query.arguments, **params}, opened, 2, deadline, secrets.token_hex(16), seconds)
+            try:
+                result = self._call(site, query, {**query.arguments, **params}, opened, secrets.token_hex(16), seconds)
+            finally:
+                opened.close()
         if result.get("status") == "ok":
             result["data"] = suppress_small(result["data"], query.page.get("counts") or [], query.page.get("min_group") or 0)
         return {**result, "ms": int((self.monotonic() - began) * 1000)}
+
+    def _ga4(self, business: str, site: AdminSite, query: AdminQuery, deadline: float, salt: str, seconds: float) -> dict:
+        """A Google Analytics report (docs/admin.md, "Google Analytics"): the
+        Data API's runReport for the connection's property, the dimensions,
+        metrics, days and row limit the lab fixed, as the company's service
+        account with the read-only analytics scope. Rows counting fewer than
+        GA4_FLOOR people are dropped here (`dropped_rows` says how many);
+        what is left is held to the query's shape like every read."""
+        if self.google_token is None:
+            return {"status": "failed", "why": "no_google_identity"}
+        began = self.monotonic()
+        try:
+            token = self.google_token(business, GA4_SCOPE)
+        except Exception as error:  # noqa: BLE001 - gcp.py's refusal: its reason code, never its words
+            return {"status": "failed", "why": ("google_identity:" + str(getattr(error, "reason", type(error).__name__)))[:60]}
+        report = query.report
+        body = json.dumps({"dateRanges": [{"startDate": f"{report['days']}daysAgo", "endDate": "yesterday"}],
+                           "dimensions": [{"name": d} for d in report["dimensions"]], "metrics": [{"name": m} for m in report["metrics"]],
+                           "limit": str(report["limit"]), "keepEmptyRows": False}).encode("utf-8")
+        url = GA4_URL.format(property=site.connections[query.connection].property)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "agent-broker"}
+        try:
+            status, _headers, raw = self.send("POST", url, headers, body, min(seconds, max(1.0, deadline - self.monotonic())))
+        except AdminError as error:
+            return {"status": "failed", "why": error.reason}
+        self.timings[query.name] = {"ms": int((self.monotonic() - began) * 1000), "bytes": len(raw)}
+        if len(raw) > MAX_ANSWER_BYTES:
+            return {"status": "failed", "why": "too_large"}
+        if status != 200:
+            # 403: the service account is not a Viewer of the property, or the Data API is off in the company's project.
+            return {"status": "failed", "why": f"http_{status}"}
+        try:
+            answer = json.loads(raw.decode("utf-8"))
+            rows, dropped = ga4_rows(answer if isinstance(answer, dict) else {}, report)
+        except (ValueError, UnicodeDecodeError):
+            return {"status": "failed", "why": "not_json"}
+        except AdminError as error:
+            return {"status": "failed", "why": error.reason}
+        count = answer.get("rowCount")
+        data = {"days": report["days"], "rows": rows, "row_count": count if isinstance(count, int) and not isinstance(count, bool) else len(rows) + dropped,
+                "dropped_rows": dropped}
+        where = check_shape(data, query, site.customer_phrases, salt)
+        return {"status": "refused", "why": where} if where else {"status": "ok", "data": data}
 
     def _get(self, business: str, site: AdminSite, query: AdminQuery, arguments: dict, deadline: float, salt: str, seconds: float) -> dict:
         """An http read: GET the connection's api_url and the query's path,

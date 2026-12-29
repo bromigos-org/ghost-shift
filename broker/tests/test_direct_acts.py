@@ -235,7 +235,7 @@ class Fallback(Case):
 
 
 class Deferral(Case):
-    def test_examplecos_own_automation_goes_first(self):
+    def test_northwinds_own_automation_goes_first(self):
         fake = Gcp()
         router = self.pull(fake, message(), defer=15)
         self.assertEqual(fake.acts, [], "nothing at once")

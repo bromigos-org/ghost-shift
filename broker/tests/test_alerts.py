@@ -276,10 +276,10 @@ class Shapes(unittest.TestCase):
         self.assertNotIn("policy", relay.store_event(self.source, leaky)[1], "nothing that looks like an address")
 
     def test_the_mails_kind(self):
-        for sender, subject, kind in (("@".join(("alerting-noreply", "google.com")), "[ALERT - Critical] 5xx on /api", "cloud-alert"),
-                                      ("@".join(("payments-noreply", "google.com")), "Your Google Cloud invoice", "billing"),
-                                      ("@".join(("alerting-noreply", "google.com")), "Budget 90% reached", "billing"),
-                                      ("@".join(("noreply", "stripe.com")), "A payout", "billing"),
+        for sender, subject, kind in (("alerting-noreply@google.com", "[ALERT - Critical] 5xx on /api", "cloud-alert"),
+                                      ("payments-noreply@google.com", "Your Google Cloud invoice", "billing"),
+                                      ("alerting-noreply@google.com", "Budget 90% reached", "billing"),
+                                      ("noreply@stripe.com", "A payout", "billing"),
                                       ("legal@vendor.example", "Updates to our Terms of Service", "legal"),
                                       ("no-reply@vendor.example", "Scheduled maintenance", "vendor-notice"),
                                       ("someone@friend.example", "lunch?", "other")):
@@ -334,6 +334,18 @@ class Pull(Case):
         self.now += 3601
         self.assertEqual(len(self.broker.event_tickets.pending("acme", self.now)["tickets"]), 3, "the hour turned: it goes")
 
+    def test_the_tick_hears_which_filed_tickets_incidents_are_still_open(self):
+        """Only those count as harm happening now (docs/lead.md, "Which ticket is next")."""
+        tickets = self.broker.event_tickets
+        self.puller(PubSub([incident("m1"), incident("m2", incident_id="0.b")])).once()
+        first, second = tickets.pending("acme", self.now)["tickets"]
+        self.assertEqual(tickets.pending("acme", self.now)["open"], [], "none is filed yet")
+        tickets.record("acme", [{"key": t["key"], "outcome": "recorded", "rule": None, "ref": None, "url": None, "made": f"ghost/9/event/{n}"}
+                                for n, t in enumerate((first, second), 1)], self.now)
+        self.assertEqual(tickets.pending("acme", self.now)["open"], ["ghost/9/event/1", "ghost/9/event/2"])
+        self.assertEqual(tickets.close("acme", first["source"], first["subject"], "m3", self.now)[0], "closing")
+        self.assertEqual(tickets.pending("acme", self.now)["open"], ["ghost/9/event/2"], "it cleared")
+
     def test_a_bad_message_never_blocks_the_rest(self):
         bad = {"ackId": "ack-bad", "message": {"messageId": "mb", "data": base64.b64encode(b"[]").decode()}}
         stand_in = PubSub([bad, incident("m1")])
@@ -361,7 +373,7 @@ class Pull(Case):
     def test_without_the_companys_identity_it_says_why(self):
         with self.assertRaises(gcp.GcpUnavailable) as caught:
             gcp.access_token("acme", (pubsub.SCOPE,))
-        # EXAMPLE-483's module with no configuration for this company.
+        # ticket 483's module with no configuration for this company.
         self.assertEqual(caught.exception.reason, "not_configured")
 
     def test_never_a_token_or_the_alerts_text_in_the_log(self):
@@ -478,7 +490,7 @@ class Gmail(Case):
         return self.puller(stand_in, ALERTS, MAIL, name="agents-mail")
 
     def test_watched_classified_and_never_read_into_the_event(self):
-        mail = Mail([{"id": "a1b2c3d4e5", "thread": "a1b2c3d4e0", "from": "Google Cloud <alerting-noreply@" "google.com>", "subject": "[ALERT] flood on /"},
+        mail = Mail([{"id": "a1b2c3d4e5", "thread": "a1b2c3d4e0", "from": "Google Cloud <alerting-noreply@google.com>", "subject": "[ALERT] flood on /"},
                      {"id": "b1b2c3d4e5", "thread": "b1b2c3d4e0", "from": "billing@vendor.example", "subject": "Your invoice is overdue"},
                      {"id": "c1b2c3d4e5", "thread": "c1b2c3d4e0", "from": "legal@vendor.example", "subject": "Terms of Service update"},
                      {"id": "d1b2c3d4e5", "thread": "d1b2c3d4e0", "from": "no-reply@vendor.example", "subject": "Maintenance tonight"},
@@ -508,7 +520,7 @@ class Gmail(Case):
 
     def test_a_cloud_alert_by_mail_files_a_ticket_like_gcp_alerts(self):
         alerts = dict(ALERTS, facts={"repo": {"from": "policy", "map": {"5xx": "api", "*": "ops"}}})
-        mail = Mail([{"id": "a1b2c3d4e5", "thread": "a1b2c3d4e0", "from": "@".join(("alerting-noreply", "google.com")), "subject": "[ALERT] something"}])
+        mail = Mail([{"id": "a1b2c3d4e5", "thread": "a1b2c3d4e0", "from": "alerting-noreply@google.com", "subject": "[ALERT] something"}])
         self.broker.mail = mail
         puller = self.puller(PubSub([self.notice()]), alerts, MAIL, name="agents-mail")
         puller.cursor = "100"
@@ -558,6 +570,7 @@ class Routes(unittest.TestCase):
             status, waiting = case.broker.handle("POST", "/v1/events/tickets", {"authorization": f"Bearer {sign(tick_claims())}"}, "192.0.2.11", b"{}")
             self.assertEqual(status, 200, case.lines[-1])
             [ticket] = waiting["tickets"]
+            self.assertEqual(waiting["private_reads"], {"company": [], "lab": []}, "and which runs were given private words")
             body = json.dumps({"results": [{"key": ticket["key"], "outcome": "started", "rule": "start_alone.fix", "ref": "api#5"}]}).encode()
             status, answer = case.broker.handle("POST", "/v1/events/results", {"authorization": f"Bearer {sign(tick_claims(jti='t2'))}"}, "192.0.2.11", body)
             self.assertEqual((status, answer["results"]), (200, 1))
@@ -570,7 +583,7 @@ class Routes(unittest.TestCase):
 
 
 class Backlog(Case):
-    """2026-12-03: EXAMPLECO's subscription, first pulled, held 25 old openings and 5 closes. An
+    """2026-12-03: NORTHWIND's subscription, first pulled, held 25 old openings and 5 closes. An
     incident.opened is worked only while it is open; the rest are one digest line."""
 
     def stale_acts(self):
@@ -654,7 +667,7 @@ class DatabaseLine(Case):
     def source(self):
         return dict(ALERTS, facts={"repo": {"from": "policy", "map": {"litellm-pg": "infra"}},
                                    "kind": {"from": "policy", "names": {"database": ["Cloud SQL litellm-pg: CPU above 80%"]}}},
-                    databases=["app exampleco", "LiteLLM"])
+                    databases=["app northwind", "LiteLLM"])
 
     def why(self):
         [ticket] = self.broker.event_tickets.pending("acme", self.now)["tickets"]
@@ -670,7 +683,7 @@ class DatabaseLine(Case):
     def test_without_it_the_ticket_says_what_to_check(self):
         resource = {"type": "cloudsql_database", "labels": {"project_id": "acme-prod", "database_id": "acme-prod:litellm-pg"}}
         self.puller(PubSub([incident("m1", policy="Cloud SQL litellm-pg: CPU above 80%", resource=resource)]), self.source()).once()
-        self.assertIn("Database under load: unknown (instance acme-prod:litellm-pg): check `app exampleco` and `LiteLLM`.", self.why())
+        self.assertIn("Database under load: unknown (instance acme-prod:litellm-pg): check `app northwind` and `LiteLLM`.", self.why())
 
     def test_other_kinds_have_no_line_and_the_list_is_held_to_its_shape(self):
         self.assertEqual(relay.database_line(parsed(self.source()).businesses["acme"]["gcp-alerts"], {"kind": "5xx"}, {}), "")

@@ -41,6 +41,12 @@ class Body(unittest.TestCase):
         self.assertNotIn("text", review.gate_body(cfg(), "gpt-6.2-sol", "the prompt"))
         self.assertNotIn("text", review.gate_body(cfg(), "unknown-model", "the prompt"), "only where it was checked to hold")
 
+    def test_the_gateway_answers_with_the_gate_model_or_not_at_all(self):
+        # The gateway's own fallback chains (since 2026-12-08) never stand in
+        # for a gate model: the gate runs its own chain, by family.
+        for model in ("gpt-6.2-sol", "hive", "copilot-gemini-4-neon"):
+            self.assertIs(review.gate_body(cfg(), model, "the prompt")["disable_fallbacks"], True, model)
+
 
 class Reasoning(unittest.TestCase):
     def test_one_leading_block_in_the_model_s_format_is_dropped(self):

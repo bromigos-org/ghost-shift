@@ -9,10 +9,19 @@ standing session `mail:<account>` (sessions/mailstore.py):
   act a dry run only would have done (`dry_run`), from the keeper's report;
 - `mail.triaged` for each pass's counts, from the keeper's report.
 
+- `mail.acted` for each reply draft the desk made (`draft_create`), so the
+  founder sees on the mailbox page which thread has a draft waiting;
+- `mail.asked` for each send waiting on the founder's tap (the founder's
+  send switch is `ask`, or `auto` with no rule holding), and `mail.sent` for
+  each send, by the founder's tap or by `auto` under a rule he listed.
+
 And it takes the founders' Undo requests from the store (GET /v1/mail/undo,
 every UNDO_EVERY_SECONDS), runs each act's stored reverse on the mail desk
 (`undo`), writes that as a `mail.acted` of its own (`by: undo`, `undoes`)
-and tells the store how it went (POST /v1/mail/undo/{id}/done). The store
+and tells the store how it went (POST /v1/mail/undo/{id}/done); and the
+founders' Send or Not now on an ask (GET /v1/mail/sends), which it carries
+out on the desk (`answer_ask`), writes as `mail.sent`, and reports (POST
+/v1/mail/sends/{id}/done). The store
 executes nothing. Never a subject, a body, a name or an address: ids, codes
 and counts. Standard library only.
 """
@@ -38,6 +47,7 @@ _PASS_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 _HISTORY_RE = re.compile(r"[0-9]{1,20}")
 _PROPOSAL_RE = re.compile(r"p[0-9a-f]{16}")
 _DECISION_RE = re.compile(r"mpr_[0-9a-f]{24}")
+_SEND_ID_RE = re.compile(r"msa_[0-9a-f]{24}")
 _LABEL_RE = re.compile(r"Ghosts/[A-Za-z0-9][A-Za-z0-9 _.&-]{0,49}")
 FILTERED = ("fyi", "receipt", "notification", "newsletter")
 MAX_PROPOSALS = 20
@@ -102,6 +112,60 @@ class MailLedger:
         """A reversible act the desk did, as its answer says (act id, account,
         thread, reverse): one `mail.acted` by the keeper."""
         return self._append(business, [self._acted(answer["account"], answer["act_id"], op, answer.get("thread_id"), answer["reverse"], why, "keeper")])
+
+    def _event(self, kind: str, account: str, key: str, payload: dict) -> dict:
+        return {"type": kind, "session": self._session(account), "occurred_at": _iso(self.clock()), "actor": {"kind": "system", "id": "broker"},
+                "source": {"adapter": "mail", "key": f"mail/{account}/{key}"}, "class": "index",
+                "payload": {"account": account, **{k: v for k, v in payload.items() if v is not None}}}
+
+    def drafted(self, business: str, answer: dict, why: str = "") -> str:
+        """A reply draft the desk made: one `mail.acted` (`draft_create`), so
+        the mailbox page shows the thread with a draft waiting."""
+        act_id = "a" + secrets.token_hex(8)
+        return self._append(business, [self._event("mail.acted", answer["account"], f"acted/{act_id}", {
+            "act_id": act_id, "op": "draft_create", "thread": answer.get("thread_id"), "reverse": "draft_delete", "why": why or None,
+            "by": "keeper", "dry_run": False})])
+
+    def send_requested(self, business: str, answer: dict) -> str:
+        """The desk's answer to the keeper's `send_request`: an ask waiting on
+        the founder (`mail.asked`), or a send `auto` made (`mail.sent`)."""
+        account = answer["account"]
+        if answer.get("asked"):
+            return self._append(business, [self._event("mail.asked", account, f"asked/{answer['ask_id']}", {
+                "ask_id": answer["ask_id"], "draft": answer["draft_id"], "thread": answer["thread_id"], "kind": answer["kind"],
+                "recipients": answer["recipients"], "why": answer.get("why")})])
+        if answer.get("sent"):
+            return self.sent(business, answer)
+        return "nothing"
+
+    def sent(self, business: str, answer: dict) -> str:
+        account = answer["account"]
+        return self._append(business, [self._event("mail.sent", account, f"sent/{answer['draft_id']}", {
+            "ask_id": answer.get("ask_id"), "draft": answer["draft_id"], "thread": answer["thread_id"], "kind": answer["kind"],
+            "recipients": answer.get("recipients"), "by": answer["by"], "rule": answer.get("rule")})])
+
+    def sends_once(self, business: str) -> list:
+        """The founders' answers to asks (Send or Not now), carried out on the
+        desk and told back to the store: [result words]."""
+        out = []
+        status, answer = self._store("GET", "/v1/mail/sends", business)
+        if status != 200 or not isinstance(answer, dict):
+            return out
+        for request in (answer.get("sends") or [])[:50]:
+            send_id, ask_id, account, choice = (request.get(k) for k in ("send_id", "ask_id", "account", "choice"))
+            if not isinstance(send_id, str) or not _SEND_ID_RE.fullmatch(send_id) or not all(isinstance(v, str) for v in (ask_id, account, choice)):
+                continue
+            try:
+                done = self.desk.answer_ask(business, account, ask_id, choice)
+                if done.get("sent"):
+                    self.sent(business, done)
+                result, why = "done", "sent" if done.get("sent") else "not now: the draft stays in Gmail"
+            except Exception as error:   # noqa: BLE001 - one refusal never stops the others; the store hears why
+                result, why = "refused", (str(getattr(error, "why", "") or getattr(error, "reason", "") or type(error).__name__))[:200]
+            self._store("POST", f"/v1/mail/sends/{send_id}/done", business, {"result": result, "why": why or result})
+            self.log(time=_iso(self.clock()), event="mail_send", result=result, business=business, account=account, ask=ask_id, choice=choice)
+            out.append(result)
+        return out
 
     def corrected(self, business: str, answer: dict) -> str:
         """The founder's own moves in Gmail that took back a keeper's act, as
@@ -243,6 +307,10 @@ class MailLedger:
                     result, why = "refused", (str(getattr(error, "why", "") or getattr(error, "reason", "") or type(error).__name__))[:200]
                 self._store("POST", f"/v1/mail/undo/{undo_id}/done", business, {"result": result, "why": why or result})
                 out.setdefault(business, []).append(result)
+            # The founder's Send or Not now on an ask: carried out here, never by the keeper.
+            sends = self.sends_once(business)
+            if sends:
+                out.setdefault(business, []).extend(sends)
             # An owner answered a proposal: the waiting keeper looks now (it takes them itself).
             status, answer = self._store("GET", "/v1/mail/decisions", business)
             if status == 200 and isinstance(answer, dict) and answer.get("decisions"):

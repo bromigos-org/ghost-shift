@@ -1,4 +1,4 @@
-"""When a binding breaks (docs/pages.md, "When a binding breaks"; EXAMPLE-949):
+"""When a binding breaks (docs/pages.md, "When a binding breaks"):
 a widget whose broker source stops answering what it reads (`broken`), is no
 longer listed (`not_listed`) or no longer allowed (`not_allowed`), after it
 worked, tells the page's owner once, without anyone opening the page; the

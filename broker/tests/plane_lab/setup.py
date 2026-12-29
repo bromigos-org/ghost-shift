@@ -2,7 +2,7 @@
 # chart's files. Run by templates/project-setup.yaml inside the backend
 # image (`python manage.py shell`), with Plane's own models:
 #   SETUP_MODE=all     (PostSync Job): settings, estimate, labels, states, cycles,
-#                      roll-over, views, pages
+#                      roll-over, views (with a queue per ghost and per person), pages
 #   SETUP_MODE=cycles  (weekly CronJob): cycles, roll-over, the views that
 #                      name the current cycle
 # Idempotent; never prints a secret. docs/plane.md "Project setup".
@@ -192,6 +192,37 @@ def roll_over(workspace, project, current, actor):
         print(f"{project.identifier}: {open_items} unfinished from {old.name} to {current.name}: {'ok' if result.get('success') else result.get('error')}")
 
 
+def queue_views(q, accounts, people, slug):
+    """One saved view per roster ghost (values.yaml ghostsBot.accounts) and per person
+    (ghostsBot.people, agents business.yml `people:`): its open items, in the order the
+    engine takes them (agents docs/plane.md: not started first, then the rest, each oldest
+    first). Each is named `q["prefix"]` + the account's display name, which is how the setup
+    finds the ones a ghost or person who left had (retire_queues). `assignee` names the one
+    account: a ghost by its username, a person by their Plane display name."""
+    if not q:
+        return []
+    shape = {"layout": q.get("layout", "list"), "group_by": q.get("group_by"), "order_by": q.get("order_by", "created_at")}
+    out = []
+    for a in accounts:
+        out.append(dict(shape, name=q["prefix"] + a["callsign"], description=q["ghost"].format(name=a["callsign"]),
+                        filters=dict(q.get("filters") or {}, assignee={"username": f"bot_ghost_{a['id']}_{slug}"})))
+    for p in people:
+        out.append(dict(shape, name=q["prefix"] + p["plane"], description=q["person"].format(name=p["plane"]),
+                        filters=dict(q.get("filters") or {}, assignee={"display_name": p["plane"]})))
+    return out
+
+
+def queue_user(want):
+    """The one active account a queue view is for, or None: a ghost's bot account by
+    username, a person (never a bot) by display name, and only when exactly one has it."""
+    if "username" in want:
+        found = User.objects.filter(username=want["username"], is_bot=True, is_active=True)
+    else:
+        found = User.objects.filter(display_name=want["display_name"], is_bot=False, is_active=True)
+    ids = list(found.values_list("id", flat=True)[:2])
+    return ids[0] if len(ids) == 1 else None
+
+
 def resolve_filters(spec, project, current):
     out = {}
     for key, value in (spec or {}).items():
@@ -210,25 +241,40 @@ def resolve_filters(spec, project, current):
             shared = User.objects.filter(username=SHARED_BOT).values_list("id", flat=True).first()
             if value == "ghosts":
                 out["assignees"] = ([str(shared)] if shared else []) + ids
+        elif key == "assignee":
+            # One account's queue: no account, no view (an empty filter would match everything).
+            user = queue_user(value)
+            if user is None:
+                return None
+            out["assignees"] = [str(user)]
         else:
             raise SystemExit(f"view filter {key!r} is not one this setup knows")
     return out
 
 
-def ensure_views(cfg, workspace, project, owner, current, only_cycle=False):
+def ensure_views(cfg, workspace, project, owner, current, only_cycle=False, queues=()):
+    """The views of project.yaml, then the queues (queue_views); each made, or set back to
+    the file when it differs, unarchived. Returns the queue views' names it keeps."""
     converter = LegacyToRichFiltersConverter()
-    for order, v in enumerate(cfg.get("views") or []):
+    kept = set()
+    for order, v in enumerate([*(cfg.get("views") or []), *queues]):
         if only_cycle and (v.get("filters") or {}).get("cycle") != "current":
             continue
         if (v.get("filters") or {}).get("cycle") == "current" and current is None:
             continue  # an empty cycle filter would match everything
         filters = resolve_filters(v.get("filters"), project, current)
+        if filters is None:
+            print(f"{project.identifier}: no view {v['name']}: its account is not in Plane yet")
+            continue
+        if "assignee" in (v.get("filters") or {}):
+            kept.add(v["name"])
         display = {"layout": v.get("layout", "list"), "group_by": v.get("group_by"), "sub_group_by": None,
                    "order_by": v.get("order_by", "-created_at"), "type": None, "sub_issue": True,
                    "show_empty_groups": False, "calendar_date_range": ""}
         want = {"description": v.get("description", ""), "filters": filters, "rich_filters": converter.convert(filters, strict=False),
                 "display_filters": display, "access": 1, "is_locked": True, "sort_order": 1000.0 * (order + 1),
                 "logo_props": emoji(v.get("emoji"))}
+        want["archived_at"] = None
         view = IssueView.objects.filter(project=project, name=v["name"], deleted_at__isnull=True).first()
         if view is None:
             IssueView.objects.create(workspace=workspace, project=project, name=v["name"], query={}, owned_by=owner, **want)
@@ -237,24 +283,40 @@ def ensure_views(cfg, workspace, project, owner, current, only_cycle=False):
             for k, val in want.items():
                 setattr(view, k, val)
             view.save()
+    return kept
+
+
+def retire_queues(cfg, project, kept):
+    """A queue view whose ghost left the roster, or whose person left `people:`, is
+    archived (never deleted: restorable, and made live again if they come back)."""
+    prefix = (cfg.get("queues") or {}).get("prefix")
+    if not prefix:
+        return
+    for view in IssueView.objects.filter(project=project, name__startswith=prefix, archived_at__isnull=True,
+                                         deleted_at__isnull=True).exclude(name__in=kept):
+        view.archived_at = timezone.now()
+        view.save(update_fields=["archived_at"])
+        print(f"{project.identifier}: archived the queue {view.name}: no longer on the roster or in people")
 
 
 def roster_page():
-    with open(os.path.join(CONTENT, "roster.json")) as f:
-        roster = json.load(f)
+    """The ghosts page: every ghost of the cast (ghosts/cast.json) that has an account, as "Job · Name", its handle and its line."""
+    with open(os.path.join(CONTENT, "roster.json"), "rb") as f:
+        raw = f.read()
+    cast = json.loads(raw)
     accounts = {a["id"]: a for a in json.loads(os.environ.get("SETUP_ACCOUNTS", "[]"))}
     rows = []
-    for g in roster["ghosts"]:
+    for g in cast["ghosts"]:
         if g["id"] not in accounts:
             continue
         rows.append("<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>".format(
-            html.escape(g["callsign"]), html.escape(g["role"].replace("_", " ")), html.escape("; ".join(g.get("specialties", [])))))
-    return ("<p>Every ghost of the public roster has a Plane account under its callsign. Assign a work item to the ghost "
-            "whose role fits it; <strong>ghosts</strong> is the shared \"any ghost\" account. Assignment is a marker until "
-            "the engine starts ghosts from it. VECTOR runs the shift.</p>"
-            "<table><thead><tr><th>Ghost</th><th>Role</th><th>Good at</th></tr></thead><tbody>"
+            html.escape(g["display"]), html.escape(g["handle"]), html.escape(g["line"])))
+    return ("<p>Every ghost has a Plane account under its job and name, like <strong>Builder \u00b7 Max</strong>. Assign a work "
+            "item to the ghost whose job fits it; <strong>ghosts</strong> is the shared \"any ghost\" account. VECTOR, the "
+            "lead, runs the shift.</p>"
+            "<table><thead><tr><th>Ghost</th><th>Call it</th><th>What it does</th></tr></thead><tbody>"
             + "".join(rows) + "</tbody></table>"
-            f"<p>From the roster version {html.escape(roster.get('identity_version', '')[:12])}.</p>")
+            f"<p>From the cast version {html.escape(hashlib.sha1(raw).hexdigest()[:12])}.</p>")
 
 
 def ensure_pages(cfg, workspace, project, owner):
@@ -327,8 +389,11 @@ def main():
             current = ensure_cycles(cfg, workspace, project, actor)
         roll_over(workspace, project, current, actor)
         with transaction.atomic():
-            ensure_views(cfg, workspace, project, owner, current, only_cycle=(MODE == "cycles"))
+            queues = queue_views(cfg.get("queues"), json.loads(os.environ.get("SETUP_ACCOUNTS", "[]")),
+                                 json.loads(os.environ.get("SETUP_PEOPLE", "[]")), SLUG) if MODE == "all" else []
+            kept = ensure_views(cfg, workspace, project, owner, current, only_cycle=(MODE == "cycles"), queues=queues)
             if MODE == "all":
+                retire_queues(cfg, project, kept)
                 ensure_pages(cfg, workspace, project, owner)
                 archive_samples(cfg, workspace, project)
     missing = sorted(set(PROJECTS) - found)

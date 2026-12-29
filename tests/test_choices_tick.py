@@ -7,7 +7,11 @@ line, written by the tick. No network.
     python3 -m unittest discover -s tests -v
 """
 
+import json
+import os
+import sys
 import unittest
+from unittest import mock
 
 import fake_github as fx
 from fake_github import BOT, NOW, FakeGitHub
@@ -15,6 +19,8 @@ from fake_github import BOT, NOW, FakeGitHub
 import act
 from agentlib import choices, config, planner, trackers
 from agentlib.github import ACTIONS_BOT
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 CHOICE = "cho_" + "a" * 26
 
@@ -265,6 +271,20 @@ class TrackerSaysSo(unittest.TestCase):
         # Still refused: an item in any other form, and a field the broker does not take.
         self.assertEqual(tickets_tick._updates([dict(accept, item="ref:ops-40"), dict(accept, item="OPS-40"), dict(accept, extra=1)]), [])
 
+    def test_an_item_by_its_number_names_its_project_by_identifier(self):
+        """2026-12-14: the old security cards' closing (`ref:<PROJ-n>` with the
+        project's id) made the broker refuse the lead's decisions' whole batch
+        (`plane_updates ... bad_request`), 10 updates holding 33 back. The tick
+        leaves out such an update; the broker takes the identifier."""
+        import tickets_tick
+        with mock.patch.object(sys, "path", [os.path.join(os.path.dirname(HERE), "broker"), *sys.path]):
+            import broker
+        good = trackers.update("ref:ticket 1935", "BROMI", "secaccept/legacy", "Closed as declined.", (), "group:cancelled", lane="none", intake="decline")
+        by_id = dict(good, project="ce90b454-1abd-4bcc-bc8d-878016e3545c")
+        self.assertIsNotNone(broker.parse_plane_updates(json.dumps({"updates": [good]}).encode("ascii")))
+        self.assertIsNone(broker.parse_plane_updates(json.dumps({"updates": [by_id]}).encode("ascii")), "the broker refuses the batch")
+        self.assertEqual(tickets_tick._updates([by_id, good]), [good])
+
     def test_a_decline_carries_the_owners_reason_when_sent_and_when_sent_again(self):
         """docs/sessions.md: a decline reaches the tracker with the owner's
         reason as its comment, the first time (Act) and when a later tick
@@ -272,7 +292,10 @@ class TrackerSaysSo(unittest.TestCase):
         self.assertEqual(choices.tracker_words("decline", "Out of scope for this quarter."),
                          "Declined by the owner from the Command Center: Out of scope for this quarter.")
         self.assertEqual(choices.tracker_words("decline", None), "Declined by the owner from the Command Center.")
-        self.assertEqual(choices.tracker_words("accept", "ignored"), "Accepted by the owner from the Command Center.")
+        self.assertEqual(choices.tracker_words("accept", None), "Accepted by the owner from the Command Center.")
+        self.assertEqual(choices.tracker_words("accept", "Smallest fix.", "vector"), "Accepted by VECTOR from the Command Center: Smallest fix.")
+        self.assertEqual(choices.tracker_words("decline", "Not now.", "VECTOR, asked by Nick"),
+                         "Declined by VECTOR, asked by Nick, from the Command Center: Not now.")
 
     def test_the_outcome_comes_from_the_trackers_answer(self):
         import tickets_tick
@@ -287,6 +310,10 @@ class TrackerSaysSo(unittest.TestCase):
                 self.assertTrue(said["line"].startswith("Refused: the tracker did not take the change"), said)
         self.assertIn("project admin", tickets_tick.tracker_outcome(planned, {key: {"result": "posted", "intake": "not_taken"}})["line"])
         self.assertIsNone(tickets_tick.tracker_outcome(planned, {}), "no answer yet: said on a later tick, never guessed")
+        for why in ("deadline", "tail_failed", "rate_limited", "no_answer:TimeoutError", "comment_502", "comment_429", "get_projects_503", "comment_0"):
+            self.assertIsNone(tickets_tick.tracker_outcome(planned, {key: {"result": "failed", "why": why}}), f"{why}: sent again, not refused")
+        for why in ("no_item_for_key", "comment_400", "comment_404", "no_token", ""):
+            self.assertEqual(tickets_tick.tracker_outcome(planned, {key: {"result": "failed", "why": why}})["state"], "refused", why)
 
     def test_a_choice_already_written_down_is_asked_of_the_tracker_again(self):
         import test_ghost_tickets as gt
@@ -300,6 +327,195 @@ class TrackerSaysSo(unittest.TestCase):
         (update,) = [u for u in p["plane_updates"] if u.get("intake") == "decline" and u["item"] == "ref:OPS-40"]
         # Asked again with the owner's reason from the ledger line ("x" here), never a generic line.
         self.assertEqual(update["text"], "Declined by the owner from the Command Center: x")
+
+class ClosingACard(unittest.TestCase):
+    """Closing a card (docs/sessions.md, "Closing a card"): a ghost's issue
+    closed as the person said, with their reason; a tracker item closed
+    through its tracker, said only from the tracker's answer."""
+
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.gh.add_repo("app")
+
+    def test_vectors_close_says_who_asked_it(self):
+        """VECTOR's seat (the coordinator's, renamed in place 2026-12-12): its close reads "by VECTOR",
+        with the person who asked when one did."""
+        self.gh.add_issue("app", 7, labels=("agent-ready",))
+        doc = {"choices": [{"choice_id": CHOICE, "choice": "close_done", "issue": "acme/app#7", "brief": "Shipped in lab-infra#489.",
+                            "detail": {"by": "vector", "asked_by_name": "Nick"}}]}
+        p = planner.build_plan(fx.cfg(), self.gh, NOW, 2, (), choices=doc)
+        (a,) = [a for a in p["actions"] if a["type"] == "choice"]
+        self.assertEqual(a["by"], "VECTOR, asked by Nick")
+        actor = act.Actor(fx.cfg(), self.gh, self.gh, "main")
+        actor.choice(a)
+        done = [e for e in self.gh.log if e[0] in ("comment", "close_issue")]
+        self.assertIn("Closed as done by VECTOR, asked by Nick, from a card: Shipped in lab-infra#489.", str(done[1]))
+        self.assertEqual(choices.close_words("close_done", "x", "vector"), "Closed as done by VECTOR from a card: x")
+        self.assertEqual(choices.close_detail({"by": "vector", "asked_by_name": "<b>"}), {"by": "vector"}, "a name held to its shape")
+
+    def test_a_ghosts_issue_is_closed_with_the_reason(self):
+        self.gh.add_issue("app", 7, labels=("agent-ready",))
+        doc = {"choices": [{"choice_id": CHOICE, "choice": "close_done", "issue": "acme/app#7", "brief": "Shipped in lab-infra#489.",
+                            "detail": {"by": "coordinator"}}]}
+        p = planner.build_plan(fx.cfg(), self.gh, NOW, 2, (), choices=doc)
+        (a,) = [a for a in p["actions"] if a["type"] == "choice"]
+        self.assertEqual((a["repo"], a["issue"], a["kind"], a["by"]), ("app", 7, "close_done", "coordinator"))
+        self.assertIn("app", p["write_repos"])
+        actor = act.Actor(fx.cfg(), self.gh, self.gh, "main")
+        actor.choice(a)
+        done = [e for e in self.gh.log if e[0] in ("comment", "close_issue")]
+        self.assertIn("agent-choice", str(done[0]), "the ledger line first")
+        self.assertIn("Closed as done by a session using VECTOR's account from a card: Shipped in lab-infra#489.", str(done[1]))
+        self.assertEqual(done[2][0], "close_issue")
+        self.assertIn("completed", str(done[2]))
+        self.assertEqual(actor.choice_outcomes, [{"choice_id": CHOICE, "state": "done", "line": "Closed as done: app#7."}])
+        self.gh.log.clear()
+        actor.choice(dict(a, kind="close_not_planned", by=""))
+        self.assertIn("not_planned", str([e for e in self.gh.log if e[0] == "close_issue"]))
+        self.assertIn("Closed as not planned by an owner from a card", str(self.gh.log))
+
+    def test_an_issue_closed_already_is_refused(self):
+        doc = {"choices": [{"choice_id": CHOICE, "choice": "close_not_planned", "issue": "acme/app#99", "brief": "x"}]}
+        p = planner.build_plan(fx.cfg(), self.gh, NOW, 2, (), choices=doc)
+        self.assertEqual(p["choice_outcomes"], [{"choice_id": CHOICE, "state": "refused", "line": choices.LINES["closed"]}])
+
+    def test_a_tracker_item_closes_through_its_tracker(self):
+        import test_ghost_tickets as gt
+        cfg_ = config.parse(gt.TRACKER_BUSINESS)
+        doc = {"choices": [{"choice_id": CHOICE, "choice": "close_not_planned", "target": "OPS-41", "brief": "Superseded by OPS-50.",
+                            "detail": {"by": "coordinator", "tracker": "plane", "item": "a" * 8}}]}
+        p = planner.build_plan(cfg_, self.gh, NOW, 2, (), choices=doc)
+        (chose,) = [a for a in p["actions"] if a["type"] == "choice"]
+        self.assertNotIn(self.gh.repos[0]["name"], p["write_repos"], "a tracker item writes to no repository")
+        self.assertEqual((chose["kind"], chose["project"], chose["tracker"], chose["line"]),
+                         ("close_not_planned", "OPS", "plane", "Closed as not planned: OPS-41."))
+        actor = act.Actor(cfg_, None, self.gh, "main")
+        actor.choice(chose)
+        (update,) = actor.ticket_updates["plane"]
+        self.assertEqual((update["item"], update["project"], update["key"], update["state"], update["lane"]),
+                         ("ref:OPS-41", "OPS", f"choice/{CHOICE}", "group:cancelled", "none"))
+        self.assertNotIn("intake", update)
+        self.assertEqual(update["text"], "Closed as not planned by a session using VECTOR's account from a card: Superseded by OPS-50.")
+        self.assertEqual(actor.choice_outcomes[0]["state"], "tracker", "said only once the tracker answered")
+        import tickets_tick
+        self.assertEqual(tickets_tick._updates([update]), [update], "the report step sends it as it is")
+        # Done: the completed group. Linear: by the item's own id, no lane.
+        done = choices.close_update("linear", "ENG-3", "0b1c2d3e-0000-4000-8000-000000000001", "ENG", CHOICE, "close_done", "Shipped.", None, "")
+        self.assertEqual((done["item"], done["state"], done.get("lane")), ("0b1c2d3e-0000-4000-8000-000000000001", "group:completed", None))
+        self.assertEqual(done["text"], "Closed as done by an owner from a card: Shipped.")
+
+    def test_a_tracker_item_with_no_tracker_or_project_is_refused(self):
+        import test_ghost_tickets as gt
+        cfg_ = config.parse(gt.TRACKER_BUSINESS)
+        for detail in ({"tracker": "plane", "item": "a" * 8}, {}, {"tracker": "jira", "item": "a"}):
+            target = "ELSE-4" if detail else "OPS-41"
+            doc = {"choices": [{"choice_id": CHOICE, "choice": "close_done", "target": target, "brief": "x", "detail": detail}]}
+            p = planner.build_plan(cfg_, self.gh, NOW, 2, (), choices=doc)
+            self.assertEqual(p["choice_outcomes"], [{"choice_id": CHOICE, "state": "refused", "line": choices.LINES["no_ticket"]}], detail)
+
+    def test_a_close_already_written_down_is_asked_of_the_tracker_again(self):
+        import test_ghost_tickets as gt
+        at = fx.ago(minutes=30)
+        self.gh.state_issue("Choices", 30, [{"user": {"login": ACTIONS_BOT}, "created_at": at, "updated_at": at,
+                                             "body": choices.comment(CHOICE, "close_done", "OPS-41", 0, fx.TICK_RUN, None, "Shipped.",
+                                                                     "Closed as done: OPS-41.")}])
+        doc = {"choices": [{"choice_id": CHOICE, "choice": "close_done", "target": "OPS-41", "brief": "Shipped.",
+                            "detail": {"tracker": "plane", "item": "a" * 8}}]}
+        p = planner.build_plan(config.parse(gt.TRACKER_BUSINESS), self.gh, NOW, 2, (), choices=doc)
+        self.assertFalse([a for a in p["actions"] if a["type"] == "choice"])
+        self.assertEqual(p["choice_outcomes"], [{"choice_id": CHOICE, "state": "tracker", "line": "Closed as done: OPS-41."}])
+        (update,) = [u for u in p["plane_updates"] if u["key"] == f"choice/{CHOICE}"]
+        self.assertEqual((update["item"], update["state"], update["text"]), ("ref:OPS-41", "group:completed", "Closed as done by an owner from a card: Shipped."))
+
+    def test_the_queued_close_keeps_only_its_detail(self):
+        (found,) = choices.parse({"choices": [{"choice_id": CHOICE, "choice": "close_done", "target": "OPS-41",
+                                               "detail": {"by": "coordinator", "tracker": "plane", "item": "a" * 8, "extra": "x"}}]})
+        self.assertEqual(found["detail"], {"by": "coordinator", "tracker": "plane", "item": "a" * 8})
+        self.assertEqual(choices.close_detail({"by": "owner", "tracker": "plane", "item": "bad id!"}), {})
+
+
+import test_plane as tp  # noqa: E402  (after its own helpers above)
+
+
+class ClosingStartsNothing(tp.Base):
+    """A tracker item in progress whose copy waits with the start label, closed from its card. The tick decides its starts
+    before it carries a choice out, and the copy closes a tick after its item: no plan in between starts it once more."""
+
+    REF, ITEM = "ACME-7", tp.uid(7)
+
+    def setUp(self):
+        super().setUp()
+        self.ledger(tp.ledger_line())
+        self.mirror()
+
+    def close(self, kind="close_done"):
+        return {"choices": [{"choice_id": CHOICE, "choice": kind, "target": self.REF, "brief": "It is on main.",
+                             "detail": {"by": "coordinator", "tracker": "plane", "item": self.ITEM}}]}
+
+    def written(self, **ago):
+        at = fx.ago(**ago)
+        self.gh.state_issue("Choices", 30, [{"user": {"login": ACTIONS_BOT}, "created_at": at, "updated_at": at,
+                                             "body": choices.comment(CHOICE, "close_done", self.REF, 0, fx.TICK_RUN, None, "It is on main.",
+                                                                     "Closed as done: ACME-7.")}])
+
+    def pass_(self, choice=None, closed=False):
+        """A plan: {starts, waits, closes, updates of the item, outcomes, choices carried out}."""
+        doc = tp.document()
+        if closed:
+            doc["keep"] = True
+            doc["projects"][0]["keep"] = {"cards": [], "closed": [{"id": self.ITEM, "ref": self.REF, "group": "completed", "updated_at": fx.ago(minutes=5)}]}
+        p = planner.build_plan(self.cfg, self.gh, NOW, 2, (), plane=doc, choices=choice)
+        kinds = lambda kind: [a for a in p["actions"] if a["type"] == kind]  # noqa: E731
+        return {"starts": [(a["repo"], a["issue"]) for a in kinds("work")], "waits": [w["why"] for w in p["waiting"] if w["number"] == 501],
+                "closes": [(a["repo"], a["issue"], a["reason"]) for a in kinds("close_mirror")], "chosen": [a.get("target") for a in kinds("choice")],
+                "said": [(u["key"], u["state"]) for u in p["plane_updates"] if u["item"] in (self.ITEM, f"ref:{self.REF}")], "outcomes": p["choice_outcomes"]}
+
+    def test_from_the_close_to_the_closed_copy_no_plan_starts_it(self):
+        self.assertEqual(self.pass_()["starts"], [("app", 501)], "without the close it is next")
+        first = self.pass_(self.close())
+        self.assertEqual((first["starts"], first["chosen"], first["outcomes"]), ([], [self.REF], []), "the plan that carries the close out")
+        self.assertIn("nothing starts on it, and this ticket closes with it", first["waits"][0])
+        self.assertEqual(first["said"], [], "no \"picked up\" or \"in review\" beside the close: sent after it, that would reopen the item")
+        # Its line is written; the tracker did not answer yet, or this tick's list of its items is older than the close.
+        self.written(minutes=5)
+        again = self.pass_(self.close())
+        self.assertEqual((again["starts"], again["said"]), ([], [(f"choice/{CHOICE}", "group:completed")]))
+        late = self.pass_()
+        self.assertEqual((late["starts"], late["said"], late["closes"]), ([], [], []), "told, and the list still has it open")
+        done = self.pass_(closed=True)
+        self.assertEqual((done["starts"], done["closes"], done["said"]), ([], [("app", 501, "completed")], []), "the GitHub issue closes with it, as today")
+
+    def test_an_item_the_tracker_lists_closed_is_not_started_before_its_copy_closes(self):
+        self.written(hours=30)
+        found = self.pass_(closed=True)
+        self.assertEqual((found["starts"], found["closes"]), ([], [("app", 501, "completed")]))
+
+    def test_a_close_the_tracker_did_not_take_holds_nothing_for_good(self):
+        self.written(minutes=61)
+        self.assertEqual(self.pass_()["starts"], [("app", 501)], "an hour later it is still open there: its work goes on")
+
+    def test_an_item_filed_again_after_its_close_starts(self):
+        self.written(minutes=50)
+        self.ledger(tp.ledger_line(), dict(tp.ledger_line(), created_at=fx.ago(minutes=20), updated_at=fx.ago(minutes=20)))
+        self.assertEqual(self.pass_()["starts"], [("app", 501)])
+
+    def test_a_run_that_started_meanwhile_refuses_the_close(self):
+        self.gh.runs = [fx.run("work app#501 new a1")]
+        found = self.pass_(self.close())
+        self.assertEqual((found["chosen"], found["outcomes"]),
+                         ([], [{"choice_id": CHOICE, "state": "refused", "line": "Refused: a ghost started on ACME-7 meanwhile (app#501); stop it first."}]))
+
+    def test_its_pull_requests_get_no_fix_round_either(self):
+        self.gh.add_pull("app", 13, 501)
+        self.gh.checks[("app", fx.SHA)] = [fx.check()]
+        self.gh.state_issue("Reviews", 2, [fx.ledger("app", 501, fx.SHA, "request_changes", "medium")])
+        self.assertEqual(self.pass_()["starts"], [("app", 501)], "without the close")
+        self.assertEqual(self.pass_(self.close())["starts"], [])
+
+    def test_a_ghosts_own_issue_closed_from_its_card_does_not_start_either(self):
+        self.assertEqual(self.pass_(queued("close_done", issue="acme/app#501", brief="It is on main."))["starts"], [])
+        self.assertEqual(self.pass_(queued("close_done", issue="acme/app#502", brief="It is on main."))["starts"], [("app", 501)], "another's close")
+
 
 if __name__ == "__main__":
     unittest.main()

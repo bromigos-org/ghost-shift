@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts
 import sessions as S  # noqa: E402
 from agentlib import sessionids as ids  # noqa: E402
 from agentlib import feed as feedmod  # noqa: E402
-from test_requests import RESERVED_OPTIONS, RequestCase, ask, tenant_of  # noqa: E402
+from test_requests import RESERVED_OPTIONS, RequestCase, ask, tenant_of, pass_on  # noqa: E402
 from test_sessions import OWNER, fleet_event  # noqa: E402
 
 try:
@@ -33,7 +34,11 @@ except ImportError:          # the store before this change: the replay alone ru
     attention = None
 
 TENANT = ids.tenant_id("bromigos")
-T0 = datetime(2026, 11, 30, 15, 0, tzinfo=timezone.utc)
+# A day ago, not a fixed date: the lead's poll (/v1/purpose/due) reads the
+# sessions changed in the last week by the wall clock, so a fixed day falls out
+# of it a week later (2026-12-07: T0 was 2026-11-30 15:00 UTC, and the test
+# failed on every run from 15:10 on).
+T0 = (datetime.now(timezone.utc) - timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
 
 
 def sid(anchor: str) -> str:
@@ -132,8 +137,9 @@ def replay_noisy_day(case: RequestCase, base: int) -> dict:
     day.state(3, "working", phrase="Writing", origin="plane")
     day.state(3, "needs_you", "stuck", "3 of 3 starts used and no pull request", phrase="Stuck · 3 of 3 starts used and no pull request",
               owner_level=False, origin="plane")
-    # 4. A ghost asks which way to go, revises its question, the owner answers.
+    # 4. A ghost asks which way to go, the lead passes it on, the ghost revises its question, the owner answers.
     req = case.open_request(f"day-{base}-ask", anchor=day.anchor(4))
+    pass_on(case, req)
     maker.process(tenant)
     revised = ask(key=f"day-{base}-ask-2", anchor=day.anchor(4))
     revised["type"], revised["payload"] = "request.revised", {"request_id": req["request_id"], "question": "Which soundtrack, now that legal replied?"}
@@ -237,6 +243,26 @@ class CardAndPurposeTest(RequestCase):
         command = self.get("/v1/command")[1]
         item = next(n for n in command["needs_you"] if n.get("request") and n["request"]["request_id"] == req["request_id"])
         self.assertEqual(item["card"]["pick"]["choice"], "house")
+
+    def test_a_kept_screen_shows_an_ask_and_its_answer_at_once(self):
+        """The real screen with its answers kept for an hour (Shared): what is written and what a person does is on the next one."""
+        self.store.screens.keep = 3600
+        self.addCleanup(setattr, self.store.screens, "keep", 0)
+
+        def waiting():
+            return {n["request"]["request_id"] for n in self.get("/v1/command")[1]["needs_you"] if n.get("request")}
+        until = time.monotonic() + 30
+        before = waiting()
+        while not self.store.screens._kept and time.monotonic() < until:        # a write of the test before, heard late, lets a kept screen go
+            before = waiting()
+        self.assertTrue(self.store.screens._kept)
+        req = self.open_request("kept-1", anchor="github:42#9207")          # a ghost's, on the writers' port: the event says so
+        until = time.monotonic() + 30
+        while waiting() == before and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertEqual(waiting(), before | {req["request_id"]})
+        self.assertEqual(self.answer(req["short_id"])[0], 200)
+        self.assertEqual(waiting(), before, "the very next read")
 
     def test_a_stuck_session_is_one_card_with_the_facts_and_the_pick(self):
         day = Day(self, 9300)

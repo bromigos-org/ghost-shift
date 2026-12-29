@@ -1,4 +1,4 @@
-"""The shift doctor's `review_rules` check (EXAMPLE-718): a learned rule's
+"""The shift doctor's `review_rules` check: a learned rule's
 record proposes its promotion or retirement, and a finding nothing covers a
 new candidate, each one decision-ready ticket on VECTOR's lane."""
 

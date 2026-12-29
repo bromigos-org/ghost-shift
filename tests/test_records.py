@@ -87,7 +87,7 @@ class Lines(unittest.TestCase):
 
 
     def test_each_wait_names_its_rule_and_each_move_who_made_it(self):
-        """EXAMPLE-606: a Waits row says which of the planner's rules holds it;
+        """ticket 606: a Waits row says which of the planner's rules holds it;
         what moved since the tick before says who moved it."""
         before = markers.waits_entries([comment(markers.waits_comment(1, NOW - timedelta(minutes=10), [
             {"repo": "app", "number": 7, "kind": "stuck", "rule": "fix_or_stuck"}, {"repo": "app", "number": 8, "kind": "blocked", "rule": "work_step"},
@@ -139,7 +139,11 @@ class InTheTick(unittest.TestCase):
 
     def test_a_merge_by_the_tick_writes_its_line(self):
         self.write.pulls[("app", 12)] = fx.pull(12, 7)
-        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": str(fx.TICK_RUN)}):
+        self.control.add_repo(fx.CONTROL)
+        fx.register(4242, "work.yml", "work app#7 new a1")
+        self.control.state_issue("Reviews", 4, [fx.ledger("app", 7, SHA, "approve", "low", run=4242)])
+        # The Reviews ledger is read by the month of the tick's clock: the test's (NOW, the ledger's month), never the real one.
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": str(fx.TICK_RUN)}), mock.patch.object(act.runtime, "now", lambda: NOW):
             self.actor.run({"actions": [{"type": "merge", "repo": "app", "pr": 12, "issue": 7, "sha": SHA, "method": "squash", "branch": "agent/issue-7",
                                          "title": "t", "why": "green", "approved_run": 4242}]})
         (entry,) = markers.merged_entries([comment(body) for body in self.lines()], ACTIONS_BOT)

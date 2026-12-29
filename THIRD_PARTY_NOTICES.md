@@ -2,9 +2,17 @@
 
 This repository is standard-library Python and workflow files. Parts of it are ports of code from other projects. Each is under the MIT licence, except Cloudroom's, which is under the Apache License, Version 2.0; both licence texts are at the end of this file, with each copyright line in its section.
 
+## modelcontextprotocol/python-sdk (installed, not ported)
+
+The `ghosts` and `desk` MCP servers (`scripts/ghosts_mcp.py`, `desk/desk_mcp.py`; docs/media.md, "The ghosts tool's protocol") run on the official MCP Python SDK, `mcp` and `mcp-types` 2.3.0 (https://github.com/modelcontextprotocol/python-sdk, MIT licence), with the packages it depends on. They are installed from PyPI into a venv of their own at run time and on CI, exact versions with every file checked against its SHA-256 (`scripts/mcp-requirements.txt`, `scripts/ensure-mcp.sh`). Nothing of them is in this repository.
+
 ## novnc/noVNC (shipped, not ported)
 
 The live view of VECTOR's desk (`deskview/`, docs/desk.md) serves noVNC's browser client: `core/` and `vendor/` of https://github.com/novnc/noVNC release 1.6.0, fetched when the image is built (`deskview/Dockerfile`, checked against its SHA-256) and served unchanged with the release's `LICENSE.txt`. noVNC's core is under the Mozilla Public License 2.0; its vendored pako under the MIT licence (their texts are in that `LICENSE.txt` and the files themselves). Nothing of noVNC is in this repository; `deskview/static/view.js` uses its `RFB` class.
+
+## kasmtech/KasmVNC (shipped, not ported)
+
+The always-on desk's image (`desk/Dockerfile`, docs/desk-always-on.md) installs KasmVNC's server, https://github.com/kasmtech/KasmVNC release 1.5.2, from the release's Debian trixie package (checked against its SHA-256), and runs it unmodified as its own program: its `Xvnc` is the desk's display, and its web client is served from the package. KasmVNC is under the GNU General Public License, version 2; its source is at that release. The image also carries x11vnc (GPL-2.0) from Debian, for the kept noVNC path. Nothing of either is in this repository. If the image is ever distributed outside the lab, their source must be offered with it.
 
 ## apache/echarts (shipped, not ported)
 

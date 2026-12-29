@@ -139,4 +139,11 @@ class Worker:
                 self.port.log(event="coordination", decision="retry", reason=type(error).__name__)
                 self.stop.wait(2)
                 continue
+            except Exception as error:  # noqa: BLE001
+                # Anything else is logged and tried again later, never the end
+                # of this thread: /healthz counts it, and one bad step must not
+                # get the whole store restarted (2026-12-14).
+                self.port.log(event="coordination", decision="failed", reason=type(error).__name__)
+                self.stop.wait(10)
+                continue
             self.stop.wait(0.05 if sent else 0.5)

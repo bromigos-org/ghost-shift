@@ -8,15 +8,18 @@ counted.
     python3 -m unittest discover -s broker/tests -v
 """
 
+import base64
 import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import broker  # noqa: E402
+import forgetokens  # noqa: E402
 import secretpaths  # noqa: E402
 import test_broker  # noqa: E402
 from test_broker import LEAD_TOKEN, LeadCase  # noqa: E402
@@ -41,7 +44,10 @@ class Feeds:
 
 class Egress:
     def __init__(self):
-        self.minted = []
+        self.minted, self.home = [], "github"
+
+    def home_of(self, business, repository, now):
+        return self.home
 
     def token_for(self, grant, now):
         self.minted.append((grant.business, grant.repository))
@@ -83,6 +89,11 @@ class Basis(LeadCase):
         self.assertEqual(self.lines[-1]["calls"], 4)
         self.assertNotIn("TRACK", json.dumps(self.lines), "never a file's text in the log")
 
+    def test_a_repository_that_does_not_live_on_github_is_not_read_there(self):
+        self.egress.home = None
+        status, answer = self.basis(["src/video.py"])
+        self.assertEqual((status, answer["reason"], self.egress.minted, self.asked), (503, "no_token:home_not_known", [], []))
+
     def test_each_file_once_per_question(self):
         self.basis(["src/video.py"])
         status, answer = self.basis(["src/video.py", "README.md"])
@@ -123,6 +134,82 @@ class NeverRead(unittest.TestCase):
             self.assertTrue(secretpaths.secret_shaped(path), path)
         for path in ("src/env.py", "docs/keys.md", "secrets.sops.yaml", "deploy/values.sops.json", "README.md", "src/config.json", "tests/test_pem.py"):
             self.assertFalse(secretpaths.secret_shaped(path), path)
+
+
+class OnTheForge(Basis):
+    """A repository whose home is the lab's forge: every test above holds there too, and GitHub hears nothing."""
+
+    URL = "http://forgejo-http.forgejo-example.svc.cluster.local:3000"
+    GONE = json.dumps({"message": "The target couldn't be found.", "url": f"{URL}/api/swagger", "errors": []}).encode()
+
+    def setUp(self):
+        super().setUp()
+        self.held, self.down, self.changed, self.tip = "", False, {}, {"id": COMMIT}
+        self.egress.home, self.egress.held = "forge", lambda business, repository: self.held
+        self.egress.forge = forgetokens.ForgeTokens({"example": self.URL}, "/nowhere")
+        found = mock.patch.object(forgetokens.forgewake, "account", return_value=("forge-engine", "password"))
+        found.start()
+        self.addCleanup(found.stop)
+        self.port.forge_get = self.forge_get
+        self.port.get = lambda *asked: self.fail("GitHub was asked")
+
+    def forge_get(self, url, headers):
+        self.assertEqual(headers["Sudo"], "ghost-reviewer", "never as the engine's own account")
+        rest = url.removeprefix(f"{self.URL}/api/v1/")
+        self.asked.append(rest)
+        if self.down:
+            raise OSError("away")
+        if rest == "user":
+            return 200, "", json.dumps({"login": "ghost-reviewer"}).encode()
+        if rest == "repos/example-org/app":
+            return 200, "", json.dumps({"full_name": "example-org/app", "default_branch": "main"}).encode()
+        if rest == "repos/example-org/app/branches/main":
+            return 200, "", json.dumps({"name": "main", "commit": self.tip}).encode()
+        before, after = "repos/example-org/app/contents/", f"?ref={COMMIT}"
+        self.assertTrue(rest.startswith(before) and rest.endswith(after), f"every file at the one commit: {rest}")
+        path = rest[len(before):-len(after)]
+        if path not in self.files:
+            return 404, "", self.GONE
+        return 200, "", json.dumps({"path": path, "type": "file", "size": len(self.files[path]), "encoding": "base64",
+                                    "content": base64.b64encode(self.files[path]).decode(), **self.changed}).encode()
+
+    def test_named_files_at_the_default_branch_with_the_ghosts_own_token(self):
+        status, answer = self.basis(["src/video.py", "README.md"])
+        self.assertEqual((status, answer["repository"], answer["commit"]), (200, "example-org/app", COMMIT), answer)
+        self.assertEqual([(f["path"], f["text"]) for f in answer["files"]], [("src/video.py", "TRACK = 'house'\n"), ("README.md", "# app\n")])
+        self.assertEqual((answer["calls"], self.port.basis_calls.get("example", 0), self.egress.minted), (0, 0, []), "no call of GitHub's, no token of its App")
+        self.assertEqual((self.lines[-1]["home"], self.lines[-1]["decision"]), ("forge", "served"))
+        self.assertNotIn("TRACK", json.dumps(self.lines), "never a file's text in the log")
+
+    def test_what_is_not_a_plain_file_is_said(self):
+        for changed, why in (({"type": "symlink"}, "not_a_file"), ({"type": "submodule"}, "not_a_file"), ({"encoding": None, "content": None}, "forge_answer"),
+                             ({"content": "!"}, "forge_answer"), ({"size": 3}, "forge_answer")):
+            self.changed = changed
+            self.port.basis_reads.clear()
+            self.assertEqual(self.basis(["README.md"])[1]["files"], [{"path": "README.md", "text": None, "why": why}], changed)
+
+    def test_a_branch_without_a_commit_is_no_answer(self):
+        for self.tip in ("bad", None, {}, {"id": "main"}, [COMMIT]):
+            self.assertEqual(self.basis(["README.md"]), (503, {"error": "unavailable", "reason": "forge_200"}), self.tip)
+
+    def test_a_forge_that_is_away_is_asked_once(self):
+        self.down = True
+        self.assertEqual(self.basis(["README.md"]), (503, {"error": "unavailable", "reason": "forge_away"}))
+        self.assertEqual(len(self.asked), 1)
+        self.down, real = False, self.port.forge_get
+
+        def later(url, headers):
+            self.down = "/contents/" in url
+            return real(url, headers)
+        self.port.forge_get, self.asked[:] = later, []
+        self.assertEqual([f["why"] for f in self.basis(["README.md", "src/video.py"])[1]["files"]], ["forge_away", "forge_away"])
+        self.assertEqual(len(self.asked), 3)
+
+    def test_held_back_there_as_at_github(self):
+        self.held = "control_repository"
+        self.assertEqual((self.basis(["README.md"])[1]["reason"], self.asked), ("control_repository", []))
+        self.held, self.egress.forge = "", None
+        self.assertEqual(self.basis(["README.md"])[1]["reason"], "forge_off")
 
 
 if __name__ == "__main__":

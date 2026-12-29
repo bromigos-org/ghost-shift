@@ -10,8 +10,12 @@
     media export master.mp4 --narration work/narration.json --captions work/ -o out/
     media upload out/youtube-16x9.mp4 ...
     media paint "a lighthouse at dusk" --size landscape -o art.png   a picture made on the lab's painter
+    media edit art-1.png "make the hologram cyan" --seed 7 -o art-2.png   a stored picture changed by words, on the lab
+    media animate art-2.png "it flickers and turns" --seconds 2 -o loop.webp   a 1 to 5 s clip of it, on the lab
+    media judge art-2.png --against art-1.png -o verdict.json   the lab's cast judge: scores and keep or redo
     media render after.png --state after --caption "..."   a visual ticket's render, for the design judge
     media frame shot.png --title "..." --attach after --caption "..." -o framed.png   a screenshot on a brand frame, as proof
+    media proof --before b.png --after a.png --title "..." -o out/   a change's proof: framed pair, loop and narrated demo, attached
     media judge BEFORE.png AFTER.png --acceptance done.md -o verdict/   the design judge on pictures given by hand
     media make URL --brief brief.md --voice vector -o out/    all of it, in order
     media make --still shot.png --brief brief.md -o out/      ... from one screenshot
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
@@ -187,6 +192,83 @@ def cmd_paint(args) -> int:
     return 0
 
 
+def _store_made(args, made: dict, stem: str, ext: str) -> None:
+    """An edit or a clip kept as this run's art: <stem>-<n>.<ext> (kind image),
+    captioned with the words, its provenance beside it as <stem>-<n>.json."""
+    store = storage.from_environment("" if args.store == "run" else args.store, grant_mod.load())
+    if store is None:
+        raise MediaError("no store: this shell has no media grant (set SHELL_MEDIA_STORE=local and SHELL_MEDIA_STORE_DIR for a local one)")
+    out = os.environ.get("AGENT_OUT", "") or os.path.dirname(os.path.abspath(args.output))
+    listed = manifest._read(os.path.join(out, manifest.FILE))  # noqa: SLF001 - the kit's own manifest
+    n = 1 + sum(1 for item in listed["items"] if isinstance(item, dict) and str(item.get("name", "")).startswith(f"{stem}-")
+                and str(item.get("name", "")).endswith(f".{ext}"))
+    _upload(store, [{"path": args.output, "name": f"{stem}-{n}.{ext}", "kind": "image", "caption": made["prompt"][:120]},
+                    {"path": args.output + ".json", "name": f"{stem}-{n}.json", "kind": "file"}], out)
+
+
+def _wait_seconds(text: str) -> float:
+    """--wait: a finite number of seconds, 0 or more (inf or nan would never time out)."""
+    try:
+        wait = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds") from None
+    if not math.isfinite(wait) or wait < 0:
+        raise argparse.ArgumentTypeError("a finite number of seconds, 0 or more")
+    return wait
+
+
+def cmd_edit(args) -> int:
+    """A stored picture changed by words on the lab's painter (docs/media.md,
+    "Edits, clips and the judge"); a local file is stored first."""
+    from . import labchange  # noqa: PLC0415 - only this command needs it
+
+    made = labchange.edit(grant_mod.load(), args.picture, args.prompt, args.output, seed=args.seed, wait=args.wait)
+    _say(f"{args.output} (from {made['picture']}, seed {made['seed']})")
+    if args.store:
+        _store_made(args, made, "edit", "png")
+    return 0
+
+
+def cmd_animate(args) -> int:
+    """A 1 to 5 second clip of a stored picture on the lab's painter, as an
+    animated WebP (docs/media.md, "Edits, clips and the judge")."""
+    from . import labchange  # noqa: PLC0415 - only this command needs it
+
+    made = labchange.animate(grant_mod.load(), args.picture, args.prompt, args.output, seconds=args.seconds, size=args.size, seed=args.seed,
+                             wait=args.wait)
+    _say(f"{args.output} ({made['seconds']} s from {made['picture']}, seed {made['seed']})")
+    if args.store:
+        _store_made(args, made, "clip", "webp")
+    return 0
+
+
+def cmd_cast_judge(args) -> int:
+    """The lab's cast judge through the broker: one candidate against a
+    reference; exits 0 on keep, 2 on redo."""
+    from . import labchange  # noqa: PLC0415 - only this command needs it
+
+    if len(args.pictures) != 1 or args.acceptance:
+        raise MediaError("media judge CANDIDATE --against REFERENCE: one candidate, and no --acceptance (that is the design judge)")
+    made = labchange.judge(grant_mod.load(), args.pictures[0], args.against, args.output, prompt=args.prompt)
+    _say(f"{args.output}: {made['verdict']} " + ", ".join(f"{j.get('model')} {json.dumps(j.get('scores'), sort_keys=True)}" for j in made["judges"]))
+    print("judge: " + json.dumps({k: made[k] for k in ("verdict", "candidate", "reference")}))
+    return 0 if made["verdict"] == "keep" else 2
+
+
+def cmd_gpu_render(args) -> int:
+    """A final Blender render on the lab's GPU, through the broker (docs/media.md,
+    "Renders on the lab's GPU"): the model and a recipe, never a script."""
+    from . import gpurender  # noqa: PLC0415 - only this command needs it
+
+    wanted = gpurender.recipe(args.kind, look=args.look, size=args.size, samples=args.samples, frames=args.frames, fps=args.fps,
+                              video=args.video, transparent=args.transparent, yaw=args.yaw, pitch=args.pitch, color=args.color)
+    made = gpurender.make(grant_mod.load(), args.model, wanted, args.output, frames=args.all_frames, wait=args.wait)
+    result = made["result"]
+    _say(f"{args.output}: {', '.join(made['files'])} ({result.get('device', '?')}, {made.get('seconds')} s)")
+    print("gpu-render: " + json.dumps({k: made[k] for k in ("job", "files", "seconds")} | {"device": result.get("device"), "model": result.get("model")}))
+    return 0
+
+
 # A visual ticket's renders (scripts/agentlib/visionjudge.py reads them): at
 # most this many, each at most this big, PNG, JPEG or WebP.
 MAX_RENDERS = 6
@@ -269,6 +351,19 @@ def cmd_frame(args) -> int:
     return 0
 
 
+def cmd_proof(args) -> int:
+    """A change's proof in one go (docs/media.md, "Proof of a change"): a
+    framed before/after pair, a looping GIF and a narrated demo, each
+    attached as this run's proof unless this run stored it already."""
+    from . import autoproof  # noqa: PLC0415 - only this command needs it
+
+    store = None if args.no_upload else storage.from_environment(args.store or "", grant_mod.load())
+    done = autoproof.make(args, store, lambda: _voice(args), _say)
+    made = [p["name"] for p in done["parts"].values() if p["made"]]
+    _say(f"proof: {len(made)} made, {len(done['parts']) - len(made)} stored already; {os.path.join(args.output, autoproof.FILE)}")
+    return 0
+
+
 def _engine_judge():
     """The engine's design judge (scripts/agentlib/visionjudge.py), from the
     checkout this kit runs from: one judge, one rubric, whoever asks."""
@@ -285,7 +380,12 @@ def cmd_judge(args) -> int:
     """The design judge on pictures given by hand (docs/media.md, "Judging
     by hand"): a mock-up, a site page, a built screen. The same model,
     rubric and verdict as a visual ticket's review, through the lab's model
-    gateway with a key from SHELL_MEDIA_JUDGE_KEY (never an argument)."""
+    gateway with a key from SHELL_MEDIA_JUDGE_KEY (never an argument).
+    With --against, the lab's cast judge through the broker instead."""
+    if args.against:
+        return cmd_cast_judge(args)
+    if not args.acceptance:
+        raise MediaError("the design judge needs --acceptance FILE (or --against REFERENCE for the lab's cast judge)")
     config_mod, vj = _engine_judge()
     key = os.environ.get("SHELL_MEDIA_JUDGE_KEY", "")
     if not key:
@@ -429,7 +529,7 @@ def _common_source(p, seconds_required: bool):
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="media", description="The shell media kit: screenshots, recordings, voiceover, captions, exports. Drafts only.")
     top.add_argument("--version", action="version", version=__version__)
-    sub = top.add_subparsers(dest="command_name", required=True)
+    sub = top.add_subparsers(dest="command_name", required=True, metavar="COMMAND")  # one word: the list below never wraps mid-name
 
     p = sub.add_parser("shot", help="a screenshot")
     _common_source(p, None)
@@ -492,6 +592,46 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", required=True, help="the PNG; its provenance goes to <output>.json")
     p.set_defaults(func=cmd_paint)
 
+    p = sub.add_parser("edit", help="a stored picture changed by words on the lab's painter (Qwen-Image-Edit), through the broker")
+    p.add_argument("picture", help="a picture this run stored (art-1.png), or a local PNG, JPEG or WebP, stored first")
+    p.add_argument("prompt", help="what to change, in words (up to 1500 characters)")
+    p.add_argument("--seed", type=int, default=None, help="the same picture, words and seed give the same edit")
+    p.add_argument("--wait", type=_wait_seconds, default=900.0, help="seconds to wait for the lab's GPU")
+    p.add_argument("--store", nargs="?", const="run", default="", choices=["", "run", "broker", "local"],
+                   help="keep it as this run's art (edit-<n>.png), with its provenance")
+    p.add_argument("-o", "--output", required=True, help="the PNG; its provenance goes to <output>.json")
+    p.set_defaults(func=cmd_edit)
+
+    p = sub.add_parser("animate", help="a 1 to 5 second clip of a stored picture on the lab's painter (Wan 2.2), through the broker")
+    p.add_argument("picture", help="a picture this run stored (art-1.png), or a local PNG, JPEG or WebP, stored first")
+    p.add_argument("prompt", help="what moves, in words (up to 1500 characters)")
+    p.add_argument("--seconds", type=int, default=2, help="1 to 5")
+    p.add_argument("--size", default="landscape", choices=["landscape", "portrait"])
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--wait", type=_wait_seconds, default=900.0, help="seconds to wait for the lab's GPU")
+    p.add_argument("--store", nargs="?", const="run", default="", choices=["", "run", "broker", "local"],
+                   help="keep it as this run's art (clip-<n>.webp), with its provenance")
+    p.add_argument("-o", "--output", required=True, help="the animated WebP; its provenance goes to <output>.json")
+    p.set_defaults(func=cmd_animate)
+
+    p = sub.add_parser("gpu-render", help="a final Blender render on the lab's GPU (a still or a turntable), through the broker")
+    p.add_argument("kind", choices=["still", "turntable"])
+    p.add_argument("model", help="the model: .glb, .fbx, .obj, .stl, .ply, .usdc, .usdz or .blend, at most 48 MiB")
+    p.add_argument("--look", default="studio", choices=["studio", "clay", "hologram"])
+    p.add_argument("--size", default="", help="WIDTHxHEIGHT (a still up to 4096 a side; a turntable up to 1920x1080)")
+    p.add_argument("--samples", type=int, default=None, help="Cycles samples, 1 to 1024 (default 128)")
+    p.add_argument("--frames", type=int, default=None, help="a turntable's frames, 12 to 240 (default 120)")
+    p.add_argument("--fps", type=int, default=None, help="a turntable's frames a second, 12 to 60 (default 30)")
+    p.add_argument("--video", default="", choices=["", "mp4", "webm", "webp", "gif"], help="a turntable's clip (default mp4)")
+    p.add_argument("--transparent", action="store_true")
+    p.add_argument("--yaw", type=float, default=None)
+    p.add_argument("--pitch", type=float, default=None)
+    p.add_argument("--color", default="", help="the hologram's colour, #rrggbb")
+    p.add_argument("--all-frames", action="store_true", help="fetch every frame of a turntable, not only the first")
+    p.add_argument("--wait", type=float, default=3600.0, help="seconds to wait for the lab's GPU")
+    p.add_argument("-o", "--output", required=True, help="a folder for the render's files and render.json")
+    p.set_defaults(func=cmd_gpu_render)
+
     p = sub.add_parser("render", help="a visual ticket's render, for the design judge (and stored for the ticket's page)")
     p.add_argument("file")
     p.add_argument("--state", required=True, choices=["before", "after", "other"])
@@ -525,9 +665,38 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", required=True, help="the framed PNG")
     p.set_defaults(func=cmd_frame)
 
+    p = sub.add_parser("proof", help="a change's proof: a framed before/after pair, a looping GIF and a narrated demo, attached")
+    p.add_argument("--before", default="", help="the before picture (PNG, JPEG or WebP): the screen on the default branch")
+    p.add_argument("--after", default="", help="the after picture; without it, captured from --url or --display")
+    p.add_argument("--before-url", default="", help="capture the before from this page instead of --before")
+    p.add_argument("--url", default="", help="capture the after from this page")
+    p.add_argument("--display", nargs="?", const="", default=None, help="capture the after on a virtual display (a fresh one unless :N)")
+    p.add_argument("-c", "--command", help="the app to start on the virtual display")
+    p.add_argument("--size", default="1280x720", help="the captured pictures' size")
+    p.add_argument("--wait", type=float, default=1.0, help="seconds a captured page settles")
+    p.add_argument("--warmup", type=float, default=3.0, help="seconds to let the app start")
+    p.add_argument("--title", required=True, help="what the change is, in a few words")
+    p.add_argument("--before-caption", default="", help="one plain line: what the before shows")
+    p.add_argument("--after-caption", default="", help="one plain line: what the after shows")
+    p.add_argument("--badge", default="", help="the company's or the product's name, in a pill")
+    p.add_argument("--look", default="ghost", help="a house look: ghost, light, dusk, ocean")
+    p.add_argument("--frame-size", default="docs", help="the framed pictures' size: docs, social, square, story, wide, or WxH")
+    p.add_argument("--brief", help="the demo's narration (default: the title and the two captions)")
+    p.add_argument("--text", help="the demo's narration as one text")
+    p.add_argument("--receipt", help="a run's receipt.json, narrated")
+    p.add_argument("--voice", default="vector", help="a voice name (default: vector)")
+    p.add_argument("--voice-backend", default="", choices=["", "broker", "direct", "mock"])
+    p.add_argument("--no-verify", action="store_true", help="skip Whisper's check of each line")
+    p.add_argument("--store", default="", choices=["", "broker", "local"])
+    p.add_argument("--no-upload", action="store_true", help="keep the files here; store nothing")
+    p.add_argument("-o", "--output", required=True, help="a directory for the four files and proof.json")
+    p.set_defaults(func=cmd_proof)
+
     p = sub.add_parser("judge", help="the design judge on pictures given by hand (a mock-up, a site page, a built screen)")
     p.add_argument("pictures", nargs="+", help="AFTER, or BEFORE AFTER [AFTER ...] (several afters: the screen scrolled, or its states)")
-    p.add_argument("--acceptance", required=True, help="a text file: what the design must do (the ticket's Done when, or a brief)")
+    p.add_argument("--acceptance", default="", help="a text file: what the design must do (the ticket's Done when, or a brief)")
+    p.add_argument("--against", default="", help="the lab's cast judge instead: the reference picture (stored, or a local file stored first)")
+    p.add_argument("--prompt", default="", help="with --against: what the candidate should show, in words")
     p.add_argument("--title", default="", help="what is judged, in a few words")
     p.add_argument("--reference", action="store_true", help="the first picture is a design reference (the approved mock-up), not a before")
     p.add_argument("--before-caption", default="")

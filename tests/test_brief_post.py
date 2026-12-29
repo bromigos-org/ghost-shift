@@ -6,7 +6,6 @@ and the same words as the last post are not posted again."""
 import json
 import os
 import sys
-import tempfile
 import unittest
 from datetime import date
 from unittest import mock
@@ -18,6 +17,7 @@ from agentlib import schedules
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import schedule as schedule_script  # noqa: E402
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 TZ = ZoneInfo("America/Los_Angeles")
 DAY = date(2026, 12, 3)
@@ -42,7 +42,7 @@ PAGE = {"written": True, "version": 3, "why": "ok", "page_id": "pg_" + "a" * 26}
 
 
 def calendar(*events) -> str:
-    folder = tempfile.mkdtemp()
+    folder = mkdtemp()
     with open(os.path.join(folder, "_calendar.json"), "w", encoding="utf-8") as handle:
         json.dump({"from": "2026-12-03T08:00:00Z", "to": "2026-12-11T08:00:00Z", "time_zone": "America/Los_Angeles", "events": list(events)}, handle)
     return folder
@@ -59,7 +59,7 @@ class CallToday(unittest.TestCase):
         self.assertTrue(schedule_script.call_today(calendar({"start": "2026-12-04T06:00:00Z", "call": True}), TZ, DAY))
         self.assertFalse(schedule_script.call_today(calendar({"start": "2026-12-04T18:00:00Z", "call": True}), TZ, DAY), "tomorrow's")
         self.assertFalse(schedule_script.call_today(calendar({"start": "2026-12-03T18:00:00Z", "call": False}), TZ, DAY), "an event, not a call")
-        self.assertIsNone(schedule_script.call_today(tempfile.mkdtemp(), TZ, DAY), "no calendar: not known")
+        self.assertIsNone(schedule_script.call_today(mkdtemp(), TZ, DAY), "no calendar: not known")
 
 
 class Post(unittest.TestCase):
@@ -91,7 +91,7 @@ class Post(unittest.TestCase):
         self.assertIn("call today", record["why"])
 
     def test_nothing_without_a_calendar_a_page_or_words_and_nothing_new(self):
-        self.assertFalse(self.run_post(tempfile.mkdtemp())["posted"])
+        self.assertFalse(self.run_post(mkdtemp())["posted"])
         self.assertFalse(self.run_post(calendar(), page={"written": False})["posted"])
         self.assertFalse(self.run_post(calendar(), answer="No channel section.")["posted"])
         self.assertEqual(self.sent, [], "none of these reached the broker")

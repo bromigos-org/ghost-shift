@@ -79,10 +79,25 @@ LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_WEB = "https://linear.app"
 MAX_TEAMS = 10
 MAX_ITEMS = 25                     # ready issues in one answer, all teams together
+# The open issues that are not handed to the ghosts, for the founders' questions
+# (docs/linear.md, "Questions for the founders"): the most recently changed first,
+# changed in the last WAITING_DAYS, at most WAITING_ITEMS in all, each description
+# cut at WAITING_TEXT_CHARS. The tick decides by code which of them wait on a founder.
+WAITING_ITEMS = 60
+WAITING_PAGES = 2
+WAITING_DAYS = 45
+WAITING_TEXT_CHARS = 4000
+WAITING_COMMENTS, WAITING_COMMENT_CHARS = 5, 600   # an issue's newest comments people wrote, for its question
 MAX_NAME_CHARS = 255
 MAX_DESCRIPTION_CHARS = 40000      # a description longer than this is cut and marked
 MAX_ANSWER_BYTES = 4 * 1024 * 1024
 CALL_SECONDS = 10.0
+# Linear's own rate limit (HTTP 429, or a GraphQL error RATELIMITED): the call
+# waits and is made again, as long as the request's deadline leaves room,
+# first after RATE_WAIT_SECONDS, then twice as long each time, at most
+# RATE_WAIT_MAX_SECONDS. No count of the broker's own paces the writes.
+RATE_WAIT_SECONDS = 1.0
+RATE_WAIT_MAX_SECONDS = 30.0
 DEADLINE_SECONDS = 60.0            # all of one request's calls to Linear together
 CACHE_SECONDS = 300
 HISTORY_LAG_SECONDS = 120          # how long an issue's history may lag behind it
@@ -96,6 +111,8 @@ GROUPS = {"triage": "backlog", "backlog": "backlog", "unstarted": "unstarted", "
 ROLE_ADMIN, ROLE_MEMBER, ROLE_GUEST = 20, 15, 5
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A team by its key (ENG), as a card's close names it; any other `project` an update names is the team's id.
+_TEAM_KEY_RE = re.compile(r"[A-Z0-9]{1,12}")
 _API_RE = re.compile(r"(https://[A-Za-z0-9.-]{1,200}|http://(127\.0\.0\.1|localhost))(:[0-9]{1,5})?/[A-Za-z0-9._/-]{0,100}")
 _WEB_RE = re.compile(r"https://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?")
 _WORKSPACE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -210,6 +227,16 @@ def _send(url: str, headers: dict, body: bytes, timeout: float) -> tuple:
     return status, raw
 
 
+def _rate_limited(status: int, parsed) -> bool:
+    """Linear's answer says its rate limit was reached: HTTP 429, or a
+    GraphQL error whose code is RATELIMITED (Linear answers that with 400)."""
+    if status == 429:
+        return True
+    errors = parsed.get("errors") if isinstance(parsed, dict) else None
+    return isinstance(errors, list) and any(isinstance(e, dict) and isinstance(e.get("extensions"), dict)
+                                            and e["extensions"].get("code") == "RATELIMITED" for e in errors)
+
+
 def _token_url(api_url: str) -> str:
     """Linear's OAuth token endpoint, on the same origin as its API."""
     parts = urllib.parse.urlsplit(api_url)
@@ -243,6 +270,27 @@ def issue_id(workspace: str, key: str) -> str:
     return _uuid4(f"ghosts/create/{workspace}/{key}")
 
 
+def _unescaped(markdown: str) -> str:
+    """A comment's words without the escapes `comment_markdown` put in."""
+    return re.sub(r"\\(.)", r"\1", markdown).strip()
+
+
+def _people_comments(node: dict) -> list:
+    """An issue's newest comments people wrote (never an app's, so never the
+    system's own), newest first: [{at, text}], at most WAITING_COMMENTS,
+    each cut at WAITING_COMMENT_CHARS. For the founders' questions: a figure
+    the title quoted may have moved since (docs/linear.md)."""
+    rows = []
+    for comment in ((node.get("comments") or {}).get("nodes") or []) if isinstance(node.get("comments"), dict) else []:
+        if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str) or not isinstance(comment.get("createdAt"), str)
+                or len(comment["createdAt"]) > 40 or (comment.get("user") or {}).get("app") is not False):
+            continue
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", comment["body"]).strip()
+        if text:
+            rows.append({"at": comment["createdAt"], "text": text[:WAITING_COMMENT_CHARS]})
+    return sorted(rows, key=lambda c: c["at"], reverse=True)[:WAITING_COMMENTS]
+
+
 def comment_id(item: str, key: str) -> str:
     """The id the comment for one update gets: the same for the same item
     and key, every time, shaped as a version-4 UUID (Linear takes a
@@ -251,16 +299,35 @@ def comment_id(item: str, key: str) -> str:
     return _uuid4(f"ghosts/{item}/{key}")
 
 
-_MARKDOWN = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~@:&=])")
+# Plain text in Linear's Markdown: only what would change how it renders, or
+# make it more than its words, is escaped (Linear shows a backslash before
+# any other character as it is: "\(", "\-", "\:" on 2026-12-09). A link or an
+# image (`[`, `]`), HTML (`<`), code (a backquote), emphasis and strikethrough
+# (`*`, `~`, and `_` unless inside a word), a mention (`@` that starts a word),
+# and the backslash itself. An address in the text is left whole, so it
+# stays a link Linear shows as it is written.
+_ADDRESS = re.compile(r"https?://[^\s<>\[\]`*\\\"]+")
+_MARKUP = re.compile(r"[\\`*\[\]<~]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])|(?<![^\s(])@(?=\w)")
+
+
+def _escape(text: str) -> str:
+    out, at = [], 0
+    for found in _ADDRESS.finditer(text):
+        out.append(_MARKUP.sub(lambda m: "\\" + m.group(0), text[at:found.start()]))
+        out.append(found.group(0))
+        at = found.end()
+    out.append(_MARKUP.sub(lambda m: "\\" + m.group(0), text[at:]))
+    return "".join(out)
 
 
 def comment_markdown(text: str, links: list) -> str:
-    """A comment's Markdown from plain text and links: every punctuation
-    character of the text escaped (nothing in it is a link, an image, a
-    mention, emphasis, code or HTML), one paragraph per line; each link one
+    """A comment's Markdown from plain text and links: the text's markup
+    characters escaped (`_escape`: nothing in it is a link with a hidden
+    address, an image, a mention, emphasis, code or HTML; ordinary
+    punctuation stays as written), one paragraph per line; each link one
     list item, its title escaped, its address one the update's check let
     through (no space, no parenthesis, no angle bracket)."""
-    escape = lambda value: _MARKDOWN.sub(r"\\\1", value)  # noqa: E731
+    escape = _escape
     lines = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
     out = "\n\n".join(escape(line) for line in lines)
     if links:
@@ -268,12 +335,27 @@ def comment_markdown(text: str, links: list) -> str:
     return out
 
 
+_KEY_LINE_RE = re.compile(r"(?:\bKey:|For the system: key)\s+([A-Za-z0-9][A-Za-z0-9/._:-]{0,199})(?![A-Za-z0-9/._-])")
+_UNESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|<>~@:&=])")
+
+
+def key_line(description) -> str | None:
+    """The system's key an issue's description names (`doc_markdown`'s last
+    line, `For the system: key <key>`, or `Key: <key>`; broker.py
+    `description_has_key`'s rule), with Linear's escapes undone: the last
+    one, or None."""
+    if not isinstance(description, str):
+        return None
+    found = _KEY_LINE_RE.findall(_UNESCAPE_RE.sub(r"\1", description))
+    return found[-1] if found else None
+
+
 def doc_markdown(doc: dict, key: str) -> str:
     """A created issue's document (broker.py `parse_doc`) as Linear's
     Markdown: `###` headings the broker writes, every text of the tick's
-    escaped once (nothing in it is a link, a mention or formatting), the
-    details as a list, the key in a small last line."""
-    escape = lambda value: _MARKDOWN.sub(r"\\\1", value)  # noqa: E731
+    escaped once (`_escape`: nothing in it is a link, a mention or
+    formatting), the details as a list, the key in a small last line."""
+    escape = _escape
     out = []
     for section in doc["sections"]:
         lines = [line.strip() for line in section["text"].replace("\r\n", "\n").split("\n") if line.strip()]
@@ -295,8 +377,8 @@ _LABELS = """query GhostLabels($label: String!) {
 _READY = """query GhostReady($team: ID!, $labels: [ID!], $after: String) {
   issues(first: 50, after: $after, filter: {team: {id: {eq: $team}}, labels: {some: {id: {in: $labels}}}, state: {type: {nin: ["completed", "canceled"]}}}) {
     nodes {
-      id number title description createdAt updatedAt
-      creator { id name displayName admin guest active }
+      id number title description createdAt updatedAt priority dueDate
+      creator { id name displayName admin guest active app }
       state { name type }
       labels(first: 50) { nodes { id name parent { name } } }
       delegate { id }
@@ -307,8 +389,8 @@ _READY = """query GhostReady($team: ID!, $labels: [ID!], $after: String) {
 _DELEGATED = """query GhostDelegated($team: ID!, $app: ID!, $after: String) {
   issues(first: 50, after: $after, filter: {team: {id: {eq: $team}}, delegate: {id: {eq: $app}}, state: {type: {nin: ["completed", "canceled"]}}}) {
     nodes {
-      id number title description createdAt updatedAt
-      creator { id name displayName admin guest active }
+      id number title description createdAt updatedAt priority dueDate
+      creator { id name displayName admin guest active app }
       state { name type }
       labels(first: 50) { nodes { id name parent { name } } }
       delegate { id }
@@ -316,6 +398,45 @@ _DELEGATED = """query GhostDelegated($team: ID!, $app: ID!, $after: String) {
     pageInfo { hasNextPage endCursor }
   }
 }"""
+# The open issues changed lately, not handed to the ghosts, for the founders' questions.
+_WAITING = """query GhostWaiting($team: ID!, $since: DateTimeOrDuration!, $after: String) {
+  issues(first: 50, after: $after, orderBy: updatedAt, filter: {team: {id: {eq: $team}}, updatedAt: {gt: $since},
+         state: {type: {nin: ["completed", "canceled"]}}}) {
+    nodes {
+      id identifier number title description createdAt updatedAt url
+      creator { id name displayName admin guest active app }
+      assignee { id name displayName }
+      state { name type }
+      labels(first: 50) { nodes { id name parent { name } } }
+      delegate { id }
+      comments(first: 10, orderBy: createdAt) { nodes { body createdAt user { app } } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}"""
+# The open issues that carry one of the founders' labels by name (business.yml
+# `founder_labels`, `money_labels`, `activation_labels`), however long ago they
+# changed: asked first, so the window of the issues changed lately never drops them.
+_WAITING_LABELED = """query GhostWaitingLabeled($team: ID!, $names: [String!], $after: String) {
+  issues(first: 50, after: $after, orderBy: updatedAt, filter: {team: {id: {eq: $team}}, labels: {some: {name: {in: $names}}},
+         state: {type: {nin: ["completed", "canceled"]}}}) {
+    nodes {
+      id identifier number title description createdAt updatedAt url
+      creator { id name displayName admin guest active app }
+      assignee { id name displayName }
+      state { name type }
+      labels(first: 50) { nodes { id name parent { name } } }
+      delegate { id }
+      comments(first: 10, orderBy: createdAt) { nodes { body createdAt user { app } } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}"""
+# A label by name with its group, for the founders' answers: the ready label and `repo` › `<name>` (or `repo:<name>`).
+_LABELS_NAMED = """query GhostLabelsNamed($names: [String!]) {
+  issueLabels(first: 250, filter: {name: {in: $names}}) { nodes { id name isGroup team { id } parent { name } } }
+}"""
+_LABELS_CHANGE = """mutation GhostLabelsChange($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }"""
 _VIEWER = """query GhostViewer { viewer { id app } }"""
 _HISTORY = """query GhostHistory($id: String!) {
   issue(id: $id) { history(first: 100) {
@@ -328,8 +449,15 @@ _STATES = """query GhostStates($team: String!) {
 }"""
 _COMMENT = """query GhostComment($id: String!) { comment(id: $id) { id } }"""
 _COMMENT_CREATE = """mutation GhostCommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }"""
+# A comment edited in place (the lead's question asked again): the issue's comments the app wrote, then the one edited.
+_ISSUE_COMMENTS = """query GhostIssueComments($id: String!) { issue(id: $id) { comments(first: 100) { nodes { id body createdAt user { app } } } } }"""
+_COMMENT_UPDATE = """mutation GhostCommentUpdate($id: String!, $input: CommentUpdateInput!) { commentUpdate(id: $id, input: $input) { success } }"""
+# The families of comments an update may edit in place (`replace`): how each one's words start. `asked`: the
+# lead's question on the item it is about (lead/asking.py `comment_text`).
+REPLACE_FAMILIES = {"asked": "Question for the founders ("}
 _LINK = """mutation GhostLink($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }"""
 _STATE = """mutation GhostState($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }"""
+_TITLE = """mutation GhostTitle($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }"""
 _DELEGATE = """mutation GhostDelegate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }"""
 _ISSUE = """query GhostIssue($id: String!) { issue(id: $id) { id identifier url } }"""
 _ISSUE_CREATE = """mutation GhostIssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url } } }"""
@@ -348,6 +476,21 @@ _OPEN = """query GhostOpen($team: ID!, $after: String) {
     pageInfo { hasNextPage endCursor }
   }
 }"""
+# A snapshot's closed issues (`LinearDesk.snapshot`): done or cancelled since
+# `since`, archived ones too (Linear archives closed issues on its own), with
+# the description only for the system's key line.
+_CLOSED = """query GhostClosed($team: ID!, $since: DateTimeOrDuration!, $after: String) {
+  issues(first: 100, after: $after, orderBy: updatedAt, includeArchived: true, filter: {team: {id: {eq: $team}},
+         or: [{completedAt: {gt: $since}}, {canceledAt: {gt: $since}}]}) {
+    nodes {
+      id identifier title description updatedAt completedAt canceledAt url
+      state { name type }
+      assignee { name displayName }
+      labels(first: 20) { nodes { name parent { name } } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}"""
 # The tracker index for the session store (docs/sessions.md, "The tracker"):
 # a team's open issues and those changed since `since`, metadata only (never a
 # description or a comment), and its cycles.
@@ -356,7 +499,7 @@ _INDEX = """query GhostIndex($team: ID!, $since: DateTimeOrDuration!, $after: St
   issues(first: 50, after: $after, orderBy: updatedAt, filter: {team: {id: {eq: $team}},
          or: [{state: {type: {nin: ["completed", "canceled"]}}}, {updatedAt: {gt: $since}}]}) {
     nodes {
-      id identifier title updatedAt priority dueDate
+      id identifier title createdAt updatedAt priority dueDate
       state { name type }
       assignee { id name displayName }
       creator { id }
@@ -394,7 +537,8 @@ MAX_CATALOG_ENTRIES = 100
 MAX_CATALOG_REFS = 300
 # The system's own labels (broker.py `_CREATE_LABEL_RE`, the same pattern):
 # made in the team when missing. Any other label is only found.
-SYSTEM_LABEL_RE = re.compile(r"agent-filed|meeting:[0-9]{4}-[0-9]{2}-[0-9]{2}|board:(todo|research)|roadmap|from:[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?")
+SYSTEM_LABEL_RE = re.compile(r"agent-filed|meeting:[0-9]{4}-[0-9]{2}-[0-9]{2}|board:(todo|research)|roadmap|from:[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?"
+                             r"|kind:[a-z][a-z0-9-]{0,30}")
 _CATALOG_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/+-]{0,49}")
 _DAY_RE = re.compile(r"20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
 # The tracker hub's mirror (docs/hub.md): the issues a business's ghosts
@@ -405,6 +549,10 @@ _MIRROR = """query GhostMirror($ids: [ID!]) {
   issues(first: 50, filter: {id: {in: $ids}}) {
     nodes { id identifier title description priority url archivedAt creator { id } state { type } }
   }
+}"""
+# One issue's description, for VECTOR's seat (`describe`): of the named team alone.
+_DESCRIBE = """query GhostDescribe($id: ID!, $team: ID!) {
+  issues(first: 1, filter: {id: {eq: $id}, team: {id: {eq: $team}}}) { nodes { id description } }
 }"""
 # A call's record (docs/meetings.md): the documents of the meetings project
 # whose title holds the call's date, newest first.
@@ -418,7 +566,16 @@ _MEETING_DATE_RE = re.compile(r"20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[0
 _DOCUMENTS = """query GhostDocuments($project: String!, $first: Int!) {
   documents(first: $first, orderBy: updatedAt, filter: {project: {name: {eqIgnoreCase: $project}}}) { nodes { id title url updatedAt content } }
 }"""
-SNAPSHOT_ITEMS = 150
+# A snapshot (`LinearDesk.snapshot`, the broker's MAX_SNAPSHOT_ITEMS and
+# MAX_SNAPSHOT_CLOSED): every open issue up to SNAPSHOT_ITEMS, all teams
+# together, read SNAPSHOT_PAGES pages of 50 deep per team (150 in at most 5
+# pages until 2026-12-11: NORTHWIND's snapshot left out 99 open issues), and the
+# issues closed in the last SNAPSHOT_CLOSED_DAYS, up to SNAPSHOT_CLOSED_ITEMS.
+SNAPSHOT_ITEMS = 400
+SNAPSHOT_PAGES = 10
+SNAPSHOT_CLOSED_ITEMS = 300
+SNAPSHOT_CLOSED_PAGES = 4
+SNAPSHOT_CLOSED_DAYS = 30
 # The tracker index (`LinearDesk.index`).
 INDEX_ITEMS = 1000
 INDEX_PAGES = 10
@@ -426,6 +583,7 @@ INDEX_PAGES = 10
 INDEX_MODULES = 100
 INDEX_CLOSED_DAYS = 30
 INDEX_TITLE_CHARS = 120
+LINEAR_PRIORITY = {"none": 0, "urgent": 1, "high": 2, "medium": 3, "low": 4}
 INDEX_PRIORITY = {0: "none", 1: "urgent", 2: "high", 3: "medium", 4: "low"}
 
 
@@ -452,6 +610,46 @@ def _role(user) -> tuple[str, int] | None:
     else:
         role = ROLE_MEMBER
     return name[:100], role
+
+
+def ready_setter(entries: list, ready: set, creator, created) -> tuple:
+    """(the user who made an issue ready, when), by its whole history: whoever
+    the newest entry that adds or removes the ready label (`ready`: its ids)
+    names, when it adds it; the creator when no entry does either, for the
+    label was on when the issue was made. (None, None) when that is nobody:
+    the newest one takes it off or names no user (an automation), two at one
+    moment disagree, or one has no time. The caller has read every entry (or
+    as far as `ready_settled` asks), long enough after the issue's last change,
+    and judges the user's role."""
+    words = []
+    for entry in entries:
+        added, removed = ({str(i) for i in entry.get(key) or []} & ready if isinstance(entry.get(key), list) else set()
+                          for key in ("addedLabelIds", "removedLabelIds"))
+        if added or removed:
+            at = _time(entry.get("createdAt"))
+            if at is None:
+                return None, None
+            words.append((at, bool(added) and not removed, entry))
+    if not words:
+        return (creator, created) if _role(creator) is not None else (None, None)
+    newest = max(at for at, _on, _entry in words)
+    last = [(on, entry) for at, on, entry in words if at == newest]
+    actor = last[0][1].get("actor")
+    if _role(actor) is None or any(not on or not isinstance(entry.get("actor"), dict) or entry["actor"].get("id") != actor["id"] for on, entry in last):
+        return None, None
+    return actor, last[0][1]["createdAt"]
+
+
+def ready_settled(entries: list, ready: set) -> bool:
+    """Whether the pages of an issue's history not read yet can't change who
+    made it ready: by their own times these entries run from new to old, and
+    already past the newest one about the ready label. So putting the label
+    on again always counts, however long the history is."""
+    times = [_time(entry.get("createdAt")) for entry in entries]
+    if None in times or any(later > earlier for earlier, later in zip(times, times[1:])):
+        return False
+    return any(at > times[-1] and any(isinstance(entry.get(key), list) and {str(i) for i in entry[key]} & ready
+                                      for key in ("addedLabelIds", "removedLabelIds")) for at, entry in zip(times, entries))
 
 
 def _writers(creator, history: list, more: bool) -> list | None:
@@ -498,12 +696,13 @@ class LinearDesk:
     forgets both; Linear itself refuses a second comment with the same id
     (`comment_id`), so nothing is said twice."""
 
-    def __init__(self, sites: dict | None = None, token_dir: str = "", send=_send, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, sites: dict | None = None, token_dir: str = "", send=_send, clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
         self.sites = dict(sites or {})
         self.token_dir = token_dir
         self._send = send
         self._clock = clock
         self._monotonic = monotonic
+        self._sleep = sleep
         self._lock = threading.Lock()
         self._cache: dict = {}
         self._delivered: dict = {}
@@ -585,7 +784,7 @@ class LinearDesk:
         if remaining <= 0:
             raise LinearError("deadline")
         # The app's id and secret as HTTP Basic, the grant and the scopes in
-        # the form (what Linear answered when the EXAMPLECO app was checked).
+        # the form (what Linear answered when the NORTHWIND app was checked).
         body = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": site.scopes}).encode("ascii")
         basic = base64.b64encode(f"{client_id}:{secret}".encode("ascii")).decode("ascii")
         headers = {"Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
@@ -630,15 +829,28 @@ class LinearDesk:
         authorization = token if token.startswith("lin_api_") else f"Bearer {token}"
         headers = {"Authorization": authorization, "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "agent-broker"}
         body = json.dumps({"query": query, "variables": variables}, separators=(",", ":")).encode("utf-8")
-        status, raw = self._send(site.url, headers, body, min(CALL_SECONDS, remaining))
-        self._note(next((name for name, known in self.sites.items() if known is site), None), "api_key" if token.startswith("lin_api_") else "oauth_app",
-                   status)
-        if status == 401:
-            self._forget(token)
-        try:
-            parsed = json.loads(raw.decode("utf-8")) if raw else None
-        except (ValueError, RecursionError):
-            parsed = None
+        started, waited, wait = self._monotonic(), 0.0, RATE_WAIT_SECONDS
+        while True:
+            status, raw = self._send(site.url, headers, body, min(CALL_SECONDS, remaining))
+            self._note(next((name for name, known in self.sites.items() if known is site), None), "api_key" if token.startswith("lin_api_") else "oauth_app",
+                       status)
+            if status == 401:
+                self._forget(token)
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else None
+            except (ValueError, RecursionError):
+                parsed = None
+            if not _rate_limited(status, parsed):
+                break
+            # Linear's own limit: wait and ask again while the deadline leaves room (a clock that stands still in a
+            # test counts the waits instead).
+            remaining = deadline - max(self._monotonic(), started + waited)
+            if wait >= remaining:
+                raise LinearError("rate_limited", status)
+            self._sleep(wait)
+            waited += wait
+            remaining -= wait
+            wait = min(wait * 2, RATE_WAIT_MAX_SECONDS)
         if status != 200 or not isinstance(parsed, dict):
             name = re.search(r"(query|mutation) (\w+)", query)
             raise LinearError(f"{name.group(2) if name else 'call'}_{status}", status)
@@ -671,6 +883,24 @@ class LinearDesk:
         if workspace != site.workspace:
             raise LinearError("other_workspace")
         return found
+
+    def team_id(self, business: str, key: str) -> str | None:
+        """The id of the business's team of this key, or None: what an update
+        names as its `project` (VECTOR's seat's writes, seatwrites.py, know
+        an item's team by its key). Raises LinearError as `_teams` does."""
+        site = self.sites[business]
+        deadline = self._monotonic() + DEADLINE_SECONDS
+        token = self.credential(business, site, deadline)
+        return self._teams(business, site, token, (key,), deadline).get(key)
+
+    def team_of(self, business: str, issue: str) -> str:
+        """The key of the team an issue is in (the ENG of ENG-3). Raises LinearError."""
+        site = self.sites[business]
+        deadline = self._monotonic() + DEADLINE_SECONDS
+        found = self._lookup(site, self.credential(business, site, deadline), issue, deadline) or {}
+        if not _IDENTIFIER_RE.fullmatch(str(found.get("identifier") or "")):
+            raise LinearError("unknown_issue")
+        return found["identifier"].rsplit("-", 1)[0]
 
     def _team_lookup(self, business, site, token, keys: tuple, deadline) -> tuple:
         """(workspace, {team key: team id}, {team key: its display name}), cached."""
@@ -804,18 +1034,10 @@ class LinearDesk:
         return self._cached((business, "viewer"), make)
 
     def _pages(self, site, token, query: str, variables: dict, deadline) -> list:
-        nodes, after = [], None
-        for _ in range(PAGES):
-            data = self._data(site, token, query, {**variables, "after": after}, deadline)
-            page = data.get("issues") or {}
-            nodes += [node for node in page.get("nodes") or [] if isinstance(node, dict)]
-            info = page.get("pageInfo") or {}
-            after = info.get("endCursor") if info.get("hasNextPage") is True else None
-            if not isinstance(after, str) or not after:
-                break
-        return nodes
+        return self._pages_read(site, token, query, variables, PAGES, deadline)[0]
 
-    def items(self, business: str, teams: tuple, label: str, accounts: dict | None = None, start: tuple = (), intake: bool = False) -> dict:
+    def items(self, business: str, teams: tuple, label: str, accounts: dict | None = None, start: tuple = (), intake: bool = False,
+              waiting: bool | tuple = False) -> dict:
         """The issues of these teams handed to the ghosts and not done or
         cancelled, oldest first, at most MAX_ITEMS in all, in the shape the
         Plane route answers in: those that carry the ready label, and (with
@@ -830,7 +1052,10 @@ class LinearDesk:
         while) and who delegated it to the app (the same way); their role.
         `ready_by` or `assigned_by` is null while that cannot be told yet.
         Linear has no ghost accounts and no intake (`accounts`, `intake`
-        are Plane's). Raises LinearError."""
+        are Plane's). With `waiting`, each team also lists its open issues
+        that are not handed to the ghosts (`waiting`, `_waiting`), for the
+        founders' questions; `waiting` as label names: those that carry one
+        of them first, however long ago they changed. Raises LinearError."""
         site = self.sites[business]
         deadline = self._monotonic() + DEADLINE_SECONDS
         token = self.credential(business, site, deadline)
@@ -868,9 +1093,125 @@ class LinearDesk:
                     continue
                 left -= 1
                 entry["items"].append(self._item(site, token, node, set(ready), deadline, app))
+        if waiting:
+            room = WAITING_ITEMS
+            for entry in out:
+                if entry["id"] is None:
+                    continue
+                ready = {label_id for label_id, owner in labels if owner in (None, entry["id"])}
+                names = tuple(waiting) if isinstance(waiting, (tuple, list)) else ()
+                entry["waiting"], entry["waiting_more"] = self._waiting(site, token, entry["id"], ready, app, room, deadline, names)
+                room -= len(entry["waiting"])
         # `assignment`: this broker takes `start` and an update's `assignee`;
         # `delegation`: the app can be an issue's delegate here.
         return {"schema": 1, "workspace": site.workspace, "web": site.web, "projects": out, "assignment": True, "delegation": bool(app), "renders": ["doc"]}
+
+    def _waiting(self, site, token, team: str, ready: set, app: str | None, room: int, deadline, names: tuple = ()) -> tuple:
+        """A team's open issues changed in the last WAITING_DAYS that carry no
+        ready label and are not delegated to the app, the most recently
+        changed first, at most `room`: ([issue], how many more). Each as a
+        ready item is shaped (`_item`, without its history: nobody handed it
+        over), its description cut at WAITING_TEXT_CHARS, with its number,
+        its address rebuilt from its number, its assignee's name and its
+        creator's role. Read only: what waits on a founder is the tick's to
+        decide (docs/linear.md, "Questions for the founders"). With label
+        `names`, the open issues that carry one of them come first, however
+        long ago they changed (NORTHWIND, 2026-12-09: ticket 7, ticket 2414 and
+        ticket 2418 fell out of the 60 changed lately once new issues came)."""
+        since = datetime.fromtimestamp(self._clock() - WAITING_DAYS * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        nodes, after = [], None
+        if names:
+            for _ in range(WAITING_PAGES):
+                data = self._data(site, token, _WAITING_LABELED, {"team": team, "names": list(names), "after": after}, deadline)
+                page = data.get("issues") or {}
+                nodes += [node for node in page.get("nodes") or [] if isinstance(node, dict)]
+                info = page.get("pageInfo") or {}
+                after = info.get("endCursor") if info.get("hasNextPage") is True else None
+                if not isinstance(after, str) or not after:
+                    break
+            after = None
+        for _ in range(WAITING_PAGES):
+            data = self._data(site, token, _WAITING, {"team": team, "since": since, "after": after}, deadline)
+            page = data.get("issues") or {}
+            nodes += [node for node in page.get("nodes") or [] if isinstance(node, dict)]
+            info = page.get("pageInfo") or {}
+            after = info.get("endCursor") if info.get("hasNextPage") is True else None
+            if not isinstance(after, str) or not after:
+                break
+        out, more = [], 1 if after else 0
+        seen: set = set()
+        for node in nodes:
+            if node.get("id") in seen:
+                continue
+            seen.add(node.get("id"))
+            state = node.get("state") if isinstance(node.get("state"), dict) else {}
+            ref = node.get("identifier") if isinstance(node.get("identifier"), str) and _IDENT_RE.fullmatch(node["identifier"]) else None
+            if not (isinstance(node.get("id"), str) and _UUID_RE.fullmatch(node["id"])) or state.get("type") not in GROUPS or ref is None:
+                continue
+            if GROUPS[state["type"]] in ("completed", "cancelled"):
+                continue
+            held = {str(l.get("id")) for l in ((node.get("labels") or {}).get("nodes") or []) if isinstance(l, dict)}
+            if held & ready or (app and ((node.get("delegate") or {}).get("id") if isinstance(node.get("delegate"), dict) else None) == app):
+                continue
+            if len(out) >= room:
+                more += 1
+                continue
+            names = set()
+            for label in ((node.get("labels") or {}).get("nodes") or []):
+                if isinstance(label, dict) and isinstance(label.get("name"), str):
+                    parent = (label.get("parent") or {}).get("name") if isinstance(label.get("parent"), dict) else None
+                    names.add(f"{parent}:{label['name']}"[:100] if isinstance(parent, str) and parent else label["name"][:100])
+            name = node.get("title") if isinstance(node.get("title"), str) else ""
+            text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", node.get("description") if isinstance(node.get("description"), str) else "")
+            number = node.get("number") if isinstance(node.get("number"), int) and not isinstance(node.get("number"), bool) else 0
+            assignee = node.get("assignee") if isinstance(node.get("assignee"), dict) else None
+            shown = " ".join(str((assignee or {}).get("displayName") or (assignee or {}).get("name") or "").split())[:80]
+            creator = _role(node.get("creator"))
+            out.append({
+                "comments": _people_comments(node), "id": node["id"], "sequence_id": number, "ref": ref, "url": f"{site.web}/{site.workspace}/issue/{ref}",
+                "name": name[:MAX_NAME_CHARS], "description": text[:WAITING_TEXT_CHARS], "truncated": len(text) > WAITING_TEXT_CHARS,
+                "labels": sorted(names), "state": {"name": str(state.get("name") or "")[:100], "group": GROUPS[state["type"]]},
+                "assignee": shown or None, "created_by": {"id": node["creator"]["id"], "name": creator[0], "role": creator[1],
+                                                                   "app": node["creator"].get("app") is True} if creator else None,
+                "created_at": node.get("createdAt") if isinstance(node.get("createdAt"), str) and len(node["createdAt"]) <= 40 else None,
+                "updated_at": node.get("updatedAt") if isinstance(node.get("updatedAt"), str) and len(node["updatedAt"]) <= 40 else None,
+            })
+        return out, more
+
+    def _add_labels(self, business, site, token, item: str, team: str, ready: str, repo: str, deadline, drop=()) -> str:
+        """A founder's "go" (docs/linear.md, "Questions for the founders"):
+        the ready label (a workspace label or the team's, found, never made)
+        and, when the tick names one, the repository's (`repo` › `<name>` or
+        `repo:<name>`, found, never made) added to the issue, and the labels
+        `drop` names (`needs-founder`) taken off, in one change
+        (`addedLabelIds`, `removedLabelIds`): no other label is touched.
+        `ok`, `no_label` (the ready label is not there: nothing changes) or
+        `failed`; a repository label that is not there is left out."""
+        names = [n for n in (ready, f"repo:{repo}" if repo else "", repo, *drop) if n]
+        data = self._data(site, token, _LABELS_NAMED, {"names": names}, deadline)
+        found = [n for n in ((data.get("issueLabels") or {}).get("nodes") or []) if isinstance(n, dict) and isinstance(n.get("id"), str)
+                 and not n.get("isGroup") and ((n.get("team") or {}).get("id") if isinstance(n.get("team"), dict) else None) in (None, team)]
+
+        def first(test):
+            return next((n["id"] for n in sorted(found, key=lambda n: (n.get("team") is not None, n["id"])) if test(n)), None)
+
+        ready_id = first(lambda n: str(n.get("name") or "").casefold() == ready.casefold() and not n.get("parent"))
+        if ready_id is None:
+            return "no_label"
+        wanted = [ready_id]
+        if repo:
+            repo_id = first(lambda n: str(n.get("name") or "").casefold() == f"repo:{repo}".casefold()
+                            or (str(n.get("name") or "").casefold() == repo.casefold()
+                                and str(((n.get("parent") or {}) if isinstance(n.get("parent"), dict) else {}).get("name") or "").casefold() == "repo"))
+            if repo_id:
+                wanted.append(repo_id)
+        dropped = {name.casefold() for name in drop}
+        removed = sorted({n["id"] for n in found if str(n.get("name") or "").casefold() in dropped and n["id"] not in wanted})
+        data, errors = self._ask(site, token, _LABELS_CHANGE, {"id": item, "input": {"addedLabelIds": wanted, **({"removedLabelIds": removed} if removed else {})}},
+                                 deadline)
+        if errors or (data.get("issueUpdate") or {}).get("success") is not True:
+            return "failed"
+        return "ok"
 
     @staticmethod
     def _who(actor, at) -> dict | None:
@@ -922,11 +1263,14 @@ class LinearDesk:
                 parent = (label.get("parent") or {}).get("name") if isinstance(label.get("parent"), dict) else None
                 names.add(f"{parent}:{label['name']}"[:100] if isinstance(parent, str) and parent else label["name"][:100])
         state = node["state"]
+        priority = node.get("priority") if isinstance(node.get("priority"), int) and not isinstance(node.get("priority"), bool) else None
         return {
             "id": node["id"], "sequence_id": number, "name": name[:MAX_NAME_CHARS], "description": description[:MAX_DESCRIPTION_CHARS],
             "truncated": len(description) > MAX_DESCRIPTION_CHARS or len(name) > MAX_NAME_CHARS, "labels": sorted(names),
             "state": {"name": str(state.get("name") or "")[:100], "group": GROUPS[state["type"]]},
             "created_at": node.get("createdAt") if isinstance(node.get("createdAt"), str) else None, "ready_by": ready_by,
+            # For the tick's order (agentlib/workorder.py): when it is due, and what its people marked it.
+            "priority": INDEX_PRIORITY.get(priority, "none"), "due": _day(node.get("dueDate")),
             "assignees": [{"id": app, "ghost": "ghosts", "bot": True}] if delegated else [], "assigned_by": assigned_by, "written_by": written_by,
         }
 
@@ -996,6 +1340,8 @@ class LinearDesk:
             out.append(entry)
             if team is None:
                 continue
+            if team_names.get(key):
+                entry["name"] = team_names[key]
             # The line of the team's issues that no Linear project holds: the
             # team itself, as one more module named with its display name, so
             # that line reads as a name too (a work session's `project` is the
@@ -1063,42 +1409,40 @@ class LinearDesk:
                 entry["items"].append({
                     "item": node["id"], "ref": ref, "url": f"{site.web}/{site.workspace}/issue/{ref}", "title": title or f"Linear {ref}",
                     "state": " ".join(str(state.get("name") or "").split())[:60], "group": GROUPS[state["type"]],
-                    "priority": INDEX_PRIORITY.get(priority), "assignees": who, "due": _day(node.get("dueDate")), "start": None,
+                    "priority": INDEX_PRIORITY.get(priority), "assignees": who, "due": _day(node.get("dueDate")), "start": None, "filed": _day(node.get("createdAt")),
                     "cycle": cycle if cycle in cycles else None, "modules": [project] if project in projects else [team], "labels": labels,
                     "link_only": not (own or tracker_titles),
                 })
         return {"schema": 1, "kind": "linear", "workspace": site.workspace, "web": site.web, "projects": out}
 
     def snapshot(self, business: str, teams: tuple, documents: str = "") -> dict:
-        """For a scheduled job, read only: the open issues (not completed or
+        """For a scheduled job, read only: every open issue (not completed or
         cancelled) of these teams, the most recently changed first, at most
-        SNAPSHOT_ITEMS in all, in the shape of broker.py `PlaneDesk.snapshot`
-        (the description is Linear's Markdown, cut). With `documents`, the
-        newest documents of the Linear project of that name (the meetings'),
-        each with the first SNAPSHOT_TEXT_CHARS of its content. Raises
-        LinearError."""
+        SNAPSHOT_ITEMS in all (`more` counts the rest, `listed_all` is false
+        for a team with more than SNAPSHOT_PAGES pages), and the issues closed
+        in the last SNAPSHOT_CLOSED_DAYS (`closed`, the newest closed first,
+        at most SNAPSHOT_CLOSED_ITEMS, `closed_more` the rest; no description),
+        in the shape of broker.py `PlaneDesk.snapshot` (the description is
+        Linear's Markdown, cut). With `documents`, the newest documents of the
+        Linear project of that name (the meetings'), each with the first
+        SNAPSHOT_TEXT_CHARS of its content. Raises LinearError."""
+        from broker import snapshot_bounds
         site = self.sites[business]
         deadline = self._monotonic() + DEADLINE_SECONDS
         token = self.credential(business, site, deadline)
         known = self._teams(business, site, token, tuple(teams), deadline)
-        out, left = [], SNAPSHOT_ITEMS
+        since = self._clock() - SNAPSHOT_CLOSED_DAYS * 86400
+        since_text = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out, left, closed_all = [], SNAPSHOT_ITEMS, []
         for key in teams:
             team = known.get(key)
-            entry = {"identifier": key, "id": team, "items": [], "more": 0}
+            entry = {"identifier": key, "id": team, "items": [], "more": 0, "listed_all": True, "closed": [], "closed_more": 0}
             out.append(entry)
             if team is not None:
                 entry["catalog"] = self.catalog(business, site, token, team, deadline)
             if team is None:
                 continue
-            nodes, after = [], None
-            for _ in range(PAGES):
-                data = self._data(site, token, _OPEN, {"team": team, "after": after}, deadline)
-                page = data.get("issues") or {}
-                nodes += [node for node in page.get("nodes") or [] if isinstance(node, dict)]
-                info = page.get("pageInfo") or {}
-                after = info.get("endCursor") if info.get("hasNextPage") is True else None
-                if not isinstance(after, str) or not after:
-                    break
+            nodes, entry["listed_all"] = self._pages_read(site, token, _OPEN, {"team": team}, SNAPSHOT_PAGES, deadline)
             found = []
             for node in nodes:
                 state = node.get("state") if isinstance(node.get("state"), dict) else {}
@@ -1113,26 +1457,29 @@ class LinearDesk:
                     entry["more"] += 1
                     continue
                 left -= 1
-                labels = set()
-                for label in ((node.get("labels") or {}).get("nodes") or []):
-                    if isinstance(label, dict) and isinstance(label.get("name"), str):
-                        parent = (label.get("parent") or {}).get("name") if isinstance(label.get("parent"), dict) else None
-                        labels.add(f"{parent}:{label['name']}"[:100] if isinstance(parent, str) and parent else label["name"][:100])
-                who = node.get("assignee") if isinstance(node.get("assignee"), dict) else None
-                name = (who.get("displayName") or who.get("name")) if who else None
-                text, cut = self._plain(node.get("description"))
-                entry["items"].append({
-                    "ref": node.get("identifier") if isinstance(node.get("identifier"), str) and _IDENT_RE.fullmatch(node["identifier"]) else None,
-                    "url": node.get("url") if isinstance(node.get("url"), str) and _URL_RE.fullmatch(node["url"]) else None,
-                    "title": str(node.get("title") or "")[:MAX_NAME_CHARS], "state": str(state.get("name") or "")[:100], "group": GROUPS[state["type"]],
-                    "assignees": [name[:100]] if isinstance(name, str) and name else [], "labels": sorted(labels)[:20],
-                    "updated_at": node.get("updatedAt") if isinstance(node.get("updatedAt"), str) and len(node["updatedAt"]) <= 40 else None,
-                    "text": text, "truncated": cut,
-                    # The issue's id: one the system made is derived from the
-                    # workspace and its key (`issue_id`), so the tick can tell
-                    # it by its key however it was renamed or rewritten.
-                    "id": node["id"] if isinstance(node.get("id"), str) and _UUID_RE.fullmatch(node["id"]) else None,
-                })
+                entry["items"].append(self._snapshot_item(node, state, None))
+            closed, read_all = self._pages_read(site, token, _CLOSED, {"team": team, "since": since_text}, SNAPSHOT_CLOSED_PAGES, deadline)
+            seen = set()
+            for node in closed:
+                state = node.get("state") if isinstance(node.get("state"), dict) else {}
+                if (not (isinstance(node.get("id"), str) and _UUID_RE.fullmatch(node["id"])) or node["id"] in seen
+                        or GROUPS.get(state.get("type")) not in ("completed", "cancelled")):
+                    continue
+                seen.add(node["id"])
+                at = node.get("completedAt") if state["type"] == "completed" else node.get("canceledAt")
+                when = _time(at)
+                if when is None or when < since:
+                    continue
+                closed_all.append((when, node["id"], entry, node, state, at))
+            entry["closed_more"] += 0 if read_all else 1
+        closed_all.sort(key=lambda each: (-each[0], each[1]))
+        for number, (_when, _id, entry, node, state, at) in enumerate(closed_all):
+            if number >= SNAPSHOT_CLOSED_ITEMS:
+                entry["closed_more"] += 1
+                continue
+            item = self._snapshot_item(node, state, at)
+            del item["text"], item["truncated"]
+            entry["closed"].append(item)
         docs = []
         if documents:
             data = self._data(site, token, _DOCUMENTS, {"project": documents, "first": SNAPSHOT_DOCUMENTS}, deadline)
@@ -1144,7 +1491,49 @@ class LinearDesk:
                              "url": node.get("url") if isinstance(node.get("url"), str) and _URL_RE.fullmatch(node["url"]) else None,
                              "updated_at": node.get("updatedAt") if isinstance(node.get("updatedAt"), str) and len(node["updatedAt"]) <= 40 else None,
                              "text": text, "truncated": cut})
-        return {"schema": 1, "kind": "linear", "workspace": site.workspace, "web": site.web, "projects": out, "documents": docs, "documents_note": ""}
+        return {"schema": 1, "kind": "linear", "workspace": site.workspace, "web": site.web, "projects": out, "documents": docs, "documents_note": "",
+                "bounds": snapshot_bounds(since)}
+
+    def _pages_read(self, site, token, query: str, variables: dict, pages: int, deadline) -> tuple:
+        """The nodes of a paginated `issues` query, at most `pages` pages, and
+        whether every page was read."""
+        nodes, after = [], None
+        for _ in range(pages):
+            data = self._data(site, token, query, {**variables, "after": after}, deadline)
+            page = data.get("issues") or {}
+            nodes += [node for node in page.get("nodes") or [] if isinstance(node, dict)]
+            info = page.get("pageInfo") or {}
+            after = info.get("endCursor") if info.get("hasNextPage") is True else None
+            if not isinstance(after, str) or not after:
+                return nodes, True
+        return nodes, False
+
+    def _snapshot_item(self, node: dict, state: dict, closed_at) -> dict:
+        """One issue as a snapshot lists it (`snapshot`)."""
+        labels = set()
+        for label in ((node.get("labels") or {}).get("nodes") or []):
+            if isinstance(label, dict) and isinstance(label.get("name"), str):
+                parent = (label.get("parent") or {}).get("name") if isinstance(label.get("parent"), dict) else None
+                labels.add(f"{parent}:{label['name']}"[:100] if isinstance(parent, str) and parent else label["name"][:100])
+        who = node.get("assignee") if isinstance(node.get("assignee"), dict) else None
+        name = (who.get("displayName") or who.get("name")) if who else None
+        text, cut = self._plain(node.get("description"))
+        return {
+            "ref": node.get("identifier") if isinstance(node.get("identifier"), str) and _IDENT_RE.fullmatch(node["identifier"]) else None,
+            "url": node.get("url") if isinstance(node.get("url"), str) and _URL_RE.fullmatch(node["url"]) else None,
+            "title": str(node.get("title") or "")[:MAX_NAME_CHARS], "state": str(state.get("name") or "")[:100], "group": GROUPS[state["type"]],
+            "assignees": [name[:100]] if isinstance(name, str) and name else [], "labels": sorted(labels)[:20],
+            "updated_at": node.get("updatedAt") if isinstance(node.get("updatedAt"), str) and len(node["updatedAt"]) <= 40 else None,
+            "closed_at": closed_at if isinstance(closed_at, str) and len(closed_at) <= 40 else None,
+            "text": text, "truncated": cut,
+            # The issue's id: one the system made is derived from the
+            # workspace and its key (`issue_id`), so the tick can tell
+            # it by its key however it was renamed or rewritten.
+            "id": node["id"] if isinstance(node.get("id"), str) and _UUID_RE.fullmatch(node["id"]) else None,
+            # The system's key, from the line it ends what it writes with
+            # (`doc_markdown`): one closed since a call is known by it.
+            "key": key_line(node.get("description")),
+        }
 
     # ----------------------------------------------------------- mirror
 
@@ -1174,6 +1563,24 @@ class LinearDesk:
                 "archived": node.get("archivedAt") is not None,
             }
         return {"viewer": viewer if isinstance(viewer, str) else None, "issues": out}
+
+    def describe(self, business: str, team: str, item: str, ref: str) -> tuple | None:
+        """(text, truncated): one issue's description, read now for VECTOR's
+        seat (seatreads.py), or None when the team has no such issue. Never a
+        comment or a person. Raises LinearError."""
+        site = self.sites[business]
+        deadline = self._monotonic() + DEADLINE_SECONDS
+        token = self.credential(business, site, deadline)
+        team_id = self._teams(business, site, token, (team,), deadline).get(team)
+        if team_id is None:
+            return None
+        nodes = (self._data(site, token, _DESCRIBE, {"id": item, "team": team_id}, deadline).get("issues") or {}).get("nodes") or []
+        node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == item), None)
+        if node is None:
+            return None
+        text = node.get("description") if isinstance(node.get("description"), str) else ""
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
+        return text[:MAX_DESCRIPTION_CHARS], len(text) > MAX_DESCRIPTION_CHARS
 
     # ---------------------------------------------------------- updates
 
@@ -1212,14 +1619,21 @@ class LinearDesk:
         try:
             token = self.credential(business, site, deadline)
             self._teams(business, site, token, (), deadline)
+            # A team named by its key (a card's close: `ENG` of ENG-3), as its id.
+            keys = tuple(sorted({u["project"] for u in updates if _TEAM_KEY_RE.fullmatch(u["project"] or "")}))
+            named = self._teams(business, site, token, keys, deadline) if keys else {}
         except LinearError as error:
             if error.reason == "no_token":
                 raise
             return [{"item": u["item"], "key": u["key"], "result": "failed", "why": error.reason[:60]} for u in updates]
         for update in updates:
-            item, key, team = update["item"], update["key"], update["project"]
+            item, key = update["item"], update["key"]
+            team = named.get(update["project"]) if _TEAM_KEY_RE.fullmatch(update["project"] or "") else update["project"]
             result = {"item": item, "key": key}
             results.append(result)
+            if team is None:
+                result.update(result="failed", why="unknown_team")
+                continue
             if self.delivered(business, item, key):
                 result.update(result="present", why="known")
                 continue
@@ -1233,6 +1647,15 @@ class LinearDesk:
                 if errors and not _not_found(errors):
                     result.update(result="failed", why="comment_lookup")
                     continue
+                if update.get("replace"):
+                    # The lead's question asked again (docs/linear.md, "A comment edited in place"):
+                    # its earlier comment on the issue says the new words, never a second comment.
+                    edited = self._replace_comment(site, token, item, update["replace"], comment_markdown(update["text"], update["links"]), deadline)
+                    if edited is not None:
+                        if edited in ("edited", "present"):
+                            self._remember(business, item, key)
+                        result.update(result=edited, why={"edited": "edited_in_place", "present": "linear_has_it"}.get(edited, "comment_edit"))
+                        continue
                 data, errors = self._ask(site, token, _COMMENT_CREATE,
                                          {"input": {"id": ident, "issueId": item, "body": comment_markdown(update["text"], update["links"])}}, deadline)
                 if errors and _already(errors):
@@ -1257,9 +1680,64 @@ class LinearDesk:
                         result["state"] = "ok" if not errors and (data.get("issueUpdate") or {}).get("success") is True else "failed"
                 if update.get("assignee"):
                     result["assignee"] = self._reassign(business, site, token, item, update["assignee"], deadline)
+                if update.get("ready"):
+                    # A founder's "go" on a question (docs/linear.md, "Questions for the founders").
+                    result["ready"] = self._add_labels(business, site, token, item, team, update["ready"], update.get("repo") or "", deadline,
+                                                       update.get("drop") or ())
             except LinearError as error:
                 result.update(result="failed", why=error.reason[:60])
+        # The labels an update takes off (`unlabel`: the `reask` label), once its comment is on the issue.
+        for update, result in zip(updates, results):
+            if update.get("unlabel") and result.get("result") in ("posted", "edited", "present"):
+                try:
+                    result["unlabel"] = self._remove_labels(site, token, update["item"], named.get(update["project"], update["project"]),
+                                                           update["unlabel"], deadline)
+                except LinearError:
+                    result["unlabel"] = "failed"
+            # The item's title, once its comment is on it (docs/lead.md, "The item's title").
+            if update.get("title") and result.get("result") in ("posted", "present"):
+                try:
+                    data, errors = self._ask(site, token, _TITLE, {"id": update["item"], "input": {"title": update["title"]}}, deadline)
+                    result["title"] = "ok" if not errors and (data.get("issueUpdate") or {}).get("success") is True else "failed"
+                except LinearError:
+                    result["title"] = "failed"
         return results
+
+    def _remove_labels(self, site, token, item: str, team: str, names, deadline) -> str:
+        """These labels (by name, case aside: the workspace's or the team's)
+        taken off the issue in one change, every other label kept: `ok`,
+        `unchanged` (none of them is there or exists) or `failed`."""
+        data, errors = self._ask(site, token, _LABELS_NAMED, {"names": list(names)}, deadline)
+        if errors:
+            return "failed"
+        wanted = {name.casefold() for name in names}
+        ids = sorted({label["id"] for label in ((data.get("issueLabels") or {}).get("nodes") or []) if isinstance(label, dict)
+                      and isinstance(label.get("id"), str) and str(label.get("name") or "").casefold() in wanted
+                      and ((label.get("team") or {}).get("id") if isinstance(label.get("team"), dict) else None) in (None, team)})
+        if not ids:
+            return "unchanged"
+        data, errors = self._ask(site, token, _LABELS_CHANGE, {"id": item, "input": {"removedLabelIds": ids}}, deadline)
+        return "ok" if not errors and (data.get("issueUpdate") or {}).get("success") is True else "failed"
+
+    def _replace_comment(self, site, token, item: str, family: str, body: str, deadline) -> str | None:
+        """The issue's earlier comment of this family, the newest one the
+        app wrote whose words start as the family's do (`REPLACE_FAMILIES`),
+        edited to `body`: `edited`, `present` (it already says this),
+        `failed`, or None when the issue has none (a new comment is made)."""
+        data, errors = self._ask(site, token, _ISSUE_COMMENTS, {"id": item}, deadline)
+        if errors:
+            return "failed"
+        start = _unescaped(REPLACE_FAMILIES[family])
+        nodes = ((((data.get("issue") or {}).get("comments") or {}).get("nodes")) or []) if isinstance(data.get("issue"), dict) else []
+        ours = [node for node in nodes if isinstance(node, dict) and isinstance(node.get("id"), str) and isinstance(node.get("body"), str)
+                and (node.get("user") or {}).get("app") is True and _unescaped(node["body"]).startswith(start)]
+        if not ours:
+            return None
+        newest = max(ours, key=lambda node: str(node.get("createdAt") or ""))
+        if newest["body"].strip() == body.strip():
+            return "present"
+        data, errors = self._ask(site, token, _COMMENT_UPDATE, {"id": newest["id"], "input": {"body": body}}, deadline)
+        return "edited" if not errors and (data.get("commentUpdate") or {}).get("success") is True else "failed"
 
     def _reassign(self, business, site, token, item: str, assignee: str, deadline) -> str:
         """`app`: the app as the issue's delegate (a ghost picked it up).
@@ -1321,7 +1799,7 @@ class LinearDesk:
         """A created issue's optional fields onto Linear's IssueCreateInput:
         `projectId` (the catalog's module), `cycleId` (current or next),
         `estimate` (a value of the team's scale), `parentId` (an issue by
-        its identifier, in this team), `dueDate`. What became of each: ok or
+        its identifier, in this team), `dueDate`, `priority` (Linear's number). What became of each: ok or
         unknown, never guessed."""
         from broker import catalog_cycles
 
@@ -1353,6 +1831,8 @@ class LinearDesk:
                 given["parentId"] = node["id"]
         if "due" in fields:
             given["dueDate"], said["due"] = fields["due"], "ok"
+        if fields.get("priority") in LINEAR_PRIORITY:
+            given["priority"], said["priority"] = LINEAR_PRIORITY[fields["priority"]], "ok"
         return said
 
     def _lookup(self, site, token, ident: str, deadline) -> dict | None:

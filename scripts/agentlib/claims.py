@@ -26,6 +26,15 @@ receipt's line (as the author's text, in a data block of its own). A false
 claim counts against the attempt: the receipt's Verification says so, and
 the gate's approval does not stand while it does (scripts/work.py `gate`).
 
+`claims_of` can also read the pull request text (pr-body.md, its `body`).
+The verify job passes it only the receipt today: whether the pull request
+text's claims hold the gate's approval too is a separate decision
+(control#6059's review), so a `body` here only parses. Its sections that say what was not run
+(a heading with "not verified", "unverified", "could not", "not run", "left
+to CI" ...), quoted lines and fenced blocks claim nothing. Each claim says
+where it was found (`where`: "receipt" or "pull request"), so the finding
+names the text to correct.
+
 What it does not see: a file changed by a shell command (`sed -i`, a
 redirect), and a check run under a name none of the patterns know. So a
 claim is only ever called false on a run the session shows failing.
@@ -36,7 +45,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["KINDS", "Record", "Tee", "checked", "claims_of", "judge", "MAX_EVENTS"]
+__all__ = ["KINDS", "WHERE", "Record", "Tee", "checked", "claims_of", "body_sentences", "judge", "fact", "reason", "MAX_EVENTS"]
 
 MAX_EVENTS = 4000          # letters kept, the newest
 MAX_CLAIMS = 8
@@ -92,6 +101,13 @@ _NEGATION = re.compile(r"\b(not|never|unable|cannot|could ?n[o']t|did ?n[o']t|wa
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 # The receipt's parts that say what was done (never `not_verified`, which says what was not).
 CLAIM_PARTS = ("delivered", "why")
+# Where a claim was found, in the system's words, and the file the writer corrects.
+WHERE = {"receipt": ("the receipt", "receipt.json"), "pull request": ("the pull request text", "pr-body.md")}
+# A section of the pull request text that says what was not run or checked.
+_NOT_RUN_HEADING = re.compile(r"\b(not verified|unverified|could ?n[o']t|cannot|can't|not run|did ?n[o']t|left to ci|not checked|untested|"
+                              r"limitations?|assumptions?|known issues?|follow[- ]?ups?|found,? not fixed|not done)\b", re.I)
+_HEADING = re.compile(r"^\s{0,3}(#{1,6}\s+(?P<atx>.*?)\s*#*\s*$|(\*\*|__)(?P<bold>[^*_]+?)(\*\*|__):?\s*$)")
+_FENCE = re.compile(r"^\s{0,3}(?P<fence>`{3,}|~{3,})(?P<rest>.*)$")
 
 
 class Record:
@@ -157,22 +173,65 @@ def checked(value) -> str | None:
     return value if isinstance(value, str) and _EVENTS.fullmatch(value) else None
 
 
-def claims_of(receipt: dict | None) -> list[dict]:
-    """The claims in the author's receipt (agentlib/receipt.py `parse_agent`):
-    [{kind, line}], one per kind at most, in the receipt's order."""
+def body_sentences(body: str | None) -> list[str]:
+    """The pull request text's lines that may claim something: none under a
+    heading that says what was not run or checked (through its subheadings,
+    until the next heading of its level or higher; a bold line counts as
+    below every `#` heading), none quoted (`>`) and none in a fenced block
+    (which only a fence of its own character, at least as long and with
+    nothing after it, closes).
+    Any other heading is read like a line ("**All tests pass**" claims;
+    "**Tests:**" does not, for no claim pattern matches it)."""
+    out, skip_level, fence = [], 0, ""
+    for line in (body if isinstance(body, str) else "").splitlines():
+        found = _FENCE.match(line)
+        if fence:
+            if found and found.group("fence")[0] == fence[0] and len(found.group("fence")) >= len(fence) and not found.group("rest").strip():
+                fence = ""
+            continue
+        if found and not (found.group("fence")[0] == "`" and "`" in found.group("rest")):
+            fence = found.group("fence")
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            atx = heading.group("atx")
+            level = len(line.lstrip().split(None, 1)[0]) if atx is not None else 7
+            text = atx if atx is not None else heading.group("bold")
+            if skip_level and level > skip_level:
+                continue
+            skip_level = level if _NOT_RUN_HEADING.search(text or "") else 0
+            if not skip_level and text:
+                out.append(text)
+            continue
+        if skip_level or line.lstrip().startswith(">"):
+            continue
+        out.append(line)
+    return out
+
+
+def _sentences(text: str):
+    for sentence in _SENTENCE.split(text):
+        sentence = " ".join(sentence.split())
+        if sentence and not _NEGATION.search(sentence):
+            yield sentence
+
+
+def claims_of(receipt: dict | None, body: str | None = None) -> list[dict]:
+    """The claims in the author's receipt (agentlib/receipt.py `parse_agent`)
+    and then in the pull request text (`body`, pr-body.md): [{kind, line,
+    where}], one per kind in each text, so a claim said in both is reported
+    for both and the writer corrects each; the receipt's first."""
+    texts = [("receipt", (receipt or {}).get(part)) for part in CLAIM_PARTS]
+    texts.append(("pull request", "\n".join(body_sentences(body))))
     out, seen = [], set()
-    for part in CLAIM_PARTS:
-        text = (receipt or {}).get(part)
+    for where, text in texts:
         if not isinstance(text, str):
             continue
-        for sentence in _SENTENCE.split(text):
-            sentence = " ".join(sentence.split())
-            if not sentence or _NEGATION.search(sentence):
-                continue
+        for sentence in _sentences(text):
             for kind, pattern in _CLAIMS.items():
-                if kind not in seen and pattern.search(sentence):
-                    seen.add(kind)
-                    out.append({"kind": kind, "line": sentence[:MAX_LINE]})
+                if (where, kind) not in seen and pattern.search(sentence):
+                    seen.add((where, kind))
+                    out.append({"kind": kind, "line": sentence[:MAX_LINE], "where": where})
     return out[:MAX_CLAIMS]
 
 
@@ -204,10 +263,17 @@ _SAID = {
 }
 
 
+def _where(item: dict) -> tuple[str, str]:
+    """Where a claim was said: the receipt unless it says otherwise (an older
+    engine's claims carry no `where`)."""
+    return WHERE.get(item.get("where"), WHERE["receipt"])
+
+
 def fact(number: int, item: dict) -> str:
     """One unsupported claim, in the system's words, for the gate."""
     what = KINDS[item["kind"]][1]
-    return (f"Claim C{number} in the author's receipt (block CLAIMS IN THE RECEIPT) is about {what}: {_SAID[item['status']].format(what=what)}. "
+    said = "the author's receipt" if item.get("where", "receipt") == "receipt" else "the author's pull request text"
+    return (f"Claim C{number} in {said} (block CLAIMS IN THE RECEIPT) is about {what}: {_SAID[item['status']].format(what=what)}. "
             + ("This claim is false: it counts against the attempt, and the system will not let an approval stand while it does."
                if item["status"] == "false" else "Treat it as unverified: judge from the diff whether what it says holds."))
 
@@ -215,5 +281,6 @@ def fact(number: int, item: dict) -> str:
 def reason(item: dict) -> str:
     """The finding the system adds for a false claim (scripts/work.py `gate`)."""
     what = KINDS[item["kind"]][1]
-    return (f"[new] The receipt says {what} passed, but the last run of {what} in this session failed. Run it until it passes and say so, "
-            "or correct the receipt (receipt.json).")
+    text, file = _where(item)
+    return (f"[new] {text[0].upper()}{text[1:]} says {what} passed, but the last run of {what} in this session failed. Run it until it passes and say so, "
+            f"or correct {text} ({file}).")

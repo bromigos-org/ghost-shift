@@ -1,8 +1,8 @@
 """A channel's shared items (docs/sessions.md, "A channel's shared items";
-EXAMPLE-570, for the Files tab): the pages posted in a line's channel, the
+ticket 570, for the Files tab): the pages posted in a line's channel, the
 tickets, pull requests and calls its work posts link, and the addresses
 people's messages carry; each once, newest first, by whom in names; the kind
-filter; an owners' line for owners alone. Needs a Postgres
+filter; an owners' line for owners alone; an owners' page, attached or linked, for owners alone. Needs a Postgres
 (SESSIONS_TEST_DSN)."""
 
 from __future__ import annotations
@@ -59,6 +59,46 @@ class Shared(C.ChannelsTest):
         self.assertEqual({i["kind"] for i in only["items"]}, {"page"})
         self.assertEqual(self.shared("?kind=nope")[0], 400)
         self.assertEqual(self.shared(sub=VIEWER)[0], 403)
+
+    def test_an_owners_page_never_reaches_a_member(self):
+        """An owners' page in a members' line: by attachment and by a work post's page link,
+        the owner sees each with who shared it, when and what opens it; a member sees neither, not even its title."""
+        # By attachment: a post carries only members' pages (test_channels), so a members' page is posted, beside the members' Overnight,
+        # and an owner then narrows it to owners.
+        attached = self.make_page(910, "Payroll", "members")
+        status, posted = self.grant("/v1/ghost/post", {"key": "s-owners-1", "target": {"kind": "line", "line": C.LINE}, "text": "Payroll and the overnight page.",
+                                                       "attachments": [{"kind": "page", "page": attached}, {"kind": "page", "page": self.page}]}, self.ghost_anchor, "ghost")
+        self.assertEqual((status, posted.get("status")), (200, "posted"), posted)
+        narrowed = {"schema": 1, "key": C.key(911), "page": attached, "name": "payroll", "title": "Payroll", "audience": "owners",
+                    "widgets": [{"id": "why", "kind": "note", "title": "Why", "options": {"text": "A note."}}]}
+        status, answer = self.send("POST", "/v1/t/bromigos/pages", narrowed)
+        self.assertEqual(status, 200, answer)
+        # By a page link: the tick's work post links the owners' page (cls.owners_page, "Runway") into the same line.
+        status, answer = self.writer.handle("POST", "/v1/work-posts", {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"},
+                                            "192.0.2.5", json.dumps({"schema": 1, "posts": [
+                                                {"key": "w-owners-1", "by": {"kind": "ghost", "ghost": "fandroid"}, "kind": "pr", "thread": "app#8", "line": C.LINE,
+                                                 "text": "Linked the runway.",
+                                                 "links": [{"kind": "page", "href": f"/c/bromigos/pages/{self.owners_page}", "title": "Runway"}]}]}).encode())[:2]
+        self.assertEqual(status, 200, answer)
+
+        status, owner = self.shared("?kind=page")
+        self.assertEqual(status, 200, owner)
+        pages = {i["open"]["page_id"]: i for i in owner["items"]}
+        for pid, title, by in ((attached, "Payroll", {"kind": "ghost", "name": S.ghost_name("builder")}),
+                               (self.owners_page, "Runway", {"kind": "ghost", "name": S.ghost_name("fandroid")})):
+            self.assertIn(pid, pages, f"the owner sees {title}")
+            item = pages[pid]
+            self.assertEqual((item["kind"], item["title"], item["by"], item["open"]), ("page", title, by, {"page_id": pid}), "who shared it, by name")
+            self.assertTrue(S.datetime.fromisoformat(item["at"].replace("Z", "+00:00")), "when it was shared")
+
+        for query in ("", "?kind=page"):
+            status, member = self.shared(query, sub=MEMBER)
+            self.assertEqual(status, 200, member)
+            words = json.dumps(member)
+            for pid, title in ((attached, "Payroll"), (self.owners_page, "Runway")):
+                self.assertNotIn(pid, words, f"a member never sees the owners' page {title}")
+                self.assertNotIn(title, words, f"not even the title {title}")
+            self.assertIn(self.page, [i["open"].get("page_id") for i in member["items"]], "the members' page posted beside it still shows")
 
     def test_an_owners_line_for_owners_alone(self):
         self.assertEqual(self.shared(sub=MEMBER, line=C.SECRET_LINE)[0], 404)

@@ -4,5 +4,6 @@
   "desk": {"host": "desk-view.business-example.svc.cluster.local", "view_port": 5900, "status_port": 5901, "control_port": 5902},
   "origin": "https://desk.example.org",
   "state_dir": "/data",
-  "secure_cookie": true
+  "secure_cookie": true,
+  "signin": {"issuer": "https://auth.bromigos.org", "client_id": "bromigos-cli", "web_client_id": "bromigos-deskview"}
 }

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 RESERVED = ("money", "arming", "funds", "legal", "secret", "send_as_person")
 STATES = ("learning", "offered", "on", "off")
@@ -41,6 +41,7 @@ LEAD_STOP_CHOICES = ("retry", "handoff")
 # Lead answers to a request only for one that asks for no follow-up work.
 LEAD_OPTION_KINDS = ("choose", "alternative", "decline")
 MAX_LESSONS_SHOWN = 10
+LESSON_ID = re.compile(r"lsn_[0-9a-hjkmnp-tv-z]{26}")
 
 # The kinds of stop, from the feed's plain sentences (agentlib/feed.py).
 _STOPS = (
@@ -269,17 +270,35 @@ def differences(conn, tenant_id: str, kind: str, window: int) -> list:
 
 
 def add_lesson(conn, tenant_id: str, lesson_id: str, kind: str, prediction: str | None, words: str, now: datetime) -> str:
-    conn.execute("INSERT INTO lesson (tenant_id, id, card_kind, prediction_id, words, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
-                 (tenant_id, lesson_id, kind, prediction, words[:500], now))
+    renew_by = now.astimezone(timezone.utc).date() + timedelta(days=30)
+    conn.execute("INSERT INTO lesson (tenant_id, id, card_kind, prediction_id, words, created_at, renew_by, fire_count) "
+                 "VALUES (%s, %s, %s, %s, %s, %s, %s, 0)", (tenant_id, lesson_id, kind, prediction, words[:500], now, renew_by))
     return lesson_id
 
 
-def lessons_for(conn, tenant_id: str, kind: str, limit: int = MAX_LESSONS_SHOWN) -> list:
+def lessons_for(conn, tenant_id: str, kind: str, limit: int = MAX_LESSONS_SHOWN, *, for_prediction: bool = False) -> list:
     """His words for a kind, newest first, with the lead's reading: what
     the lead is shown on the next card of that kind."""
-    rows = conn.execute("SELECT words, meaning, created_at FROM lesson WHERE tenant_id = %s AND card_kind = %s AND (words <> '' OR meaning IS NOT NULL) "
-                        "ORDER BY created_at DESC LIMIT %s", (tenant_id, kind, limit)).fetchall()
-    return [{"words": r[0] or None, "meaning": r[1], "at": r[2].isoformat().replace("+00:00", "Z")} for r in rows]
+    rows = conn.execute("SELECT words, meaning, created_at, renew_by, fire_count, id FROM lesson "
+                        "WHERE tenant_id = %s AND card_kind = %s AND (words <> '' OR meaning IS NOT NULL) "
+                        "ORDER BY created_at DESC, id LIMIT %s", (tenant_id, kind, limit)).fetchall()
+    lessons = []
+    for words, meaning, created_at, renew_by, fire_count, lesson_id in rows:
+        lesson = {"words": words or None, "meaning": meaning, "at": created_at.isoformat().replace("+00:00", "Z")}
+        if renew_by is not None:
+            if for_prediction:
+                lesson["lesson_id"] = lesson_id
+            else:
+                lesson.update(renew_by=renew_by.isoformat(), fire_count=fire_count)
+        lessons.append(lesson)
+    return lessons
+
+
+def fire_lessons(conn, tenant_id: str, kind: str, lesson_ids: list[str]) -> None:
+    """Count tracked lessons in a newly recorded prediction, in its transaction."""
+    conn.execute("UPDATE lesson SET fire_count = fire_count + 1 "
+                 "WHERE tenant_id = %s AND card_kind = %s AND id = ANY(%s) AND fire_count IS NOT NULL",
+                 (tenant_id, kind, lesson_ids))
 
 
 def kinds(conn, tenant_id: str, window_default: int = 30, percent_default: int = 95) -> list:

@@ -1,0 +1,94 @@
+{
+ "_source": "GitHub REST 'List issue comments' (GET /repos/{owner}/{repo}/issues/{issue_number}/comments, API version 2022-11-28, https://docs.github.com/en/rest/issues/comments#list-issue-comments): each comment's id, node_id, url, html_url, issue_url, user {login, id, type}, created_at, updated_at, author_association, body. Not fetched in this run (no GitHub access); the fields the engine's own reader uses are named at scripts/agentlib/github.py:1094-1096. Bodies are the ledger lines as verdict.render_ledger_comment and markers.merged_marker write them, written out by hand. runs is one page list, as gh api --paginate --slurp gives it.",
+ "reviews": [
+  {
+   "url": "https://api.github.com/repos/example-org/control/issues/comments/9001",
+   "html_url": "https://github.com/example-org/control/issues/1#issuecomment-9001",
+   "issue_url": "https://api.github.com/repos/example-org/control/issues/1",
+   "id": 9001,
+   "node_id": "IC_node9001",
+   "user": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "type": "Bot",
+    "site_admin": false
+   },
+   "created_at": "2026-12-17T09:00:00Z",
+   "updated_at": "2026-12-17T09:00:00Z",
+   "author_association": "NONE",
+   "body": "<!-- agent-review repo=app issue=7 verdict=request_changes risk=medium sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa base=ffffffffffffffffffffffffffffffffffffffff run=601 round=1 model=gpt-x -->\napp, issue #7, commit aaaaaaaaaaaa: Changes requested (engine gate)\n- [new] Swallowed error: scripts/x.py:10 drops the OSError.\n- [new] Hollow test: tests/test_x.py asserts nothing.\n- [ok] Docs: the section is right."
+  },
+  {
+   "url": "https://api.github.com/repos/example-org/control/issues/comments/9002",
+   "html_url": "https://github.com/example-org/control/issues/1#issuecomment-9002",
+   "issue_url": "https://api.github.com/repos/example-org/control/issues/1",
+   "id": 9002,
+   "node_id": "IC_node9002",
+   "user": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "type": "Bot",
+    "site_admin": false
+   },
+   "created_at": "2026-12-17T10:00:00Z",
+   "updated_at": "2026-12-17T10:00:00Z",
+   "author_association": "NONE",
+   "body": "<!-- agent-review repo=app issue=7 verdict=approve risk=low sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb base=ffffffffffffffffffffffffffffffffffffffff run=602 round=2 model=gpt-x by=round_rule -->\napp, issue #7, commit bbbbbbbbbbbb: Approved (engine gate)\n- [fixed] Swallowed error: now raised.\n- [prior] Hollow test: still asserts nothing."
+  },
+  {
+   "url": "https://api.github.com/repos/example-org/control/issues/comments/9003",
+   "html_url": "https://github.com/example-org/control/issues/1#issuecomment-9003",
+   "issue_url": "https://api.github.com/repos/example-org/control/issues/1",
+   "id": 9003,
+   "node_id": "IC_node9003",
+   "user": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "type": "Bot",
+    "site_admin": false
+   },
+   "created_at": "2026-12-17T09:30:00Z",
+   "updated_at": "2026-12-17T09:30:00Z",
+   "author_association": "NONE",
+   "body": "<!-- agent-review repo=app issue=7 verdict=request_changes risk=medium sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa base=ffffffffffffffffffffffffffffffffffffffff run=603 error=tests -->\napp, issue #7, commit aaaaaaaaaaaa: The tests failed (engine checks)\n- test_x failed"
+  },
+  {
+   "url": "https://api.github.com/repos/example-org/control/issues/comments/9004",
+   "html_url": "https://github.com/example-org/control/issues/1#issuecomment-9004",
+   "issue_url": "https://api.github.com/repos/example-org/control/issues/1",
+   "id": 9004,
+   "node_id": "IC_node9004",
+   "user": {
+    "login": "someone",
+    "id": 1000,
+    "type": "User",
+    "site_admin": false
+   },
+   "created_at": "2026-12-17T09:40:00Z",
+   "updated_at": "2026-12-17T09:40:00Z",
+   "author_association": "MEMBER",
+   "body": "<!-- agent-review repo=app issue=7 verdict=request_changes risk=medium sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa base=ffffffffffffffffffffffffffffffffffffffff run=604 -->\napp, issue #7, commit aaaaaaaaaaaa: Changes requested (engine gate)\n- [new] Forged: by a person."
+  }
+ ],
+ "runs": [
+  [
+   {
+    "url": "https://api.github.com/repos/example-org/control/issues/comments/9101",
+    "html_url": "https://github.com/example-org/control/issues/1#issuecomment-9101",
+    "issue_url": "https://api.github.com/repos/example-org/control/issues/1",
+    "id": 9101,
+    "node_id": "IC_node9101",
+    "user": {
+     "login": "github-actions[bot]",
+     "id": 41898282,
+     "type": "Bot",
+     "site_admin": false
+    },
+    "created_at": "2026-12-17T11:00:00Z",
+    "updated_at": "2026-12-17T11:00:00Z",
+    "author_association": "NONE",
+    "body": "<!-- agent-run kind=merged repo=app issue=7 epoch=0 pr=70 sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb run=605 by=tick -->\napp#7: pull request #70 merged at bbbbbbbbbbbb"
+   }
+  ]
+ ]
+}

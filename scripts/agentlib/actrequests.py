@@ -32,9 +32,10 @@ Standard library only.
 from __future__ import annotations
 
 import json
+import math
 import re
 
-__all__ = ["extract", "check", "problem", "block", "requests", "key", "comment", "lines", "digest_note", "spend_line", "TITLE", "BODY", "MONTHS",
+__all__ = ["extract", "check", "problem", "block", "requests", "key", "comment", "lines", "digest_note", "made_results", "spend_line", "TITLE", "BODY", "MONTHS",
            "MAX_PER_RUN", "MAX_PER_TICK", "RESULT_KIND", "MAX_TEXT_CHARS", "MAX_BLOCK_CHARS", "GITHUB_MAX_CHARS"]
 
 TITLE = "Acts"
@@ -257,7 +258,65 @@ def digest_note(results: list) -> str:
     if last.get("budget") is not None:
         total = (f"\n\nSpent {_amount(last.get('spent'))} of {_amount(last.get('budget'))} {last.get('unit') or ''} this period "
                  f"({last.get('period') or '?'}), {_amount(last.get('left'))} left.")
-    return "**Made with the business's own tools** (docs/tools.md):\n\n" + "\n".join(shown) + total
+    return "**Made with the business's own tools** (docs/tools.md):\n\n" + "\n".join(shown) + total + _made_marker(results)
+
+
+# The digest note's hidden line: each act's key, name, result, cost and unit
+# as the broker settled them, for the jobs channel (agentlib/jobposts.py),
+# which says what a run made and what it cost beside the run. An HTML
+# comment no rendered digest shows; never an id, a link or an argument.
+_MADE = re.compile(r"^<!-- agent-acts-made (\[[^\n]{0,8000}\]) -->$", re.MULTILINE)
+_UNIT = re.compile(r"credits|[a-z]{3}")
+MADE_RESULTS = ("made", "present")
+
+
+def _made_entry(result) -> dict | None:
+    """One act's result as the hidden line keeps it, or None when it is of
+    another shape (a bad key, name or unit; a cost that is not a plain
+    amount of at least 0)."""
+    if not isinstance(result, dict):
+        return None
+    made_key, act, unit, cost = result.get("key"), result.get("act"), result.get("unit"), result.get("cost")
+    if not (isinstance(made_key, str) and _KEY.fullmatch(made_key) and isinstance(act, str) and _NAME.fullmatch(act)):
+        return None
+    if not isinstance(result.get("result"), str) or not re.fullmatch(r"[a-z_]{1,20}", result["result"]):
+        return None
+    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or not 0 <= cost <= 10**9):
+        return None
+    return {"key": made_key, "act": act, "result": result["result"], "cost": cost,
+            "unit": unit if isinstance(unit, str) and _UNIT.fullmatch(unit) else None}
+
+
+def _made_marker(results: list) -> str:
+    kept = [entry for entry in map(_made_entry, results[:MAX_PER_TICK]) if entry]
+    return f"\n\n<!-- agent-acts-made {_payload(kept)} -->" if kept else ""
+
+
+def made_results(comments: list, author: str) -> list | None:
+    """What a digest's acts came to, read back from the Status step's notes
+    on it (`digest_note`'s hidden line), only those `author` wrote: a list of
+    {key, act, result, cost, unit}, one per act key. A confirmed outcome
+    survives a later replay that does not confirm what was made.
+    None when no such note is there yet."""
+    found = None
+    for item in comments or []:
+        if not isinstance(item, dict) or (item.get("user") or {}).get("login") != author:
+            continue
+        for match in _MADE.finditer(item.get("body") or ""):
+            try:
+                data = json.loads(match.group(1))
+            except ValueError:
+                continue
+            if isinstance(data, list):
+                found = found if found is not None else {}
+                for entry in map(_made_entry, data[:MAX_PER_TICK]):
+                    if entry:
+                        previous = found.get(entry["key"])
+                        if previous and previous["result"] in MADE_RESULTS and entry["result"] not in MADE_RESULTS:
+                            continue
+                        found.pop(entry["key"], None)
+                        found[entry["key"]] = entry
+    return None if found is None else list(found.values())
 
 
 def spend_line(totals: list) -> str:

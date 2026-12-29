@@ -1,5 +1,5 @@
 """The question on every waiting card (docs/sessions.md, "The question a card
-asks"; the related change).
+asks").
 
 A card in Needs you or Waiting used to say why it waits (`held {class, words,
 who}`) and no more, and most cards did not say even that, so a screen guessed
@@ -49,15 +49,27 @@ QUESTIONS = {
     "needs-split": ("How should it be cut down?", "Let VECTOR narrow or split it"),
     "size": ("Is it small enough to start?", "Nothing to do: the size check decides"),
     "needs-file": ("Should the file it needs be opened to it?", "Let VECTOR open the file or narrow the work"),
-    "for-builder": ("Who changes the file no ghost may change?", "A builder takes it"),
+    "cannot-pass": ("Can it pass as it is written?", "Let VECTOR narrow it to what can pass, or close it"),
+    "base-red": ("Is its default branch green again?", "Nothing to do: it starts once the branch's checks pass"),
+    "for-builder": ("Who changes the file a ghost cannot open?", "A builder takes it"),
     "paused": ("Should it start again?", "Resume it when you want it to go on"),
     "untrusted": ("Should this work start?", "Start it only if you trust who asked for it"),
+    "outside": ("Should a ghost or the outside lane's own agents take it?", "Take the outside lane's label off for a ghost, or the start label off to leave it to the lane"),
     "ledger": ("Where are its run records?", "Nothing to do: the system finds its records again"),
     "queued-slots": ("When is a work slot free?", "Nothing to do: it starts when a ghost is free"),
     "queued-tick": ("When does the next start come?", "Nothing to do: it starts on a coming tick"),
     "queued-account": ("When does an account have room?", "Nothing to do: it starts when an account's usage resets"),
     "queued-read": ("Can the tick read it next time?", "Nothing to do: the next tick reads it again"),
+    # A path the infrastructure broke is held (#3097, agentlib/held.py `queued-infra`).
+    "queued-infra": ("When does the held path open again?",
+                     "Nothing to do: the hold lifts at its time, at GitHub's reset, or when a run on the path ends well"),
+    "job-labels": ("Should this label count?", "Set the label yourself, or leave it: what a job on the lab's forge did to it counts for nothing."),
+    "queued-forge": ("When can it run on the lab's forge?", "Nothing to do: it starts once its workflow is there and `forge_runs` lists it"),
     "needs-lane": ("Where can it run?", "A builder gives it the lane it needs"),
+    # A price, a promise or legal wording (docs/security.md, "A promise, a price or a legal page").
+    "public-words": ("Who writes the public words?", "The coordinator reads them first, or hands them to a builder"),
+    # An edit or a label on the lab forge nobody was told of (the broker was away).
+    "not-told": ("Is its text what was asked for?", "Read it as it is now, then take the ready label off and put it on again"),
     "review": ("Does the change pass review?", "Nothing to do: the reviewer decides"),
     "checks": ("Do its checks pass?", "Nothing to do: it goes on when its checks finish"),
     "merging": ("Does it merge cleanly?", "Nothing to do: it merges by itself"),
@@ -81,15 +93,15 @@ NO_TIME = {
 REQUEST_EXPIRY = "The question closes: nothing is approved when it does"
 
 
-# What a card is to its reader, the desktop's label on it (decided for the related change):
+# What a card is to its reader, the desktop's label on it (decided for ticket 911):
 #   permission  someone must open or allow something before it can go on
 #   review      a change is being judged: the reviewer, its checks, its merge
 #   decision    someone must choose: a founder's or VECTOR's question, a stop, a proposal
 #   report      nothing to answer: the system moves it by itself, or no one has said
 KINDS = ("decision", "review", "permission", "report")
-PERMISSION = ("needs-file", "for-builder", "untrusted", "paused", "needs-lane")
+PERMISSION = ("needs-file", "for-builder", "untrusted", "paused", "needs-lane", "public-words", "outside", "not-told")
 REVIEW = ("review", "has-pr", "checks", "merging", "working")
-DECISION = ("stuck", "blocked", "needs-split", "size")
+DECISION = ("stuck", "blocked", "needs-split", "size", "cannot-pass")
 
 
 def kind_of(cls: str, who: str, lane) -> str:

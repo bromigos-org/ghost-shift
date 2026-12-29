@@ -1,0 +1,12 @@
+*
+!desk/
+!scripts/agentlib/
+!scripts/ghosts_mcp.py
+!scripts/ensure-mcp.sh
+!scripts/mcp-requirements.txt
+!prompts/
+!deskview/static/
+!shell/ensure-media.sh
+!shell/requirements.txt
+!shell/shellmedia/
+**/__pycache__

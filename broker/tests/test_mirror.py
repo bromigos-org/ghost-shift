@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -188,6 +189,16 @@ class Mirror(test_broker.Case):
         self.assertEqual(mine["assignees"], [SHARED], "no ghost yet: the shared bot")
         self.assertNotIn("jane", json.dumps(self.lines))
 
+    def test_a_text_the_linear_sync_wrote_is_left_to_it(self):
+        """linearsync.py `text`: one writer of an item's title and text, or each tick would take them away again."""
+        self.mirror([item(TICKET_B)])
+        mine = self.mirrored_item(TICKET_B)
+        mine.update(name="Its own title", description_html="<p>Its own words</p>", labels=[MIRROR_LABEL])
+        self.broker.plane.linear_sync = mock.Mock(told=lambda _business, issue: issue == TICKET_B)
+        self.mirror([item(TICKET_B, key="pr/app/13")])
+        mine = self.mirrored_item(TICKET_B)
+        self.assertEqual((mine["name"], mine["description_html"], mine["labels"]), ("Its own title", "<p>Its own words</p>", [MIRROR_LABEL]))
+
     def test_titles_tracker_copies_the_title_only(self):
         self.mirror([item(TICKET_B)], policy={**POLICY, "titles": "tracker"})
         mine = self.mirrored_item(TICKET_B)
@@ -249,6 +260,42 @@ class Mirror(test_broker.Case):
         status, answer = self.mirror([item(key="pr/app/13")])
         self.assertEqual(answer["results"][0]["result"], "mirrored", answer)
         self.assertEqual((len(self.plane.items), mine["name"]), (1, "Fix the founders' export"))
+
+    def test_labels_it_cannot_see_or_does_not_own_are_never_written(self):
+        # linearsync.py owns readiness on these items: the hub keeps every
+        # label but its own two, never writes labels it can't see, and a raced
+        # create leaves the item's labels as they are.
+        self.mirror([item()])
+        mine = self.mirrored_item(TICKET_A)
+        mine["labels"] = [*mine["labels"], "11111111-1111-4111-8111-111111111111"]   # the ready label, the sync's
+        mine["name"] = "renamed in Plane"
+        self.mirror([item(key="pr/app/13")])
+        self.assertIn("11111111-1111-4111-8111-111111111111", mine["labels"])
+        found = self.plane.__class__.__call__
+
+        def unknown(method, url, headers, body, timeout):          # Plane says no labels list
+            status, data = found(self.plane, method, url, headers, body, timeout)
+            if method == "GET" and "external_id=" in url and status == 200:
+                return status, json.dumps({k: v for k, v in json.loads(data).items() if k != "labels"}).encode()
+            return status, data
+        self.broker.plane._send = unknown
+        mine["name"] = "renamed again"
+        before = len(self.plane.calls)
+        self.mirror([item(key="pr/app/14")])
+        patches = [json.loads(c[2]) for c in self.plane.calls[before:] if c[0] == "PATCH" and "/comments/" not in c[1] and "/links/" not in c[1]]
+        self.assertTrue(patches and all("labels" not in p for p in patches), patches)
+
+        def blind(method, url, headers, body, timeout):          # the read misses it, as in a race
+            if method == "GET" and "external_id=" in url:
+                self.plane.calls.append((method, url, body))
+                return 404, b'{"error": "not found"}'
+            return found(self.plane, method, url, headers, body, timeout)
+        self.broker.plane._send = blind
+        before = len(self.plane.calls)
+        self.mirror([item(key="pr/app/15")])
+        patches = [json.loads(c[2]) for c in self.plane.calls[before:] if c[0] == "PATCH" and "/comments/" not in c[1] and "/links/" not in c[1]]
+        self.assertTrue(patches and all("labels" not in p for p in patches), patches)
+        self.assertIn("11111111-1111-4111-8111-111111111111", mine["labels"])
 
     def test_the_log_says_why_each_item_failed_in_codes(self):
         found = self.plane.__class__.__call__

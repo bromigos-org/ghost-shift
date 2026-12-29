@@ -6,9 +6,10 @@ chat, or the direction bar) become a start request of kind `goal-change`
 for the control repository's `goals.md`, whose body is one JSON object, the
 *edit*:
 
-    {"goals_edit": 1, "action": "add" | "change" | "remove" | "approve" | "quarter",
+    {"goals_edit": 1, "action": "add" | "change" | "remove" | "approve" | "quarter" | "order",
      "section": "north_star" | "objectives" | "non_goals" | "priorities",
-     "id": "O3", "text": "...", "check": "...", "goal": "G1", "quarter": "2027-Q1"}
+     "id": "O3", "text": "...", "check": "...", "goal": "G1", "quarter": "2027-Q1",
+     "order": ["O4", "O2"]}
 
     add      `section` and `text` (an objective also `check` and `goal`);
              the next free id of that section is given to it
@@ -16,6 +17,8 @@ for the control repository's `goals.md`, whose body is one JSON object, the
     remove   `id` (a north star an objective still names cannot go)
     approve  nothing else: the file as it is, approved
     quarter  `quarter`: the quarter the objectives are for
+    order    `order`: the goals in his order, first one first; the ones he
+             leaves out come after them (agentlib/worth.py gives the weights)
 
 The tick makes the new goals.md from the edit and the file on the default
 branch (agentlib/goals.py parses it), opens a pull request in the control
@@ -40,7 +43,7 @@ __all__ = ["DraftError", "ACTIONS", "PATH", "parse_edit", "apply", "check", "mak
            "path_of", "id_of_path", "title", "merge_title", "COMMIT_MESSAGE", "DRAFT_RULE", "MERGE_RULE"]
 
 PATH = goals_mod.PATH
-ACTIONS = ("add", "change", "remove", "approve", "quarter")
+ACTIONS = ("add", "change", "remove", "approve", "quarter", "order")
 DRAFT_RULE, MERGE_RULE = "goals.draft", "goals.merge"
 COMMIT_MESSAGE = "Goals draft for the owner's yes (the lead's request {request})"
 _SECTIONS = {key: (heading, letter) for key, heading, letter, _low, _high in goals_mod.SECTIONS}
@@ -93,16 +96,16 @@ def parse_edit(body: str) -> dict:
         raise DraftError("goals-invalid", "the body is not one JSON object") from None
     if not isinstance(data, dict) or data.get("goals_edit") != 1 or isinstance(data.get("goals_edit"), bool):
         raise DraftError("goals-invalid", "the body is not a goals edit (goals_edit: 1)")
-    extra = sorted(set(data) - {"goals_edit", "action", "section", "id", "text", "check", "goal", "quarter"})
+    extra = sorted(set(data) - {"goals_edit", "action", "section", "id", "text", "check", "goal", "quarter", "order"})
     if extra:
         raise DraftError("goals-invalid", f"unknown key(s) in the edit: {', '.join(extra)}")
     action = data.get("action")
     if action not in ACTIONS:
         raise DraftError("goals-invalid", f"`action` is one of {', '.join(ACTIONS)}")
-    given = {key for key in ("section", "id", "text", "check", "goal", "quarter") if key in data}
-    needed = {"add": {"section", "text"}, "change": {"id"}, "remove": {"id"}, "approve": set(), "quarter": {"quarter"}}[action]
+    given = {key for key in ("section", "id", "text", "check", "goal", "quarter", "order") if key in data}
+    needed = {"add": {"section", "text"}, "change": {"id"}, "remove": {"id"}, "approve": set(), "quarter": {"quarter"}, "order": {"order"}}[action]
     allowed = {"add": {"section", "text", "check", "goal"}, "change": {"id", "text", "check", "goal"}, "remove": {"id"}, "approve": set(),
-               "quarter": {"quarter"}}[action]
+               "quarter": {"quarter"}, "order": {"order"}}[action]
     if needed - given or given - allowed:
         raise DraftError("goals-invalid", f"`{action}` takes {', '.join(sorted(allowed)) or 'nothing else'}")
     if action == "change" and not given & {"text", "check", "goal"}:
@@ -132,6 +135,12 @@ def parse_edit(body: str) -> dict:
         if not isinstance(data["quarter"], str) or not _QUARTER.match(data["quarter"]):
             raise DraftError("goals-invalid", "`quarter` is YYYY-Qn")
         out["quarter"] = data["quarter"]
+    if "order" in data:
+        asked = data["order"]
+        if (not isinstance(asked, list) or not 1 <= len(asked) <= 20 or not all(isinstance(goal, str) and re.match(r"^[GO][1-9][0-9]?$", goal) for goal in asked)
+                or len(set(asked)) != len(asked)):
+            raise DraftError("goals-invalid", "`order` is a list of objectives' or north stars' ids, each once")
+        out["order"] = tuple(asked)
     if action == "add" and out["section"] == "objectives" and not {"check", "goal"} <= set(out):
         raise DraftError("goals-invalid", "a new objective has a `check` and a `goal`")
     if action == "add" and out["section"] != "objectives" and {"check", "goal"} & set(out):
@@ -175,7 +184,10 @@ def apply(edit: dict, current: str | None, today: date) -> str:
                 raise DraftError("goals-invalid", "only an objective has a `check` and a `goal`")
             sections[key][index] = dataclasses.replace(item, **{k: edit[k] for k in ("text", "check", "goal") if k in edit})
     quarter = edit.get("quarter", held.quarter)
-    made = dataclasses.replace(held, status="approved", reviewed=today, quarter=quarter, **{key: tuple(items) for key, items in sections.items()})
+    # A goal taken out leaves the order too.
+    order = edit.get("order", tuple(goal for goal in held.order if not (action == "remove" and goal == edit["item"])))
+    # A drafted change is a new yes: the words quoted for the one before do not stand for it.
+    made = dataclasses.replace(held, status="approved", reviewed=today, quarter=quarter, order=tuple(order), decision="", **{key: tuple(items) for key, items in sections.items()})
     text = goals_mod.render(made)
     check("goals", text)
     return text
@@ -217,6 +229,8 @@ def preview(edit: dict, made: goals_mod.Goals, _timezone: str = "", notes=(), _m
         what = f"**Change** {edit['item']}: " + "; ".join(f"{key} {span(edit[key])}" for key in ("text", "check", "goal") if key in edit)
     elif action == "remove":
         what = f"**Remove** {edit['item']}"
+    elif action == "order":
+        what = "**Put the goals in order**, first one first: " + "; ".join(f"{goal} {span(made.get(goal).text)}" for goal in edit["order"])
     elif action == "quarter":
         what = f"**Set the quarter** to {span(edit['quarter'])}"
     else:

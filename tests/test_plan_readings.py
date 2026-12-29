@@ -27,6 +27,25 @@ class TheReadings(unittest.TestCase):
         (free,) = storesources.plan_events("example-co", FEED, {"accounts": {}}, None)
         self.assertEqual((free["payload"]["state"], "until" in free["payload"]), ("available", False))
 
+    def test_the_chatgpt_plans_used_share_as_a_claude_accounts(self):
+        """The plan's reading (the gate's headers) reaches the store: used_pct
+        was always null, so the plan had no reading of its own there."""
+        plan = {"accounts": {"gpt_usage": {"seven_day": {"utilization": 0.01, "resets_at": "2026-12-09T00:14:01Z", "as_of": "2026-12-02T19:30:00Z"},
+                                           "five_hour": {"utilization": 0.2, "resets_at": "2026-12-02T23:00:00Z", "as_of": "2026-12-02T19:30:00Z"}}}}
+        (gpt,) = storesources.plan_events("example-co", FEED, plan, None)
+        self.assertEqual(gpt["payload"], {"engine": "codex", "account": "plan", "label": "ChatGPT plan", "state": "available", "used_pct": 1,
+                                          "window": "seven_day", "resets_at": "2026-12-09T00:14:01Z", "as_of": "2026-12-02T19:30:00Z",
+                                          "five_hour_pct": 20, "five_hour_resets_at": "2026-12-02T23:00:00Z", "five_hour_as_of": "2026-12-02T19:30:00Z"})
+        later = dict(FEED, generated_at="2026-12-02T20:10:00Z")
+        self.assertEqual(storesources.plan_events("example-co", later, plan, None)[0]["source"]["key"], gpt["source"]["key"],
+                         "the same reading is the same key on the next tick")
+
+    def test_a_plan_out_of_its_week_rests_until_the_week_resets(self):
+        plan = {"accounts": {"gpt_until": "2026-12-02T20:15:00Z",
+                             "gpt_usage": {"seven_day": {"utilization": 1.0, "resets_at": "2026-12-03T00:13:50Z", "as_of": "2026-12-02T19:00:00Z"}}}}
+        (gpt,) = storesources.plan_events("example-co", FEED, plan, None)
+        self.assertEqual((gpt["payload"]["state"], gpt["payload"]["until"], gpt["payload"]["used_pct"]), ("resting", "2026-12-03T00:13:50Z", 100))
+
     def test_the_same_reading_is_the_same_key_every_tick(self):
         later = dict(FEED, generated_at="2026-12-02T20:10:00Z")
         one = storesources.plan_events("example-co", FEED, {}, STATE)

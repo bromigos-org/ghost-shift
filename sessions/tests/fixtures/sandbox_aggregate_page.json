@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "name": "sandbox-merged-week",
+  "title": "Merged this week",
+  "widgets": [
+    {
+      "id": "merged",
+      "kind": "number",
+      "title": "Merged this week",
+      "hint": "Pull requests merged in the last 7 days",
+      "source": {"name": "store.stats", "params": {"days": 7}},
+      "map": {"select": "landed.merged", "value": "count"},
+      "options": {"format": "count"}
+    }
+  ]
+}

@@ -39,6 +39,11 @@ KEY_RE = re.compile(r"connections/lab/[0-9]{8}T[0-9]{6}Z")
 MAX_ENTRIES = 60
 # The broker sends every two minutes; a list not heard of in this long is stale.
 STALE_SECONDS = 1800
+# A founder's stored value no part of the lab reports (its reader is the
+# model gateway, or switched off): after this long with reports that leave it
+# out (the lab copies Vault into the broker within 10 minutes), the store
+# shows it `stored`, "stored, not in use yet", rather than nothing.
+UNREPORTED_SECONDS = 600
 
 GROUPS = ("workspace", "mail", "tracker", "code", "models", "tools", "budgets", "social")
 STATES = ("connected", "not_connected", "needs_signin", "refused", "expiring", "not_available", "on", "off", "stopped")
@@ -64,9 +69,11 @@ ENTRY = {
     "switches": ("object", {"acts": ("one", ON_OFF), "outward": ("one", ON_OFF), "stop": _B}),
     # The fleet itself (broker/connections.py, the `fleet` row): the tick's switch and when it was
     # last heard, what drives it, whether a timer pool runs its clock, the shells' egress mode,
-    # and the engine commit the control repository carries.
+    # and the engine commit the control repository carries; and the reviews waiting for their
+    # reviewers' plan to reset, each ticket and when.
     "fleet": ("object", {"enabled": _B, "heard_at": _T, "driver": ("one", ("heartbeat", "schedule", "event")), "timer": _B,
-                         "egress": ("one", ("observe", "enforce")), "engine": _L(40)}),
+                         "egress": ("one", ("observe", "enforce")), "engine": _L(40),
+                         "review_waits": ("list", 20, {"repo": _L(100), "issue": _I, "until": _T})}),
 }
 PAYLOAD = {"pass": _L(40), "entries": ("list", MAX_ENTRIES, ENTRY)}
 # Never a value: the connection, what was done, as whom, and the founder's sentence.
@@ -210,7 +217,29 @@ def one(conn, tenant, role: str | None, now: datetime, lent: dict | None = None)
             change["action"] == "connected" and entry.get("state") in ("not_connected", "needs_signin", "refused")
             or change["action"] == "disconnected" and entry.get("state") != "not_connected"))
         entries.append(entry)
+    entries += stored_rows(latest, {e.get("id") for e in entries}, row[2])
     out["entries"] = entries
+    return out
+
+
+def stored_rows(latest: dict, reported: set, synced_at) -> list:
+    """A row for each value a founder stored that no report names: `stored`
+    at once when the receiver recorded it so (its settings say what reads it,
+    and that nothing reports it), or a `connected` change the broker's reports
+    still leave out UNREPORTED_SECONDS after it. A disconnect, or a row the
+    broker reports, ends it."""
+    out = []
+    synced = _iso(synced_at) if synced_at else None
+    for ident, change in sorted(latest.items()):
+        if not isinstance(ident, str) or not _ID.fullmatch(ident) or ident in reported or not ident.startswith(("tool.", "admin")):
+            continue
+        at = change.get("at")
+        late = at and synced and _iso(datetime.fromisoformat(at.replace("Z", "+00:00")) + timedelta(seconds=UNREPORTED_SECONDS)) <= synced
+        if change.get("action") == "stored" or change.get("action") == "connected" and late:
+            name = ident.split(".", 1)[1] if "." in ident else "admin system"
+            out.append({"id": ident, "group": "tools", "name": name, "provider": None, "state": "stored", "since": at, "connect": "token",
+                        "detail": "Stored by a founder, not in use yet: nothing in the lab reports its use (its reader is switched off, or "
+                                  "is one the lab does not report on).", "changed": change, "pending": False, "usage": None})
     return out
 
 

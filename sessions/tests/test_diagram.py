@@ -224,9 +224,9 @@ class SafetyTest(unittest.TestCase):
 @needs_mermaid
 class MermaidTest(unittest.TestCase):
     def test_a_flowchart_is_laid_out_like_d2_and_keeps_the_writers_ids(self):
-        drawn = D.render({"lang": "mermaid", "source": MERMAID, "tones": {"V": "lead"}, "links": {"G": {"kind": "card", "ref": "EXAMPLE-1"}}}, "holo", "light", "full")
+        drawn = D.render({"lang": "mermaid", "source": MERMAID, "tones": {"V": "lead"}, "links": {"G": {"kind": "card", "ref": "ENG-1"}}}, "holo", "light", "full")
         self.assertEqual({n["id"] for n in drawn["nodes"]}, {"A", "P", "V", "C", "X", "G", "run"})
-        self.assertEqual(next(n for n in drawn["nodes"] if n["id"] == "G")["link"], {"kind": "card", "ref": "EXAMPLE-1"})
+        self.assertEqual(next(n for n in drawn["nodes"] if n["id"] == "G")["link"], {"kind": "card", "ref": "ENG-1"})
         self.assertIn(">PLANS<".lower(), drawn["svg"].lower(), "edge labels are drawn")
         D.safe(drawn["svg"])
 

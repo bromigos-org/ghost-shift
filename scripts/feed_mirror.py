@@ -14,7 +14,7 @@ What this step does:
     edited by anyone who can edit issues here, and what goes to the lab's
     screens must be what the tick built. It holds no GitHub token at all;
   * asks the broker's /healthz how large a feed it takes (`feed_max_bytes`;
-    a broker from before the related change does not say, and takes 256 KiB) and
+    a broker from before ticket 1243 does not say, and takes 256 KiB) and
     cuts this copy to that, its lists evenly with `omitted` saying so
     (feed.fit_file), as the status step cuts the file to FILE_FEED_BYTES.
     The file itself, which the session step reads, is not changed;
@@ -56,11 +56,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agentlib import brokerclient, config, feed, prompts, runtime  # noqa: E402
 
-# The most this step sends: the broker's MAX_FEED_BYTES since the related change
-# (1 MiB). A broker that says less (/healthz `feed_max_bytes`) gets less.
-MAX_FEED_BYTES = 1048576
+# The most this step sends: what every screen that reads the mirror takes
+# (1.5 MiB; agentlib/feed.py says which), not the 4 MiB the broker takes. A
+# broker that says less (/healthz `feed_max_bytes`) gets less.
+MAX_FEED_BYTES = feed.MIRROR_FEED_BYTES
 # What a broker takes that does not say: every broker from the mirror's
-# first day to the related change took 256 KiB, and its /healthz has no
+# first day to ticket 1243 took 256 KiB, and its /healthz has no
 # `feed_max_bytes`. Neither does one that does not answer /healthz.
 SILENT_BROKER_FEED_BYTES = 262144
 # The broker's /healthz answer is a few fields.
@@ -116,7 +117,7 @@ def encode(document: dict, limit: int = MAX_FEED_BYTES) -> bytes:
 def broker_takes(broker: str) -> int:
     """How large a feed the broker takes: its /healthz `feed_max_bytes`, at
     most MAX_FEED_BYTES, or SILENT_BROKER_FEED_BYTES when it does not say (a
-    broker from before the related change, or no answer). No credential is sent."""
+    broker from before ticket 1243, or no answer). No credential is sent."""
     request = urllib.request.Request(f"{broker}/healthz", method="GET", headers={"Accept": "application/json", "User-Agent": "agent-feed-mirror"})
     try:
         status, answer = brokerclient.answer(request, max_bytes=MAX_HEALTH_BYTES)
@@ -173,9 +174,10 @@ def mirror(path: str) -> str:
     # something to send.
     document = read_feed(path)
     # Cut to what this broker takes, evenly as the status step cuts the file:
-    # the lab may run a broker older than this step (the related change).
+    # the lab may run a broker older than this step.
     limit = broker_takes(broker)
-    payload = encode(feed.fit_file(document, limit), limit)
+    # `proposed_more` is for the session store's cards, which the session step tells from the file: nobody reads it here.
+    payload = encode(feed.fit_file({k: v for k, v in document.items() if k != "proposed_more"}, limit), limit)
     try:
         # The audience is the broker's own address, as for a ticket: the
         # broker accepts no other, and nothing else accepts this one.

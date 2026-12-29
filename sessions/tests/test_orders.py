@@ -252,6 +252,26 @@ class MemberAsks(OrderCase):
         self.assertEqual(self.call("GET", f"/v1/t/bromigos/requests/{first['request_id']}")[1]["state"], "expired")
         self.nothing_given(anchor, session)
 
+    def test_the_owners_own_order_settles_the_ask(self):
+        state = lambda asked: self.call("GET", f"/v1/t/bromigos/requests/{asked['request_id']}")[1]["state"]
+        _a, session = self.work(8957)
+        asked = self.order(session, "pause", sub=MEMBER)[1]
+        self.assertEqual(self.order(session, "pause")[1]["status"], "queued")
+        self.assertEqual(state(asked), "withdrawn")
+        told = [e for e in self.store.events(tenant_of(self.config), session, 0, 500)["events"] if e["type"] == "request.withdrawn"]
+        self.assertEqual([(e["payload"]["request_id"], e["payload"]["why"]) for e in told], [(asked["request_id"], "An owner gave the order themselves: pause.")])
+        status, late = self.answer(asked["request_id"], "yes")
+        self.assertEqual(status, 409, late)
+        # Another order leaves an ask for a stop open; a stop settles every ask.
+        _a, other = self.work(8958)
+        stop = self.order(other, "stop", sub=MEMBER)[1]
+        self.assertEqual(self.order(other, "pause")[1]["status"], "queued")
+        self.assertEqual(state(stop), "open")
+        _a, third = self.work(8959)
+        pause = self.order(third, "pause", sub=MEMBER)[1]
+        self.assertEqual(self.order(third, "stop")[1]["status"], "queued")
+        self.assertEqual(state(pause), "withdrawn")
+
     def test_who_may_answer_it(self):
         anchor, session = self.work(8943)
         asked = self.order(session, "pause", sub=MEMBER)[1]

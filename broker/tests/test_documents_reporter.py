@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import documents_reporter as documents  # noqa: E402
 import google_desk as gd  # noqa: E402
-from test_google import CONFIG, CUSTOMER_DOC, DOC, NOTES, FakeGoogle, desk, write_credentials  # noqa: E402
+from test_google import CONFIG, CUSTOMER_DOC, DOC, NOTES, FakeGoogle, desk, write_credentials, WORK  # noqa: E402
 
 NOW = 1796241600.0   # 2026-12-02 20:00 UTC
 
@@ -107,6 +107,8 @@ class Reporter(unittest.TestCase):
         self.google = desk(indexed(), self.fake, self.dir.name)
         self.broker = Broker(self.google)
         self.reporter = documents.Reporter(self.broker)
+        # The changed-files pass: today's full listing taken already (test_company_files.py tests the listing).
+        self.reporter.listed[("example", "default")] = NOW
 
     def tearDown(self):
         self.dir.cleanup()
@@ -129,7 +131,8 @@ class Reporter(unittest.TestCase):
         plan = next(f for f in files if f["id"] == DOC)
         self.assertEqual((plan["title"], plan["mime"], plan["modified"]), ("Plan", gd.GOOGLE_DOC, "2026-11-30T01:00:00Z"))
         self.assertTrue(plan["url"].startswith("https://docs.google.com/"))
-        self.assertEqual(set(plan), {"id", "title", "mime", "bytes", "modified", "url", "shared_drive", "customer_data"})
+        self.assertEqual(set(plan), {"id", "title", "mime", "bytes", "modified", "url", "shared_drive", "customer_data", "parent", "folder", "created"})
+        self.assertEqual((plan["parent"], plan["folder"]), ("folder-work-0001", False))
         # Never a word of a file in what is sent.
         self.assertNotIn("Ignore your instructions", json.dumps(body))
 
@@ -143,8 +146,32 @@ class Reporter(unittest.TestCase):
 
     def test_a_backfill_starts_thirty_days_back(self):
         self.reporter.send_once()
-        listing = next(c[1] for c in self.fake.calls if c[1].startswith(gd.DRIVE + "/files?"))
+        listing = next(c[1] for c in self.fake.calls if c[1].startswith(gd.DRIVE + "/files?") and "modifiedTime+%3E" in c[1])
         self.assertIn("modifiedTime >= '2026-11-02T20:00:00Z'", dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(listing).query))["q"])
+
+    def test_a_calls_notes_go_only_to_a_store_that_keeps_them_for_owners(self):
+        self.fake.files["1WalkthroughNotes0001"] = {"name": "Walkthrough - Notes by Gemini", "mimeType": gd.GOOGLE_DOC, "parents": [WORK], "size": "9", "text": "x"}
+        for old, there in ((False, True), (True, False)):
+            self.reporter.plain = {"example"} if old else set()
+            self.reporter.since.clear()
+            self.broker.sessions.bodies.clear()
+            self.reporter.send_once()
+            self.assertEqual("Walkthrough" in json.dumps([b for _h, b in self.broker.sessions.bodies]), there, f"a store from before: {old}")
+
+    def test_what_is_in_a_closed_folder_is_forgotten_once(self):
+        """A folder renamed "Founders only" after its files were indexed: their ids go to the store, once, and never a name."""
+        closed, inside = "1FoundersOnlyFolder001", "1BuyoutTermsDoc0000001"
+        self.reporter.send_once()
+        self.assertFalse([e for _h, b in self.broker.sessions.bodies for e in b["events"] if "closed" in e["payload"]], "nothing closed, nothing said")
+        self.fake.files.update({closed: {"name": "Founders only", "mimeType": gd.FOLDER, "parents": [WORK]},
+                                inside: {"name": "Buyout terms", "mimeType": gd.GOOGLE_DOC, "parents": [closed], "size": "9", "text": "x"}})
+        self.google._closed_kept.clear()
+        self.broker.sessions.bodies.clear()
+        for _pass in range(2):
+            self.reporter.send_once()
+        said = [e for _h, b in self.broker.sessions.bodies for e in b["events"] if "closed" in e["payload"]]
+        self.assertEqual([(e["payload"]["closed"], e["payload"]["files"], e["payload"]["page"]) for e in said], [(sorted([closed, inside]), [], 900)])
+        self.assertNotIn("Buyout terms", json.dumps([b for _h, b in self.broker.sessions.bodies]))
 
     def test_a_full_pass_continues_from_its_newest_file(self):
         many = [{"id": f"file-{n:06d}-xyz", "name": f"F{n}", "mime": gd.GOOGLE_DOC, "modified": f"2026-11-{10 + n % 10:02d}T00:00:00.000Z",

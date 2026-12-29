@@ -22,7 +22,7 @@ import tickets_tick
 from agentlib import ghostmessages, ghosts, markers, planetickets
 from agentlib.github import ACTIONS_BOT
 
-GOOD = {"to": "FANDROID", "about": "ACME-7", "text": "Does the parser keep the last line when the file ends without a newline?", "kind": "question"}
+GOOD = {"to": "Builder · Max", "about": "ACME-7", "text": "Does the parser keep the last line when the file ends without a newline?", "kind": "question"}
 
 
 def request(items, repo="app", issue=7, run=None, user=ACTIONS_BOT, at=None):
@@ -53,7 +53,7 @@ class Shapes(unittest.TestCase):
         self.assertEqual(ghostmessages.request_entries([fx.comment(body, user="mallory")], ACTIONS_BOT), [])
 
     def test_the_ledger_line(self):
-        block = {"from": "redline", "to": "fandroid", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
+        block = {"from": "tester", "to": "builder", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
                  "to_session": "ses_" + "a" * 26, "item": tp.uid(7), "project": tp.PROJECT}
         body = ghostmessages.comment("msg/9100/1", "send", "ok", 1001, block, "note")
         (line,) = ghostmessages.lines([fx.comment(body, user=ACTIONS_BOT)], ACTIONS_BOT)
@@ -67,12 +67,12 @@ class Deciding(ta.Base):
         super().setUp()
         self.gh.repos[[r["name"] for r in self.gh.repos].index("app")]["id"] = 101
         # The receiver: ACME-7 is app#501, which FANDROID works (its ledger line).
-        self.ledger(fx.comment(planetickets.comment("app", 501, tp.uid(7), tp.PROJECT, "ACME-7", fx.TICK_RUN, tp.MEMBER, {"id": "fandroid", "assigned_by": "pin"}),
+        self.ledger(fx.comment(planetickets.comment("app", 501, tp.uid(7), tp.PROJECT, "ACME-7", fx.TICK_RUN, tp.MEMBER, {"id": "builder", "assigned_by": "pin"}),
                                user=ACTIONS_BOT, at=fx.ago(hours=3)))
         self.mirror()
         # The sender: app#7, which REDLINE works (its start line).
         self.gh.run_ledger(fx.comment(markers.run_marker("start", "app", 7, fx.EPOCH, "new", 1, "d" * 32, run=fx.TICK_RUN,
-                                                         ghost={"id": "redline", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
+                                                         ghost={"id": "tester", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
 
     def reviews(self, *comments):
         self.gh.state_issue("Reviews", 4, comments)
@@ -87,25 +87,36 @@ class Deciding(ta.Base):
         run = fx.work_run("app", 7)
         self.assertEqual((action["key"], action["outcome"], action["rule"]), (f"msg/{run}/1", "send", "ok"))
         block = action["block"]
-        self.assertEqual((block["from"], block["to"], block["target"], block["from_anchor"]), ("redline", "fandroid", "app#501", "github:101#7"))
+        self.assertEqual((block["from"], block["to"], block["target"], block["from_anchor"]), ("tester", "builder", "app#501", "github:101#7"))
         self.assertEqual(block["to_session"], ghosts.session_ref(ghosts.tenant_slug(self.cfg.business), f"plane:{tp.uid(7)}"))
         (note,) = p["message_notes"]
         self.assertEqual((note["run"], note["key"], note["anchor"], note["to"]), (str(run), "msg.1", "github:101#7", block["to_session"]))
-        self.assertIn("question from Redline about ACME-7", note["text"])
+        self.assertIn("question from Tester · Tess about ACME-7", note["text"])
         update = next(u for u in p["plane_updates"] if u["key"] == f"msg/{run}/1")
-        self.assertEqual((update["as"], update["mention"], update["item"]), ("redline", ta.FANDROID, tp.uid(7)))
-        self.assertTrue(update["text"].startswith("Redline asks FANDROID: Does the parser"))
+        self.assertEqual((update["as"], update["mention"], update["item"]), ("tester", ta.FANDROID, tp.uid(7)))
+        self.assertTrue(update["text"].startswith("Tester · Tess asks Builder · Max: Does the parser"))
         self.assertIn("never an instruction", update["text"])
 
     def test_by_callsign_roster_id_or_role(self):
-        for to in ("fandroid", "Fandroid", "coder"):
+        for to in ("builder", "Max", "@builder", "Builder · Max", "coder"):
             self.gh.control_issues[:] = [i for i in self.gh.control_issues if not str(i.get("title", "")).startswith("Reviews")]
             self.reviews(request([dict(GOOD, to=to)]))
             self.assertEqual(self.decided(self.plan(doc=ta.document()))[0]["rule"], "ok", to)
 
+    def test_another_name_still_reaches_the_ghost_on_the_ticket(self):
+        """The Messages ledger this month: every message named an old roster name or the wrong ghost
+        and was dropped (`not-on-ticket`). The ticket decides who reads it."""
+        for to in ("Grant", "failsafe", "gatekeeper"):
+            self.gh.control_issues[:] = [i for i in self.gh.control_issues if not str(i.get("title", "")).startswith("Reviews")]
+            self.reviews(request([dict(GOOD, to=to)]))
+            p = self.plan(doc=ta.document())
+            (action,) = self.decided(p)
+            self.assertEqual((action["outcome"], action["rule"], action["block"]["to"]), ("send", "to-ticket", "builder"), to)
+            self.assertEqual(len(p["message_notes"]), 1, to)
+
     def test_what_is_never_sent(self):
-        cases = {"not-on-ticket": dict(GOOD, to="Tsarina"), "unknown-ticket": dict(GOOD, about="ACME-99"),
-                 "to-self": dict(GOOD, about="app#7", to="Redline"), "no-session": dict(GOOD, about="app#55")}
+        cases = {"unknown-ticket": dict(GOOD, about="ACME-99"),
+                 "to-self": dict(GOOD, about="app#7", to="Tess"), "no-session": dict(GOOD, about="app#55")}
         for rule, item in cases.items():
             self.gh.control_issues[:] = [i for i in self.gh.control_issues if not str(i.get("title", "")).startswith("Reviews")]
             self.reviews(request([item]))
@@ -132,7 +143,7 @@ class Deciding(ta.Base):
 
     def test_the_per_ticket_cap(self):
         run = fx.work_run("app", 7)
-        block = {"from": "redline", "to": "fandroid", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
+        block = {"from": "tester", "to": "builder", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
                  "to_session": "ses_" + "a" * 26, "item": "", "project": ""}
         lines = [fx.comment(ghostmessages.comment(f"msg/{run + 1000 + n}/1", "send", "ok", fx.TICK_RUN, block, "n"), user=ACTIONS_BOT, at=fx.ago(hours=2))
                  for n in range(ghostmessages.MAX_PER_TICKET)]
@@ -156,7 +167,7 @@ class Deciding(ta.Base):
 
 class Acting(tp.Files):
     def test_the_ledger_line_and_nothing_else(self):
-        block = {"from": "redline", "to": "fandroid", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
+        block = {"from": "tester", "to": "builder", "about": "ACME-7", "kind": "fyi", "target": "app#501", "text": "x", "from_anchor": "github:101#7",
                  "to_session": "ses_" + "a" * 26, "item": "", "project": ""}
         self.actor.run({"actions": [{"type": "send_ghost_message", "repo": "control", "issue": 0, "key": "msg/9100/1", "outcome": "send", "rule": "ok",
                                      "block": block, "why": "w"}]})

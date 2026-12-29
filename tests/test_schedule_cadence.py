@@ -213,6 +213,11 @@ class Run(T.Base):
         self.assertEqual(answer, "# Brief\n\nAll green.")
         self.assertRegex(result["fingerprint"], r"^[0-9a-f]{16}$")
 
+    def test_a_run_with_questions_left_leaves_no_fingerprint(self):
+        """The next run asks them, though its inputs are the same: it is not skipped as "nothing new"."""
+        left = {"ok": True, "text": "# Brief", "turns": 1, "limited": False, "error": "", "usage": None, "resets_at": None, "late": ["experiment #2"]}
+        self.assertEqual(self.run_model(answers={"big-model": left})[1]["fingerprint"], "")
+
     def test_an_unreachable_gateway_model_falls_back_and_says_so_first(self):
         down = {"ok": False, "text": "", "turns": 1, "limited": False, "error": "the model gateway could not be reached", "usage": None, "resets_at": None}
         asked, result, answer = self.run_model(answers={"big-model": down})

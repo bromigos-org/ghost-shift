@@ -9,10 +9,13 @@ tests need a Postgres (SESSIONS_TEST_DSN)."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 
@@ -88,6 +91,69 @@ class Images(unittest.TestCase):
         self.assertIsNone(S.check_reaction({"item": {"kind": "message", "id": message}, "emoji": "mark:wave"}, agent=True))
         self.assertIsNone(S.check_reaction({"item": {"kind": "message", "id": message}, "emoji": "mark:Bad Name"}, agent=False))
 
+
+BUNDLED = ("fluent-emoji", "go-gophers", "noto-emoji", "twemoji")
+
+
+class BundledPacks(unittest.TestCase):
+    """The packs shipped with the product (sessions/emoji_packs/): each with
+    the upstream's own LICENSE and an attribution, every image a square PNG
+    or WebP of at most 256 KiB, its bytes those pinned in pack.json."""
+
+    def test_every_bundled_pack_has_its_licence_attribution_and_images_in_the_limit(self):
+        packs = E.bundled()
+        self.assertEqual(tuple(p["name"] for p in packs), BUNDLED)
+        for pack in packs:
+            with self.subTest(pack=pack["name"]):
+                folder = os.path.join(E.PACKS_DIR, pack["name"])
+                with open(os.path.join(folder, "LICENSE"), encoding="utf-8") as handle:
+                    self.assertGreater(len(handle.read().strip()), 0)
+                self.assertTrue(pack["licence"] and pack["attribution"])
+                self.assertGreaterEqual(len(pack["images"]), 20)
+                for shortcode, (data, info) in pack["images"].items():
+                    self.assertLessEqual(len(data), E.MAX_BYTES, shortcode)
+                    self.assertIn(info["mime"], ("image/png", "image/webp"), shortcode)
+                    self.assertEqual(info["width"], info["height"], shortcode)
+                for name in os.listdir(os.path.join(folder, "images")):
+                    self.assertLessEqual(os.path.getsize(os.path.join(folder, "images", name)), E.MAX_BYTES, name)
+
+    def test_a_pack_that_may_not_ship_is_refused(self):
+        def make(root, image=None, licence="The licence.\n", attribution="By its makers.", name="test-pack", shortcode="ok"):
+            folder = os.path.join(root, name)
+            os.makedirs(os.path.join(folder, "images"))
+            data = png(32) if image is None else image
+            with open(os.path.join(folder, "images", "a.png"), "wb") as handle:
+                handle.write(data)
+            if licence is not None:
+                with open(os.path.join(folder, "LICENSE"), "w", encoding="utf-8") as handle:
+                    handle.write(licence)
+            manifest = {"schema": 1, "pack": {"name": name, "display_name": "Test", "licence": "MIT License", "attribution": attribution, "source": "bundled"},
+                        "upstream": {"repository": "https://example.com/pack", "commit": "0" * 40},
+                        "images": {shortcode: {"body": "ok", "file": "images/a.png", "upstream": "a.png", "sha256": hashlib.sha256(data).hexdigest()}}}
+            with open(os.path.join(folder, "pack.json"), "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            return folder
+
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(sorted(E.load_pack(make(root))["images"]), ["ok"])
+        cases = {"no LICENSE": {"licence": None}, "an empty LICENSE": {"licence": " \n"}, "no attribution": {"attribution": ""},
+                 "a blank attribution": {"attribution": "  "}, "too large": {"image": png(32) + b"\x00" * E.MAX_BYTES},
+                 "not square": {"image": png(32, 16)}, "a GIF": {"image": gif(32)}, "not an image": {"image": b"<svg/>"}}
+        for why, change in cases.items():
+            with self.subTest(why=why), tempfile.TemporaryDirectory() as root, self.assertRaises(E.PackError):
+                E.load_pack(make(root, **change))
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(E.PackError, msg="bytes other than those pinned"):
+            folder = make(root)
+            with open(os.path.join(folder, "images", "a.png"), "wb") as handle:
+                handle.write(png(48))
+            E.load_pack(folder)
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(E.PackError, msg="a file the pack does not list"):
+            shutil.copyfile(os.path.join(make(root), "images", "a.png"), os.path.join(root, "test-pack", "images", "b.png"))
+            E.load_pack(os.path.join(root, "test-pack"))
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(E.PackError, msg="one shortcode in two packs"):
+            make(root, name="one")
+            make(root, name="two")
+            E.bundled(root)
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
 class EmojiTest(T.DatabaseCase):
@@ -165,6 +231,35 @@ class EmojiTest(T.DatabaseCase):
         self.assertEqual(exported["pack"]["attribution"], "Gophers by Egon Elbre")
         self.assertEqual(exported["images"]["gopher-dance"]["info"], {"mimetype": "image/gif", "w": 32, "h": 32})
         self.assertEqual(exported["images"]["gopher-dance"]["usage"], ["emoticon"])
+
+
+@unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
+class BundledPacksTest(T.DatabaseCase):
+    """A fresh company gets the four bundled packs once, with their licence
+    and attribution in its picker; they never count toward its limit."""
+
+    def test_a_fresh_company_lists_the_bundled_packs(self):
+        tenant = self.config.tenants["example-co"]
+        now = S.datetime.now(S.timezone.utc)
+        self.assertEqual(E.install_bundled(self.store, tenant, now), list(BUNDLED))
+        status, picker = self.reader.handle("GET", "/v1/t/example-co/emoji", {"authorization": f"Bearer {KEYS.token(sub=T.OUTSIDER, scp=READ)}"},
+                                            "192.0.2.4", b"")[:2]
+        self.assertEqual(status, 200, picker)
+        shown = {p["name"]: p for p in picker["packs"]}
+        self.assertEqual(sorted(shown), sorted(BUNDLED))
+        for pack in E.bundled():
+            with self.subTest(pack=pack["name"]):
+                entry = shown[pack["name"]]
+                self.assertEqual((entry["source"], entry["licence"], entry["attribution"]), ("bundled", pack["licence"], pack["attribution"]))
+                self.assertEqual(sorted(e["name"] for e in entry["emoji"]), sorted(pack["images"]))
+                self.assertEqual(entry["emoji"][0]["added_by"], {"kind": "system", "name": "Shipped with the product"})
+        with self.store.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, tenant.id)
+            self.assertEqual(E._live_count(conn, tenant.id), 0, "bundled emoji never count toward emoji_max")
+        # Once: an emoji someone took out stays out.
+        E.remove(self.store, tenant, {"kind": "person", "id": T.OUTSIDER}, "owner", "noto-fire", now)
+        self.assertEqual(E.install_bundled(self.store, tenant, now), [])
+        self.assertIsNone(E.image(self.store, tenant, "noto-fire"))
 
 
 if __name__ == "__main__":

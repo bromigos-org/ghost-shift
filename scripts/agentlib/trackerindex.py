@@ -19,10 +19,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import date
 
 from . import sessionids, sessions
 
-__all__ = ["ADAPTER", "projects_of", "policy_of", "index_events", "pass_word"]
+__all__ = ["ADAPTER", "projects_of", "policy_of", "index_events", "pass_word", "parts_of"]
 
 ADAPTER = "tracker"
 GROUPS = ("backlog", "unstarted", "started", "completed", "cancelled")
@@ -82,6 +83,14 @@ def _date(value):
     return value if isinstance(value, str) and _DATE.fullmatch(value) else None
 
 
+def _filed(value) -> dict:
+    """`filed` for a day there is: a wrong one would have the store refuse the whole ticket."""
+    try:
+        return {"filed": date.fromisoformat(value).isoformat()} if _date(value) else {}
+    except ValueError:
+        return {}
+
+
 def _url(value):
     return value if isinstance(value, str) and _URL.fullmatch(value) else None
 
@@ -92,6 +101,16 @@ def _id(value):
 
 def _count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100000 else None
+
+
+def parts_of(item: dict) -> dict:
+    """`parts` for an item with sub-items (the broker's count, GS-909):
+    {"total", "done"}, done never more than total; {} for any other."""
+    found = item.get("parts")
+    if not isinstance(found, dict) or set(found) != {"total", "done"}:
+        return {}
+    total, done = _count(found["total"]), _count(found["done"])
+    return {"parts": {"total": total, "done": done}} if total and done is not None and done <= total else {}
 
 
 def _who(entry, known_ghost) -> dict | None:
@@ -164,13 +183,30 @@ def mirror_of(item: dict, refs: dict | None, urls: dict | None) -> dict:
     return out
 
 
+# A broker from before 2026-12-17 read at most 2,500 of a project's items, the newest changes
+# first, and called that the whole: the store then took every older open item for deleted. Such
+# a broker (it does not say `listed`) is believed only well under that.
+UNSAID_MOST = 2000
+MAX_NEXT = 20                # the tickets a pass says come next (sessions/tracker.py MAX_NEXT)
+MAX_DECIDED = 300            # the ones the Lead has decided, which their tickets don't say yet (sessions/tracker.py MAX_DECIDED)
+
+
+def whole(project: dict) -> bool:
+    """Does this index name everything the project has? Only then may the store remove what it does not name."""
+    if project.get("complete") is not True:
+        return False
+    return isinstance(project.get("listed"), int) or len(project.get("items") or []) < UNSAID_MOST
+
+
 def index_events(tenant: str, kind: str, document: dict, word: str, timezone: str | None, now, known_ghost=lambda g: False, cards=None,
-                 refs=None, urls=None) -> list:
+                 refs=None, urls=None, coming=None, decided=None) -> list:
     """The events of one index answer, for the store's `tenant`: per project
     its items and intake proposals (`tracker.item`), cycles, modules, and a
     closing `tracker.synced`. Anything malformed is left out; a project the
     tracker does not have (no id) sends nothing. An item the tracker hub
-    mirrors says so (`mirror_of`, `link_only`)."""
+    mirrors says so (`mirror_of`, `link_only`). `coming`: {project: [{ref,
+    why}]}, what the tick says comes next (planner.py `next_up`), on the
+    closing event."""
     events = []
     words = card_words(cards)
     for project in document.get("projects") or []:
@@ -226,12 +262,16 @@ def index_events(tenant: str, kind: str, document: dict, word: str, timezone: st
                 "cycle": item.get("cycle") if item.get("cycle") in cycles else None,
                 "modules": [m for m in item.get("modules") or [] if m in modules][:5], "labels": _lines(item.get("labels"), 10, 50),
                 "url": _url(item.get("url")),
+                # the day it was filed (UTC)
+                **_filed(item.get("filed")),
                 # on the shared "any ghost" account: whether a person put it there (the broker's activity log read)
                 **({"handed": item["handed"]} if isinstance(item.get("handed"), bool) else {}),
                 # Linear's index: an issue shown with its neutral title, under the privacy rule.
                 **({"link_only": True} if item.get("link_only") is True else {}),
                 # The tracker hub's mirror: the external ticket it is (overrides link_only for a mirror).
                 **mirror_of(item, refs, urls),
+                # A parent's parts: how many, how many done ("2 of 4 parts done" on its card).
+                **parts_of(item),
             })
         for proposal in project.get("intake") or []:
             native = _id((proposal or {}).get("item"))
@@ -242,9 +282,26 @@ def index_events(tenant: str, kind: str, document: dict, word: str, timezone: st
             ref = proposal.get("ref") if isinstance(proposal.get("ref"), str) and _REF.fullmatch(proposal["ref"]) else None
             by = _who(proposal.get("by"), known_ghost)
             add("item", native, {"item": native, "ref": ref, "title": sessions.line(proposal.get("title"), 120) or ref, "state": "Intake",
-                                 "group": "triage", "intake": proposal["status"], "assignees": [by] if by else [], "url": _url(proposal.get("url"))})
-        payload = {**common, "complete": project.get("complete") is True, **counts, "timezone": timezone}
-        key = f"tracker/{kind}/{ident}/synced/{_digest(payload)}"
+                                 "group": "triage", "intake": proposal["status"], "assignees": [by] if by else [], "url": _url(proposal.get("url")),
+                                 **_filed(proposal.get("filed"))})
+        payload = {**common, "complete": whole(project), **counts, "timezone": timezone}
+        # The project's display name, as the broker's index puts it on the envelope: a Plane
+        # project's name, a Linear team's. None from a broker from before, and none is sent.
+        name = sessions.line(project["name"], 80) if isinstance(project.get("name"), str) else None
+        if name:
+            payload["name"] = name
+        listed = [{"ref": entry["ref"], "why": sessions.line(entry.get("why"), 300)} for entry in (coming or {}).get(ident) or []
+                  if isinstance(entry, dict) and isinstance(entry.get("ref"), str) and _REF.fullmatch(entry["ref"])][:MAX_NEXT]
+        if isinstance((coming or {}).get(ident), list):
+            payload["next"] = listed            # empty too: nothing waits for a place alone, which is not "this tick says none"
+        if isinstance((decided or {}).get(ident), list):
+            payload["decided"] = [{"ref": one["ref"], "at": one["at"]} for one in decided[ident] if isinstance(one, dict) and isinstance(one.get("at"), str)
+                                  and isinstance(one.get("ref"), str) and _REF.fullmatch(one["ref"])][:MAX_DECIDED]
+        # A pass's own key: its counts alone came back pass after pass once the index was cut at a
+        # fixed length, the store keyed each as a return to the one before, and at its hundredth
+        # it refused every later one. The list then read six hours old (2026-12-16 21:23 UTC to
+        # 12-17). The store still writes nothing for a pass that says nothing new.
+        key = f"tracker/{kind}/{ident}/synced/{hashlib.sha256((word + _digest(payload)).encode('utf-8')).hexdigest()}"
         mine.append(sessions._event("tracker.synced", session, now, ("planner", "tick"), ADAPTER, key, payload))
         events.extend(mine)
     return events

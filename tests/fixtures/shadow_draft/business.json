@@ -1,0 +1,156 @@
+{
+ "about": "This business's settings the replay test reads, copied on 2026-12-20 from business.yml (writers.lanes, review.model_families) and data/routing-costs.json (chatgpt_credits_per_million), so tests/test_shadowdraft.py runs the same in a copy made for another business (tests/make_copy.py), which has neither. In this business tests/test_shadowdraft.py (ThisBusiness) fails when they differ from the live files.",
+ "lanes": {
+  "docs": {
+   "families": [
+    "claude",
+    "gpt"
+   ],
+   "labels": [
+    "docs",
+    "documentation"
+   ],
+   "words": [
+    "docs",
+    "documentation",
+    "readme",
+    "manual",
+    "guide"
+   ],
+   "paths": [
+    "docs/*",
+    "docs/**",
+    "*.md"
+   ]
+  },
+  "ui": {
+   "families": [
+    "claude",
+    "gpt"
+   ],
+   "labels": [
+    "ui",
+    "design",
+    "frontend"
+   ],
+   "words": [
+    "ui",
+    "screen",
+    "design",
+    "layout",
+    "render",
+    "renders",
+    "css",
+    "page"
+   ],
+   "paths": [
+    "*.css",
+    "*.tsx",
+    "*.jsx",
+    "*.dart",
+    "web/*",
+    "site/*",
+    "board/*",
+    "deskview/*"
+   ]
+  },
+  "quick": {
+   "families": [
+    "lab",
+    "claude",
+    "gpt"
+   ],
+   "labels": [
+    "quick",
+    "typo",
+    "small"
+   ],
+   "words": [
+    "typo",
+    "rename",
+    "wording",
+    "spelling"
+   ]
+  },
+  "research": {
+   "families": [
+    "lab",
+    "gpt"
+   ],
+   "labels": [
+    "research",
+    "spike"
+   ],
+   "words": [
+    "research",
+    "investigate",
+    "spike"
+   ]
+  },
+  "backend": {
+   "families": [
+    "gpt",
+    "claude"
+   ],
+   "share": true,
+   "labels": [
+    "backend",
+    "engine",
+    "api"
+   ],
+   "words": [
+    "api",
+    "broker",
+    "parser",
+    "database",
+    "migration",
+    "store",
+    "queue"
+   ]
+  }
+ },
+ "model_families": {
+  "hive": "lab",
+  "qwen3.8-flash-next": "lab",
+  "gpt-6.3-astra": "gpt",
+  "gpt-6.2-sol": "gpt",
+  "gpt-6.1-sol": "gpt",
+  "plan-review": "gpt",
+  "copilot-gpt-6.2-sol": "gpt",
+  "copilot-gemini-4-neon": "gemini",
+  "copilot-gemini-4-neon-daily": "gemini",
+  "copilot-claude-sonnet-5.5": "claude",
+  "gemini-4-carbon": "gemini",
+  "gemini-4-neon": "gemini",
+  "gemini-4-neon-second": "gemini",
+  "gemini-4-hydrogen": "gemini",
+  "gemini-3.5-flash-lite": "gemini"
+ },
+ "chatgpt_credits_per_million": {
+  "gpt-6.2-sol": [
+   50,
+   2.5,
+   250
+  ],
+  "gpt-6.1-sol": [
+   50,
+   2.5,
+   250
+  ],
+  "gpt-5.6-sol": [
+   125,
+   12.5,
+   750
+  ],
+  "gpt-6.2-astra": [
+   200,
+   10,
+   1000
+  ],
+  "gpt-6.3-astra": [
+   97,
+   4.9,
+   487
+  ]
+ }
+}

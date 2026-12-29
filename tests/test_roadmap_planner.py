@@ -9,6 +9,7 @@ tick holding those to the tracker's catalog.
 import json
 import os
 import sys
+import tempfile
 import unittest
 from fake_github import own_business, own_policy  # noqa: F401  (this repository's files, for what any business's hold)
 from unittest import mock
@@ -164,6 +165,21 @@ class Planner(unittest.TestCase):
         self.assertTrue(any("current titles only" in n for n in notes))
         with mock.patch.dict(os.environ, {"GH_TOKEN": ""}):
             self.assertEqual(schedule.filed_titles(cfg, []), {})
+
+    def test_the_ticket_step_takes_the_titles_the_prepare_job_read(self):
+        """It has no copy of the ledgers: its own read was refused and every digest noted it (2026-12-27)."""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(schedule, "temp", lambda *parts: os.path.join(directory, *parts)):
+            area, tar = os.path.join(directory, "made"), os.path.join(directory, "doctor-tar", "schedule-in.tar")
+            schedule.write_json(os.path.join(area, schedule.TITLES_FILED), {"titles": {"schedule/x/1/1": "As filed"}, "notes": ["read short"]})
+            os.makedirs(os.path.dirname(tar))
+            schedule.handoff.pack(area, tar)
+            with mock.patch.object(schedule, "filed_titles", return_value={"read": "here"}) as here:
+                notes = []
+                with mock.patch.dict(os.environ, {"IN_SHA256": schedule.handoff.sha256(tar)}):
+                    self.assertEqual(schedule.titles_handed(None, notes), {"schedule/x/1/1": "As filed"})
+                self.assertEqual((notes, here.called), (["read short"], False))
+                with mock.patch.dict(os.environ, {"IN_SHA256": "0" * 64}):
+                    self.assertEqual(schedule.titles_handed(None, notes), {"read": "here"}, "an archive that is not the prepare job's is not read")
 
     def test_the_snapshot_keeps_a_key_of_its_shape_only(self):
         doc = {"schema": 1, "kind": "plane", "projects": [{"identifier": "ACME", "id": "x", "items": [

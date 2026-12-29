@@ -27,9 +27,9 @@ import difflib
 import json
 import re
 
-from . import ticketshape
+from . import ghosts, ticketshape
 
-__all__ = ["MAX_TITLE", "MAX_GRADE", "HEADINGS", "title_problems", "check", "grade", "who_raised", "document", "markdown", "plain", "rewrite_prompt",
+__all__ = ["MAX_TITLE", "MAX_GRADE", "HEADINGS", "title_problems", "bare_title", "check", "grade", "who_raised", "document", "markdown", "plain", "rewrite_prompt",
            "apply_rewrite", "rewrite", "passes", "gateway_call"]
 
 MIN_TITLE, MAX_TITLE = 8, 70
@@ -81,6 +81,62 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 _SENTENCE_END = re.compile(r"[.!?]+(?:\s|$)|\n\s*\n")
 
 
+def bare_title(title: str) -> str:
+    """A title without the prefix or the closing reference the standard
+    refuses ("Desktop: ...", "... (ACME-12)"), its words otherwise as they are."""
+    words = re.sub(r"\s*\([A-Z][A-Z0-9]{1,11}-[0-9]+\)\Z", "", " ".join(str(title or "").split()))
+    bare = re.sub(r"\A(?:\w+|\w+ [A-Z]?[0-9][\w.-]*)\s*:\s+", "", words)
+    return bare[:1].upper() + bare[1:] if bare and bare != words else words
+
+
+_REFS_ASIDE = re.compile(r"\s*\([^()]*(?:\b[A-Z][A-Z0-9]{1,11}-[0-9]+\b|\b[\w.-]+#[0-9]+\b)[^()]*\)?")
+_PATH = re.compile(r"(?<![\w/.-])/?(?:[\w.*-]+/)+([\w.*-]*(?::[0-9]+)?)|(?<![\w/.-])/(?=\w)|(?<![\w/.-])([\w-]+\.[A-Za-z]{1,5}(?::[0-9]+)?)(?![\w/])")
+_FILE = re.compile(r"\A([\w.-]*?[\w-])\.([A-Za-z]{1,5})(?::[0-9]+)?\Z")
+_FILE_ASIDE = re.compile(r"\s*\((?:[\w.-]+/)*[\w-]+\.[a-z]{1,5}\)")
+_KIND = {**dict.fromkeys(("py", "go", "rs", "ts", "tsx", "js", "jsx", "mjs", "sh", "dart", "kt", "swift", "sql"), "code"),
+         **dict.fromkeys(("png", "jpg", "jpeg", "webp", "svg", "gif"), "picture")}
+_TEST_NAME = re.compile(r"\btest_(\w+)(?: tests\b)?")
+_OWNED = re.compile(r"(?i)(?:\b(?:the|a|an|its|their|this|that|each|every|our)|'s?) \Z")
+
+
+def _file_words(last: str) -> str:
+    """A file's name in words, by its kind: "test_sweep.py" is "sweep tests", "broker.py" "broker code", any other
+    "<name> file"; a folder by its name."""
+    found = _FILE.match(last)
+    if not found:
+        return last
+    name, kind = found.group(1), _KIND.get(found.group(2).lower(), "file")
+    if kind == "code" and (test := re.fullmatch(r"test_(.+)|(.+?)[._]test", name)):
+        name, kind = test.group(1) or test.group(2), "tests"
+    return f"{name} {kind}"
+
+
+def plain_title(title: str) -> str:
+    """A title with what the standard refuses said in words: a file by its
+    name and its kind ("broker/broker.py" is "the broker code": without the
+    kind "5 runs of work.yml failed" became "5 runs of work failed", which
+    says something else), a code name by its words, no backtick, no reference
+    in brackets. For a ticket whose filed title stays in its text
+    (groom.restructure). On 27 December 2026, 51 of the 75 tickets held as
+    short of the standard were held by their title alone."""
+    words = _REFS_ASIDE.sub("", _FILE_ASIDE.sub("", str(title or "").replace("`", "")))
+    # A page's part as the doctor names it: "app:DESIGN.md#Colours" is "app's DESIGN file, Colours".
+    words = re.sub(r"(?<![\w/])([\w-]+):([\w-]+\.md)#", r"\1's \2, ", words)
+
+    def name(match) -> str:
+        last = (match.group(2) or match.group(1) or "").strip("*") or match.group(0).strip("/*").rsplit("/", 1)[-1]
+        said = _file_words(last)
+        plain = said == last or _OWNED.search(words[:match.start()]) or words[match.end():match.end() + 1] == ":"
+        return said if plain else f"the {said}"
+    words = _PATH.sub(name, words)
+    words = _TEST_NAME.sub(lambda m: f"the {m.group(1)} tests", words)
+    words = re.sub(r"(?<=\w)\(\)|\((?=s\))|(?<=\(s)\)|(?<=\w)\(s\)", "", words)
+    words = re.sub(r"\b(?:[a-z]\w*\.)*\w+_\w+\b", lambda m: m.group(0).rsplit(".", 1)[-1], words)      # a dotted code name by its last part
+    words = re.sub(r"\b\w+_\w*(?:\*|\b)", lambda m: m.group(0).strip("_*").replace("_", " "), words)
+    words = " ".join(words.split())
+    return words[:1].upper() + words[1:]
+
+
 def title_problems(title: str) -> list[str]:
     """What keeps a title from the standard: '' problems for a good one."""
     title = str(title or "")
@@ -121,6 +177,31 @@ def _person_texts(entry: dict) -> dict:
     if entry.get("options"):
         texts["options"] = " ".join(f"{o['choice']}: {o['leads_to']}" for o in entry["options"])
     return {k: v for k, v in texts.items() if v}
+
+
+def person_words(text: str) -> str:
+    """`text` without its sentences that hold what is kept out of the
+    person-facing part (_PERSON_BANNED: a path, a command, an id, the
+    system's key)."""
+    sentences = re.split(r"(?<=[.!?])\s+", str(text or "").strip())
+    kept = [sentence for sentence in sentences if not any(pattern.search(sentence) for pattern, _what in _PERSON_BANNED)]
+    return " ".join(kept).strip()
+
+
+# The section a finding opens with that says whose it is (triage.lane_section): its heading and its one paragraph.
+_WHOSE = re.compile(r"\A#{1,4} (?:For the lead|Queued)[ \t]*\n\s*[^\n]*\n?")
+
+
+def first_words(details: str) -> str:
+    """The first line of a finding that says what it is, in words a person
+    reads (`person_words`), or '' when none does: not whose it is, and no
+    heading. Until 27 December 2026 "What this is" was a finding's first
+    line as it stood, for the shift doctor's the heading "For the lead". So
+    its tickets fell short of the standard, and once the lead had said yes
+    grooming held them with no word to anyone (ticket 6427, two days)."""
+    lines = _WHOSE.sub("", str(details or "").strip()).splitlines()
+    said = (person_words(line.strip(" *-")) for line in lines if line.strip() and not re.match(r"\s*#{1,6}\s", line))
+    return next((words for words in said if len(words) >= MIN_SECTION), "")
 
 
 def check(entry: dict, owner_decision: bool = False) -> list[str]:
@@ -183,7 +264,8 @@ def who_raised(who: dict, origin: dict) -> str:
         if who.get("narrow"):
             return f"The size check narrowed {where or 'a ticket'} after the reviewer sent it back."
         return f"The size check split {where or 'a ticket'}, which was too wide for one attempt."
-    name = clean(who.get("callsign"), 40) or "A ghost"
+    name = clean(who.get("callsign"), 40) or ghosts.unnamed({"gate": "review.gate", "second": "review.second"}.get(who.get("source"), who.get("role")),
+                                                            "ticket document")
     role = clean(who.get("role"), 40)
     seat = {"gate": "the reviewer", "second": "the second reviewer"}.get(who.get("source"), "")
     lead = name + (f" ({role})" if role and not seat else "") + (f", {seat}," if seat else "")
@@ -232,6 +314,8 @@ def document(entry: dict, who_line: str, key: str) -> dict:
     if entry.get("labels"):
         facts.append("labels " + ", ".join(entry["labels"]))
     details.append({"label": "Kind", "text": "; ".join(facts)})
+    if entry.get("priority") and entry.get("priority_why"):
+        details.append({"label": "Suggested priority", "text": f"{entry['priority']}, because {entry['priority_why']}"})
     if entry.get("repo"):
         details.append({"label": "Repository", "text": entry["repo"]})
     if entry.get("rewritten"):
@@ -356,7 +440,7 @@ def gateway_call(gateway_url: str, model: str, key: str, opener=None):
     from . import localmodel
 
     def call(prompt: str) -> str:
-        body = {"model": model, "temperature": 0, "max_tokens": 2000, "stream": False, "no-log": True,
+        body = {"model": model, "temperature": 0, "max_tokens": 2000, "stream": False, "user": "ticket-rewrite",
                 "messages": [{"role": "system", "content": "You rewrite a ticket's person-facing fields. You add nothing the ticket does not say."},
                              {"role": "user", "content": prompt}]}
         reply = localmodel._post(f"{gateway_url}/v1/chat/completions", key, body, 180, opener or localmodel.urllib.request.urlopen)

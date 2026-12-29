@@ -35,7 +35,7 @@ main{max-width:1200px;margin:0 auto;padding:20px 16px 40px}h1{font-size:26px;mar
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
 .w{background:var(--card);border-radius:20px;padding:16px;min-width:0}.w.wide,.w.large{grid-column:span 2}
 @media (max-width:700px){.w.wide,.w.large{grid-column:auto}}
-.t{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink2);margin-bottom:10px;font-weight:600}
+.t{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink2);margin:0 0 10px;font-weight:600}
 .big{font-size:40px;font-weight:700}.unit{font-size:16px;color:var(--ink3);margin-left:4px}.d{color:var(--ink3);font-size:12.5px}
 .up{color:var(--accent)}.down{color:#ff766f}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--ring)}
 td.n{text-align:right;font-family:ui-monospace,monospace}ul{margin:0;padding-left:18px}li{margin:3px 0}.left{color:var(--amber);font-size:13px}
@@ -87,7 +87,7 @@ def _note(text: str) -> str:
     return "".join(parts)
 
 
-def _series(data: dict) -> str:
+def _series(data: dict, title: str) -> str:
     points = (data.get("points") or [])[:MAX_POINTS]
     names = data.get("names") or []
     if not points:
@@ -109,7 +109,10 @@ def _series(data: dict) -> str:
         lines.append(f'<polyline fill="none" stroke="{colours[i % 4]}" stroke-width="2.5" points="{" ".join(coords)}"/>')
     first, last = _e(points[0].get("x")), _e(points[-1].get("x"))
     legend = " · ".join(_e(n) for n in names) if len(names) > 1 else ""
-    return (f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" aria-label="a line chart">'
+    # Its text alternative: what it is, of what, from when to when, and its range.
+    said = (f"{title}: a line chart" + (f" of {', '.join(str(n) for n in names)}" if len(names) > 1 else "")
+            + f", {points[0].get('x')} to {points[-1].get('x')}" + (f", from {_number(min(ys), {})} to {_number(max(ys), {})}" if ys else ""))
+    return (f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" aria-label="{_e(said)}">'
             f'<line x1="{pad}" y1="{height - pad}" x2="{width - pad}" y2="{height - pad}" stroke="rgba(156,255,138,.25)"/>' + "".join(lines) +
             f'<text x="{pad}" y="{height - 8}" fill="#7e927e" font-size="11">{first}</text>'
             f'<text x="{width - pad}" y="{height - 8}" fill="#7e927e" font-size="11" text-anchor="end">{last}</text>'
@@ -118,13 +121,15 @@ def _series(data: dict) -> str:
             + (f'<div class="d">{legend}</div>' if legend else ""))
 
 
-def _bars(data: dict, options: dict) -> str:
+def _bars(data: dict, options: dict, title: str) -> str:
     bars = sorted(data.get("bars") or [], key=lambda b: -(b.get("value") or 0))[:30]
     if not bars:
         return '<div class="d">No bars.</div>'
     top = max((b.get("value") or 0) for b in bars) or 1
     row, width = 24, 560
-    out = [f'<svg viewBox="0 0 {width} {row * len(bars) + 4}" width="100%" role="img" aria-label="a bar chart">']
+    # Its text alternative: each bar's label and value, as drawn.
+    said = f"{title}: a bar chart, " + "; ".join(f"{str(b.get('label'))[:28]} {_number(b.get('value'), options)}" for b in bars)
+    out = [f'<svg viewBox="0 0 {width} {row * len(bars) + 4}" width="100%" role="img" aria-label="{_e(said)}">']
     for n, b in enumerate(bars):
         length = (width - 220) * (b.get("value") or 0) / top
         y = n * row
@@ -144,6 +149,16 @@ def _widget(w: dict, capped: set) -> str:
         body = '<div class="left">Not in a shared copy: this part of the page runs a script.</div>'
     elif kind == "embed":
         body = '<div class="left">Another page of the company is shown here; it is not shared.</div>'
+    elif kind in ("picture", "video"):
+        # Not in a shared copy, but named by their own words: each caption and detail line.
+        shots = (data or {}).get("pictures" if kind == "picture" else "clips") or options.get("items") or []
+        what = "the pictures themselves" if kind == "picture" else "the clips themselves"
+        body = (f'<div class="left">Not in a shared copy: {what}. What each shows:</div><ul>'
+                + "".join(f"<li>{_e(s.get('caption'))}" + (f"<span class='d'> · {_e(s.get('detail'))}</span>" if s.get("detail") else "") + "</li>"
+                          for s in shots) + "</ul>")
+    elif kind == "diagram":
+        caption = f"<p>{_e(options['caption'])}</p>" if options.get("caption") else ""
+        body = f'<div class="left">Not in a shared copy: the drawing.</div>{caption}'
     elif kind == "note":
         body = _note(options.get("text"))
     elif kind == "decisions":
@@ -169,9 +184,9 @@ def _widget(w: dict, capped: set) -> str:
         unit = f'<span class="unit">{_e(options["unit"])}</span>' if options.get("unit") else ""
         body = f'<div class="big">{_e(_number(data.get("value"), options))}{unit}</div>{change}'
     elif kind == "series":
-        body = _series(data)
+        body = _series(data, w.get("title") or kind)
     elif kind == "bars":
-        body = _bars(data, options)
+        body = _bars(data, options, w.get("title") or kind)
     elif kind == "table":
         head = "".join(f"<th>{_e(c.split('.')[-1].replace('_', ' '))}</th>" for c in data.get("columns") or [])
         rows = "".join("<tr>" + "".join(f"<td class='n'>{_e(_number(v, options))}</td>" if isinstance(v, (int, float)) else f"<td>{_e('–' if v is None else v)}</td>"
@@ -184,7 +199,10 @@ def _widget(w: dict, capped: set) -> str:
                                 + (f"<span class='d'> · {_e(' · '.join(str(x) for x in (i.get('who'), i.get('detail')) if x))}</span>" if i.get("who") or i.get("detail") else "")
                                 + "</li>" for i in items[:100]) + "</ul>"
     read = f'<div class="read">read {_e(_when(reading.get("as_of")))}</div>' if w.get("source") and reading.get("as_of") and data is not None else ""
-    return f'<section class="w {_e(w.get("size") or "standard")}"><div class="t">{_e(w.get("title"))}</div>{body}{read}</section>'
+    # Each widget a region named by its title, a heading.
+    label = f'w-{w["id"]}'
+    return (f'<section class="w {_e(w.get("size") or "standard")}" aria-labelledby="{_e(label)}"><h2 class="t" id="{_e(label)}">{_e(w.get("title") or kind)}</h2>'
+            f'{body}{read}</section>')
 
 
 def render(copy: dict, company: str, shared_at: str) -> str:

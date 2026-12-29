@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import broker  # noqa: E402
 import google_desk as gd  # noqa: E402
 import test_broker  # noqa: E402
-from test_broker import sign  # noqa: E402
+from test_broker import sign, tick_claims  # noqa: E402
 from test_google import DOC, NOTES, REFRESH, WORK, FakeGoogle, desk, write_credentials  # noqa: E402
 from test_observe import observe_claims  # noqa: E402
 from test_session_grant import ANCHOR, SessionCase  # noqa: E402
@@ -65,13 +65,16 @@ class NickGoogle(FakeGoogle):
         return super().__call__(method, url, headers, body, timeout)
 
 
+LOOKS = ("nextPageToken,files(id,name,mimeType,parents)", "nextPageToken,files(id,mimeType,parents,shortcutDetails(targetId,targetMimeType))")
+
+
 class Accounts:
     """Google as two accounts: the token endpoint picks the account by its
     refresh token, every other call by the access token it issued."""
 
     def __init__(self, default, nick):
         self.by_refresh = {REFRESH: ("default", default), NICK_REFRESH: ("nick", nick)}
-        self.by_access, self.used = {}, []
+        self.by_access, self.used, self.looked = {}, [], []
 
     def __call__(self, method, url, headers, body, timeout):
         if url == gd.TOKEN_URL:
@@ -86,7 +89,15 @@ class Accounts:
                 raw = json.dumps(data).encode()
             return status, answer_headers, raw
         name, fake = self.by_access[headers["Authorization"].split(" ", 1)[1]]
-        self.used.append(name)
+        # The broker's own look for folders closed by their name (google_desk.py `closed_ids`) goes through every account,
+        # whoever asks, and answers no run: kept apart, and held to ids and folder names.
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        if method == "GET" and query.get("fields") in LOOKS:
+            assert url.startswith("https://www.googleapis.com/drive/v3/files?"), url
+            assert "name" not in query["fields"] or query["q"].startswith(f"mimeType = '{gd.FOLDER}'"), "a file's name is never asked for"
+            self.looked.append(name)
+        else:
+            self.used.append(name)
         return fake(method, url, headers, body, timeout)
 
 
@@ -256,6 +267,30 @@ class Routes(SessionCase):
         self.assertEqual(self.grant_with({"google": "all"})[0], 403, "a narrowing of another shape gets no ticket")
         self.assertEqual(self.grant_with({"google": ["Nick"]})[0], 403)
 
+    def test_a_ghost_opening_a_calls_notes_is_logged_never_its_title(self):
+        note = "1NicksCallNotes000001"
+        self.nick.files[note] = {"name": "Investor intro - Notes by Gemini", "mimeType": gd.GOOGLE_DOC, "parents": [], "size": "9", "text": "words"}
+        _status, session = self.grant_with()
+        status, answer = self.google(session["grant"], {"op": "file", "args": {"file_id": note, "account": "nick"}})
+        self.assertEqual(status, 200, answer)
+        self.google(session["grant"], {"op": "file", "args": {"file_id": DOC, "account": "default"}})
+        self.google(session["grant"], {"op": "meeting", "args": {"date": "2026-11-29", "account": "nick"}})
+        said = [l for l in self.lines if l.get("event") == "call_notes"]
+        self.assertEqual([(l["by"], l["op"], l["account"]) for l in said], [("ghost", "file", "nick"), ("ghost", "meeting", "nick")])
+        self.assertEqual((said[0]["id"], said[0]["business"]), (note, "example"))
+        self.assertTrue(said[0]["run_id"])
+        self.assertNotIn("Investor", json.dumps(said))
+
+    def test_the_wrap_ups_read_is_not_an_opening_a_jobs_by_id_is(self):
+        note = "1NicksCallNotes000001"
+        self.nick.files[note] = {"name": "Investor intro - Notes by Gemini", "mimeType": gd.GOOGLE_DOC, "parents": [], "size": "9", "text": "words"}
+        lines = []
+        self.broker.log = lambda **f: lines.append(f)
+        self.assertEqual(self.broker._google_one("example", "meeting", {"date": "2026-11-29"}, ("default", "nick"))["status"], "ok")
+        self.assertEqual([l for l in lines if l.get("event") == "call_notes"], [])
+        self.assertEqual(self.broker._google_one("example", "file", {"file_id": note}, ("default", "nick"))["status"], "ok")
+        self.assertEqual([(l["by"], l["id"]) for l in lines if l.get("event") == "call_notes"], [("job", note)])
+
     def test_an_act_as_the_founders_account_is_recorded_as_that_account(self):
         _status, session = self.grant_with()
         status, answer = self.google(session["grant"], {"op": "doc_create", "key": "d1", "args": {"title": "Deck notes", "account": "nick"}})
@@ -319,6 +354,81 @@ class Routes(SessionCase):
         self.assertIn(["nick"], [t["google"] for t in tickets.values()])
         memory = broker.Memory()
         memory.restore(json.loads(json.dumps({"tickets": tickets})), self.now)
+
+
+# The founders' own call, organised on a founder's own calendar: never a
+# shareable calendar (docs/schedules.md, "Before a call").
+CALL_HERE = {"id": "evtnickcall1", "summary": "Founders Command Center", "start": {"dateTime": "2026-12-01T09:00:00-08:00"},
+             "end": {"dateTime": "2026-12-01T09:30:00-08:00"}, "hangoutLink": "https://meet.google.com/abc-mnop-xyz",
+             "organizer": {"email": "nick@example.com", "self": True}, "description": "Private agenda words"}
+
+
+class FoundersCallByCode(Routes):
+    """A call is found by its Meet code through the connection that
+    organises it, from a calendar nobody marked shareable; every other event
+    read there stays in the broker: never in the store's answer, the tick's
+    or a job's."""
+
+    def setUp(self):
+        super().setUp()
+        self.nick.events["primary"].append(copy.deepcopy(CALL_HERE))
+
+    def tick(self, body):
+        self.now += 1
+        stamp = dict(iat=self.now - 5, nbf=self.now - 300, exp=self.now + 295, jti=f"tick-{self.now}")
+        status, payload = self.broker.handle("POST", "/v1/google/calendar", {"authorization": f"Bearer {sign(tick_claims(**stamp))}"}, "192.0.2.60",
+                                             json.dumps(body).encode())
+        return status, json.loads(payload) if isinstance(payload, bytes) else payload
+
+    def test_the_founders_call_is_found_on_a_calendar_that_is_not_shareable(self):
+        self.assertNotIn("main", self.broker.google.sites["example"].shareable, "the founder's primary is `main`, not shareable")
+        status, answer = self.tick({"schema": 1, "days": 14, "calls": True})
+        self.assertEqual(status, 200, self.lines[-1])
+        mine = [c for c in answer["calls"] if c["id"] == "evtnickcall1"]
+        self.assertEqual(mine, [{"id": "evtnickcall1", "start": "2026-12-01T09:00:00-08:00", "end": "2026-12-01T09:30:00-08:00", "all_day": False,
+                                 "kind": "call", "calendar": "main", "account": "nick", "organizer": True, "seat": False, "founders": True,
+                                 "outside": False}])
+        self.assertIn("nick", self.fakes.used, "read through the founder's own connection")
+
+    def test_an_event_without_the_code_is_never_answered(self):
+        status, answer = self.tick({"schema": 1, "days": 14, "calls": True})
+        self.assertEqual(status, 200)
+        # The store's part is the shareable calendar's, as before: the founder's call is not in it.
+        self.assertEqual([e["id"] for e in answer["events"]], ["evtweekly01"])
+        self.assertTrue(all(c["founders"] or c["seat"] for c in answer["calls"]))
+        self.assertNotIn("evtnick0001", {c["id"] for c in answer["calls"]}, "another Meet code: never answered")
+        self.assertNotIn("evtprivate1", {c["id"] for c in answer["calls"]})
+        said = json.dumps(answer["calls"]) + json.dumps(self.lines)
+        for words in ("Founders Command Center", "Investor intro", "Doctor visit", "Private agenda words", "nick@example.com", "meet.google.com"):
+            self.assertNotIn(words, said, "ids, times and flags only")
+        # Without `calls` (the session step, for the store), the answer is exactly as before.
+        status, plain = self.tick({"schema": 1, "days": 14})
+        self.assertEqual((status, "calls" in plain), (200, False))
+        self.assertNotIn("evtnickcall1", json.dumps(plain))
+        self.assertEqual(self.tick({"schema": 1, "days": 14, "calls": False})[0], 400)
+
+    def test_a_job_reads_only_the_calls_and_writes_on_the_organisers_copy(self):
+        _status, session = self.grant_with()
+        status, answer = self.google(session["grant"], {"op": "calendar", "args": {"days": 14, "calls": True}})
+        self.assertEqual(status, 200, answer)
+        self.assertEqual({e["id"] for e in answer["events"]}, {"evtcall0001", "evtweekly01", "evtnickcall1"}, "the founders' code only")
+        self.assertNotIn("title", json.dumps(answer["events"]))
+        (place,) = [e for e in answer["events"] if e["id"] == "evtnickcall1"]
+        status, made = self.google(session["grant"], {"op": "event_update", "key": "notes-1", "args": {
+            "calendar": place["calendar"], "event_id": "evtnickcall1", "account": place["account"], "block_name": "call-prep", "block": "Agenda."}})
+        self.assertEqual(status, 200, made)
+        (written,) = [e for e in self.nick.events["primary"] if e["id"] == "evtnickcall1"]
+        self.assertIn("Agenda.", written["description"])
+        self.assertTrue(written["description"].startswith("Private agenda words"), "the founders' own words kept")
+        self.assertEqual(self.google(session["grant"], {"op": "calendar", "args": {"calls": True, "calendars": ["main"]}})[0], 422)
+
+    def test_a_business_with_no_code_and_no_seat_reads_nothing_for_it(self):
+        site = self.broker.google.sites["example"]
+        self.broker.google.sites["example"] = gd._replace(site, meeting_codes=(), seat="")
+        before = len(self.fakes.used)
+        self.assertEqual(self.broker.google.calls_ahead("example", gd.datetime(2026, 11, 30, tzinfo=gd.timezone.utc),
+                                                        gd.datetime(2026, 12, 14, tzinfo=gd.timezone.utc)), [])
+        self.assertEqual(len(self.fakes.used), before)
 
 
 if __name__ == "__main__":

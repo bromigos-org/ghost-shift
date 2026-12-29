@@ -1,5 +1,5 @@
 """Flows, heatmaps and timelines (docs/pages.md, "Flows, heatmaps and
-timelines"; EXAMPLE-770, part): rows of a source mapped into a Sankey (pairs
+timelines"): rows of a source mapped into a Sankey (pairs
 added up, no loops, no back-and-forth), a heatmap (axes in the order first
 seen, cells added up) and a timeline (moments oldest first, links only when
 they are https or the app's own); a map that names a missing field is

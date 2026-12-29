@@ -24,9 +24,11 @@ notes, logs, reviewer reasons, a pre-filter model's notes.
 
 from __future__ import annotations
 
+import ipaddress
 import re
+import urllib.parse
 
-__all__ = ["sanitize", "reveal", "redact_secrets", "has_secret_shape", "secret_strings", "diff_secrets", "has_invisible", "strip_invisible_characters", "STEERING_NAMES", "STEERING_FILES", "STEERING_FOLDERS", "steering_path"]
+__all__ = ["sanitize", "reveal", "redact_secrets", "has_secret_shape", "secret_strings", "diff_secrets", "change_secrets", "written_out_logins", "has_invisible", "strip_invisible_characters", "STEERING_NAMES", "STEERING_FILES", "STEERING_FOLDERS", "steering_path"]
 
 # Characters with no visible form of their own: zero-width and joining
 # characters, controls other than tab, newline and carriage return, the soft
@@ -42,7 +44,20 @@ _GITHUB_TOKENS = (
     re.compile(r"gh[pousr]_[A-Za-z0-9]{36}\b"),
     re.compile(r"github_pat_[A-Za-z0-9_]{11,221}\b"),
 )
+
+
+class _Links:
+    """linkpasswords.RULE, loaded at its first use: the merge queue runs this file for `steering_path` without that
+    one beside it (approvals.py `FILES`). Where it is missing, a redaction fails; it never goes on without the rule."""
+
+    def __getattr__(self, name):
+        from . import linkpasswords
+        return getattr(linkpasswords.RULE, name)
+
+
+_LINKS = _Links()
 _OTHER_SECRETS = (
+    (_LINKS, "[REDACTED]"),
     (re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), "[REDACTED_ANTHROPIC_KEY]"),
     (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), "[REDACTED_AWS_KEY_ID]"),
     (re.compile(r"xox[abpsr]-[A-Za-z0-9-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
@@ -167,12 +182,110 @@ def secret_strings(text: str) -> list[str]:
     return [match.group(0) for pattern in (*_GITHUB_TOKENS, *(p for p, _ in _OTHER_SECRETS)) for match in pattern.finditer(text or "")]
 
 
+# Hosts that can't be a real one outside the run: the names RFC 2606 and 6761
+# keep for tests and examples, Docker's own for its machine, one bare word (a
+# service in a compose file), and a loopback address.
+_NOWHERE = re.compile(r"(?i)(?:[a-z][a-z0-9_-]{0,62}|host\.docker\.internal|(?:[a-z0-9_-]{1,63}\.){1,8}(?:test|invalid|example|localhost)|(?:[a-z0-9_-]{1,63}\.){0,8}example\.(?:com|org|net))")
+_HOSTS = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,45}\]|[^\s/?#\"'`<>()\[\]{}|&;\\])+")
+# Not the whole name: `db\.corp.com` in a pattern, `db\u002ecorp.com` in JSON, `db{suffix}` in a template.
+_GOES_ON = re.compile(r"\\+(?![\\/nrt\"'])|[\[{]")
+# Another host further on in the link: after a later `@`, or as a setting (`?host=`, its name escaped too).
+_LINK_REST = re.compile(r"(?:[^\s\"'`<>]|'(?=\w|&\w))*")
+# One string written as two: `"...@db" + ".corp.com/x"`, on one line or over two.
+_TWO_LITERALS = re.compile(r"[\"'`]\s{0,200}(?:[+.\\]\s{0,200})?[rbfuRBFU]{0,2}[\"'`]")
+_HOST_SETTING = re.compile(r"(?i)host[a-z]{0,20}(?:=|\\+(?:u00|x)3d)")
+_ESCAPED_SETTING = re.compile(r"[?&;][^?&;=]{0,60}%[^?&;=]{0,60}=")
+_VALUE = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,45}\]|[^\s\"'`<>()\[\]{}|&;#\\])+")
+_NO_HOST = re.compile(r"/[\w.-][\w./-]*|[01]")       # `?host=/var/run/postgresql`, `ssl_check_hostname=0`
+_HOST_PORT = re.compile(r"(\[[^\]]*\]|[^:]*)(?::[0-9]{1,5})?")
+
+
+def _no_real_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        found = _HOST_PORT.fullmatch(host)
+        name = found.group(1) if found else ""
+    try:
+        return _NOWHERE.fullmatch(name) is not None or ipaddress.ip_address(name.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _goes_nowhere(login) -> bool:
+    """Does this link's login (a find of linkpasswords.RULE) lead to no real
+    host? Every host the link names must be such a one: before its path, and
+    in every setting whose name says host (`?host=`, `&alt_hosts=`; the value
+    of `ssl_check_hostname=false` is no host either)."""
+    hosts = _HOSTS.match(login.after)
+    if not hosts or _GOES_ON.match(login.after, hosts.end()) or not all(map(_no_real_host, hosts.group(0).rstrip(",").split(","))):
+        return False
+    rest = _LINK_REST.match(login.after, hosts.end()).group(0)
+    if "@" in rest or _ESCAPED_SETTING.search(rest):
+        return False
+    for setting in _HOST_SETTING.finditer(rest):
+        value = _VALUE.match(rest, setting.end())
+        if not value or _GOES_ON.match(rest, value.end()):
+            return False
+        if not all(_NO_HOST.fullmatch(host) or _no_real_host(host) for host in urllib.parse.unquote(value.group(0)).rstrip(",").split(",")):
+            return False
+    return True
+
+
+def _outside_logins(text: str) -> list[str]:
+    """The logins in links that lead, or may lead, to a real host; looked for
+    once more with strings written in two parts put together."""
+    whole = _TWO_LITERALS.sub("", text)
+    return [login.group(0) for view in ((text,) if whole == text else (text, whole)) for login in _LINKS.finditer(view) if not _goes_nowhere(login)]
+
+
+def change_secrets(text: str) -> list[str]:
+    """The `secret_strings` that refuse a change. A password written out in a
+    link does not when the link leads to no real host
+    (`postgres://postgres:postgres@localhost/test`): that is how tests, compose
+    files and CI settings are written. A token of a known shape does, on any
+    host; and text that is shown or kept is redacted all the same."""
+    text = text or ""
+    known = [match.group(0) for pattern in (*_GITHUB_TOKENS, *(p for p, _ in _OTHER_SECRETS if p is not _LINKS)) for match in pattern.finditer(text)]
+    return known + _outside_logins(text)
+
+
+def _added(diff: str) -> str:
+    return "\n".join(line[1:] for line in (diff or "").split("\n") if line.startswith("+") and not line.startswith("+++"))
+
+
+def written_out_logins(diff: str) -> str:
+    """For the refusal of a change: which added lines hold a link with its
+    password written out, and what to write instead; '' for none. Never the
+    text itself."""
+    places, path, number, in_hunk = [], "", 0, False
+    for line in (diff or "").split("\n"):
+        if line.startswith("diff --git "):
+            path, in_hunk = "", False
+        elif line.startswith("+++ ") and not in_hunk:
+            path = line[4:].strip().removeprefix("b/")
+        elif line.startswith("@@"):
+            start = re.match(r"@@ -[0-9,]+ \+([0-9]+)", line)
+            number, in_hunk = int(start.group(1)) if start else 0, True
+        elif in_hunk and line[:1] in "+ ":
+            if line.startswith("+") and _outside_logins(line[1:]):
+                places.append(f"line {number} of {path[-100:]}" if not has_secret_shape(path) else f"line {number}")
+            number += 1
+    if not places:
+        if not _outside_logins(_added(diff)):
+            return ""
+        places.append("a string over two lines")
+    more = f" (and {len(places) - 1} more)" if len(places) > 1 else ""
+    return f": {places[0]}{more} has a link with its password or token written out. Write a name in its place, such as ${{DB_PASSWORD}}, or use a host like localhost"
+
+
 def diff_secrets(diff: str) -> tuple[bool, list[set]]:
     """Where a diff holds credential-shaped strings: (is one on an added line
     or in a file header, and per file of the diff, in order, the strings that
     stand only on lines the change did not add: context, removed lines, hunk
-    headers)."""
-    added_hit = False
+    headers). Which strings count: `change_secrets`."""
+    # A link written in two parts may stand on two added lines.
+    added_hit = bool(_outside_logins(_added(diff)))
     per_file: list[set] = []
     in_hunk = False
     for line in (diff or "").split("\n"):
@@ -181,7 +294,7 @@ def diff_secrets(diff: str) -> tuple[bool, list[set]]:
             in_hunk = False
         elif line.startswith("@@"):
             in_hunk = True
-        found = secret_strings(line)
+        found = change_secrets(line)
         if not found:
             continue
         if not per_file or not in_hunk or line.startswith("+"):

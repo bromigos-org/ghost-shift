@@ -41,7 +41,7 @@ def ask(key="q1", anchor=ANCHOR, category="direction", options=None, expires_in=
         "continue": True, **payload,
     }
     return {"type": "request.opened", "session": {"anchor": anchor, "kind": "fleet_task"}, "occurred_at": S.iso(datetime.now(timezone.utc).replace(microsecond=0)),
-            "actor": {"kind": "ghost", "id": "fandroid"}, "source": {"adapter": "ghost", "key": f"run/555.1/{key}"}, "class": "work", "payload": body}
+            "actor": {"kind": "ghost", "id": "builder"}, "source": {"adapter": "ghost", "key": f"run/555.1/{key}"}, "class": "work", "payload": body}
 
 
 RESERVED_OPTIONS = [{"id": "owner", "label": "I'll buy it myself", "effect": "the owner buys the licence", "kind": "owner_does_it"},
@@ -64,14 +64,14 @@ class ConfigTest(unittest.TestCase):
                         "ghosts": {"profile": "ghost", "token_file": "/w/ghosts", "tenants": ["bromigos"]}},
             "readers": {"board": {"profile": "board", "token_file": "/r/board", "tenants": ["bromigos"]},
                         "bridge": {"profile": "bridge", "token_file": "/r/bridge", "tenants": ["bromigos"], "subs": [OWNER]}},
-            "ghost_ids": ["fandroid"], "resolution_key_file": "/k/resolution_key",
+            "ghost_ids": ["builder"], "resolution_key_file": "/k/resolution_key",
         }))
 
     def test_parses(self):
         cfg = S.parse_config(json.dumps(self.base()))
         self.assertEqual([(r.name, r.profile, r.subs) for r in cfg.readers], [("board", "board", ()), ("bridge", "bridge", (OWNER,))])
         self.assertEqual(next(w for w in cfg.writers if w.profile == "bridge").subs, (OWNER,))
-        self.assertEqual((cfg.ghost_ids, cfg.answer_scope, cfg.resolution_key_file), (frozenset({"fandroid"}), "ghosts:answer", "/k/resolution_key"))
+        self.assertEqual((cfg.ghost_ids, cfg.answer_scope, cfg.resolution_key_file), (frozenset({"builder"}), "ghosts:answer", "/k/resolution_key"))
         self.assertEqual(S.parse_config(json.dumps({"tenants": self.base()["tenants"], "writers": {}})).readers, ())
 
     def test_refuses(self):
@@ -119,7 +119,7 @@ class EventShapeTest(unittest.TestCase):
         for store_only in ("request.answered", "request.expired", "session.opened"):
             event = fleet_event(type_=store_only, payload={})
             self.refused(event, "type_not_known", writer="broker")
-        ghost = fleet_event(type_="ghost.assigned", payload={"id": "fandroid", "roster": "public", "assigned_by": "registry", "identity_version": "a" * 40})
+        ghost = fleet_event(type_="ghost.assigned", payload={"id": "builder", "roster": "public", "assigned_by": "registry", "identity_version": "a" * 40})
         self.check(ghost, writer="broker")
         self.refused(fleet_event(type_="ghost.assigned", payload={"roster": "public"}), "ghost_needs_id_and_assigned_by", writer="broker")
 
@@ -226,6 +226,15 @@ class ScopeTest(unittest.TestCase):
 # ------------------------------------------------------------------ with a database
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
+def pass_on(case, request, kind="for_a_person", version=1, **more) -> dict:
+    """The lead's word on a ghost's question: passed on to a person, unless `kind` says otherwise."""
+    headers = {"authorization": f"Bearer {case.tokens['writer_lead_bromigos']}", "session-tenant": "bromigos"}
+    body = {"schema": 1, "request_id": request["request_id"], "version": version, "kind": kind, "why": "A line of why.", **more}
+    status, answer, *_ = case.writer.handle("POST", "/v1/questions/answer", headers, "192.0.2.5", json.dumps(body).encode())
+    case.assertEqual(status, 200, answer)
+    return answer
+
+
 class RequestCase(DatabaseCase):
     def ghost_post(self, events, anchor=ANCHOR, tenant="bromigos"):
         headers = {"authorization": f"Bearer {self.tokens['writer_broker_ghosts']}", "session-tenant": tenant, "session-anchor": anchor}
@@ -267,22 +276,22 @@ class GhostTest(RequestCase):
             payload = {"id": ghost, "roster": "public", "assigned_by": "registry", "identity_version": version, **({"seat": seat} if seat else {})}
             return fleet_event(type_="ghost.assigned", key=key, anchor=anchor, payload=payload)
 
-        status, answer = self.post([assigned("5001/1", "fandroid")])
+        status, answer = self.post([assigned("5001/1", "builder")])
         self.assertEqual(answer["receipts"][0]["status"], "appended", answer)
         self.assertEqual(self.store.session(tenant_of(self.config), session_id)["ghost"],
-                         {"id": "fandroid", "roster": "public", "assigned_by": "registry", "identity_version": "a" * 40})
+                         {"id": "builder", "roster": "public", "assigned_by": "registry", "identity_version": "a" * 40})
         # The same key again: a repeat. Another value: kept, not written.
-        self.assertEqual(self.post([assigned("5001/1", "fandroid")])[1]["receipts"][0]["status"], "duplicate")
-        kept = self.post([assigned("5001/2", "koschei")])[1]["receipts"][0]
-        self.assertEqual((kept["status"], kept["ghost"]), ("kept", "fandroid"))
+        self.assertEqual(self.post([assigned("5001/1", "builder")])[1]["receipts"][0]["status"], "duplicate")
+        kept = self.post([assigned("5001/2", "designer")])[1]["receipts"][0]
+        self.assertEqual((kept["status"], kept["ghost"]), ("kept", "builder"))
         # A review seat: an event, never the session's ghost.
-        self.assertEqual(self.post([assigned("5001/3", "tsarina", seat="gate")])[1]["receipts"][0]["status"], "appended")
-        self.assertEqual(self.store.session(tenant_of(self.config), session_id)["ghost"]["id"], "fandroid")
+        self.assertEqual(self.post([assigned("5001/3", "gatekeeper", seat="gate")])[1]["receipts"][0]["status"], "appended")
+        self.assertEqual(self.store.session(tenant_of(self.config), session_id)["ghost"]["id"], "builder")
         # Not in the public index: refused, at every layer that sees it.
         refused = self.post([assigned("5001/4", "not_a_public_ghost")])[1]["receipts"][0]
         self.assertEqual((refused["status"], refused["reason"]), ("refused", "unknown_ghost"))
         # A correction with a newer identity version is the one way to change it.
-        newer = {"id": "koschei", "roster": "public", "assigned_by": "pin", "identity_version": "b" * 40}
+        newer = {"id": "designer", "roster": "public", "assigned_by": "pin", "identity_version": "b" * 40}
         same_version = dict(newer, identity_version="a" * 40)
         bad = fleet_event(type_="correction", key="5001/5", anchor=anchor, parent_seq=2,
                           payload={"field": "ghost", "value": json.dumps(same_version), "why": "the roster changed"})
@@ -292,6 +301,16 @@ class GhostTest(RequestCase):
         self.assertEqual(self.post([good])[1]["receipts"][0]["status"], "appended")
         status, row = self.get(f"/v1/t/bromigos/sessions/{session_id}")
         self.assertEqual(row["ghost"], newer)
+
+    def test_an_old_roster_id_is_written_as_its_cast_ghost(self):
+        """During the move (docs/ghosts.md, "Moving to the cast") a writer still
+        sending an old roster id gets the cast ghost of its old role."""
+        anchor = "github:42#5002"
+        session_id = ids.session_id(ids.tenant_id("bromigos"), anchor)
+        payload = {"id": "fandroid", "roster": "public", "assigned_by": "registry", "identity_version": "a" * 40}
+        status, answer = self.post([fleet_event(type_="ghost.assigned", key="5002/1", anchor=anchor, payload=payload)])
+        self.assertEqual(answer["receipts"][0]["status"], "appended", answer)
+        self.assertEqual(self.store.session(tenant_of(self.config), session_id)["ghost"]["id"], "builder")
 
 
 class RequestLifecycleTest(RequestCase):
@@ -341,6 +360,44 @@ class RequestLifecycleTest(RequestCase):
         self.assertEqual(self.writer.handle("GET", "/v1/ghost/inbox", relay, "x")[0], 403)
         self.assertEqual(self.writer.handle("GET", "/v1/resolutions", {**headers, "session-tenant": "bromigos"}, "x")[0], 403)
 
+    def test_a_note_is_at_most_what_the_tool_says_and_a_longer_one_is_told_so(self):
+        """2026-12-17: `answer_request` takes 500 characters; the store refused about 470 with a bare 400."""
+        ref = self.open_request("note-length", anchor="github:42#4811")["request_id"]
+
+        def send(note):
+            body = {"schema": 1, "version": 1, "choice": "house", "note": note, "answer_key": os.urandom(16).hex(), "device": {"id": "x", "surface": "cli"}}
+            return self.reader.handle("POST", f"/v1/t/bromigos/requests/{ref}/answer", {"authorization": f"Bearer {KEYS.token(sub=OWNER, scp=ANSWER)}"},
+                                      "192.0.2.2", json.dumps(body).encode())[:2]
+        status, answer = send("word " * 101 + "end")
+        self.assertEqual((status, answer["error"]["code"]), (400, "note_too_long"))
+        self.assertEqual(answer["error"]["message"], "a note is at most 500 characters; this one is 508")
+        note = ("word " * 100)[:499] + "s"
+        self.assertEqual(send(note)[0], 200)
+        with self.store.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, tenant_of(self.config).id)
+            (kept,) = conn.execute("SELECT payload->>'note' FROM event WHERE tenant_id = %s AND type = 'request.answered' ORDER BY tenant_seq DESC LIMIT 1",
+                                   (tenant_of(self.config).id,)).fetchone()
+        self.assertEqual(kept, note, "whole, to the lead")
+
+    def test_every_refusal_of_an_answer_says_why(self):
+        ref = self.open_request("refusals", anchor="github:42#4812")["request_id"]
+        good = {"schema": 1, "version": 1, "choice": "house", "note": None, "answer_key": "a" * 32, "device": {"id": "x", "surface": "cli"}}
+
+        def send(body, sub=OWNER, at=ref):
+            return self.reader.handle("POST", f"/v1/t/bromigos/requests/{at}/answer", {"authorization": f"Bearer {KEYS.token(sub=sub, scp=ANSWER)}"},
+                                      "192.0.2.2", json.dumps(body).encode())[:2]
+        for body, field in ((dict(good, version=0), "version"), (dict(good, choice="No such!"), "choice"), (dict(good, note=7), "note"), (dict(good, note="x" * 501), "note"),
+                            (dict(good, answer_key="k"), "answer_key"), (dict(good, device={"id": "a b", "surface": "cli"}), "device"), (dict(good, choices=[]), "choices"),
+                            (dict(good, more=1), "more")):
+            status, answer = send(body)
+            self.assertEqual((status, answer["field"]), (400, field), answer)
+            self.assertGreater(len(answer["say"]), 15)
+        self.assertEqual(send(dict(good, note="x" * 501))[1]["limit"], 500)
+        for status, body, sub, at in ((400, dict(good, choice="nothing"), OWNER, ref), (409, dict(good, version=9), OWNER, ref), (404, good, OWNER, "Q-99999")):
+            got, answer = send(body, sub, at)
+            self.assertEqual((got, answer["say"].endswith(".")), (status, True), answer)
+        self.assertEqual(send(good)[0], 200, "and a good one is taken")
+
     def test_answer_signed_repeated_raced_and_refused(self):
         req = self.open_request("answer-1")
         ref = req["short_id"]
@@ -388,6 +445,35 @@ class RequestLifecycleTest(RequestCase):
             winner = next(body for status, body in results if status == 200)
             self.assertEqual(loser["resolution"]["choice"], winner["resolution"]["choice"])
             self.assertEqual(len(self.events_of(req["session_id"], "request.answered")), 1)
+
+    def test_a_revision_takes_a_fresh_expiry_even_once_its_first_one_has_passed(self):
+        # Asked six days ago with its expiry already past (the clock has not run): a revision sets a new expiry
+        # by the rule for a new request, up to 7 days from now, not from when it was first asked.
+        req = self.open_request("fresh-1")
+        conn = self.connect()
+        try:
+            with conn.transaction():
+                S.as_tenant(conn, ids.tenant_id("bromigos"))
+                conn.execute("UPDATE request SET created_at = now() - interval '6 days', expires_at = now() - interval '1 second' "
+                             "WHERE tenant_id = %s AND id = %s", (ids.tenant_id("bromigos"), req["request_id"]))
+        finally:
+            conn.close()
+        fresh = S.iso((datetime.now(timezone.utc) + timedelta(seconds=S.MAX_REQUEST_SECONDS - 3600)).replace(microsecond=0))
+        revised = ask(key="fresh-1-v2")
+        revised["type"] = "request.revised"
+        revised["payload"] = {"request_id": req["request_id"], "question": "Which track, now that the cut is shorter?", "expires_at": fresh}
+        receipt = self.ghost_post([revised])[1]["receipts"][0]
+        self.assertEqual(receipt["status"], "appended", receipt)
+        shown = self.get(f"/v1/t/bromigos/requests/{req['short_id']}")[1]
+        self.assertEqual((shown["version"], shown["state"]), (2, "open"))
+        self.assertEqual(S.parse_time(shown["expires_at"]), S.parse_time(fresh))
+        self.assertEqual(S.Clock(self.store, self.connect, log=lambda **f: None).tick()["expired"], 0, "not expired: its new time is ahead")
+        # Still no further ahead than a new request may be.
+        beyond = ask(key="fresh-1-v3")
+        beyond["type"] = "request.revised"
+        beyond["payload"] = {"request_id": req["request_id"], "question": "Which track, now?",
+                             "expires_at": S.iso((datetime.now(timezone.utc) + timedelta(seconds=S.MAX_REQUEST_SECONDS + 3600)).replace(microsecond=0))}
+        self.assertEqual(self.ghost_post([beyond])[1]["receipts"][0]["reason"], "request_expiry_not_valid")
 
     def test_revision_withdrawal_and_expiry(self):
         req = self.open_request("rev-1")
@@ -541,8 +627,9 @@ class NoticeTest(RequestCase):
         for sub in (OWNER, COFOUNDER):
             last = [n for n in self.notices(sub, start[sub]) if n["request_id"] == req["request_id"]][-1]
             self.assertEqual(last["action"], "retract", sub)
-        # A member looking at a screen gets a card.
+        # A member looking at a screen gets a card, once the lead passed the question on.
         ordinary = self.open_request("notice-2", anchor=anchor)
+        pass_on(self, ordinary)
         maker.process(tenant_of(self.config))
         (card,) = [n for n in self.notices(MEMBER, start[MEMBER]) if n["request_id"] == ordinary["request_id"]]
         self.assertEqual(card["deliver"], "card")
@@ -569,6 +656,7 @@ class NoticeTest(RequestCase):
                       "and the open request stays")
         # A notice read already makes none.
         third = self.open_request("notice-3", anchor="github:42#4801")
+        pass_on(self, third)
         self.put(f"/v1/t/bromigos/sessions/{third['session_id']}/seen", {"seq": 99}, sub=MEMBER)
         maker.process(tenant_of(self.config))
         self.assertEqual([n for n in self.notices(MEMBER, start[MEMBER]) if n["request_id"] == third["request_id"]], [])
@@ -582,6 +670,7 @@ class NoticeTest(RequestCase):
         maker = self.make()
         self.put("/v1/me/notify", {"tenants": {"bromigos": {"quiet": {"from": "00:00", "to": "23:59", "tz": "UTC"}}}}, sub=OWNER)
         req = self.open_request("hold-1", anchor="github:42#4900")
+        pass_on(self, req)
         maker.process(tenant_of(self.config))
         (held,) = [n for n in self.notices() if n["request_id"] == req["request_id"]]
         self.assertEqual(held["deliver"], "held")

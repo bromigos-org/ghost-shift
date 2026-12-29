@@ -1,4 +1,4 @@
-"""The company's icon (docs/sessions.md, "The company's icon"; EXAMPLE-797):
+"""The company's icon (docs/sessions.md, "The company's icon"):
 an owner sets it (a PNG, WebP or JPEG, its bytes held to its type, at most
 256 KiB) or takes it off; members read it as {content_type, data, updated_at,
 etag}, with If-None-Match answered 304; none set is 404 (screens draw the

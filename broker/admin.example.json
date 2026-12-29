@@ -6,7 +6,8 @@
   "connections": {
     "studio": {"auth": "token", "mcp_url": "https://studio.example/mcp"},
     "studio_cli": {"auth": "token", "api_url": "https://api.studio.example"},
-    "calendar": {"scopes": ["marketing.drafts.create"]}
+    "calendar": {"scopes": ["marketing.drafts.create"]},
+    "analytics": {"auth": "google", "property": "412345678"}
   },
   "time_zone": "America/Los_Angeles",
   "acts_switch": "off",
@@ -19,7 +20,9 @@
   },
   "queries": [
     {"name": "comment_trends", "tool": "get_comment_trends", "arguments": {"days": 14},
-     "shape": {"keys": ["days", "date", "comments", "replies", "total"], "dimensions": {"platform": ["instagram", "tiktok"]}, "max_items": 400}}
+     "shape": {"keys": ["days", "date", "comments", "replies", "total"], "dimensions": {"platform": ["instagram", "tiktok"]}, "max_items": 400}},
+    {"name": "ga_channels", "via": "ga4", "connection": "analytics",
+     "report": {"dimensions": ["date", "sessionDefaultChannelGroup"], "metrics": ["sessions", "activeUsers"], "days": 28, "limit": 200}}
   ],
   "acts": [
     {"name": "make_video", "tool": "generate_video", "connection": "studio",

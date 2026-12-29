@@ -65,6 +65,40 @@ def ghost(gid):
 
 # ------------------------------------------------------------------ no database
 
+class TrackerReadTest(unittest.TestCase):
+    def test_module_groups(self):
+        tenant = S.Tenant("bromigos", ids.tenant_id("bromigos"), (), dict(S.DEFAULT_RETENTION))
+        relay = S.Writer("broker", "relay", "/w", ("bromigos",))
+        found = {"item": [], "cycle": [], "module": []}
+        for raw in (
+            event("tracker.module", {"module": MODULE, "name": "Command Center", "lead": nick(),
+                                     "status": "in-progress", "start": "2026-12-01", "target": "2026-12-31"}),
+            item(modules=[MODULE]),
+            item(ITEM2, "ACME-8", assignees=[nick()]),
+            item(ITEM3, "ACME-9", group="completed", modules=[MODULE]),
+            item(ITEM4, "OTHER-1", project="OTHER", modules=[MODULE]),
+        ):
+            # Validate with the real event writer before making the projection record.
+            S.check_event(raw, tenant, relay)
+            found[raw["type"].split(".")[1]].append({**K.record_of(raw["payload"]), "session_id": "ses_x"})
+
+        answer = K.tracker(tenant.slug, found, [], (), None, True)
+        module, unassigned = answer["module_groups"]
+        self.assertEqual(
+            {key: module[key] for key in ("company", "id", "name", "owner", "status", "start", "target")},
+            {"company": "bromigos", "id": MODULE, "name": "Command Center", "owner": nick(),
+             "status": "in-progress", "start": "2026-12-01", "target": "2026-12-31"},
+        )
+        self.assertEqual(module["items"], [answer["items"][0]])
+        self.assertEqual((unassigned["company"], unassigned["id"], unassigned["name"]), ("bromigos", None, "No module"))
+        self.assertEqual([card["ref"] for card in unassigned["items"]], ["ACME-8", "OTHER-1"])
+
+        filtered = K.tracker(tenant.slug, found, [], (), "Nick", True)
+        self.assertEqual([group["items"] for group in filtered["module_groups"]], [filtered["items"]])
+        all_items = K.tracker(tenant.slug, found, [], (), None, False)
+        self.assertEqual([card["ref"] for card in all_items["module_groups"][0]["items"]], ["ACME-7", "ACME-9"])
+
+
 class TrackerCheckTest(unittest.TestCase):
     def setUp(self):
         self.tenant = S.Tenant("bromigos", ids.tenant_id("bromigos"), (), dict(S.DEFAULT_RETENTION))
@@ -123,6 +157,29 @@ class TrackerCheckTest(unittest.TestCase):
         raw = item()
         del raw["payload"]["pass"]
         self.assertEqual(check(raw), "tracker_needs_a_pass")
+
+    def test_the_day_it_was_filed_is_on_its_card(self):
+        S.check_event(item(filed="2026-12-08"), self.tenant, self.relay)
+        with self.assertRaises(S.Invalid):
+            S.check_event(item(filed="last week"), self.tenant, self.relay)
+        self.assertEqual([K._card("bromigos", {**raw["payload"], "session_id": None}, {})["filed"] for raw in (item(filed="2026-12-08"), item())], ["2026-12-08", None])
+
+    def test_a_parents_parts_on_its_card(self):
+        """GS-909: "2 of 4 parts done" on the parent's card; a count that
+        cannot be is refused."""
+        ghosts = frozenset()
+
+        def check(raw):
+            return K.check_payload(raw["type"], raw["payload"], raw["session"]["anchor"], raw["source"]["key"], ghosts)
+
+        self.assertIsNone(check(item(parts={"total": 4, "done": 2})))
+        self.assertEqual(check(item(parts={"total": 2, "done": 3})), "tracker_count_not_valid")
+        self.assertEqual(check(item(parts={"total": 2})), "tracker_count_not_valid")
+        S.check_event(item(parts={"total": 4, "done": 2}), self.tenant, self.relay)
+        card = K._card("bromigos", {**item(parts={"total": 4, "done": 2})["payload"], "session_id": None}, {})
+        self.assertEqual(card["parts"], {"total": 4, "done": 2, "line": "2 of 4 parts done"})
+        self.assertEqual(K.parts_card({"total": 1, "done": 1})["line"], "1 of 1 part done")
+        self.assertIsNone(K._card("bromigos", {**item()["payload"], "session_id": None}, {})["parts"], "no sub-items: nothing said")
 
     def test_tracker_names_in_the_configuration(self):
         cfg = S.parse_config(json.dumps({"tenants": {"bromigos": {"members": [{"sub": OWNER, "role": "owner", "tracker_names": ["Nick", "nick"]}]}},
@@ -206,6 +263,21 @@ class TriageTest(unittest.TestCase):
                          [("ACME-12", "tracker_item"), ("ACME-9", "tracker_item"), ("ACME-10", "tracker_item")], "started is now, not next")
         self.assertEqual(K.later_count(found), 2)
 
+    def test_next_is_the_ticks_own_order_with_its_reason(self):
+        """docs/sessions.md, "This first, not now"."""
+        found = self.found({"ref": "ACME-9", "group": "unstarted", "labels": ["queued"], "priority": "none"},
+                           {"ref": "ACME-12", "group": "backlog", "labels": ["queued"], "priority": "high"},
+                           {"ref": "ACME-10", "group": "unstarted", "labels": ["agent-ready"], "priority": "none"},
+                           {"ref": "ACME-11", "group": "unstarted", "labels": ["queued", "This-First"], "priority": "none"},
+                           {"ref": "ACME-13", "group": "unstarted", "labels": ["queued", "not-now"], "priority": "urgent"},
+                           {"ref": "ACME-14", "group": "started", "labels": [], "priority": "none"})
+        said = {"ACME-10": (0, "Next because the owner asked for it."), "ACME-9": (1, "Next because another ticket waits on it."), "ACME-13": (2, "x"), "ACME-14": (3, "x")}
+        self.assertEqual([(c["ref"], c["why_next"]) for c in K.next_up("bromigos", found, said)],
+                         [("ACME-11", None), ("ACME-10", "Next because the owner asked for it."), ("ACME-9", "Next because another ticket waits on it."), ("ACME-12", None)])
+        self.assertEqual(K.later_count(found, said), 1, "what a founder put off waits in later, and what comes next is not later")
+        self.assertEqual(K.said_of({"complete": True, "next": None}), K.said_of({"complete": True}), "a pass from before it compares as it did")
+        self.assertNotEqual(K.said_of({"complete": True, "next": []}), K.said_of({"complete": True}), "nothing comes next is said too")
+
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
 class TrackerTest(DatabaseCase):
@@ -244,6 +316,21 @@ class TrackerTest(DatabaseCase):
             *extra,
             event("tracker.synced", {"complete": True, "items": 4 + len(extra), "cycles": 1, "modules": 1, "timezone": PT}, pass_=pass_, project=project),
         ]
+
+    def test_the_pass_says_what_comes_next_and_the_command_center_shows_it(self):
+        P = "COMES"
+        queued = [item(f"55555555-5555-4555-8555-55555555555{n}", f"COMES-{n}", f"Keep line {n}", "unstarted", labels=["queued"], project=P) for n in (1, 2)]
+        said = [{"ref": "COMES-2", "why": "Next because the owner asked for it."}]
+        counts = {"complete": True, "items": 2, "cycles": 0, "modules": 0, "timezone": PT}
+        sent = self.receipts([*queued, event("tracker.synced", {**counts, "next": said}, project=P)])
+        self.assertEqual([r["status"] for r in sent], ["appended"] * 3, sent)
+        shown = lambda: [(c["ref"], c["why_next"]) for c in self.get("/v1/command?companies=bromigos")[1]["next"] if c["project"] == P]  # noqa: E731
+        self.assertEqual(shown(), [("COMES-2", "Next because the owner asked for it."), ("COMES-1", None)])
+        again = [item(q["payload"]["item"], q["payload"]["ref"], q["payload"]["title"], "unstarted", labels=["queued"], project=P, pass_="pass-2") for q in queued]
+        sent = self.receipts([*again, event("tracker.synced", {**counts, "next": said}, project=P, pass_="pass-2")])
+        self.assertEqual([r["status"] for r in sent], ["unchanged"] * 3, "the same order again is not written again")
+        self.receipts([event("tracker.synced", {**counts, "complete": False}, project=P, pass_="pass-3")])
+        self.assertEqual(shown(), [("COMES-1", None), ("COMES-2", None)], "a tick that says none: by priority and age")
 
     def test_ingest_unchanged_and_removed(self):
         P = "LIFE"
@@ -342,6 +429,11 @@ class TrackerTest(DatabaseCase):
         tracked = self.get("/v1/tracker?companies=bromigos")[1]
         self.assertEqual(tracked["modules"][0]["percent"], 25)
         self.assertEqual(tracked["cycles"][0]["percent"], 42)
+        grouped, unassigned = tracked["module_groups"]
+        self.assertEqual((grouped["company"], grouped["name"], grouped["owner"]), ("bromigos", "Command Center", nick()))
+        self.assertEqual([i["ref"] for i in grouped["items"]], ["ACME-7"])
+        self.assertEqual((unassigned["company"], unassigned["id"]), ("bromigos", None))
+        self.assertEqual(unassigned["items"], [i for i in tracked["items"] if not i["modules"]])
         self.assertEqual([i["ref"] for i in self.get("/v1/tracker?assignee=ghost:koschei")[1]["items"]], ["ACME-9"])
         self.assertEqual({i["ref"] for i in self.get("/v1/tracker?assignee=me")[1]["items"]}, {"ACME-7", "ACME-8"})
         self.assertEqual(self.get("/v1/tracker?open=maybe")[0], 400)
@@ -350,6 +442,73 @@ class TrackerTest(DatabaseCase):
         self.assertEqual((status, len(board["modules"])), (200, 1))
         status, board = self.svc("/v1/svc/command")
         self.assertEqual([n["kind"] for n in board["needs_you"] if n["kind"] in ("tracker_due", "intake")], ["intake"], "no one's items on the service port")
+
+    def test_a_key_used_every_pass_is_never_refused(self):
+        """2026-12-16: an index cut at its cap closed every pass with the same
+        counts, so with the same key, while each pass removed something; after
+        100 events on it the store answered `conflict` to every one more, and
+        the list stood still for six hours. However long the chain, the next
+        one is kept, and any of them sent again is a duplicate."""
+        P = "LONG"
+        closes, receipts = [], []
+        for n in range(130):
+            close = event("tracker.synced", {"complete": True, "items": 1, "cycles": 0, "modules": 0}, pass_=f"long-{n}", project=P)
+            found = self.receipts([item(f"66666666-6666-4666-8666-{n:012x}", f"LONG-{n + 1}", "Comes and goes", pass_=f"long-{n}", project=P),
+                                   json.loads(json.dumps(close))])
+            closes.append(close)
+            receipts.append(found[1])
+        key = closes[0]["source"]["key"]
+        self.assertEqual({c["source"]["key"] for c in closes}, {key}, "one key, as the tick sent it")
+        self.assertEqual([r["status"] for r in receipts], ["appended"] * 130)
+        self.assertEqual([i["ref"] for i in self.get("/v1/tracker")[1]["items"] if i["project"] == P], ["LONG-130"], "the last pass is the list")
+        for n in (0, 1, 60, 99, 100, 101, 128):
+            again = self.receipts([json.loads(json.dumps(closes[n]))])[0]
+            self.assertEqual((again["status"], again.get("seq"), again.get("event_id")), ("duplicate", receipts[n]["seq"], receipts[n]["event_id"]), n)
+        self.assertEqual([i["ref"] for i in self.get("/v1/tracker")[1]["items"] if i["project"] == P], ["LONG-130"], "a resend changes nothing")
+        # Keyed as it always was: each after the one before.
+        with self.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, self.bromigos.id)
+            keys = [k for (k,) in conn.execute("SELECT source_key FROM event WHERE tenant_id = %s AND starts_with(source_key, %s) ORDER BY seq",
+                                               (self.bromigos.id, key)).fetchall()]
+        self.assertEqual(keys, [key] + [f"{key}#{r['seq']}" for r in receipts[:-1]])
+
+    def test_how_old_each_list_is(self):
+        """`age_minutes`, its words and `stale` (over 30 minutes) come from the
+        store, so no screen does its own clock maths."""
+        now = datetime(2026, 12, 17, 3, 24, tzinfo=UTC)
+        for minutes, age, stale in ((0, "0 minutes", False), (1, "1 minute", False), (30, "30 minutes", False), (31, "31 minutes", True), (60, "1 hour", True),
+                                    (361, "6 hours", True), (47 * 60, "47 hours", True), (72 * 60, "3 days", True)):
+            self.assertEqual(K.list_age(now - timedelta(minutes=minutes), now), {"age_minutes": minutes, "age": age, "stale": stale})
+        self.assertEqual(K.list_age(now + timedelta(minutes=2), now)["age_minutes"], 0, "a clock a little ahead is not a negative age")
+        self.assertEqual(K.list_age(None, now), {"age_minutes": None, "age": None, "stale": False})
+        self.receipts(self.roadmap())
+        [fresh] = [p for p in self.get("/v1/tracker?companies=bromigos")[1]["projects"] if p["project"] == "ACME"]
+        self.assertEqual((fresh["age_minutes"], fresh["stale"]), (0, False))
+        with self.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, self.bromigos.id)
+            conn.execute("UPDATE tracker_project SET synced_at = now() - interval '6 hours 2 minutes' WHERE tenant_id = %s", (self.bromigos.id,))
+        [old] = [p for p in self.get("/v1/tracker?companies=bromigos")[1]["projects"] if p["project"] == "ACME"]
+        self.assertEqual((old["age_minutes"], old["age"], old["stale"]), (362, "6 hours", True))
+        line = {k: old[k] for k in ("company", "tracker", "project", "synced_at", "age_minutes", "age", "stale")}
+        for path in ("/v1/command?companies=bromigos", "/v1/command?companies=bromigos&view=counts", "/v1/crew?companies=bromigos",
+                     f"/v1/calendar?companies=bromigos&from={day(0)}T00:00:00Z&to={day(7)}T00:00:00Z"):
+            status, answer = self.get(path)
+            self.assertEqual(status, 200, (path, answer))
+            self.assertEqual([t for t in answer["ticket_lists"] if t["project"] == "ACME"], [line], path)
+
+    def test_the_waiting_line_says_why_the_system_starts_fewer_of_its_own(self):
+        """The merge-share guard's sentence (fleet.tick `self_starts`), from the newest tick alone."""
+        now, words = datetime.now(UTC), "The system starts fewer tickets of its own for now: 5 of 100 starts ended in a merge."
+
+        def tick(run, minutes, **over):
+            at = (now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"type": "fleet.tick", "session": {"anchor": "wakes:engine", "kind": "wakes"}, "occurred_at": at, "actor": {"kind": "system", "id": "tick"},
+                    "source": {"adapter": "wakes", "key": f"wakes/tick/{run}/fleet"}, "class": "index",
+                    "payload": {"run_id": run, "at": at, "ok": True, "slots": {"in_use": 1, "capacity": 24}, **over}}
+        self.receipts([tick(7001, 30, self_starts=words)])
+        self.assertTrue((self.get("/v1/command?companies=bromigos")[1]["waiting_line"] or "").startswith(words))
+        self.receipts([tick(7002, 10)])
+        self.assertNotIn(words, self.get("/v1/command?companies=bromigos")[1]["waiting_line"] or "", "a tick that no longer says it ends it")
 
     def test_a_parked_item_is_no_ones_to_decide(self):
         """1 Dec 2026: eleven items parked on another ticket were counted as
@@ -381,14 +540,22 @@ class TrackerTest(DatabaseCase):
             conn.execute("SELECT set_config('app.tenant', '', true)")
             self.assertEqual(conn.execute("SELECT count(*) FROM tracker_entry").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM tracker_project").fetchone()[0], 0)
+        self.receipts(self.roadmap())
         mine = self.get("/v1/tracker")[1]
         self.assertIn(("example-co", "WALL-1"), [(i["company"], i["ref"]) for i in mine["items"]])
+        self.assertEqual(
+            {g["company"]: g["items"] for g in mine["module_groups"] if g["id"] is None},
+            {company: [i for i in mine["items"] if i["company"] == company and not i["modules"]]
+             for company in ("bromigos", "example-co")},
+        )
         member = self.get("/v1/tracker?companies=example-co,bromigos", token=KEYS.token(sub=MEMBER))[1]
         self.assertNotIn("WALL-1", [i["ref"] for i in member["items"]])
+        self.assertEqual({g["company"] for g in member["module_groups"]}, {"bromigos"})
         outsider = self.get("/v1/tracker", token=KEYS.token(sub=OUTSIDER))[1]
         self.assertEqual([i["ref"] for i in outsider["items"]], ["WALL-1"])
         status, board = self.svc("/v1/svc/tracker")
         self.assertNotIn("WALL-1", [i["ref"] for i in board["items"]])
+        self.assertEqual({g["company"] for g in board["module_groups"]}, {"bromigos"})
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ Bromigos tickets, each refused only after a model had run, often several
 times. The eight colour themes (bromigOS#310 to #319) all stopped on one test
 that counts the shipped worlds; the replay below costs one run, not eight."""
 
+import dataclasses
 import unittest
 
 import fake_github as fx
@@ -44,7 +45,18 @@ class TheRules(unittest.TestCase):
             self.assertTrue(why, path)
             self.assertEqual(can, openable, path)
         self.assertEqual(preflight.guarded("src/parser.py", "app", CONTROL), ("", False))
-        self.assertEqual(preflight.guarded("broker/broker.py", CONTROL, CONTROL)[1], False, "closed: no line opens it")
+        why, openable = preflight.guarded("broker/broker.py", CONTROL, CONTROL)
+        self.assertTrue(openable, "closed: its exact name opens it (2026-12-22)")
+        self.assertIn("it needs two approvals of different model families", why)
+        exists = lambda path: True  # noqa: E731
+        self.assertEqual(len(preflight.named("Change broker/broker.py.", CONTROL, CONTROL, exists, opened=("broker/**",))), 1, "a pattern opens no closed file")
+        self.assertEqual(preflight.named("Change broker/broker.py.", CONTROL, CONTROL, exists, opened=("broker/broker.py",)), [])
+        for path in ("prompts/house-rules.md", "AGENTS.md"):
+            why, openable = preflight.guarded(path, CONTROL, CONTROL)
+            self.assertTrue(openable, path)
+            self.assertIn("only a person's own", why, path)
+        for path in (".github/workflows/ci.yml", ".github/CODEOWNERS", ".forgejo/x.yml"):
+            self.assertFalse(preflight.guarded(path, CONTROL, CONTROL)[1], path)
         self.assertEqual(preflight.guarded("scripts/agentlib/planner.py", CONTROL, CONTROL)[1], True, "gated: the ticket's line opens it")
         self.assertEqual(preflight.guarded("scripts/agentlib/planner.py", "app", CONTROL), ("", False), "only in the control repository")
 
@@ -53,6 +65,21 @@ class TheRules(unittest.TestCase):
         text = "Extend tests/test_parser.py and add tests/test_new.py for the empty file."
         self.assertEqual([b["path"] for b in preflight.named(text, "app", CONTROL, exists)], ["tests/test_parser.py"])
         self.assertEqual(preflight.named(text, "app", CONTROL, exists, opened=("tests/test_parser.py",)), [], "a counted line opens it")
+
+    def test_a_protected_file_named_by_a_shortened_path_is_held_by_its_full_path(self):
+        """brodec#745, 2026-12-09: the ticket named crates/brodec-warden/tests/media_e2e.rs;
+        the file is engine/crates/... A run wrote for 47 minutes and the checks refused it."""
+        tree = TREE + ["engine/crates/brodec-warden/tests/media_e2e.rs", "engine/crates/brodec-engine/src/branding.rs"]
+        exists = lambda path: path in tree  # noqa: E731
+        text = ("Files: engine/crates/brodec-engine/src/branding.rs (faction_set_branding), a test in "
+                "crates/brodec-warden/tests/media_e2e.rs")
+        (held,) = preflight.named(text, "brodec", CONTROL, exists, tree=tree)
+        self.assertEqual((held["path"], held["openable"]), ("engine/crates/brodec-warden/tests/media_e2e.rs", True))
+        self.assertIn("names it as `crates/brodec-warden/tests/media_e2e.rs`", held["why"])
+        self.assertEqual(preflight.named(text, "brodec", CONTROL, exists, opened=("engine/crates/brodec-warden/tests/media_e2e.rs",),
+                                         tree=tree), [], "its full path in a counted line opens it")
+        self.assertEqual(preflight.named(text, "brodec", CONTROL, exists), [], "no file list: not held, as before")
+        self.assertEqual(preflight.named("Add tests/test_new.py.", "app", CONTROL, exists, tree=tree), [], "a new file is free")
 
     def test_the_work_runs_refusals_name_their_files(self):
         reasons = ["it changes an existing test file (new test files are fine): desktop/tests/test_ghostui.py. That is read-only unless the issue has "
@@ -100,6 +127,18 @@ class Planned(unittest.TestCase):
         self.gh.comment_map[("app", 7)] = [fx.comment(note["comment"], user=fx.BOT)]
         self.assertEqual(actions(plan(self.gh), "note"), [])
 
+    def test_a_test_named_by_a_shortened_path_is_held_before_its_first_start(self):
+        self.gh.trees = {"app": TREE + ["engine/tests/test_media.py"]}
+        self.issue(7, "Fix the parser in src/parser.py, with a test in tests/test_media.py.")
+        p = plan(self.gh)
+        self.assertEqual(actions(p, "work"), [], "no run is spent on an edit the checks would refuse")
+        (wait,) = waits(p, 7)
+        self.assertEqual(wait["kind"], preflight.WAIT_KIND)
+        self.assertIn("engine/tests/test_media.py", actions(p, "note")[0]["comment"])
+        # Two files end that way: which one is meant cannot be told, so nothing is held.
+        self.gh.trees = {"app": TREE + ["engine/tests/test_media.py", "web/tests/test_media.py"]}
+        self.assertEqual([a["issue"] for a in actions(plan(self.gh), "work")], [7])
+
     def test_a_counted_line_lets_it_start(self):
         self.issue(7, "Raise the timeout in pytest.ini.\n\nagent-may-edit: pytest.ini")
         self.assertEqual(len(actions(plan(self.gh), "work")), 1)
@@ -113,6 +152,13 @@ class Planned(unittest.TestCase):
         self.assertEqual(actions(p, "work"), [])
         self.assertIn("No line opens this file", actions(p, "note")[0]["comment"])
 
+    def test_a_forge_workflow_is_never_opened_either(self):
+        # The lab forge's own workflows (#2862) run on its runners as GitHub's do on GitHub's.
+        for path in (".forgejo/workflows/lab-checks.yml", "./.Forgejo/Workflows/x.yml", ".forgejo/workflows"):
+            why, opens = preflight.guarded(path, "app", "agents")
+            self.assertIn("workflow file", why, path)
+            self.assertFalse(opens, path)
+
     def test_after_a_check_refusal_there_is_no_second_start(self):
         self.issue(7, "Fix the parser.", labels=("agent-ready",))
         self.gh.run_ledger(fx.started("app", 7))
@@ -123,6 +169,46 @@ class Planned(unittest.TestCase):
         self.assertEqual(actions(p, "work"), [], "not starts two to four of the same thing")
         self.assertEqual(waits(p, 7)[0]["kind"], preflight.WAIT_KIND)
         self.assertIn("A run was refused by the checks", actions(p, "note")[0]["comment"])
+
+    def test_a_refusal_counts_for_a_ticket_vector_narrowed_too(self):
+        """24 Dec 2026: control#5364 was refused scripts/work.py twice and control#5741 one test file four times in a row. VECTOR had narrowed
+        both, a verdict is then read by the "Done when" it was given for, and a refusal by the checks names none."""
+        from unittest import mock
+
+        from agentlib import effectivescope, planner
+
+        self.issue(7, "Fix the parser.", labels=("agent-ready",))
+        self.gh.run_ledger(fx.started("app", 7))
+        refused = fx.ledger("app", 7, fx.SHA, "request_changes", "high", error="checks", reasons=(
+            "it changes an existing test file (new test files are fine): tests/test_parser.py. That is read-only unless the issue has a line "
+            "`agent-may-edit: <that path>`",))
+        self.gh.state_issue("Reviews", 2, [refused])
+        narrowed = mock.Mock(spec=effectivescope.Scope, digest="a" * 64)
+        with mock.patch.object(planner._Planner, "verdict_scope", return_value=({}, narrowed)):
+            p = plan(self.gh)
+        self.assertEqual(actions(p, "work"), [])
+        self.assertEqual(waits(p, 7)[0]["kind"], preflight.WAIT_KIND)
+        # One from before its start label, so before the narrower words: it says nothing of the next run.
+        self.gh.state_issue("Reviews", 2, [dict(refused, created_at=fx.ago(days=9))])
+        with mock.patch.object(planner._Planner, "verdict_scope", return_value=({}, narrowed)):
+            self.assertNotIn(preflight.WAIT_KIND, [w["kind"] for w in waits(plan(self.gh), 7)])
+
+    def test_a_test_that_holds_what_the_owner_decides_is_held_when_only_judged_opened_it(self):
+        """agentlib/ownertests.py: a whole file on the list before its first start; one with single tests on it once the checks refused it."""
+        self.gh.trees = {"app": TREE + ["engine/tests/test_media.py"]}
+        text = "Fix the parser in src/parser.py, with a test in tests/test_media.py.\n\nDone when: "
+        for words, tests, tried, starts in (("both cases pass.", None, False, True), ("both cases pass.", (), False, False), ("it says 2 instead of 1.", (), False, True),
+                                            ("both cases pass.", ("A.test_a",), False, True), ("both cases pass.", None, True, True),
+                                            ("both cases pass.", ("A.test_a",), True, False), ("it says 2 instead of 1.", ("A.test_a",), True, True)):
+            self.gh.items["app"].clear()
+            self.issue(7, text + words)
+            if tried:
+                self.gh.run_ledger(fx.started("app", 7))
+                self.gh.state_issue("Reviews", 2, [fx.ledger("app", 7, fx.SHA, "request_changes", "high", error="checks", reasons=(
+                    "it changes an existing test file (new test files are fine): engine/tests/test_media.py. That is read-only (`A.test_a`: only the owner "
+                    "decides that, owners-tests.yml) unless the issue has a line `agent-may-edit: <that path>`",))])
+            cfg = dataclasses.replace(fx.cfg(), existing_tests_judged=True, owner_tests={"app": {} if tests is None else {"engine/tests/test_media.py": tests}})
+            self.assertEqual([a["issue"] for a in actions(plan(self.gh, cfg), "work")], [7] if starts else [], (words, tests, tried))
 
     def themes(self, blocked=(310,)):
         """Eight colour themes; those in `blocked` stopped on the world-count test (30 minutes ago)."""
@@ -226,6 +312,30 @@ class Planned(unittest.TestCase):
         self.gh.edits[("app", 7)] = [{"editor": fx.OWNER, "at": fx.ago(hours=2)}]
         self.assertEqual([a["issue"] for a in actions(plan(self.gh), "work")], [7])
 
+    def test_vectors_narrowing_after_the_record_is_the_change(self):
+        """ticket 2426: a ticket too large to start again is VECTOR's to narrow
+        (class `needs_split`); its narrowing (an Unstick line on the issue,
+        newer than the record) is another attempt, so the pre-flight lets it
+        past it. Another move of VECTOR's changes nothing."""
+        from agentlib import unstick
+
+        def narrowed(at, move="narrow"):
+            text = unstick.comment(("app", 7), "needs_split", move, False, "issue", 0, "d" * 32, fx.TICK_RUN,
+                                   {"why": "Only the tokenizer part of the parser rewrite, in one change.",
+                                    "done_when": "The tokenizer tests pass." if move == "narrow" else "", "title": ""}, None)
+            return fx.comment(text, user=fx.ACTIONS_BOT, at=at)
+
+        self.too_large()
+        self.gh.add_repo(fx.CONTROL)
+        self.gh.state_issue("Unstick", 88, [narrowed(fx.ago(hours=2))])
+        # Past the pre-flight (what binds the narrowing to its task is the scope check's, tested on its own).
+        self.assertNotIn("needs-split", [w["kind"] for w in waits(plan(self.gh), 7)])
+        self.setUp()
+        self.too_large()
+        self.gh.add_repo(fx.CONTROL)
+        self.gh.state_issue("Unstick", 88, [narrowed(fx.ago(hours=2), move="rule")])
+        self.assertEqual([w["kind"] for w in waits(plan(self.gh), 7)], ["needs-split"])
+
     def test_an_allowed_persons_decision_after_the_record_is_the_change(self):
         # Relabelled with its text unchanged, but an allowed person decided how to narrow it since.
         self.too_large()
@@ -261,3 +371,58 @@ class Planned(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NamedBelowAFolder(unittest.TestCase):
+    """brodec#745 (9 Dec 2026): its ticket said "a test in
+    crates/brodec-warden/tests/media_e2e.rs", a file that is really
+    engine/crates/brodec-warden/tests/media_e2e.rs. The pre-flight looked for
+    the path as written, found none and started it; the checks refused the
+    run for that existing test file after 46 minutes. The path stands for the
+    one file that ends with it."""
+
+    NESTED = ["engine/Cargo.toml", "engine/crates/warden/tests/media_e2e.rs", "engine/crates/warden/tests/e2e.rs",
+              "engine/crates/engine/src/branding.rs"]
+    BODY = ("Two branding changes made close together lose the first.\n\nFiles: engine/crates/engine/src/branding.rs, a test in "
+            "crates/warden/tests/media_e2e.rs.\n\nDone when: `cargo test` passes with both changes kept.")
+
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.gh.add_repo("app")
+        self.gh.trees = {"app": self.NESTED}
+
+    def test_resolve(self):
+        self.assertEqual(preflight.resolve("crates/warden/tests/media_e2e.rs", self.NESTED), "engine/crates/warden/tests/media_e2e.rs")
+        self.assertEqual(preflight.resolve("./engine/Cargo.toml", self.NESTED), "engine/Cargo.toml")
+        self.assertEqual(preflight.resolve("tests/gone.rs", self.NESTED), "")
+        self.assertEqual(preflight.resolve("e2e.rs", self.NESTED + ["other/e2e.rs"]), "", "two files end with it: neither")
+        self.assertEqual(preflight.resolve("arden/tests/e2e.rs", self.NESTED), "", "a whole folder name, never part of one")
+        self.assertEqual(preflight.resolve("x.rs", ()), "", "no file list: nothing")
+
+    def test_named_finds_the_real_test_file(self):
+        exists = lambda path: path in self.NESTED
+        (found,) = preflight.named(self.BODY, "app", CONTROL, exists, tree=self.NESTED)
+        self.assertEqual(found["path"], "engine/crates/warden/tests/media_e2e.rs")
+        self.assertIn("existing test file", found["why"])
+        self.assertEqual(preflight.named(self.BODY, "app", CONTROL, exists), [], "without the file list, as before")
+        # A line that names only the shorter path opens nothing: the checks judge the real one.
+        self.assertEqual(len(preflight.named(self.BODY, "app", CONTROL, exists, opened=["crates/warden/tests/media_e2e.rs"],
+                                             tree=self.NESTED)), 1)
+        self.assertEqual(preflight.named(self.BODY, "app", CONTROL, exists, opened=["engine/crates/warden/tests/media_e2e.rs"],
+                                         tree=self.NESTED), [])
+
+    def test_a_path_below_a_folder_is_not_missing(self):
+        exists = lambda path: path in self.NESTED
+        self.assertEqual(preflight.missing("Fix crates/warden/tests/media_e2e.rs.", exists, tree=self.NESTED), [])
+        self.assertEqual(len(preflight.missing("Fix crates/warden/tests/gone.rs.", exists, tree=self.NESTED)), 1)
+
+    def test_the_ticket_is_held_on_the_real_path_before_a_start(self):
+        self.gh.add_issue("app", 745, labels=("agent-ready",))
+        self.gh.items["app"][-1].update(title="Keep both of two faction branding changes made close together", body=self.BODY)
+        p = plan(self.gh)
+        self.assertEqual(actions(p, "work"), [], "no run is spent")
+        (wait,) = waits(p, 745)
+        self.assertEqual(wait["kind"], preflight.WAIT_KIND)
+        self.assertIn("engine/crates/warden/tests/media_e2e.rs", wait["why"])
+        (note,) = actions(p, "note")
+        self.assertIn("`engine/crates/warden/tests/media_e2e.rs`: it is an existing test file", note["comment"])

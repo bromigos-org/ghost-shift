@@ -43,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import responses
+from . import copilot, geminiapi, responses, spentplans
 
 __all__ = ["by_hand", "judge_folder", "apply", "pass_line", "describe", "RUBRIC", "RULES", "asks_for_renders", "image_info", "take_renders", "family", "judge", "build_prompt", "parse", "reasons_for", "combine",
            "request_body", "MAX_RENDERS", "MAX_RENDER_BYTES", "RENDERS_FILE", "render_name"]
@@ -264,20 +264,22 @@ def _data_url(render: dict) -> str:
 
 def request_body(api: str, model: str, prompt: str, renders: list[dict], system: str = JUDGE_SYSTEM) -> dict:
     """The gateway request for `api` (`responses` or `chat`): the prompt,
-    then each image after a line naming it."""
+    then each image after a line naming it. `disable_fallbacks`: this model
+    or nothing from the gateway; the judge's own fallbacks are chosen by
+    family here, never by the gateway's chains."""
     if api == "chat":
         parts: list = [{"type": "text", "text": prompt}]
         for i, render in enumerate(renders, 1):
             parts += [{"type": "text", "text": f"Image {i}: {render['state']}, {render['caption']}"},
                       {"type": "image_url", "image_url": {"url": _data_url(render), "detail": "high"}}]
         return {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": parts}],
-                "temperature": 0, "max_tokens": 4000, "stream": False, "no-log": True}
+                "temperature": 0, "max_tokens": 4000, "stream": False, "user": "design-judge", "disable_fallbacks": True}
     content: list = [{"type": "input_text", "text": prompt}]
     for i, render in enumerate(renders, 1):
         content += [{"type": "input_text", "text": f"Image {i}: {render['state']}, {render['caption']}"},
                     {"type": "input_image", "image_url": _data_url(render), "detail": "high"}]
     return {"model": model, "instructions": system, "input": [{"type": "message", "role": "user", "content": content}],
-            "stream": True, "store": False}
+            "stream": True, "store": False, "disable_fallbacks": True}
 
 
 def parse(text: str) -> dict:
@@ -328,8 +330,23 @@ def _ask(cfg, body: dict, key: str, api: str, opener=urllib.request.urlopen, sle
             response = opener(request, timeout=ATTEMPT_SECONDS)
         except urllib.error.HTTPError as error:
             note = f"the gateway answered HTTP {error.code}"
-            cannot = responses.model_unavailable(error)
+            model = str(body.get("model") or "")
+            text = error.read(responses.ERROR_BODY_BYTES).decode("utf-8", "replace") if hasattr(error, "read") else ""
+            headers = getattr(error, "headers", None)
             error.close()
+            if geminiapi.is_paid(model) or copilot.is_copilot(model):
+                # The paid Gemini API (docs/gemini.md) or the Copilot plan (docs/copilot.md): a spent
+                # budget or allowance, no working key or a quota means it is not there for now: the
+                # next judge is asked at once, and the note says why. Until 2026-12-23 Copilot's HTTP
+                # 402 ended the review, and the paid Gemini judge after it was never asked.
+                why = (geminiapi if geminiapi.is_paid(model) else copilot).refusal(error.code, text)
+                if why:
+                    return "unavailable", f"{note}: {why} (it cannot serve this model)", ""
+            elif responses.spent_for(error.code, text, headers) is not None:
+                # The ChatGPT plan is spent: no use in asking it again after a pause.
+                resting, named = responses.at_rest(text), responses.named_reset(text, headers)
+                return "unavailable", f"{note}: {spentplans.limit_note(None if named is None or resting else time.time() + named, resting)}", ""
+            cannot = responses.cannot_serve(error.code, text)
             if error.code >= 500 or error.code == 429:
                 continue
             return "unavailable" if cannot else "error", note + (" (it cannot serve this model)" if cannot else ""), ""
@@ -366,7 +383,7 @@ def candidates(cfg) -> list[tuple[str, str]]:
     """The judge models in order, each with its family: `review.vision_model`
     (its family `review.vision_family`, else its name's), then each of
     `review.vision_fallback_models` (its family from `review.model_families`,
-    else its name's); '' when none is known (the related change)."""
+    else its name's); '' when none is known."""
     first = cfg.review_vision_model or cfg.review_gate_model
     out = [(first, family(first, getattr(cfg, "review_vision_family", "")))]
     named = getattr(cfg, "review_model_families", {}) or {}
@@ -404,9 +421,10 @@ def judge(cfg, renders: list[dict], title: str, acceptance: str, key: str, autho
         return {**base, "note": "no gateway key"}
     if not renders:
         return {**base, "note": "no renders to judge"}
-    notes = []
+    notes, refused = [], []
     for model in usable:
         status, note, text = _ask(cfg, request_body(api, model, build_prompt(title, acceptance, renders), renders), key, api, opener=opener, sleep=sleep)
+        refused.append((model, note))
         if status == "unavailable" and model != usable[-1]:
             # It cannot serve right now: the next judge of another family.
             notes.append(f"{model}: {note or 'unavailable'}")
@@ -414,7 +432,8 @@ def judge(cfg, renders: list[dict], title: str, acceptance: str, key: str, autho
         base["model"] = model
         fallback = f" (after {'; '.join(notes)})" if notes else ""
         if status != "ok":
-            return {**base, "note": (note or "the judge did not answer") + fallback}
+            spent = spentplans.words(cfg, refused)
+            return {**base, "note": (f"{spent}; " if spent else "") + (note or "the judge did not answer") + fallback}
         parsed = parse(text)
         kept = {"answer": text[:20000]} if keep_answer else {}
         if not parsed["ok"]:
@@ -487,7 +506,7 @@ def combine(result: dict, judged: dict | None, asked: bool, renders: list[dict],
         return out
     if judged is None or judged.get("verdict") == "unavailable":
         note = (judged or {}).get("note") or "the design judge did not answer"
-        return {**out, "verdict": "unavailable", "risk": "unknown", "reasons": [], "error": "engine", "note": f"the design judge could not answer: {note}"}
+        return {**out, "verdict": "unavailable", "risk": "unknown", "reasons": [], "error": spentplans.code(note), "note": f"the design judge could not answer: {note}"}
     if judged["verdict"] == "fail":
         out["verdict"] = "request_changes"
     out["reasons"] = (reasons + reasons_for(judged))[:15]
@@ -616,7 +635,7 @@ def apply(result: dict, record) -> dict:
                   "summary": _line(judged.get("summary"), 240), "note": _line(judged.get("note"), 240),
                   "scores": {k: v for k, v in (judged.get("scores") or {}).items() if k in dict(RUBRIC) and v in (0, 1, 2, None) and not isinstance(v, bool)}}
     problems = [_line(p, 200) for p in (record.get("problems") or []) if isinstance(p, str)][:6]
-    return combine(result, judged, True, [{"n": n} for n in range(count)], problems, passed=passed_at(record.get("passed_at")))
+    return combine(result, judged, True, [{"n": n} for n in range(max(0, min(count, MAX_RENDERS)))], problems, passed=passed_at(record.get("passed_at")))
 
 
 def by_hand(cfg, pictures: list[tuple[str, str, str]], title: str, acceptance: str, key: str, out: str, author_model: str = "") -> dict:

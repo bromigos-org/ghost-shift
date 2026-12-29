@@ -1,0 +1,8 @@
+{
+  "businesses": {
+    "example": {
+      "ready_label": "ghost-ready",
+      "projects": ["EXAMPLE"]
+    }
+  }
+}

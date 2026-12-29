@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import admin  # noqa: E402
+import mcp_fake  # noqa: E402
 import test_acts  # noqa: E402
 import test_admin  # noqa: E402
 import test_act_rules  # noqa: E402
@@ -224,7 +225,7 @@ class Rules(test_act_rules.Rules):
             self.assertIn("pattern", str(caught.exception), spec)
 
     def test_a_read_only_free_read_by_a_patterned_key_runs_on_the_reading_client(self):
-        """EXAMPLECO's preview: no `connection`, `read_only: true`, free, inside, one required string key with a pattern: it
+        """NORTHWIND's preview: no `connection`, `read_only: true`, free, inside, one required string key with a pattern: it
         runs on the business's reading client (the base one), and the connection switches do not hold it."""
         data = config()
         acts = data["businesses"]["example"]["acts"]
@@ -245,7 +246,7 @@ class Rules(test_act_rules.Rules):
         reading.answers["check_article"] = {"version": 3, "instant": "2027-01-15T18:00:00Z", "final": False, "ready": True}
 
         def product(method, url, headers, body, timeout):
-            if url in (test_admin.TOKEN_URL, test_admin.MCP_URL):
+            if url in (test_admin.TOKEN_URL, test_admin.MCP_URL) or mcp_fake.METADATA in url:
                 return reading(method, url, headers, body, timeout)
             return base(method, url, headers, body, timeout)
 
@@ -257,7 +258,7 @@ class Rules(test_act_rules.Rules):
         self.assertEqual(seen, [(test_admin.MCP_URL, {"id": ARTICLE})], "on the reading client's own server")
 
     def test_a_read_on_the_reading_client_is_not_outward_by_its_name(self):
-        """EXAMPLECO's `get_lifecycle_email_preview` names an email: as a read on the reading client it loads; the same name on
+        """NORTHWIND's `get_lifecycle_email_preview` names an email: as a read on the reading client it loads; the same name on
         a connection's act that is not such a read still has to say it is outward."""
         data = config()
         check = next(a for a in data["businesses"]["example"]["acts"] if a["name"] == "check_article")
@@ -273,9 +274,9 @@ class Rules(test_act_rules.Rules):
             admin.parse_admin_config(json.dumps(data), {"example"})
         self.assertIn("looks like it goes outward", str(caught.exception))
 
-    def test_the_lab_s_exampleco_email_entries_load(self):
-        """The entries the pins builder loads (the query and the preview act, as prepared for EXAMPLECO): both parse."""
-        path = "/tmp/example-workspace/build/events-bus/exampleco-email/admin-entries.json"
+    def test_the_lab_s_northwind_email_entries_load(self):
+        """The entries the pins builder loads (the query and the preview act, as prepared for NORTHWIND): both parse."""
+        path = "/srv/build/events-bus/northwind-email/admin-entries.json"
         if not os.path.exists(path):
             self.skipTest("the prepared entries are on the builder's machine only")
         with open(path, encoding="utf-8") as handle:

@@ -65,7 +65,7 @@ class MirrorItems(unittest.TestCase):
                    trackers.update(uid(4), "t", "waiting/abc", "wait"), trackers.update(uid(5), "t", "closed/app/2", "closed"),
                    trackers.update(uid(2), "t", "shipping/app/9/publish", "shipping"), trackers.update(uid(2), "t", "live/app/9", "live")]
         items = tickets_tick.mirror_items(updates, {uid(1): "deepwire", uid(2): "Not An Id"})
-        # A merge is not the end (EXAMPLE-1233): merged and shipping are started, live is completed.
+        # A merge is not the end: merged and shipping are started, live is completed.
         self.assertEqual([(i["item"], i["ghost"], i["state"]) for i in items],
                          [(uid(1), "deepwire", "group:started"), (uid(2), None, "group:started"), (uid(5), None, "group:cancelled"),
                           (uid(2), None, "group:started"), (uid(2), None, "group:completed")])
@@ -75,7 +75,7 @@ class MirrorItems(unittest.TestCase):
 class Report(Steps):
     def write_plan(self):
         plan = os.path.join(self.dir, "plan.json")
-        picked = trackers.update(uid(7), "11111111-1111-4111-8111-111111111112", "picked/app/501", "A ghost picked this up.")
+        picked = trackers.update(uid(7), "11111111-1111-4111-8111-111111111112", "picked/app/501", "Builder · Max picked this up.")
         with open(plan, "w", encoding="utf-8") as handle:
             json.dump({"linear_updates": [picked], "linear_ghosts": {uid(7): "deepwire"}}, handle)
         return plan

@@ -17,10 +17,13 @@ ticket's own fields; nothing a model wrote can choose or change a lane:
                  private term.
     coordinator  engineering judgement: a kind, path or repository in
                  `triage.roles.coordinator` (an `always_ask` kind it names,
-                 such as a release, needs a person, and that person is the
-                 coordinator), a path the system always asks about
+                 such as a release, needs a yes first), a path the system
+                 always asks about
                  (`policy.ask_glob`: high-risk, CI, SQL), or a repository
-                 without checks.
+                 without checks. No list of anyone's since 2026-12-21: its
+                 label passes through grooming at the next tick, which sends
+                 it to the lead, the owner or the ghosts (docs/lead.md,
+                 "Nothing waits on a session").
     lead         everything else, when `triage.lead.enabled`; otherwise the
                  owner (today's behaviour).
 
@@ -72,7 +75,7 @@ _PERSON_TEXT = ("title", "what", "why", "if_accepted", "question")
 # Rules of policy.py's `check` (and the planner's) that make a proposal the
 # coordinator's: a path the system always asks about, a repository whose
 # checks can't hold a change.
-_COORDINATOR_RULES = {"path-always-ask": "it changes files the system always asks about (high-risk code, the CI set-up or the database)",
+_COORDINATOR_RULES = {"path-always-ask": "it changes files the system always asks about (payments, secrets, access rights, the CI set-up or the database)",
                       "repo-has-no-checks": "its repository runs no checks yet, so nothing would catch a mistake"}
 # Rules that make it the owner's.
 _OWNER_RULES = {"public.private-term": "its public text would carry a name the company keeps private"}
@@ -120,6 +123,9 @@ def _owner_why(policy, item: dict, rule: str = "", words: bool = True) -> str:
             return "it changes a file only you decide on"
     if rule in _OWNER_RULES:
         return _OWNER_RULES[rule]
+    from . import ownerlane
+    if ownerlane.private_space("\n".join(str(item.get(key) or "") for key in _PERSON_TEXT)):
+        return "it would open something of your own private space"
     what = reserved(*(item.get(key) for key in _PERSON_TEXT)) if words else ""
     if what:
         return f"it is about {what}"
@@ -151,7 +157,7 @@ def _coordinator_why(policy, item: dict, rule: str = "") -> str:
         return ""
     kind, repo = str(item.get("kind") or ""), str(item.get("repo") or "")
     if kind in role.kinds:
-        return f"it is a kind of change the coordinator handles ({kind})"
+        return f"it is a kind of change that needs a yes first ({kind})"
     if repo and _repo_in(role.repos, repo):
         return "it is in one of the lab's infrastructure repositories"
     for path in item.get("paths") or ():
@@ -241,7 +247,7 @@ def lane_section(lane: str, why: str) -> dict | None:
     if lane == QUEUED:
         return {"heading": "Queued", "text": f"Nobody needs to decide anything. {why}"}
     if lane == COORDINATOR:
-        return {"heading": "For the coordinator", "text": f"This is the coordinator's to decide, not yours: {why}."}
+        return {"heading": "For the lead", "text": f"Not the owner's to decide: {why}. The lead reads it, and says yes or no."}
     if lane == LEAD:
         return {"heading": "For the lead", "text": "The lead accepts or declines routine proposals like this one, and writes why here."}
     return None
@@ -280,11 +286,14 @@ TITLE = "Triage"
 BODY = ("The lead's decisions on routine proposals (docs/lead.md, \"Triage\"), one comment per proposal, written by the tick before the "
         "tracker is told. Written by the tick only. Do not edit.")
 MONTHS = 2
-DECISIONS = ("accept", "decline", "owner")       # what the ledger records; the lead's `ask` is recorded as `owner`
+# What the ledger records; the lead's `ask` is recorded as `owner`, or, for a
+# tracker item on its lane that is not a ghost's proposal (`plane/<id>`), as
+# `coordinator` (planner `lead_triage_item`: nothing on the lead's lane is the owner's).
+DECISIONS = ("accept", "decline", "owner", "coordinator")
 LEAD_DECISIONS = ("accept", "decline", "ask")    # what the lead may send
 MAX_REASON = 300
-_KEY = re.compile(r"(?:ghost|schedule)/[A-Za-z0-9._/-]{1,200}")
-_LINE = re.compile(r"\A<!-- agent-triage key=(\S{1,220}) decision=(accept|decline|owner) request=([0-9a-f]{32}) run=([0-9]{1,15}) -->\n([^\n]{0,400})")
+_KEY = re.compile(r"(?:ghost|schedule)/[A-Za-z0-9._/-]{1,200}|plane/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_LINE = re.compile(r"\A<!-- agent-triage key=(\S{1,220}) decision=(accept|decline|owner|coordinator) request=([0-9a-f]{32}) run=([0-9]{1,15}) -->\n([^\n]{0,400})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _EDIT_SLACK_SECONDS = 2
 
@@ -304,10 +313,16 @@ def comment(key: str, decision: str, request_id: str, run: int, reason: str) -> 
     return f"<!-- agent-triage key={key} decision={decision} request={request_id} run={int(run)} -->\n{reason_line(reason)}"
 
 
-def lines(comments: list, author: str) -> list:
+# How the lead's answer began when it had no two readings to decide from (lead/triaging.py UNREAD, the same words). It decided nothing.
+UNREAD = "The lead could not read this proposal twice"
+
+
+def lines(comments: list, author: str, unread: bool = False) -> list:
     """Every well-formed line written by `author` and never edited, oldest
-    first, each key once (the first): {key, decision, request, run, at,
-    reason}. Whether the run that wrote a line checks out is the caller's to
+    first, each key once (the first; a tracker item on the lead's list, `plane/<id>`,
+    may be decided again after another failed try: planner `triage_standing`): {key, decision, request, run, at,
+    reason}. One that only says no model answered (UNREAD) decided nothing and is
+    left out; `unread` gives those alone, each key's newest. Whether the run that wrote a line checks out is the caller's to
     ask."""
     from . import markers
     out, seen = [], set()
@@ -327,30 +342,80 @@ def lines(comments: list, author: str) -> list:
         out.append({"key": match.group(1), "decision": match.group(2), "request": match.group(3), "run": int(match.group(4)), "at": at,
                     "reason": reason_line(match.group(5))})
     out.sort(key=lambda line: line["at"])
+    if unread:
+        return list({line["key"]: line for line in out if line["reason"].startswith(UNREAD)}.values())
     kept = []
     for line in out:
-        if line["key"] not in seen:
+        if line["reason"].startswith(UNREAD):
+            continue
+        if line["key"] not in seen or line["key"].startswith("plane/"):
             seen.add(line["key"])
             kept.append(line)
     return kept
 
 
-def combine(local: dict | None, frontier: dict | None) -> tuple[str, str]:
-    """The lead's decision from its two readings (each {decision, reason,
-    question} or None): accept or decline only when both say it; anything
-    else (a split, an `ask`, a reading that could not be had) is the
-    owner's, with why. (decision, reason)."""
+def combine(local: dict | None, frontier: dict | None, third: dict | None = None) -> tuple[str, str]:
+    """The lead's decision from its readings (each {decision, reason,
+    question} or None): what both of the two say; when they differ, what the
+    `third`, which saw both, says with one of them; else `ask`, with why.
+    (decision, reason). The lead's image has the same rule (lead/triaging.py)."""
     if local is None or frontier is None:
         return "ask", "The lead could not read this proposal twice, so it is yours to decide."
-    if local["decision"] == frontier["decision"] and frontier["decision"] in ("accept", "decline"):
-        return frontier["decision"], frontier["reason"]
-    if "ask" in (local["decision"], frontier["decision"]):
-        asked = next(r for r in (frontier, local) if r["decision"] == "ask")
+    if local["decision"] == frontier["decision"]:
+        return frontier["decision"], (f"The lead isn't sure: {frontier['question'] or frontier['reason']}" if frontier["decision"] == "ask" else frontier["reason"])
+    if third is not None and third["decision"] in ("accept", "decline") and third["decision"] in (local["decision"], frontier["decision"]):
+        return third["decision"], third["reason"]
+    asked = next((r for r in (third, frontier, local) if r is not None and r["decision"] == "ask"), None)
+    if asked is not None:
         return "ask", f"The lead isn't sure: {asked['question'] or asked['reason']}"
-    return "ask", "The lead isn't sure: its two readings disagree on this one."
+    return "ask", "The lead isn't sure: its readings disagree on this one."
 
 
-def update_words(decision: str, reason: str, lead_name: str = "the lead") -> str:
+# In front of the lead's reason on a Triage line `owner`: a person asked for this, the lead would not do it, and
+# VECTOR asks them (planner `asked_back`; docs/lead.md, "A no to what a person asked for").
+ASKED_BACK = "A person asked for this and the lead would not do it: "
+
+
+# The owner gets this many questions about tickets a day in all; one not answered in ASKED_DAYS isn't asked again.
+# Every question about a ticket the lead would not do counts here, a daily message's too: its questions come from these lines.
+ASKED_A_DAY = 4
+ASKED_DAYS = 7
+
+
+def asked_times(lines: list) -> dict:
+    """{key: when the question about it goes out}, from the lines that go
+    back to who asked: at once, or a day after the fourth before it."""
+    from datetime import timedelta
+    times: list = []
+    out: dict = {}
+    for line in sorted((line for line in lines if asked_back(line)), key=lambda line: line["at"]):
+        if line["key"] not in out:
+            times.append(max(line["at"], times[-ASKED_A_DAY] + timedelta(days=1)) if len(times) >= ASKED_A_DAY else line["at"])
+            out[line["key"]] = times[-1]
+    return out
+
+
+def asked_back(line: dict | None) -> str:
+    """The lead's reason on a Triage line that goes back to who asked, or ''."""
+    reason = str((line or {}).get("reason") or "")
+    return reason[len(ASKED_BACK):] if (line or {}).get("decision") == OWNER and reason.startswith(ASKED_BACK) else ""
+
+
+LIVES_ON = "The lead would decline it, and what a person asked for is still open in "
+
+
+def lives_on(ref: str, reason: str) -> str:
+    """The lead's no to a leftover whose request is still open in `ref`: nobody is asked, since nothing they asked for goes."""
+    return reason_line(f"{LIVES_ON}{ref}, so nobody is asked. Its reason: {reason}")
+
+
+def kept_reason(kept: str, reason: str) -> str:
+    """The lead's decline of an item it may never cancel (planner
+    `lead_never_cancels`), as the coordinator's lane hears it."""
+    return reason_line(f"The lead would decline it, and it is never the lead's to cancel ({kept}). Its reason: {reason}")
+
+
+def update_words(decision: str, reason: str, lead_name: str = "the lead", ready_label: str = "") -> str:
     """The comment the tracker item gets, in the ticket standard's words
     (docs/ticket-style.md, "Comments on tickets": what happened and what's
     next)."""
@@ -358,7 +423,16 @@ def update_words(decision: str, reason: str, lead_name: str = "the lead") -> str
     if decision == "accept":
         return f"Accepted by {lead_name}: {reason}. It waits in the backlog; nothing starts until someone hands it to a ghost."
     if decision == "decline":
-        return f"Declined by {lead_name}: {reason}. Nothing more happens; reopen it to ask again."
+        return (f"Declined by {lead_name}: {reason}. Nothing more happens. "
+                + (f"To bring it back, move it out of Cancelled and put the label `{ready_label}` on it." if ready_label else "Reopen it to ask again."))
+    if decision == "coordinator":
+        why = "" if reason.startswith("The lead would decline it") else f"{lead_name} is not sure: "
+        if reason.startswith(LIVES_ON):
+            return f"{reason}. It waits behind that ticket. No ghost starts it while that one is open."
+        return (f"{why}{reason}. So the checks every item passes decide it at the next tick: the owner's when only he can decide it, the lead's "
+                "when it names no repository, and otherwise the ghosts'.")
+    if reason.startswith(ASKED_BACK):
+        return f"{lead_name} would not do this: {reason[len(ASKED_BACK):]}. VECTOR asks the owner whether to do it anyway, and it stays open until they answer."
     return f"For the owner: {reason}."
 
 

@@ -1,0 +1,22 @@
+# Test modules that once failed only in the copy for another business (tests/make_copy.py) while "Unit tests"
+# passed on the same run: the short copy (tests/copy_select.py) always runs them. A module belongs here only for a
+# failure that was the copy's own; timing failures don't (test_batched_reads and test_plan_sampler were left out).
+# Gathered 2026-12-23 from agents' pull request runs of Dec 16 to 24 (41 such failures). One a line.
+# Only modules of tests/ that exist on main: lead/tests runs whole in the copy, and modules a pull request
+# brought and main never got are left out (9 of 25 found).
+test_desk_model_host
+test_done_contract_handoff
+test_forge_work
+test_founders_agenda
+test_github_cost
+test_goalkeeper_outside_users
+test_half_finished_refactor_experiment
+test_harness_tool_traits
+test_job_catalogue
+test_ledger_read
+test_model_trials
+test_overnight_page
+test_room
+test_schedule_dossier_titles
+test_schedule_writer_docs
+test_ticket_facts

@@ -52,6 +52,11 @@ class Window(unittest.TestCase):
         self.assertEqual(repo["closed_issue_count"], 1, "only the issue closed in the window")
         self.assertEqual([i["number"] for i in repo["open_problems"]], [205], "an issue opened in October is not this week's problem")
         self.assertEqual(listed["totals"], {"merged": 1, "merged_by_ghosts": 1, "closed_issues": 1, "open_problems": 1})
+        # Each with its own time, so "since <a call>" is exact (ticket 2594): the window too, to the second.
+        self.assertEqual(repo["merged"][0]["merged_at"], "2026-11-29T10:00:00Z")
+        self.assertEqual(repo["closed_issues"][0]["closed_at"], "2026-11-28T10:00:00Z")
+        self.assertEqual(repo["open_problems"][0]["created_at"], "2026-11-29T08:00:00Z")
+        self.assertEqual((listed["since_at"], listed["until_at"]), ("2026-11-23T06:00:00Z", "2026-11-30T06:00:00Z"))
         text = week.render(listed)
         for old in ("Lab catalog: weekly refresh 2026-10-09", "v0.1.6-rc1", "October", "/issues/96", "/pull/178"):
             self.assertNotIn(old, text)
@@ -126,6 +131,69 @@ class Window(unittest.TestCase):
         self.assertIn("1 of 2 claim line(s)", digest)
         self.assertIn("## The window (2026-11-23 to 2026-11-30, listed from the snapshot)", digest)
         self.assertEqual(notes, [])
+
+
+def tracker(cycles, identifier="BROMI"):
+    catalog = {"modules": [], "cycles": cycles, "labels": [], "estimates": [], "refs": []}
+    return {"schema": 1, "trackers": [{"kind": "plane", "projects": [{"identifier": identifier, "id": "p", "items": [], "more": 0, "catalog": catalog}]}]}
+
+
+class Cycle(unittest.TestCase):
+    """ticket 366 (control#2520): the weekly recap reports this week's cycle's
+    done / total, as the tracker counts it, rendered by code."""
+
+    def test_the_current_cycle_done_of_total_and_nothing_else(self):
+        from agentlib import trackerread
+        snapshot = trackerread.unpack(trackerread.pack(tracker([
+            {"name": "Week of 2026-11-30", "start": "2026-11-30", "end": "2026-12-06", "when": "current", "total": 12, "done": 5},
+            {"name": "Week of 2026-12-07", "start": "2026-12-07", "end": "2026-12-13", "when": "next", "total": 4, "done": 0}])))
+        found = week.cycles(snapshot)
+        self.assertEqual(found, [{"project": "BROMI", "name": "Week of 2026-11-30", "done": 5, "total": 12}])
+        self.assertEqual(week.cycle_line(found), "This week's cycle: BROMI (Week of 2026-11-30) 5 of 12 done.")
+        rendered = week.render(dict(week.compute(REPOS, NOW, 7, BOT), cycles=found))
+        self.assertIn("This week's cycle: BROMI (Week of 2026-11-30) 5 of 12 done.", rendered)
+        # Counts that are not counts are not shown as numbers; no cycle says so; no tracker read says nothing.
+        odd = trackerread.unpack(trackerread.pack(tracker([{"name": "W", "when": "current", "total": 3, "done": 7}])))
+        self.assertEqual(week.cycle_line(week.cycles(odd)), "This week's cycle: BROMI (W) progress not counted.")
+        self.assertEqual(week.cycle_line([]), "This week's cycle: none current in the tracker.")
+        self.assertIsNone(week.cycles(None))
+        self.assertNotIn("This week's cycle", week.render(week.compute(REPOS, NOW, 7, BOT)))
+
+    def test_the_recap_reads_the_tracker_for_its_catalogs_only(self):
+        from agentlib import trackerread
+        whole = {"schema": 1, "trackers": [{"kind": "plane", "projects": [{"identifier": "BROMI", "found": True, "items": [{"ref": "ticket 1"}], "more": 3,
+                                                                           "catalog": {"cycles": []}}], "documents": [{"title": "x"}]}]}
+        cut = trackerread.catalog_only(whole)
+        (project,) = cut["trackers"][0]["projects"]
+        self.assertEqual((project["items"], project["more"], project["catalog"], cut["trackers"][0]["documents"]), ([], 0, {"cycles": []}, []))
+
+    def test_the_file_job_renders_this_weeks_cycle_for_a_tracker_read_job(self):
+        from agentlib import trackerread
+        with tempfile.TemporaryDirectory() as tmp:
+            area = os.path.join(tmp, "area", "data")
+            os.makedirs(area)
+            with open(os.path.join(area, week.FILE), "w") as handle:
+                json.dump(week.compute(REPOS, NOW, 7, BOT), handle)
+            os.makedirs(os.path.join(tmp, "doctor-tar"))
+            tar = os.path.join(tmp, "doctor-tar", "schedule-in.tar")
+            handoff.pack(os.path.join(tmp, "area"), tar)
+            packed = trackerread.pack(tracker([{"name": "Week of 2026-11-30", "when": "current", "total": 12, "done": 5}]))
+            env = {"RUNNER_TEMP": tmp, "IN_SHA256": handoff.sha256(tar), "TRACKER_SNAPSHOT": packed}
+            # Any business's recap that reads the tracker (Bromigos's own: tests/test_this_business.py).
+            job = schedules.parse("weekly-recap", "---\nname: Recap\nwhen: fri 16:00\ntools: [github-read, tracker-read]\nwindow_days: 7\n---\n"
+                                                  "The week, in short, from the lists.\n")
+            with mock.patch.dict(os.environ, env):
+                digest, notes = schedule.week_lists("Summary.", [], job)
+        self.assertIn("This week's cycle: BROMI (Week of 2026-11-30) 5 of 12 done.", digest)
+        self.assertEqual(notes, [])
+
+    def test_the_catalog_keeps_a_cycles_progress_only_as_counts(self):
+        from agentlib import trackercatalog
+        raw = {"modules": [], "labels": [], "estimates": [], "refs": [],
+               "cycles": [{"name": "A", "when": "current", "total": 12, "done": 5}, {"name": "B", "when": "next", "total": "12", "done": 1},
+                          {"name": "C", "when": "later", "total": True, "done": 0}]}
+        shaped = trackercatalog.shape(raw)["cycles"]
+        self.assertEqual([(c.get("done"), c.get("total")) for c in shaped], [(5, 12), (None, None), (None, None)])
 
 
 if __name__ == "__main__":

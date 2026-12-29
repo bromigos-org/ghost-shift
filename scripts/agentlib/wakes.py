@@ -83,7 +83,7 @@ CATALOGUE = (
     ("device_session", "A session on your computer", "a coding session starting on a person's own computer (Claude Code, Codex, BRODEC)",
      "its index in the store, and its mailbox", "the session store", "sessions_registered"),
     ("lab_alerts", "Critical lab alerts", "the lab's critical alerts",
-     "a message to the owner (BRODEC)", "the lab's alert route and the BRODEC bridge in the configured infrastructure repository", "outside"),
+     "a message to the owner (BRODEC)", "the lab's alert route and the BRODEC bridge (the lab's infrastructure repository), not this engine", "outside"),
 )
 
 

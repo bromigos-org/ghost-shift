@@ -38,7 +38,8 @@ class Markers(unittest.TestCase):
         from agentlib import config
 
         expected = {
-            "work.yml": "work ${{ inputs.repo }}#${{ inputs.issue }} ${{ inputs.mode }} a${{ inputs.account }}",
+            # A Plane item's run with no issue names its subject after `#0` (P4b 3c-2).
+            "work.yml": "work ${{ inputs.repo }}#${{ inputs.issue }}${{ inputs.subject && format(' {0}', inputs.subject) || '' }} ${{ inputs.mode }} a${{ inputs.account }}",
             "review.yml": "review ${{ inputs.repo }}#${{ inputs.pr }} ${{ inputs.sha }}",
             # A model trial's run is named apart, so the planner never takes
             # it for one of the job's (docs/schedules.md, "A model trial").
@@ -89,6 +90,28 @@ class Markers(unittest.TestCase):
         for bad in ("work", "deploy x", "work app#7; rm"):
             with self.assertRaises(ValueError):
                 markers.account_line(1, NOW, bad, 5)
+
+    def test_a_refused_sign_in_rests_its_account_only_until_it_answers_again(self):
+        # 2026-12-26: a proxy let one call out with its stand-in key; the account itself answered every other run.
+        run, other = fx.work_run("app", 7), fx.work_run("app", 8)
+        at = NOW - timedelta(minutes=30)
+
+        def left(*more, refused=True):
+            lines = markers.account_line(1, at, "work app#7", run, until=at + timedelta(hours=1))
+            if refused:
+                lines += "\n" + markers.signed_out_line(1, at, "work app#7", run)
+            comments = [fx.comment(lines, user=ACTIONS_BOT, at=markers.iso(at)), *more]
+            reports = markers.limit_reports(comments, ACTIONS_BOT, NOW, 5)
+            return [r["account"] for r in markers.without_answered(reports, comments, ACTIONS_BOT, NOW)]
+
+        after, before = markers.iso(NOW - timedelta(minutes=10)), markers.iso(NOW - timedelta(minutes=50))
+        self.assertEqual(left(), [1], "nothing has answered since")
+        self.assertEqual(left(fx.usage(1, 0.3, run=other, when=after)), [])
+        self.assertEqual(left(fx.usage(1, 0.3, run=other, when=before)), [1], "an answer from before says nothing")
+        self.assertEqual(left(fx.usage(2, 0.3, run=other, when=after)), [1], "another account's answer")
+        self.assertEqual(left(fx.usage(1, 0.3, run=run, when=after)), [1], "the refused run's own reading")
+        self.assertEqual(left(fx.usage(1, 0.3, run=other, when=after, user="mallory")), [1], "only the system's lines count")
+        self.assertEqual(left(fx.usage(1, 0.3, run=other, when=after), refused=False), [1], "a real usage limit rests to its reset")
 
     def test_a_cancel_takes_back_the_newest_start(self):
         lines = [fx.started("app", 7, account=1, at=fx.ago(hours=3)), fx.started("app", 7, account=2, mode="fix", at=fx.ago(hours=2)), fx.started("app", 7, kind="cancel", at=fx.ago(hours=1))]
@@ -155,6 +178,19 @@ class UsageLimit(unittest.TestCase):
         self.assertFalse(claude_cli.usage_limited(self.result(result="API Error: 500 overloaded", api_error_status=500)))
         self.assertFalse(claude_cli.usage_limited([]))
         self.assertFalse(claude_cli.usage_limited([{"type": "assistant"}]))
+
+    def test_a_refused_sign_in_is_detected_and_is_not_a_usage_limit(self):
+        for fields in ({"result": "Failed to authenticate. API Error: 401 OAuth access token is invalid."},
+                       {"result": "API Error", "api_error_status": 401},
+                       {"result": "OAuth token has expired"}, {"result": "Not logged in · Please run /login"},
+                       {"result": 'API Error: 401 {"type":"error","error":{"type":"authentication_error"}}'}):
+            self.assertTrue(claude_cli.signed_out(self.result(**fields)), fields)
+            self.assertFalse(claude_cli.usage_limited(self.result(**fields)), fields)
+        for fields in ({"result": "API Error: 500 overloaded", "api_error_status": 500}, {"result": "You've hit your limit · resets 3pm"},
+                       {"result": "Prompt is too long"}):
+            self.assertFalse(claude_cli.signed_out(self.result(**fields)), fields)
+        self.assertFalse(claude_cli.signed_out(self.result(is_error=False, result="I fixed the 401 OAuth token is invalid message.")))
+        self.assertFalse(claude_cli.signed_out([]))
 
     def test_a_run_that_finished_is_never_limited_whatever_it_says(self):
         done = self.result(is_error=False, result="I fixed the bug where the usage limit reached message was shown twice.")
@@ -236,6 +272,16 @@ class StreamOutput(unittest.TestCase):
         expected = datetime.fromtimestamp(self.NOW, timezone.utc).replace(hour=15, minute=0, second=0)
         expected = expected if expected > self.at() else expected + timedelta(days=1)
         self.assertEqual(out["resets_at"], int(expected.timestamp()), "then the message's")
+
+    def test_run_print_hands_a_refused_sign_in_on_as_a_limit_for_an_hour(self):
+        refused = dict(self.RESULT, is_error=True, num_turns=1, terminal_reason="api_error",
+                       result="Failed to authenticate. API Error: 401 OAuth access token is invalid.")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(claude_cli, "_execute", lambda *a: (1, self.lines(refused))), \
+                mock.patch.object(claude_cli, "datetime", mock.Mock(now=lambda tz=None: self.at())):
+            out = claude_cli.run_print("/cli/claude", "p", token="t", workdir=os.path.join(tmp, "w"), home=os.path.join(tmp, "h"), max_turns=1)
+        self.assertEqual((out["ok"], out["limited"], out["signed_out"], out["resets_at"]), (False, True, True, self.NOW + claude_cli.SIGNED_OUT_BENCH_SECONDS))
+        self.assertIn("sign-in was refused", out["error"])
+        self.assertIn("401 OAuth access token is invalid", out["error"])
 
     def test_an_api_error_says_what_the_api_said(self):
         def run(stdout):
@@ -503,7 +549,7 @@ class Sanitiser(unittest.TestCase):
                      ".husky/pre-commit", ".gitmodules", ".ripgreprc", "sub/.claude/agents/reviewer.md",
                      "claude.md", "Agents.MD", ".Claude/hooks/run", ".cursorrules", ".cursor/rules/a.mdc", ".vscode/tasks.json", "web/.vscode/tasks.json",
                      ".envrc", "svc/.envrc", ".github/copilot-instructions.md", "GEMINI.md", "gemini.md",
-                     # Codex, Gemini CLI, OpenCode and the shared skills folder (EXAMPLE-893)
+                     # Codex, Gemini CLI, OpenCode and the shared skills folder
                      ".codex/config.toml", "svc/.codex/config.toml", ".codex/agents/reviewer.toml", ".codex/hooks/pre.sh", ".gemini/settings.json",
                      ".gemini/.env", "pkg/.gemini/commands/x.toml", ".opencode/agent/build.md", "opencode.json", "opencode.jsonc", "web/opencode.json",
                      ".agents/skills/deploy/SKILL.md", "pkg/.agents/skills/x/scripts/run.sh", ".Codex/config.toml"):
@@ -669,6 +715,27 @@ class Protected(unittest.TestCase):
         self.assertEqual(protected.assertion_lines("@@\n+assert x\n context\n"), 0)
         self.assertEqual(protected.assertion_lines(""), 0)
 
+    def test_added_lines_that_swallow_an_error_are_counted(self):
+        # control#1126 (GS-369): each language's way of dropping an error, on an added line.
+        swallowing = [
+            "+except Exception: pass", "+    except OSError:  # gone already\n+        pass", "+with contextlib.suppress(Exception):",
+            "+rm -rf build || true", "+git fetch origin || :", "+promise.catch(() => {})", "+load().catch(e => null)",
+            "+} catch (e) {}", "+} catch (err) {\n+}", "+      continue-on-error: true", "+\t_ = err", "+On Error Resume Next",
+        ]
+        for line in swallowing:
+            with self.subTest(line):
+                self.assertEqual(protected.swallowed_error_lines("+++ b/x\n@@ -1 +1 @@\n" + line + "\n"), 1)
+        # Handled, re-raised, logged or not written by this change: none counts.
+        kept = ("+except ValueError:\n+    raise", "+except OSError as error:\n+    log.warning(error)", "+} catch (e) {\n+  report(e)\n+}",
+                "-except: pass", " except: pass", "+except Exception:\n pass", "+a = b or true", "+x || true_value", "+echo 'a || b'",
+                "+    pass", "+++ b/except: pass")
+        for text in kept:
+            with self.subTest(text):
+                self.assertEqual(protected.swallowed_error_lines(text + "\n"), 0)
+        self.assertEqual(protected.swallowed_error_lines("+except: pass\n+cmd || true\n context\n-x\n"), 2)
+        self.assertEqual(protected.swallowed_error_lines(""), 0)
+        self.assertIn("2 added line(s) look like they swallow an error", protected.SWALLOWED_ERRORS_FACT.format(n=2))
+
     def test_what_is_protected(self):
         added = {"conftest.py": "test_config", "a/conftest.py": "test_config", "pytest.ini": "test_config", "tox.ini": "test_config", "web/jest.config.ts": "test_config",
                  "vitest.config.mts": "test_config", ".mocharc.json": "test_config", ".mocharc": "test_config", "karma.conf.js": "test_config", "playwright.config.ts": "test_config",
@@ -701,6 +768,7 @@ class Protected(unittest.TestCase):
         for raw in (",", ":", "!"):
             self.assertNotIn(raw, shown[len("(escaped) "):])
         self.assertEqual(protected.show_path("x\u202ey\u200bz"), '(escaped) "x\\u{202E}y\\u{200B}z"')
+        self.assertEqual(protected.show_path("tests/test_a.py\n"), '(escaped) "tests/test_a.py\\u{000A}"', "a newline at the end too")
         for bad in ("a\nb", "a\rb", "a\tb", "a\x00b", "a\x7fb", "a\x85b", "a`b", "\u00e9" * 128, "x" * 256):
             self.assertNotEqual(protected.bad_path(bad), "", repr(bad)[:20])
         self.assertEqual(protected.bad_path("x" * 255), "")

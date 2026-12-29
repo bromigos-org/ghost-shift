@@ -1,4 +1,4 @@
-"""Page templates (docs/pages.md, "Templates"; EXAMPLE-954): a page a company
+"""Page templates (docs/pages.md, "Templates"): a page a company
 keeps as the starting point for a line of work or a call series (migration
 070), listed by line or series with the reader's own access, and a page made
 from one as a fork of it. The shape tests need no database; the rest needs a

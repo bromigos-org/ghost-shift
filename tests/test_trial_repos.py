@@ -108,6 +108,25 @@ class Projects(unittest.TestCase):
                 self.parse(entry)
             self.assertIn(why, str(caught.exception))
 
+    def test_the_companys_other_repositories_can_be_read_there_alone(self):
+        self.assertIs(self.scoped("").company_reads, False)
+        self.assertEqual(self.scoped("  trial_repos: [sandbox-work]\n  company_reads: trial\n").company_reads, "trial")
+        self.assertIs(self.scoped("  company_reads: true\n").company_reads, True)
+        for scope in ("  company_reads: trial\n", "  trial_repos: [sandbox-work]\n  company_reads: company\n", "  company_reads: 1\n"):
+            with self.subTest(scope), self.assertRaises(config.ConfigError):
+                self.scoped(scope)
+
+    def test_the_open_web_can_be_theirs_alone(self):
+        self.assertIs(self.scoped("").open_web, False)
+        self.assertEqual(self.scoped("  trial_repos: [sandbox-work]\n  open_web: trial\n").open_web, "trial")
+        self.assertIs(self.scoped("  open_web: true\n").open_web, True)
+        for scope in ("  open_web: trial\n", "  trial_repos: [sandbox-work]\n  open_web: some\n", "  open_web: 1\n", "  open_web: 1.0\n", "  open_web: \"true\"\n"):
+            with self.subTest(scope), self.assertRaises(config.ConfigError):
+                self.scoped(scope)
+
+    def scoped(self, scope):
+        return config.parse(fx.BUSINESS.replace("scope:\n  include_public: true\n", "scope:\n  include_public: true\n" + scope))
+
     def test_business_and_projects_agree(self):
         registry = self.parse(self.ENTRY)
         self.assertEqual(projects.trial_refusals(registry, ("sandbox-work",)), [])
@@ -301,18 +320,27 @@ class LabWriterOnlyByLabel(unittest.TestCase):
 
     def test_one_line_returns_the_lab(self):
         source = read(ROOT, "scripts", "agentlib", "planner.py")
-        # writer_for itself; a lane (business.yml `writers.lanes`, EXAMPLE-735) is one other way, and only when the
+        # writer_for itself; a lane (business.yml `writers.lanes`) is one other way, and only when the
         # business named the lab in that lane's chain, checked below; a `writer: lab` job's own article the other.
         body = source[source.index("    def writer_for("):source.index("    def lane_for(")]
         lane = source[source.index("    def lane_writer("):source.index("    def stricter_paths(")]
-        self.assertEqual(len(re.findall(r'return "lab"', lane)), 1)
-        self.assertIn('elif family == "lab":', lane, "only for a lane whose chain names the lab")
-        self.assertEqual(len(re.findall(r'return "lab"', body)), 2, "both under one guard: a person's label, or a `writer: lab` job's own article")
+        self.assertEqual(len(re.findall(r'return self\.lab_writer\(\)', lane)), 1)
+        self.assertIn('elif family == "lab":\n                self.choice = f"written by the lab\'s model: a {lane.name} ticket goes to {order} first"\n                return self.lab_writer()', lane,
+                      "only for a lane whose chain names the lab")
+        # The one other way since ticket 1541: the lab when the plans are out,
+        # only under business.yml `work_local.when_plans_out` (tests/test_lab_when_plans_out.py).
+        self.assertEqual(lane.count("self.lab_when_out("), 1)
+        self.assertEqual(len(re.findall(r'return "lab"', body)), 1, "the wait where the business has no work_local")
+        self.assertEqual(len(re.findall(r'return self\.lab_writer\(\)', body)), 2,
+                         "a person's label or a `writer: lab` job's own article, and a fix round of a lab attempt")
         guard = body.index('if "model:lab" in labels or lab_job:')
         self.assertIn('lab_job = "" if labels & set(TRIAL_LABELS) else self.schedule_lab_writer(repo, issue)', body,
                       "the job's own article (tests/test_lab_writer_schedule.py), never when a label chose")
-        self.assertTrue(all(m.start() > guard for m in re.finditer(r'return "lab"', body)))
-        self.assertLess(body.index('return "lab", self.ticket_account()'), body.index("wanted = "), "before the room-based choice")
+        self.assertTrue(all(m.start() > guard for m in re.finditer(r'return "lab"|return self\.lab_writer\(\)', body)))
+        self.assertIn('if keep == "lab" and self.cfg.work_local_model:', body)
+        self.assertLess(body.rindex("return self.lab_writer()"), body.index("wanted = "), "before the room-based choice")
+        when_out = source[source.index("    def lab_when_out("):source.index("    def second_try_family(")]
+        self.assertIn("if not (self.cfg.work_local_when_out and self.cfg.work_local_model):\n            return None", when_out)
 
 
 class Ledgers(unittest.TestCase):

@@ -137,6 +137,10 @@ class Judge(unittest.TestCase):
         self.assertTrue(parts[2]["image_url"]["url"].startswith("data:image/png;base64,"))
         self.assertFalse(body["stream"])
 
+    def test_no_gateway_fallback_judges_in_the_models_place(self):
+        for api in ("responses", "chat"):
+            self.assertIs(vj.request_body(api, "gpt-6.2-sol", "judge", self.renders)["disable_fallbacks"], True, api)
+
     def test_code_decides_the_verdict(self):
         self.gateway.replies["gpt-6.2-sol"] = [stream(finished("```json\n" + json.dumps(VERDICT_FAIL) + "\n```"))]
         judged = self.ask()
@@ -157,7 +161,7 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.gateway.seen, [], "nothing was asked")
 
     def test_a_judge_that_cannot_serve_hands_on_to_one_of_another_family(self):
-        """EXAMPLE-646: when the judge's model cannot serve (after its own
+        """ticket 646: when the judge's model cannot serve (after its own
         retries), the next picture-reading model of another family than the
         author's answers; a fallback of the author's own family, or of no
         known family, is passed over; one that answered is final."""
@@ -308,7 +312,7 @@ class InTheReview(unittest.TestCase):
         cases = [((passed,), judged), ((passed, silent), judged),
                  ((passed, failed), None), ((elsewhere,), None), ((), None)]
         for lines, expected in cases:
-            with mock.patch.object(reviewing.runtime, "ledger_comments", lambda control, cfg, title, lines=lines: ledger(*lines)):
+            with mock.patch.object(reviewing.runtime, "ledger_comments", lambda control, cfg, title, lines=lines, **_: ledger(*lines)):
                 self.assertEqual(reviewing.judged_at(object(), fx.cfg(), "bromigOS", 262, sha), expected, lines)
         with mock.patch.object(reviewing.runtime, "ledger_comments", mock.Mock(side_effect=reviewing.GitHubError(502, "GET", "/issues", "down"))):
             self.assertIsNone(reviewing.judged_at(object(), fx.cfg(), "bromigOS", 262, sha))

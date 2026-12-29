@@ -80,7 +80,7 @@ class SourceNotes(unittest.TestCase):
         cac = P.source_notes(self.widget("cac"), answer)
         self.assertEqual(cac["unavailable"][0]["section"], "unit_economics.cac")
         self.assertIn("No acquisition spend", cac["unavailable"][0]["reason"])
-        self.assertEqual(cac["source_link"], "https://admin.exampleco.ai/reports?window=30#money")
+        self.assertEqual(cac["source_link"], "https://admin.northwind.ai/reports?window=30#money")
         ltv = P.source_notes(self.widget("ltv"), answer)
         self.assertEqual([e["key"] for e in ltv["estimates"]], ["unit_economics.ltv_estimate"])
         self.assertNotIn("unavailable", ltv, "the LTV figure is there: no reason to show")
@@ -166,7 +166,7 @@ class LiveNotes(T.DatabaseCase):
         self.assertEqual((by["break-even"]["state"], by["break-even"]["why"]), ("unavailable", "needs the net of at least 2 full months; 1 known."))
         self.assertEqual((by["cac"]["state"], by["cac"]["unavailable"][0]["section"]), ("ok", "unit_economics.cac"))
         self.assertEqual(by["ai-cost"]["estimates"][0]["key"], "ai_cost_prev_30d")
-        self.assertEqual(by["mrr"]["source_link"], "https://admin.exampleco.ai/reports?window=30#money")
+        self.assertEqual(by["mrr"]["source_link"], "https://admin.northwind.ai/reports?window=30#money")
 
 
 if __name__ == "__main__":

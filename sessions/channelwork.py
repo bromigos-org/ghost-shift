@@ -12,9 +12,9 @@ VECTOR), and sends them through the account broker's relay to
 from the store's own tracker projection; else General), in one thread per
 ticket per channel (the ticket's first post is the root every later one
 replies to), keyed so nothing posts twice, and at most CAP_PER_HOUR a
-ticket an hour: a post over the cap is kept as `capped` so its key never
-posts later, and is never read, except a milestone (MILESTONES), which
-always goes. A ghost's own work note (`ghost.report` on its work) is made a
+ticket an hour: a post over the cap is held (`capped`) and said in the
+ticket's next post, all of them in one message (`with_held`), except a
+milestone (MILESTONES), which always goes. A ghost's own work note (`ghost.report` on its work) is made a
 post by the store itself (`note_post`).
 
 Card edges. What a card waits on, what it blocks, what it is part of (a
@@ -38,12 +38,20 @@ WORK_KINDS = ("started", "plan", "step", "note", "pr", "review", "fixing", "merg
               "status")
 # What always goes, over the hourly cap: a ticket's start, its pull request, its end, a stop, a hand-off and VECTOR's word.
 MILESTONES = ("started", "pr", "merged", "closed", "stuck", "handoff", "ruling", "status")
+# Set by a Claude session with the first version (2 December 2026, #914), with no reason recorded; the owner had asked to
+# watch the ghosts work. Since 22 December (a builder, on the coordinator's word) it only gathers posts into fewer
+# messages: until then a post over it was never read by anyone.
 CAP_PER_HOUR = 6
+MAX_TEXT = 2000                     # a post's text (check_work_posts, and line_post's own check)
+HELD_WORDS = 200                    # how much of each held post the next one says
 MAX_POSTS = 120
 MAX_POSTS_BYTES = 512 * 1024
-MAX_LINKS = 6
+MAX_LINKS = 8
 MAX_RENDERS = 4
-LINK_KINDS = ("ticket", "pr", "session", "run", "tracker", "diff", "page", "call")
+LINK_KINDS = ("ticket", "pr", "session", "run", "tracker", "diff", "page", "call", "forge", "commit")
+# Who may see a link (`audience`): the lab forge is reached from the lab only, so its links
+# go to the readers the business names (business.yml `sessions.forge.readers`).
+LINK_AUDIENCES = ("owners", "members")
 RENDER_STATES = ("before", "after", "other")
 IMAGE_TYPES = ("png", "jpg", "jpeg", "webp", "gif")
 
@@ -126,17 +134,21 @@ def check_work_posts(data, ghost_ids, words) -> list | None:
             return None
         links = []
         for link in post.get("links") or []:
-            if (not isinstance(link, dict) or set(link) - {"kind", "href", "title"} or link.get("kind") not in LINK_KINDS
-                    or not isinstance(link.get("href"), str) or not (HTTPS_RE.fullmatch(link["href"]) or APP_RE.fullmatch(link["href"]))):
+            if (not isinstance(link, dict) or set(link) - {"kind", "href", "title", "audience"} or link.get("kind") not in LINK_KINDS
+                    or not isinstance(link.get("href"), str) or not (HTTPS_RE.fullmatch(link["href"]) or APP_RE.fullmatch(link["href"]))
+                    or ("audience" in link and link["audience"] not in LINK_AUDIENCES)):
                 return None
             title = _short(words, link.get("title"), 80)
             if title is False:
                 return None
-            links.append({"kind": link["kind"], "href": link["href"], "title": title})
+            links.append({"kind": link["kind"], "href": link["href"], "title": title, **({"audience": link["audience"]} if "audience" in link else {})})
         if not isinstance(post.get("links") or [], list) or len(links) > MAX_LINKS:
             return None
+        # Absent means none; any other value that is not a list ({}, false, 0, "") refuses the batch (control#6185).
+        if not isinstance(post.get("renders", []), list):
+            return None
         renders = []
-        for render in post.get("renders") or []:
+        for render in post.get("renders", []):
             if (not isinstance(render, dict) or set(render) - {"key", "state", "caption"} or not isinstance(render.get("key"), str)
                     or not STORAGE_KEY_RE.fullmatch(render["key"]) or ".." in render["key"]
                     or (render.get("state") is not None and render["state"] not in RENDER_STATES)):
@@ -145,7 +157,7 @@ def check_work_posts(data, ghost_ids, words) -> list | None:
             if caption is False:
                 return None
             renders.append({"key": render["key"], "state": render.get("state"), "caption": caption})
-        if not isinstance(post.get("renders") or [], list) or len(renders) > MAX_RENDERS:
+        if len(renders) > MAX_RENDERS:
             return None
         ticket = post.get("ticket")
         if ticket is not None:
@@ -223,6 +235,32 @@ def check_ghost_edge(data, words) -> dict | None:
 
 
 # ------------------------------------------------------------------ posts
+
+def with_held(text: str, links: list, held: list) -> tuple:
+    """(the text, the links, how many are said) of a post that also says the
+    ticket's held ones, oldest first: a line each while they fit, then how
+    many more wait for its next post."""
+    if not held:
+        return text, links, 0
+    rows = []
+    for words, _links in held:
+        words = " ".join(words.split())
+        rows.append("- " + (words if len(words) <= HELD_WORDS else words[:HELD_WORDS - 1].rstrip() + "\u2026"))
+    out, said = text + "\n\nBefore this:", 0
+    while said < len(rows) and len(out) + 1 + len(rows[said]) <= MAX_TEXT - 60:       # 60: the line that says how many more
+        out += "\n" + rows[said]
+        said += 1
+    if not said:
+        return text, links, 0
+    if said < len(rows):
+        out += f"\n- and {len(rows) - said} more, in this ticket's next post"
+    links, seen = list(links), {link["href"] for link in links}
+    for link in (link for _words, more in held[:said] for link in more or []):
+        if len(links) < MAX_LINKS and link["href"] not in seen:
+            links.append(link)
+            seen.add(link["href"])
+    return out, links, said
+
 
 def line_of_item(conn, tenant_id: str, item: str, live: dict) -> str | None:
     """The line (a module, by id) of a tracker item, from the store's own
@@ -349,14 +387,23 @@ def post(store, tenant, data: dict, now: datetime, ids, Jsonb, lines) -> tuple:
             seq = store._next_seq(conn, tenant, session_id)
             store._store_event(conn, tenant, session_id, seq, "line.posted", f"post/{post_id}",
                                {"post_id": post_id, "author_kind": by_kind, "attachments": len(renders)}, now, actor={"kind": by_kind, "id": by_id})
+            # What the cap held goes with this one, as far as it fits; the rest waits for the next.
+            held = conn.execute("SELECT id, text, links FROM line_post WHERE tenant_id = %s AND target_kind = %s AND target_ref = %s AND thread_key = %s "
+                                "AND state = 'capped' AND NOT COALESCE(work ? 'said_in', false) ORDER BY created_at, ctid",
+                                (tenant.id, target["kind"], target["ref"], data["thread"])).fetchall()
+            said, links, count = with_held(data["text"], links, [(row[1] or "", row[2]) for row in held])
+            if count:
+                conn.execute("UPDATE line_post SET work = COALESCE(work, '{}'::jsonb) || %s WHERE tenant_id = %s AND id = ANY(%s)",
+                             (Jsonb({"said_in": post_id}), tenant.id, [row[0] for row in held[:count]]))
         else:
-            # Over the cap: kept so its key never posts later; no event, so no screen rereads for it.
+            # Over the cap: held for the ticket's next post, and its key never posts again; no event, so no screen rereads for it.
+            said = data["text"]
             seq = conn.execute("SELECT last_seq FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()[0]
         to = data.get("to")
         conn.execute("INSERT INTO line_post (tenant_id, id, post_key, target_kind, target_ref, by_kind, by_id, text, text_sha256, attachments, reply_to, "
                      "session_id, seq, created_at, thread_key, work_kind, to_kind, to_ghost, links, work, state) "
                      "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                     (tenant.id, post_id, data["key"], target["kind"], target["ref"], by_kind, by_id, data["text"], digest, Jsonb([]),
+                     (tenant.id, post_id, data["key"], target["kind"], target["ref"], by_kind, by_id, said, digest, Jsonb([]),
                       root[0] if root else None, session_id, seq, now, data["thread"], data["kind"], to["kind"] if to else None,
                       (to or {}).get("ghost"), Jsonb(links), Jsonb(work), state))
     if state == "posted":
@@ -367,15 +414,60 @@ def post(store, tenant, data: dict, now: datetime, ids, Jsonb, lines) -> tuple:
 def session_author(store, tenant, session_id: str) -> tuple | None:
     """(the ghost on a fleet session, its ticket's thread `repo#n`), or None
     when it has no ghost or no GitHub issue."""
+    found = session_thread(store, tenant, session_id)
+    return found if found is not None and found[0] is not None else None
+
+
+def session_thread(store, tenant, session_id: str) -> tuple | None:
+    """(the ghost on a fleet session, or None while no ghost is on it, its
+    ticket's thread `repo#n`), or None when it has no GitHub issue."""
     with store.pool.connection() as conn, conn.transaction():
         store_as_tenant(conn, tenant.id)
         row = conn.execute("SELECT kind, ghost->>'id' FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
         display = conn.execute("SELECT display FROM provider_ref WHERE tenant_id = %s AND entity_id = %s AND provider = 'github' "
                                "AND native_kind = 'issue' ORDER BY created_at LIMIT 1", (tenant.id, session_id)).fetchone()
     thread = str(display[0]).rsplit("/", 1)[-1] if display else ""
-    if row is None or row[0] != "fleet_task" or row[1] not in store.config.ghost_ids or not THREAD_RE.fullmatch(thread):
+    if row is None or row[0] != "fleet_task" or not THREAD_RE.fullmatch(thread):
         return None
-    return row[1], thread
+    return row[1] if row[1] in store.config.ghost_ids else None, thread
+
+
+SHORT_TITLE = 56
+_REF_TAIL = re.compile(r"\s*\((?:[A-Z][A-Z0-9]{0,11}-[0-9]+|#[0-9]+)\)\s*$")
+
+
+# A cut title never ends on one of these ("... to another channel or a...").
+_DANGLING = re.compile(r"(?:[\s,;:.(-]+(?:a|an|the|and|or|of|to|in|on|at|by|for|from|with|its|is|as|that|so|but|into|not|no))+$", re.I)
+
+
+def short_title(title) -> str:
+    """A ticket's title as a message names it: without its number, cut at a
+    word that can end it."""
+    text = _REF_TAIL.sub("", " ".join(str(title or "").split())).rstrip(" .:;,")
+    if len(text) <= SHORT_TITLE:
+        return text
+    return _DANGLING.sub("", text[:SHORT_TITLE + 1].rsplit(" ", 1)[0].rstrip(" .:;,-(")).rstrip(" .:;,-(") + "\u2026"
+
+
+def work_named(store, tenant, session_id: str) -> dict | None:
+    """`work_of`, on a connection of its own."""
+    with store.pool.connection() as conn, conn.transaction():
+        store_as_tenant(conn, tenant.id)
+        return work_of(conn, tenant.id, session_id)
+
+
+def work_of(conn, tenant_id: str, session_id: str, server: str = "https://github.com") -> dict | None:
+    """A fleet session's work by name, for a message between ghosts: {title,
+    link}, the link's title the very words of the text, so a screen can put
+    the link behind them. None when it has no title or no GitHub issue."""
+    row = conn.execute("SELECT w.title FROM session s JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
+                       "WHERE s.tenant_id = %s AND s.id = %s", (tenant_id, session_id)).fetchone()
+    display = conn.execute("SELECT display FROM provider_ref WHERE tenant_id = %s AND entity_id = %s AND provider = 'github' "
+                           "AND native_kind = 'issue' ORDER BY created_at LIMIT 1", (tenant_id, session_id)).fetchone()
+    title, found = short_title(row[0] if row else ""), re.fullmatch(r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})#([0-9]{1,9})", str(display[0]) if display else "")
+    if not title or not found:
+        return None
+    return {"title": title, "link": {"kind": "ticket", "href": f"{server}/{found.group(1)}/issues/{found.group(2)}", "title": title}}
 
 
 def store_as_tenant(conn, tenant_id: str) -> None:
@@ -384,12 +476,19 @@ def store_as_tenant(conn, tenant_id: str) -> None:
     conn.execute("SELECT set_config('app.tenant', %s, true)", (tenant_id,))
 
 
-def read_extra(slug: str, row_links, row_work, work_kind, thread_key, to_kind, to_name, reply_to, post_id) -> dict:
+def shown_to(link: dict, role: str | None) -> bool:
+    """A link with an `audience` only for those readers: `owners`, the
+    company's owners; `members`, its owners and members."""
+    audience = link.get("audience")
+    return audience is None or (audience == "owners" and role == "owner") or (audience == "members" and role in ("owner", "member"))
+
+
+def read_extra(slug: str, row_links, row_work, work_kind, thread_key, to_kind, to_name, reply_to, post_id, role: str | None = None) -> dict:
     """What a work post adds to its item in a channel's read: `links` (the
     https and app addresses, as strings, the way a message has them),
     `to`, `thread` and `work`, each render with the route its bytes are read
-    at."""
-    links = [link for link in (row_links or []) if isinstance(link, dict)]
+    at. A link with an `audience` the reader is not in is left out."""
+    links = [link for link in (row_links or []) if isinstance(link, dict) and shown_to(link, role)]
     work = dict(row_work or {})
     work["renders"] = [{**r, "kind": "render", "url": f"/v1/t/{slug}/renders/{r['artifact_id']}"} for r in work.get("renders") or [] if isinstance(r, dict)]
     work.update({"kind": work_kind, "thread": thread_key, "links": links})

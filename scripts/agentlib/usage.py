@@ -49,7 +49,10 @@ def _number(value) -> float | None:
         return None
     if value != value or value in (float("inf"), float("-inf")):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:           # a whole number longer than a float holds
+        return None
 
 
 def _epoch(value) -> int | None:

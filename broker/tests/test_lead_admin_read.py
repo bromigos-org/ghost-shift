@@ -75,6 +75,14 @@ class LeadAdminRead(LeadCase):
         self.assertEqual(line["results"]["sales_counts"], {"status": "ok", "read": True})
         self.assertNotIn("41", json.dumps(self.lines), "the log line never holds a number of the answer")
 
+    def test_the_leads_founder_question_reads_the_same_marked_reads(self):
+        # A figure a tracker item quotes, read now for the question only owners answer (docs/lead.md, "Figures in a question").
+        status, answer = self.ask(("sales_counts", "funnel_health"), provenance="founder_question")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["results"]["sales_counts"]["status"], "ok")
+        self.assertEqual(answer["results"]["funnel_health"]["status"], "not_for_the_lead", "never a read the lab did not mark")
+        self.assertEqual(self.lines[-1]["provenance"], "founder_question")
+
     def test_unmarked_and_owners_only_reads_are_never_called(self):
         status, answer = self.ask(("funnel_health", "cost_guard", "sales_counts", "no_such"))
         self.assertEqual(status, 200)

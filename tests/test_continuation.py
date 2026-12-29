@@ -166,7 +166,8 @@ class TheWorkJob(unittest.TestCase):
             self.saved.clear()
             result, writer, calls = self.run_with(harness)
             self.assertEqual(calls, ["", "id1"], harness)
-            self.assertEqual(result["continuation"], {"continued": 1, "continue_stopped": "no_open_todos", "continue_turns": 3})
+            self.assertEqual(result["continuation"], {"continued": 1, "continue_stopped": "no_open_todos", "continue_turns": 3,
+                                                      "contract_precheck": "no_failing_line"}, "no contract: nothing to check")
             self.assertEqual((result["turns"], self.saved), (6, ["id2"]), "the session kept is the one it ended in")
 
     def test_opencode_is_left_to_its_own_layer(self):

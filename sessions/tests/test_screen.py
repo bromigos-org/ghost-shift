@@ -69,6 +69,32 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(self.screen("Lopez to review")[0], "Lopez to review")
         self.assertEqual(self.screen("call sarah")[0], "call sarah")
 
+    def test_the_business_own_names_stay_whole(self):
+        # A plan called "Studio Max": "Max" is a given name, but here it is the plan's.
+        own = ("Studio Max", "Studio Min", "Starter", "Pro", "Business Starter")
+        s = screen.Screen(own=own)
+        for text in ("a 3rd Studio Max sub", "Upgrade them to Studio Max now", "Studio Max or Studio Min?", "studio max plan", "Studio  Max"):
+            self.assertEqual(s(text), text, text)
+        self.assertEqual(s.taken, [])
+        # Without the list, the same words lose the plan's name: what the business list fixes.
+        self.assertEqual(self.screen("a 3rd Studio Max sub")[0], "a 3rd Studio [name taken out] sub")
+
+    def test_a_capitalised_word_after_an_own_name_prefix_is_the_name_s(self):
+        s = screen.Screen(own=("Studio Max",))
+        # "Studio Mid" is not listed, but "Studio" starts a listed name: the word after it is a plan's, not a person's.
+        for text in ("Move them to Studio Mid", "Studio Abigail", "the Studio  Grace tier"):
+            self.assertEqual(s(text), text, text)
+        # Only as the business spells it, and only right after it.
+        self.assertEqual(s("our studio Sarah booked"), "our studio [name taken out] booked")
+        self.assertEqual(s("Studio, call Sarah"), "Studio, call [name taken out]")
+
+    def test_an_own_name_keeps_only_itself(self):
+        s = screen.Screen(own=("Studio Max",))
+        # "Max" elsewhere is still a person's name, and so is a name beside a plan's.
+        self.assertEqual(s("Max Jones bought Studio Max"), "[name taken out] bought Studio Max")
+        self.assertEqual(s("Studio Max for Sarah Lopez"), "Studio Max for [name taken out]")
+        self.assertEqual([t["word"] for t in s.taken], ["Max Jones", "Sarah Lopez"])
+
     def test_html_text_only(self):
         s = screen.Screen()
         self.assertEqual(s.html('<p style="font-family: Georgia">Call Sarah</p>'), '<p style="font-family: Georgia">Call [name taken out]</p>')

@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import unittest
+import unittest.mock
 from datetime import timedelta
 from unittest import mock
 
@@ -200,11 +201,11 @@ class OurOwnLoad(unittest.TestCase):
     def setUp(self):
         self.gh = FakeGitHub()
 
-    def plan(self, jobs, starts_per_tick=20):
+    def plan(self, jobs, starts_per_tick=20, fair=0):
         # These tests are about the lab model's order and the lane's pods; the
         # per-tick spread has its own test (test_prompt_fit.Stagger).
         held = policy.load(os.path.join(os.path.dirname(__file__), "..", "policy.yml"))
-        loose = dataclasses.replace(held, schedule_order=(("at_once", 3), ("local_at_once", 2), ("starts_per_tick", starts_per_tick)))
+        loose = dataclasses.replace(held, schedule_order=(("at_once", 3), ("local_at_once", 2), ("starts_per_tick", starts_per_tick), ("fair", fair)))
         return planner.build_plan(cfg(), self.gh, NOW, 2, jobs, ghost_policy={"policy": loose})
 
     def started(self, p):
@@ -214,6 +215,35 @@ class OurOwnLoad(unittest.TestCase):
         p = self.plan([local_job("one"), local_job("two"), local_job("three")])
         self.assertEqual(self.started(p), ["one", "two"], "at most two at once on the lab's model")
         self.assertIn("call the lab's model (at most 2 at once", {s["id"]: s["why"] for s in p["schedules"]}["three"])
+
+    def tight(self, jobs, runs=(), on=True):
+        """While the lab's model is the only gate reviewer with room (`lab_gate_now`)."""
+        self.gh.runs = list(runs)
+        with unittest.mock.patch.object(planner._Planner, "lab_gate_now", lambda planner_self: on):
+            return self.plan(jobs)
+
+    def test_while_the_lab_is_the_only_gate_its_jobs_go_one_at_a_time(self):
+        """2026-12-23: the scheduled jobs' key took 1.4 M of the lab's tokens in 20 minutes while reviews timed out."""
+        p = self.tight([local_job("one"), local_job("two")])
+        self.assertEqual(self.started(p), ["one"])
+        self.assertIn("one at a time", {s["id"]: s["why"] for s in p["schedules"]}["two"])
+        self.assertEqual(self.started(self.tight([local_job("one"), local_job("two")], on=False)), ["one", "two"], "ends by itself")
+        running = [fx.run("schedule one", status="in_progress")]
+        self.assertEqual(self.started(self.tight([local_job("one"), local_job("two")], runs=running)), [], "one already runs: the next waits")
+
+    def test_what_is_read_at_a_fixed_hour_is_on_time_all_the_same(self):
+        brief = dataclasses.replace(local_job("founders-brief"), category="brief")
+        doctor = dataclasses.replace(job("shift-doctor"), kind="doctor")
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.10), fx.usage(2, 0.10)])
+        p = self.tight([local_job("one"), local_job("two"), brief, doctor])
+        self.assertEqual(self.started(p), ["founders-brief", "one", "shift-doctor"], "two waits; the brief and the doctor do not")
+
+    def test_a_claude_job_with_no_claude_room_counts_as_the_labs(self):
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.99), fx.usage(2, 0.99)])
+        p = self.tight([job("a"), job("b")])
+        self.assertEqual(len(self.started(p)), 1, "both would run through the gateway, which ends at the lab's model")
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.10), fx.usage(2, 0.10)])
+        self.assertEqual(len(self.started(self.tight([job("a"), job("b")]))), 2, "on Claude: not the lab's")
 
     def test_a_trial_in_progress_counts(self):
         self.gh.runs = [fx.run("schedule ci-doctor (trial)", status="in_progress")]
@@ -227,9 +257,36 @@ class OurOwnLoad(unittest.TestCase):
         self.assertEqual(len(self.started(p)), 3, "at most three scheduled runs hold lane pods")
         self.assertIn("lane pods", [s["why"] for s in p["schedules"] if s["id"] not in self.started(p)][0])
 
+    def test_the_shift_doctor_goes_first_whatever_the_list_s_order(self):
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.10), fx.usage(2, 0.10)])
+        doctor = dataclasses.replace(job("shift-doctor"), kind="doctor")
+        p = self.plan([job("a"), job("b"), job("c"), doctor], starts_per_tick=2)
+        self.assertEqual(self.started(p), ["a", "shift-doctor"])
+
+    def test_fair_order_takes_the_longest_waiting_first(self):
+        """2026-12-14 to 17: a due run started 34 minutes late on average and 483 at worst, and
+        the jobs latest in the list waited longest: it went by name (ux-walk 442 on average)."""
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.10), fx.usage(2, 0.10)])
+        early = schedules.parse("zz-early", JOB.format(name="Early").replace("daily 11:30", "daily 08:00"))
+        named_first = schedules.parse("aa-late", JOB.format(name="Late").replace("daily 11:30", "daily 11:55"))
+        jobs = [named_first, job("mid"), early]
+        self.assertEqual(self.started(self.plan(jobs, starts_per_tick=1)), ["aa-late"], "off: the list's order")
+        self.assertEqual(self.started(self.plan(jobs, starts_per_tick=1, fair=1)), ["zz-early"], "on: the one due since 08:00")
+        doctor = dataclasses.replace(job("shift-doctor"), kind="doctor")
+        self.assertEqual(self.started(self.plan(jobs + [doctor], starts_per_tick=1, fair=1)), ["shift-doctor"], "the doctor still first")
+
+    def test_fair_lab_runs_count_only_against_their_own_limit_and_the_pods(self):
+        self.gh.state_issue("Accounts", 1, [fx.usage(1, 0.10), fx.usage(2, 0.10)])
+        jobs = [job("a"), local_job("one"), local_job("two"), job("b")]
+        self.assertEqual(self.started(self.plan(jobs, starts_per_tick=1)), ["a"])
+        on = self.plan(jobs, starts_per_tick=1, fair=1)
+        self.assertEqual(self.started(on), ["a", "one", "two"], "one Claude run a tick, the lab's two beside it: three pods")
+        self.assertIn("at most 1 a tick", {s["id"]: s["why"] for s in on["schedules"]}["b"], "a Claude run still waits its turn")
+
     def test_the_numbers_are_settings(self):
         text = POLICY_TEXT
-        self.assertEqual(dict(policy.parse(text).schedule_order), {"local_at_once": 2, "at_once": 3, "starts_per_tick": 2})
+        self.assertEqual(dict(policy.parse(text).schedule_order), {"local_at_once": 2, "at_once": 3, "starts_per_tick": 2, "fair": 0})
+        self.assertEqual(dict(policy.parse(text.replace("starts_per_tick: 2", "starts_per_tick: 2\n  fair: 1")).schedule_order)["fair"], 1)
         with self.assertRaises(policy.PolicyError):
             policy.parse(text.replace("local_at_once: 2", "local_at_once: 0"))
 

@@ -83,6 +83,17 @@ class LocalModel(unittest.TestCase):
                               system_prompt="You write a digest.", web=web, search_url="http://search.example:8080", max_turns=max_turns, timeout=600,
                               opener=opener)
 
+    def test_exact_asks_the_gateway_for_that_model_and_no_fallback(self):
+        # schedule.py's gateway-model jobs run their own chain and name the
+        # model that wrote them; the lab's model is asked as before.
+        opener = Opener([say("# Digest")])
+        self.run_job(opener)
+        self.assertNotIn("disable_fallbacks", opener.requests[0][1])
+        opener = Opener([say("# Digest")])
+        localmodel.run("THE BRIEF", self.data, gateway_url="http://gateway.example:4000", key="gateway-key-value-123", model="gpt-6.2-sol",
+                       system_prompt="s", web=False, search_url="", max_turns=2, timeout=600, opener=opener, exact=True)
+        self.assertIs(opener.requests[0][1]["disable_fallbacks"], True)
+
     def test_the_files_are_in_the_prompt_and_the_key_only_in_the_header(self):
         self.write("app.json", '{"repo": "app"}')
         self.write("index.md", "what is where")

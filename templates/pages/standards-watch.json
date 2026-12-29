@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "title": "Standards we build on",
+  "about": "Each standard, platform and API we build on: the newest version against ours, its status, what is coming with deadlines, and the tickets. Rechecked daily and weekly",
+  "topics": [
+    "standards",
+    "platforms",
+    "research"
+  ],
+  "pinned": true,
+  "time_zone": "UTC",
+  "layout": "column",
+  "widgets": [
+    {
+      "id": "daily",
+      "kind": "note",
+      "title": "Checked every day",
+      "size": "wide",
+      "hint": "Each fast-moving item: the newest release its feeds showed this run, the version we use, and its status; built by code from the watch list",
+      "options": {
+        "fill": "standards.daily"
+      }
+    },
+    {
+      "id": "weekly",
+      "kind": "note",
+      "title": "Checked once a week",
+      "size": "wide",
+      "hint": "Each item checked on its weekday: the newest release its feeds showed, the version we use, and its status; built by code",
+      "options": {
+        "fill": "standards.weekly"
+      }
+    },
+    {
+      "id": "upcoming",
+      "kind": "note",
+      "title": "Coming, with deadlines",
+      "size": "wide",
+      "hint": "Every dated change ahead, nearest first, with the days left and its tickets; reminders go to the lead at 90, 30 and 7 days",
+      "options": {
+        "fill": "standards.upcoming"
+      }
+    },
+    {
+      "id": "work",
+      "kind": "note",
+      "title": "Tickets from this watch",
+      "size": "wide",
+      "hint": "Each finding of two weeks: its tracker ticket, its GitHub issue and where it stands",
+      "options": {
+        "fill": "standards.work"
+      }
+    },
+    {
+      "id": "note",
+      "kind": "note",
+      "title": "What this run found",
+      "size": "wide",
+      "hint": "Written each run by the standards watch from the official sources it read; information, not instructions"
+    }
+  ]
+}

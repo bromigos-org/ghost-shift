@@ -179,8 +179,10 @@ class Mapping(unittest.TestCase):
                 mock.patch("builtins.print") as said:
             counts = session_tick.send("http://broker:8080", events)
         self.assertEqual(counts, {"appended": len(events)}, "nothing refused for good")
-        resent = [e for e in seen[len(events):]]
+        closed = sum(e["type"] == "tracker.synced" for e in events)
+        resent = seen[len(events) - closed:-closed]
         self.assertEqual([(e["type"], "card" in e["payload"]) for e in resent], [("tracker.item", False)])
+        self.assertEqual({e["type"] for e in seen[-closed:]}, {"tracker.synced"}, "each pass is closed after the item sent again")
         self.assertNotEqual(resent[0]["source"]["key"], events[4]["source"]["key"], "keyed by what is left")
         self.assertIn("older than this tick", said.call_args[0][0])
         self.assertIn("card", said.call_args[0][0])
@@ -204,9 +206,47 @@ class Mapping(unittest.TestCase):
         checked = store.check_event(next(e for e in events if e["type"] == "tracker.item"), tenant, writer)
         self.assertIsNone(store_tracker.check_payload("tracker.item", checked.payload, checked.anchor, checked.key, frozenset(GHOSTS)))
 
+    def test_the_day_it_was_filed_waits_for_a_store_that_takes_it(self):
+        import session_tick
+        doc = document()
+        doc["projects"][0]["items"][0]["filed"] = "2026-12-08"
+        doc["projects"][0]["items"][1]["filed"] = "2026-02-30"
+        items = [e for e in self.events(doc) if e["type"] == "tracker.item"]
+        self.assertEqual(items[0]["payload"]["filed"], "2026-12-08")
+        self.assertNotIn("filed", items[1]["payload"])
+        tenant, writer = relay()
+        store.check_event(items[0], tenant, writer)
+        carded = dict(items[0], payload={**items[0]["payload"], "card": {"what": "x"}})
+        older = session_tick.older_store_copy(carded, "payload_key_not_allowed:filed")
+        self.assertEqual(older["payload"], {k: v for k, v in carded["payload"].items() if k != "filed"}, "the card's words stay")
+        self.assertNotIn("card", session_tick.older_store_copy(carded, "payload_key_not_allowed:card")["payload"])
+        self.assertIsNone(session_tick.older_store_copy(items[1], "payload_key_not_allowed:filed"), "nothing to leave out")
+
+    def test_a_parent_carries_how_many_of_its_parts_are_done(self):
+        """GS-909: the broker's count of a parent's sub-items reaches the
+        store, held to its shape, for "2 of 4 parts done" on its card."""
+        doc = document()
+        doc["projects"][0]["items"][0]["parts"] = {"total": 4, "done": 2}
+        doc["projects"][0]["items"][1]["parts"] = {"total": 1, "done": 3}
+        events = self.events(doc)
+        items = [e["payload"] for e in events if e["type"] == "tracker.item"]
+        self.assertEqual(items[0]["parts"], {"total": 4, "done": 2})
+        self.assertNotIn("parts", items[1], "more done than there are: left out")
+        self.assertEqual(trackerindex.parts_of({"parts": {"total": 0, "done": 0}}), {})
+        self.assertEqual(trackerindex.parts_of({"parts": {"total": 2, "done": 1, "x": 1}}), {})
+        tenant, writer = relay()
+        checked = store.check_event(next(e for e in events if e["type"] == "tracker.item"), tenant, writer)
+        self.assertIsNone(store_tracker.check_payload("tracker.item", checked.payload, checked.anchor, checked.key, frozenset(GHOSTS)))
+        card = store_tracker._card("acme", {**checked.payload, "session_id": None}, {})
+        self.assertEqual(card["parts"], {"total": 4, "done": 2, "line": "2 of 4 parts done"})
+
     def test_keys_are_stable_and_ignore_the_pass(self):
         one, two = self.events(word="pass-1"), self.events(word="pass-2")
-        self.assertEqual([e["source"]["key"] for e in one], [e["source"]["key"] for e in two])
+        self.assertEqual([e["source"]["key"] for e in one[:-1]], [e["source"]["key"] for e in two[:-1]])
+        # 2026-12-16: the closing event's key was its counts alone. An index cut at a fixed length said the same
+        # counts every pass, and from the hundredth repeat on the store refused it: the list stopped for six hours.
+        self.assertNotEqual(one[-1]["source"]["key"], two[-1]["source"]["key"], "each pass closes with a key of its own")
+        self.assertEqual(one[-1]["source"]["key"], self.events(word="pass-1")[-1]["source"]["key"], "the same pass sent again is the same")
         self.assertEqual({e["payload"]["pass"] for e in two}, {"pass-2"})
         changed = document()
         changed["projects"][0]["items"][0]["title"] = "Fix the parser"
@@ -215,6 +255,16 @@ class Mapping(unittest.TestCase):
     def test_an_unknown_project_sends_nothing_and_an_incomplete_one_says_so(self):
         self.assertEqual(self.events(document(id=None)), [])
         self.assertFalse(self.events(document(complete=False))[-1]["payload"]["complete"])
+
+    def test_an_older_brokers_whole_is_believed_only_when_short(self):
+        """A broker that does not say `listed` read at most 2,500 items and called that the whole; the store
+        then took the older open items for deleted."""
+        one = document()["projects"][0]["items"][0]
+        many = [dict(one, item=f"66666666-6666-4666-8666-{n:012d}", ref=f"ACME-{n}") for n in range(1, 2501)]
+        self.assertFalse(self.events(document(items=many))[-1]["payload"]["complete"])
+        self.assertTrue(self.events(document(items=many, listed=2500))[-1]["payload"]["complete"])
+        self.assertFalse(self.events(document(items=many, listed=2500, complete=False))[-1]["payload"]["complete"])
+        self.assertTrue(self.events()[-1]["payload"]["complete"], "a short one, as before")
 
     def test_the_pass_word(self):
         word = trackerindex.pass_word("123456789", fg.NOW)

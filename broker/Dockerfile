@@ -1,9 +1,11 @@
 # The account broker's image (broker.py; docs/security.md, "The account
 # broker"). Built and pushed by .github/workflows/broker.yml.
 #
-# Two stages. The first installs the one dependency, `cryptography`, from
-# requirements.txt: exact versions, every file checked against its hash,
-# wheels only (nothing is compiled or run from a source archive). The second
+# Two stages. The first installs the dependencies, `cryptography`, the
+# official MCP SDK (`mcp`, admin.py's MCP client) and `signxml` with `lxml`
+# (seat_sso.py's SAML signatures), from requirements.txt:
+# exact versions, every file checked against its hash, wheels only (nothing
+# is compiled or run from a source archive). The second
 # is Google's distroless Python image: an interpreter and its libraries, no
 # shell, no package manager. It runs as a non-root user and writes nothing,
 # so the root filesystem can be read-only.
@@ -24,11 +26,21 @@ FROM mwader/static-ffmpeg:7.1.1@sha256:11a44711684c0b9f754c047dcd64235b8b52deab2
 
 FROM gcr.io/distroless/python3-debian13:nonroot@sha256:72de1dda9d4c52c370e2ef2d93c28e3e1a8193c92058b7dfa42bace38a83d114
 COPY --from=build /deps /app/deps
+# Every module of the broker's folder (the build context is broker/;
+# .dockerignore keeps tests/ and the examples out, and `*.py` takes no
+# folder): a new module needs no line here.
+COPY *.py /app/
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
-COPY broker.py linear.py egress.py cache.py credentials.py holds.py webhook.py admin.py google_desk.py gcp.py mail_desk.py acts.py actrules.py state.py connections.py desktickets.py callitems.py pagereads.py bell.py relay.py eventtickets.py pubsub.py directacts.py eventsetup.py notify.py secretpaths.py consult.py tracesread.py documents_reporter.py tickkeeper.py mail_ledger.py labpins.py deskstarter.py /app/
+# MALLOC_MMAP_THRESHOLD_: a block of 128 KiB or more goes back to the machine
+# when it is freed. Without the line glibc raises that size by itself, to the
+# largest block it saw freed (up to 32 MiB), and from then on each of the
+# broker's 60 to 90 threads' heaps keeps what it once needed for a large answer
+# or a job's log: Bromigos's broker grew from 0.5 to 1.3 GiB in three hours
+# with 40 MiB in use (2026-12-24; tests/test_memory_kept.py).
 ENV PYTHONPATH=/app/deps \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    MALLOC_MMAP_THRESHOLD_=131072
 USER 65532:65532
 # 8080: the jobs. 8081: the kubelet's probes. 8082: readers of the status
 # feed's mirror, and nothing else (docs/status-feed.md). 8083: the lead's

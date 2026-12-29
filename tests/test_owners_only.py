@@ -163,7 +163,8 @@ class FileJob(T.Base):
         result = {"ok": True, "model": "hive", "fingerprint": "0123456789abcdef"}
         self.put("schedule-file", "tickets.json", {"digest": "# Cost guard\n\n" + SECRET_LINE + "\n", "tickets": [], "notes": [], "result": result})
         with mock.patch.dict(os.environ, {"TODAY": "2026-11-27", "GITHUB_RUN_ID": "78"}), \
-             mock.patch.object(schedule.runtime, "set_output", lambda name, value: outputs.__setitem__(name, value)):
+             mock.patch.object(schedule.runtime, "set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(schedule, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
             schedule.file()
         ((_, _, title, body, labels, _a),) = self.control.did("create_issue")
         return title, body, labels, outputs
@@ -174,7 +175,9 @@ class FileJob(T.Base):
         self.assertIn("For owners only", body)
         self.assertIn("schedule:cost-guard", labels, "the run counts as done, as for any job")
         self.assertIsNotNone(quiet.read_found(body), "the system's own marks stay on the issue")
-        kept = ownersdigest.unpack(outputs["owners_digest"])
+        # In the file job's sealed file for the keep job, never a job output (agentlib/sealed.py).
+        self.assertNotIn("owners_digest", outputs)
+        kept = ownersdigest.unpack(outputs["OWNERS_DIGEST"])
         self.assertIn(SECRET_LINE, kept["body"])
         self.assertEqual(kept["title"], title)
 
@@ -183,13 +186,14 @@ class FileJob(T.Base):
         _title, body, _labels, outputs = self.file()
         self.assertNotIn("812", body)
         self.assertIn("Kept 30 days", body)
-        self.assertIn(SECRET_LINE, ownersdigest.unpack(outputs["owners_digest"])["body"])
+        self.assertIn(SECRET_LINE, ownersdigest.unpack(outputs["OWNERS_DIGEST"])["body"])
 
     def test_a_members_job_is_as_before(self):
         self.text = JOB.format(extra="").replace("audience: owners\n", "")
         _title, body, _labels, outputs = self.file()
         self.assertIn(SECRET_LINE, body)
         self.assertNotIn("owners_digest", outputs)
+        self.assertNotIn("OWNERS_DIGEST", outputs)
 
 
 class Reads(unittest.TestCase):
@@ -204,7 +208,7 @@ class Reads(unittest.TestCase):
             bodies.clear()
             with mock.patch.object(brokerclient, "post", post), \
                  mock.patch.dict(os.environ, {"ADMIN_READS": '["cost_guard"]', "SCHEDULE_AUDIENCE": audience}), \
-                 mock.patch("agentlib.runtime.set_output", lambda name, value: None):
+                 mock.patch("agentlib.runtime.set_output", lambda name, value: None), mock.patch.object(doctor, "hand_on", lambda name, value: None):
                 doctor.admin_numbers("http://broker:8080", lambda broker: "id-token")
             self.assertEqual(bodies, [wanted], audience)
 
@@ -216,7 +220,7 @@ class Keep(unittest.TestCase):
         sent = []
 
         def post(broker, path, token, body, timeout=None, max_bytes=None):
-            sent.append((path, token, body))
+            sent.append((path, token(), body))
             return answers.pop(0)
         packed = ownersdigest.pack("Cost guard: 2026-11-27", SECRET_LINE, None) if packed is None else packed
         with mock.patch.object(brokerclient, "post", post):

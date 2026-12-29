@@ -18,15 +18,19 @@ import re
 from dataclasses import dataclass, field
 from datetime import date as Date
 
-from . import miniyaml
+from . import ghbody, miniyaml
 
 VIEW_URL_RE = re.compile(r"https://[a-z0-9.-]{1,200}(:[0-9]{1,5})?")
 
-__all__ = ["Settings", "SettingsError", "parse", "call_title", "find_call_issue", "earlier_calls", "anchor", "note_turn",
+__all__ = ["Settings", "SettingsError", "parse", "call_title", "find_call_issue", "call_tie", "tie_tickets", "earlier_calls", "anchor", "note_turn",
            "artifact_name", "artifacts_comment", "artifacts_entries", "MEDIA_EXTENSIONS"]
 
 SETTINGS_FILE = "desk.yml"
 WORKFLOW = "desk.yml"
+FINISH_WORKFLOW = "desk-finish.yml"        # what a call on the always-on desk leaves behind (docs/desk-always-on.md)
+WORKFLOWS = (WORKFLOW, FINISH_WORKFLOW)    # a line on a call's page counts from a run of either
+# Where a call on the always-on desk stores its files (broker/deskservice.py `service_run`): its own number, not the finish run's.
+STORED_RE = re.compile(r"9[0-9]{14}-[0-9]{1,3}")
 LABEL = "desk-call"
 ACTIONS_BOT = "github-actions[bot]"
 TITLE = "Call {date}: VECTOR's desk"
@@ -36,6 +40,7 @@ _SUB_RE = re.compile(r"[A-Za-z0-9_-]{6,64}")
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z .'-]{0,39}")
 _SCHEDULE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _VOICE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+_SIGN_IN_COMMAND_RE = re.compile(r"[a-z][a-z0-9-]{0,30}( [a-z0-9][a-z0-9-]{0,40}| --[a-z][a-z0-9-]{0,30}){1,8}")
 _EAGERNESS = ("asked", "important", "eager")
 
 # What the broker's media port stores, by extension (broker/broker.py
@@ -72,6 +77,11 @@ class Settings:
                     media configuration lists
     eagerness       when it speaks unasked (step 3): asked, important, eager
     interrupt_for   what a business lists as worth interrupting for
+    sign_in_command the owner's one command that signs VECTOR's seat in on
+                    the desk (docs/desk.md, "Signing the seat in"), which the
+                    shift doctor's `desk_seat` ticket carries; "" when the
+                    business has none (the ticket then says to run the Desk
+                    workflow with mode sign-in)
     """
     enabled: bool = True
     hours: int = 3
@@ -83,6 +93,7 @@ class Settings:
     voice: str = "vector"
     eagerness: str = "important"
     interrupt_for: tuple = ("a claim that contradicts the live numbers", "a decision that conflicts with one from an earlier call")
+    sign_in_command: str = ""
 
 
 def parse(text: str) -> Settings:
@@ -94,7 +105,7 @@ def parse(text: str) -> Settings:
         raise SettingsError(f"desk.yml: {error}") from None
     if not isinstance(data, dict):
         raise SettingsError("desk.yml: a mapping")
-    known = {"enabled", "hours", "previous_calls", "wrapup", "display", "people", "voice", "eagerness", "interrupt_for"}
+    known = {"enabled", "hours", "previous_calls", "wrapup", "display", "people", "voice", "eagerness", "interrupt_for", "sign_in_command"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise SettingsError(f"desk.yml: unknown key {unknown[0]}")
@@ -135,6 +146,10 @@ def parse(text: str) -> Settings:
         if not isinstance(data["voice"], str) or not _VOICE_RE.fullmatch(data["voice"]):
             raise SettingsError("desk.yml: voice is a voice's name")
         out.voice = data["voice"]
+    if "sign_in_command" in data:
+        if not isinstance(data["sign_in_command"], str) or not _SIGN_IN_COMMAND_RE.fullmatch(data["sign_in_command"]):
+            raise SettingsError("desk.yml: sign_in_command is a command line of plain words, such as `mycli desk sign-in --company example`")
+        out.sign_in_command = data["sign_in_command"]
     if "eagerness" in data:
         if data["eagerness"] not in _EAGERNESS:
             raise SettingsError(f"desk.yml: eagerness is one of {', '.join(_EAGERNESS)}")
@@ -170,6 +185,50 @@ def find_call_issue(issues: list, date: str) -> dict | None:
     title = call_title(date)
     found = [i for i in issues if i.get("title") == title and _ours(i)]
     return min(found, key=lambda i: int(i.get("number") or 0)) if found else None
+
+
+_PAGE_URL_RE = re.compile(r"https://[^\s<>\"`]{1,300}")
+MEETING_LABEL = "meeting:{date}"           # the wrap-up's own (agentlib/wrapup.py LABEL)
+TICKET_LABELS, TICKET_EVIDENCE = 6, 5      # agentlib/ticketshape.py MAX_LABELS, MAX_EVIDENCE
+
+
+def call_tie(issue) -> dict | None:
+    """What ties a ticket VECTOR's desk filed in a call to that call
+    (ticket 117; docs/meetings.md), when `issue` (as GitHub gives one) is the
+    desk's own call page: {"date", "label": the call's `meeting:<date>`, the
+    one the wrap-up's tickets of that call carry, "url": the page, where the
+    call's notes are}. None for anyone else's issue, a pull request, another
+    title or a page with no https link."""
+    if not isinstance(issue, dict) or not _ours(issue):
+        return None
+    found = _TITLE_RE.fullmatch(issue.get("title") or "")
+    url = issue.get("html_url")
+    if not found or not _DATE_RE.fullmatch(found.group(1)) or not isinstance(url, str) or not _PAGE_URL_RE.fullmatch(url):
+        return None
+    date = found.group(1)
+    return {"date": date, "label": MEETING_LABEL.format(date=date), "url": url}
+
+
+def tie_tickets(tickets: list, tie: dict | None, private) -> list:
+    """The desk's tickets (in the shared shape, agentlib/ticketshape.py),
+    each tied to its call (`call_tie`): the call's label among its labels and
+    the call's page among its evidence, which every ticket document shows.
+    The call's own take the last place when the ticket has no room (the
+    filer's give way). A ticket for a repository not in `private` keeps
+    neither: call details never go into a public repository's issue
+    (docs/meetings.md). New dicts; the given ones are left as they were."""
+    if not tie:
+        return [dict(ticket) for ticket in tickets]
+    out = []
+    for ticket in tickets:
+        made = dict(ticket)
+        if made.get("repo") in private:
+            labels = [label for label in made.get("labels") or [] if label != tie["label"]]
+            made["labels"] = labels[:TICKET_LABELS - 1] + [tie["label"]]
+            evidence = [cite for cite in made.get("evidence") or [] if cite != tie["url"]]
+            made["evidence"] = evidence[:TICKET_EVIDENCE - 1] + [tie["url"]]
+        out.append(made)
+    return out
 
 
 def earlier_calls(issues: list, before: str, most: int) -> list:
@@ -237,16 +296,20 @@ def artifact_name(raw: str, extension: str) -> str:
     return f"{stem}.{extension}"
 
 
-def artifacts_comment(date: str, run: int, attempt: int, bucket: str, items: list, decisions: list) -> str:
+def artifacts_comment(date: str, run: int, attempt: int, bucket: str, items: list, decisions: list, stored: str = "") -> str:
     """The finish job's line on the call's page: every artifact the desk
     stored, with its storage key and checksum, and the decisions it wrote
     down. The next call's prepare job reads it back (`artifacts_entries`) so
     VECTOR can open anything an earlier call showed or made. Machine block
-    first, then a table for people."""
+    first, then a table for people. `stored`: where a call on the always-on
+    desk stored them (STORED_RE), when not under this run."""
+    if stored and not STORED_RE.fullmatch(stored):
+        raise ValueError("bad place of stored files")
     rows = []
     for item in items[:MAX_ARTIFACTS]:
         rows.append({k: item[k] for k in ("name", "key", "kind", "bytes", "sha256", "title", "url") if item.get(k) is not None})
-    data = json.dumps({"bucket": bucket, "items": rows, "decisions": [_clean(d, 400) for d in decisions[:50]]},
+    data = json.dumps({"bucket": bucket, "items": rows, "decisions": [_clean(d, 400) for d in decisions[:50]],
+                       **({"stored": stored} if stored else {})},
                       ensure_ascii=True, separators=(",", ":"))
     data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("`", "\\u0060").replace("@", "\\u0040")
     lines = [ARTIFACTS_MARKER.format(date=check_date(date), run=int(run), attempt=int(attempt)), data, "",
@@ -267,7 +330,8 @@ def artifacts_comment(date: str, run: int, attempt: int, bucket: str, items: lis
 def artifacts_entries(comments: list) -> list:
     """Every artifacts line on a call page written by the workflow, oldest
     first: [{call, run, attempt, bucket, items, decisions}]. Only items of
-    the exact shape, each key under its own run's prefix."""
+    the exact shape, each key under its own run's prefix, or under the one
+    place of the always-on desk's call the line names."""
     out = []
     for comment in comments:
         if (comment.get("user") or {}).get("login") != ACTIONS_BOT:
@@ -283,13 +347,15 @@ def artifacts_entries(comments: list) -> list:
         if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not isinstance(data.get("bucket"), str):
             continue
         run, attempt = match.group(2), match.group(3)
+        stored = data.get("stored")
+        under = stored if isinstance(stored, str) and STORED_RE.fullmatch(stored) else f"{run}-{attempt}"
         items = []
         for item in data["items"][:MAX_ARTIFACTS]:
             if not isinstance(item, dict):
                 continue
             name, key = item.get("name"), item.get("key")
             if (not isinstance(name, str) or not _ARTIFACT_NAME_RE.fullmatch(name) or not isinstance(key, str) or not _KEY_RE.fullmatch(key)
-                    or key.split("/")[1] != f"{run}-{attempt}" or key.rsplit("/", 1)[1] != name):
+                    or key.split("/")[1] != under or key.rsplit("/", 1)[1] != name):
                 continue
             digest = item.get("sha256")
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -338,7 +404,8 @@ def notes_comment(date: str, run: int, attempt: int, ended: str, text: str) -> s
     renders (no mention, no markup) and they read back exactly."""
     if not _UTC_RE.fullmatch(ended or ""):
         raise ValueError("ended is not a UTC time")
-    text = _CONTROL.sub("", (text or "").replace("\r\n", "\n"))[:MAX_NOTES_CHARS].strip("\n")
+    # Within MAX_NOTES_CHARS in UTF-8 bytes too: a call's notes are full of curly quotes and dashes (agentlib/ghbody.py).
+    text = ghbody.prefix(_CONTROL.sub("", (text or "").replace("\r\n", "\n"))[:MAX_NOTES_CHARS], MAX_NOTES_CHARS).strip("\n")
     fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
     return (NOTES_MARKER.format(date=check_date(date), run=int(run), attempt=int(attempt), ended=ended) + "\n"
             + "**VECTOR's notes of this call.** The call's record when Meet and the tracker have none (docs/meetings.md).\n\n"
@@ -421,7 +488,7 @@ def live_comment(date: str, run: int, attempt: int, items: list) -> str:
     ordered += [i for i in items if i not in ordered]
     kept = []
     for item in ordered:
-        if len(json.dumps({"items": kept + [item]}, ensure_ascii=False, separators=(",", ":"))) > MAX_NOTES_CHARS:
+        if ghbody.size(json.dumps({"items": kept + [item]}, ensure_ascii=False, separators=(",", ":"))) > MAX_NOTES_CHARS:
             break
         kept.append(item)
     # In the order heard.

@@ -23,7 +23,7 @@ import hashlib
 import json
 import re
 
-from . import sessionids, sessions, starts
+from . import runreason, sessionids, sessions, starts
 
 __all__ = ["ADAPTER", "catalog_events", "removed_events", "ran_ids", "tier_of"]
 
@@ -92,6 +92,9 @@ def _filed(entry: dict, titles: dict, job_name: str, page_title: str) -> list:
     return out[:10]
 
 
+STORE_MOST = 50      # the most the session store takes in a count of tickets (sessions/overview.py); as `may_file` it stands for `all`
+
+
 def _last_run(entry: dict | None) -> dict | None:
     if not entry or not entry.get("last_run_at"):
         return None
@@ -125,6 +128,11 @@ def _last_run(entry: dict | None) -> dict | None:
         out["for"] = entry["last_for"]
         if isinstance(entry.get("failures"), int) and not isinstance(entry.get("failures"), bool):
             out["failures"] = entry["failures"]
+    if result == "failed" and isinstance(entry.get("last_reason"), str) and entry["last_reason"]:
+        # Why, in the engine's own words (agentlib/runreason.py), and which of the run's jobs.
+        out["reason"] = sessions.line(entry["last_reason"], 200)
+        if entry.get("last_failed_step") in runreason.JOBS.values():
+            out["failed_step"] = entry["last_failed_step"]
     return out
 
 
@@ -133,13 +141,12 @@ def model_and_tier(job, cfg) -> tuple[str | None, str]:
     (schedules.model_of, docs/schedules.md "Which model"): `local` is the
     lab's model through the gateway; `frontier` is Claude on the company's
     accounts, the subscription tier, with `schedule_model` when that names
-    a Claude model."""
+    a Claude model. A job whose model cannot be worked out (model_of's
+    ScheduleError) raises it: the runner refuses that job, so it is never
+    shown on Claude; catalog_events reports it."""
     from . import schedules as schedules_mod
 
-    try:
-        path = schedules_mod.model_of(job, cfg)
-    except schedules_mod.ScheduleError:
-        path = "frontier"
+    path = schedules_mod.model_of(job, cfg)
     if path == "local":
         return (cfg.schedule_local_model or None), "local"
     if path == "gateway":
@@ -151,7 +158,7 @@ def model_and_tier(job, cfg) -> tuple[str | None, str]:
 
 def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict | None, registry, timezone: str, window_hours: int, now,
                    schedule_model: str = "", cfg=None, titles: dict | None = None, page_titles: dict | None = None,
-                   page_anchors: dict | None = None) -> list:
+                   page_anchors: dict | None = None, plan: dict | None = None, warnings: list[str] | None = None) -> list:
     """One `schedule.changed` per job, for the store's `tenant`. `business`:
     the ghosts' name for it (ghosts.tenant_slug). `registry`: agentlib.ghosts' Registry
     (or None: no ghost on the record). `feed`: the status feed this tick
@@ -161,9 +168,26 @@ def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict |
     `page_anchors`: {job id: its own issue's anchor} (`github:<repo id>#<n>`,
     planner.schedule_anchor's), for an owners-only job's page."""
     by_id = {s.get("id"): s for s in ((feed or {}).get("schedules") or []) if isinstance(s, dict)}
+    # The store worker can read a newer checkout than the tick planned from.
+    # Wait for a matching tick when its plan used a different clock rule.
+    plan = plan or {}
+    plan_rows = plan.get("schedules")
+    planned = {
+        row["id"]: row["when"]
+        for row in (plan_rows if isinstance(plan_rows, list) else [])
+        if isinstance(row, dict)
+        and isinstance(row.get("id"), str) and row["id"]
+        and isinstance(row.get("when"), str) and row["when"]
+    }
+    effective_at = plan.get("generated_at")
+    tick_zone = (feed or {}).get("timezone")
     events = []
     for job in sorted(schedule_list, key=lambda s: s.id):
         entry = by_id.get(job.id) or {}
+        if job.id in planned and (planned[job.id] != job.when or (tick_zone and tick_zone != timezone)):
+            if warnings is not None:
+                warnings.append(f"job catalog deferred {job.id}: the checkout's clock rule differs from the tick's")
+            continue
         ghost = registry.schedule(business, job.id, job.ghost_role or None) if registry is not None else None
         # The model scheduled jobs run on (business.yml `schedule_model`, the
         # same for every job until a per-job setting exists); empty: Claude on
@@ -171,13 +195,23 @@ def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict |
         # With business.yml (`cfg`), each job's own path: local or Claude.
         model = getattr(job, "model", "") or schedule_model or None
         tier = tier_of(model)
+        model_error = None
         if cfg is not None:
-            model, tier = model_and_tier(job, cfg)
+            from . import schedules as schedules_mod
+            try:
+                model, tier = model_and_tier(job, cfg)
+            except schedules_mod.ScheduleError as error:
+                # The runner refuses this job (scripts/schedule.py model_purpose): say so, and keep
+                # the path the job names, never Claude in its place.
+                model_error = str(error)
+                model, tier = None, "local" if job.model == "local" else "frontier"
+                if warnings is not None:
+                    warnings.append(f"job catalog: {model_error}")
         payload = {
             "id": job.id, "title": sessions.line(job.name, 120) or job.id, "when": job.when, "timezone": timezone,
             # A retro is a digest to the store (its numbers are the file job's).
-            "kind": "digest" if job.kind in ("retro", "wrapup", "corrections", "experiments", "security", "highlights") else job.kind,
-            "ghost_role": job.ghost_role or "ci_doctor", "ghost": (ghost or {}).get("id"), "tools": [tool for tool in job.tools if tool in STORE_TOOLS], "may_file": job.may_file,
+            "kind": "digest" if job.kind in ("retro", "wrapup", "corrections", "experiments", "security", "highlights", "unread") else job.kind,
+            "ghost_role": job.ghost_role or "ci_doctor", "ghost": (ghost or {}).get("id"), "tools": [tool for tool in job.tools if tool in STORE_TOOLS], "may_file": min(job.may_file, STORE_MOST),
             "auto_start": job.auto_start, "visibility": job.visibility, "file_to": getattr(job, "file_to", None) or None,
             "model_tier": tier, "model": model, "enabled": bool(getattr(job, "enabled", True)) and not entry.get("paused"),
             "next_run": entry.get("next_at") or None, "window_hours": window_hours, "last_run": _last_run(entry),
@@ -188,7 +222,7 @@ def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict |
                   "skip_unchanged": bool(getattr(job, "skip_unchanged", False)),
                   "quiet_hours": getattr(job, "quiet_hours", None) if getattr(job, "skip_unchanged", False) else None,
                   "runner": sessions.line(getattr(cfg, "lane", "") or "", 60) or None if cfg is not None else None,
-                  "note": sessions.line(entry.get("held") or entry.get("events_note"), 200) or None, "template": getattr(job, "template", "") or None}
+                  "note": sessions.line(model_error or entry.get("held") or entry.get("events_note"), 200) or None, "template": getattr(job, "template", "") or None}
         payload.update({k: v for k, v in screen.items() if v is not None})
         # The job's own screen (docs/sessions.md, "Schedules"): the page it keeps, by its title,
         # and what its last run filed and the plan it ran on, by name.
@@ -201,7 +235,8 @@ def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict |
             filed = _filed(entry, titles or {}, payload["title"], page_title)
             if filed:
                 payload["last_run"]["filed"] = filed
-            plan = PLAN_WORDS.get(entry.get("last_wrote")) or PLAN_WORDS.get(tier)
+            # With no model worked out, only what the feed says wrote the run names a plan.
+            plan = PLAN_WORDS.get(entry.get("last_wrote")) or (None if model_error else PLAN_WORDS.get(tier))
             if plan:
                 payload["last_run"]["plan"] = plan
         if getattr(job, "on", None):
@@ -230,6 +265,9 @@ def catalog_events(tenant: str, business: str, schedule_list: list, feed: dict |
             # project keeper"): numbers and states only, as the feed has them.
             payload["projects"] = [_health(p) for p in entry.get("projects") or [] if isinstance(p, dict)][:40]
         key = f"schedule/{job.id}/{_digest(payload)}"
+        # Observation time is event metadata. It does not change the job or its source key.
+        if tick_zone == timezone and planned.get(job.id) == entry.get("when") == job.when and effective_at:
+            payload["effective_at"] = effective_at
         events.append(sessions._event("schedule.changed", _session(tenant, job.id, payload["title"]), now, ("planner", "tick"), ADAPTER, key, payload))
     return events
 

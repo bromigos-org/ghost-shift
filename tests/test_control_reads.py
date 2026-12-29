@@ -1,6 +1,6 @@
 """A work run's critical steps read this repository with the App's read-only
 token when the workflow's own is out of its allowance, and write only with
-the workflow's own (agentlib/controlreads.py; EXAMPLE-1276).
+the workflow's own (agentlib/controlreads.py).
 
 What these tests hold:
 
@@ -122,6 +122,61 @@ class Reads(unittest.TestCase):
     def test_a_get_request_falls_back_and_a_post_does_not(self):
         self.assertEqual(self.client.request("GET", "repos/acme/control/actions/runs/1/jobs"), ("app", "request"))
         self.assertEqual(self.client.request("POST", "repos/acme/control/issues/3/comments", body={}), ("own", "request"))
+
+
+class AppFirst(unittest.TestCase):
+    """CONTROL_READS_FIRST=app (2026-12-14): a work run's publish step read ~15 of its ~23
+    calls a run with the workflow's own token, which the tick's dispatches need."""
+
+    def test_reads_go_to_the_app_and_writes_stay(self):
+        writer, reader, app = Recorder("own"), Recorder("own-read"), Recorder("app")
+        client = controlreads.Fallback(writer, reader, app, said=lambda _t: None, app_first=True)
+        self.assertEqual(client.comments("acme", "control", 3), ("app", "comments"))
+        self.assertEqual(client.request("GET", "repos/acme/control"), ("app", "request"))
+        self.assertEqual(client.comment("acme", "control", 3, "line"), ("own", "comment"))
+        self.assertEqual(client.request("POST", "repos/acme/control/issues/3/comments", body={}), ("own", "request"))
+        self.assertEqual(reader.asked, [], "the workflow's token is not asked for a read")
+
+    def test_the_apps_limit_sends_reads_back_to_the_workflows_token(self):
+        said = []
+        reader, app = Recorder("own-read"), Recorder("app", fail=limited())
+        client = controlreads.Fallback(Recorder("own"), reader, app, said=said.append, app_first=True)
+        self.assertEqual(client.comments("acme", "control", 3), ("own-read", "comments"))
+        self.assertEqual(client.issues("acme", "control"), ("own-read", "issues"))
+        self.assertEqual(app.asked, ["comments"], "the App is not asked again")
+        self.assertIn("App's read-only token is out of its allowance", said[0])
+
+    def test_any_other_refusal_of_the_app_is_final(self):
+        app = Recorder("app", fail=GitHubError(404, "GET", "x", "Not Found"))
+        reader = Recorder("own-read")
+        client = controlreads.Fallback(Recorder("own"), reader, app, said=lambda _t: None, app_first=True)
+        with self.assertRaises(GitHubError):
+            client.comments("acme", "control", 3)
+        self.assertEqual(reader.asked, [])
+
+    def test_the_word_comes_from_the_step(self):
+        for word, first in (("app", True), ("", False), ("own", False)):
+            with mock.patch.dict(os.environ, {"CONTROL_TOKEN": "own-token", controlreads.READ_TOKEN: "app-token", controlreads.FIRST: word}):
+                self.assertEqual(controlreads.wrap(Recorder("own"), lambda token, api=None: Recorder(token)).app_first, first, word)
+
+    def test_the_publish_steps_ask_for_it(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "work.yml"), encoding="utf-8") as handle:
+            text = handle.read()
+        for step in ("Publish if approved, then label and record", "Record the kept work"):
+            body = text.split(f"      - name: {step}\n", 1)[1].split("\n      - name: ", 1)[0]
+            self.assertIn("          CONTROL_READS_FIRST: app\n", body, step)
+
+
+class ListedReads(unittest.TestCase):
+    def test_the_ledger_writes_issue_list_is_a_read(self):
+        """2026-12-14 21:45-22:45Z: after #3125 a publish step still sent "issues" 6 to 11 of its ~22
+        calls a run to the workflow's own token: runtime.state_issues asks the client's state_list,
+        which was not a read here, so it went to the writer."""
+        writer, app = Recorder("own"), Recorder("app")
+        client = controlreads.Fallback(writer, Recorder("own-read"), app, said=lambda _t: None, app_first=True)
+        self.assertEqual(client.state_list("acme", "control", "agent-state"), ("app", "state_list"))
+        self.assertEqual(client.refresh_workflow_run("acme", "control", 9), ("app", "refresh_workflow_run"))
+        self.assertEqual(writer.asked, [])
 
 
 class Writes(unittest.TestCase):

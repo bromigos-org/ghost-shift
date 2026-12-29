@@ -1,0 +1,22 @@
+{"type": "assistant", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/repo/src/m0.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "     1\tdef f0():\n     2\t    return 0\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_2", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/repo/src/m1.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "     1\tdef f1():\n     2\t    return 1\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_3", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_3", "name": "Read", "input": {"file_path": "/repo/src/m2.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_3", "content": "     1\tdef f2():\n     2\t    return 2\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_4", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_4", "name": "Read", "input": {"file_path": "/repo/src/m3.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_4", "content": "     1\tdef f3():\n     2\t    return 3\n"}]}, "session_id": "s1"}
+{"type": "system", "subtype": "compact_boundary", "session_id": "s1", "uuid": "u4", "compact_metadata": {"trigger": "auto", "pre_tokens": 160000}}
+{"type": "assistant", "message": {"id": "msg_5", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_5", "name": "Read", "input": {"file_path": "/repo/src/m0.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_5", "content": "     1\tdef f0():\n     2\t    return 0\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_6", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_6", "name": "Read", "input": {"file_path": "/repo/src/m1.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_6", "content": "     1\tdef f1():\n     2\t    return 1\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_7", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_7", "name": "Read", "input": {"file_path": "/repo/src/m2.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_7", "content": "     1\tdef f2():\n     2\t    return 2\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_8", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_8", "name": "Read", "input": {"file_path": "/repo/src/m3.py"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_8", "content": "     1\tdef f3():\n     2\t    return 3\n"}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_9", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_9", "name": "Edit", "input": {"file_path": "/repo/src/m2.py", "old_string": "return", "new_string": "return 1 +"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_9", "content": "The file /repo/src/m2.py has been updated."}]}, "session_id": "s1"}
+{"type": "assistant", "message": {"id": "msg_10", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_10", "name": "Bash", "input": {"command": "python3 -m unittest"}}]}, "session_id": "s1"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_10", "content": "Ran 4 tests\nOK"}]}, "session_id": "s1"}
+{"type": "result", "subtype": "success", "is_error": false, "num_turns": 10, "session_id": "s1"}

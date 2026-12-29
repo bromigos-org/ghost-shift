@@ -1,4 +1,4 @@
--- The company's icon (docs/sessions.md, "The company's icon"; the related change): one image per company, set by an owner (the
+-- The company's icon (docs/sessions.md, "The company's icon"): one image per company, set by an owner (the
 -- desktop's company settings, `bromigos assets icon`, or VECTOR from the asset library), read by its members; screens
 -- draw it where the company shows and fall back to its letter when there is none. A small PNG, WebP or JPEG.
 CREATE TABLE company_icon (

@@ -13,7 +13,7 @@ class HeldRun(Exception):
     pass
 
 
-def run_held(case, phase):
+def run_held(case, phase, move='rule'):
     case.changed_at = ''
     case.artifacts = {}
     case.case = json.loads(json.dumps(case.case))
@@ -22,7 +22,7 @@ def run_held(case, phase):
 
     def job(run, name, inputs, step, **env):
         if run == 601 and step == phase:
-            case.control.comment_map[(fx.CONTROL, 90)].append(scopes.decision('open', '2026-11-27T19:01:00Z'))
+            case.control.comment_map[(fx.CONTROL, 90)].append(scopes.decision(move, '2026-11-27T19:01:00Z'))
         result = original(run, name, inputs, step, **env)
         if step == 'verify' and result[1].get('state') == 'scope_held':
             case.held_head = result[1]['head_sha']
@@ -105,8 +105,10 @@ class DurableHold(unittest.TestCase):
     def test_total_ledger_failure_preserves_archive_but_reports_no_durable_recovery(self):
         case = self.case
         error = GitHubError(503, 'POST', 'comments', 'unavailable')
+        # A ruling mid-run (one that changes acceptance): a file opened mid-run keeps acceptance and no longer
+        # makes the attempt stale (effectivescope.KEEPS_ACCEPTANCE), so it would not stop the next writer here.
         with patch.object(case.control, 'comment', side_effect=error):
-            run_held(case, 'verify')
+            run_held(case, 'verify', move='rule')
         self.assertEqual(case.outputs.get('keep'), 'true')
         self.assertTrue(os.path.isfile(case.held_archive))
         self.assertEqual(effectivescope.held(case.control, fx.cfg(), case.first_inputs()), [])

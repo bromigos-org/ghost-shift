@@ -1,0 +1,44 @@
+[
+  {
+    "repo": "agents",
+    "issue": 101,
+    "labels": ["tier:high-value", "agent-ready"],
+    "body": "Done when: a developer runs the parser. Check: `python3 -m unittest tests/test_parser.py`. Pass: exit 0.",
+    "room": {"claude": 2, "gpt": 1},
+    "wanted": 3,
+    "paths": ["scripts/parser.py", "tests/"],
+    "attempts": [
+      {"id": "a1", "diff": "d1", "changed_lines": 40, "paths": ["scripts/parser.py", "tests/test_parser_empty.py"],
+       "regressions": 0, "tests": "pass", "contract_passed": 2, "contract_total": 2, "review": "approve"},
+      {"id": "a2", "diff": "d2", "changed_lines": 25, "paths": ["scripts/parser.py"],
+       "regressions": 3, "tests": "fail", "contract_passed": 2, "contract_total": 2, "review": "none"},
+      {"id": "a3", "diff": "d1", "changed_lines": 40, "paths": ["scripts/parser.py", "tests/test_parser_empty.py"],
+       "regressions": 0, "tests": "pass", "contract_passed": 2, "contract_total": 2, "review": "none"}
+    ]
+  },
+  {
+    "repo": "agents",
+    "issue": 102,
+    "labels": ["tier:high-value"],
+    "body": "Done when: the board shows the lane.\ncheck: python3 -m unittest discover -s tests -p test_board.py\npass: exit 0",
+    "room": {"claude": 1, "gpt": 1},
+    "attempts": [
+      {"id": "a1", "diff": "e1", "changed_lines": 30, "paths": ["scripts/board.py"],
+       "regressions": 0, "tests": "pass", "contract_passed": 1, "contract_total": 1, "review": "approve"},
+      {"id": "a2", "diff": "e2", "changed_lines": 32, "paths": ["scripts/board.py"],
+       "regressions": 0, "tests": "pass", "contract_passed": 1, "contract_total": 1, "review": "approve"}
+    ]
+  },
+  {
+    "repo": "agents",
+    "issue": 103,
+    "labels": ["tier:high-value"],
+    "body": "Make the status page nicer."
+  },
+  {
+    "repo": "agents",
+    "issue": 104,
+    "labels": ["bug"],
+    "body": "Check: `python3 -m unittest tests/test_x.py`"
+  }
+]

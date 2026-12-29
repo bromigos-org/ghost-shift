@@ -19,6 +19,8 @@ import state  # noqa: E402
 
 NOW = 1_800_000_000.0
 MINTED = "ghs_" + "R" * 36  # a repository token the egress desk minted for a grant
+REAL_TOKEN = "sk-ant-oat01-" + "Q" * 90  # a held Claude token: memory only
+STAND_IN = "sk-ant-oat01-" + "s" * 90  # its stand-in, which the job holds and which opens nothing: kept
 
 
 def stores():
@@ -41,7 +43,8 @@ def fill(held):
     found = held["sessions"].find(session, NOW)
     held["sessions"].event_for(found, "report", "k1", "d" * 64, lambda at: {"type": "ghost.report", "text": "SECRET-SOUNDING WORDS A GHOST WROTE"}, NOW)
     found.transcript_lines, found.transcript_bytes, found.replies = 40, 9000, 2
-    grant = egress.EgressGrant("bromigos", "46371924577", "1", "author", "bromigos-org/mehshell", 5, NOW + 3600)
+    grant = egress.EgressGrant("bromigos", "46371924577", "1", "author", "bromigos-org/mehshell", 5, NOW + 3600,
+                               held=(("token", "api.anthropic.com", STAND_IN, REAL_TOKEN),), account=3)
     out = held["egress"].issue(grant, NOW)
     grant.token, grant.token_expires_at = MINTED, NOW + 3600
     return {"ticket": value, "spent": spent, "media": media, "session": session, "egress": out}
@@ -82,6 +85,8 @@ class StateFile(unittest.TestCase):
         self.assertEqual(session.events, {"k1": ("report", "d" * 64, None, NOW)}, "of the event: its route, digest and time; not the event")
         grant = again["egress"].find(values["egress"], NOW + 60)
         self.assertEqual((grant.repository, grant.issue, grant.token), ("bromigos-org/mehshell", 5, ""), "the repository token is minted again")
+        self.assertEqual((grant.account, grant.held), (3, (("token", "api.anthropic.com", STAND_IN, ""),)),
+                         "a held credential comes back without its value, which the desk reads again")
         # What expired while the broker was down does not come back.
         late = stores()
         state.StateFile(self.path, late, clock=lambda: NOW + 4000).load()
@@ -95,9 +100,13 @@ class StateFile(unittest.TestCase):
         with open(os.path.join(self.path, state.STATE_NAME), "rb") as handle:
             raw = handle.read()
         text = raw.decode("utf-8")
+        self.assertNotIn(REAL_TOKEN, text, "a held value is never written")
+        self.assertIn(STAND_IN, text, "its stand-in is, so the value is read again after a restart")
+        text = text.replace(STAND_IN, "")
         for name, value in values.items():
             self.assertNotIn(value, text, f"the {name} itself is never written")
-        for secret in (MINTED, "SECRET-SOUNDING WORDS", "ghs_", "sk-ant-", "token\""):
+        # No field named token (a held credential's field name, "token", is a value: no key).
+        for secret in (MINTED, "SECRET-SOUNDING WORDS", "ghs_", "sk-ant-", "token\":"):
             self.assertNotIn(secret, text, secret)
         data = json.loads(raw)
         self.assertEqual(set(data), {"version", "stores"})
@@ -107,7 +116,17 @@ class StateFile(unittest.TestCase):
                    "anchor", "kind", "asks", "reports", "sends", "acts", "acts_used", "reads", "google",  # google: the Google accounts' names
                    "transcript_lines", "transcript_bytes", "replies", "events",  # events: key -> [route, sha256 of the body, when built]
                    "family", "consults",  # the writer's model family and how many it consulted (consult.py): a word and a count
-                   "paints"}  # the painter's job ids a media grant queued, and when: no secret
+                   "standins",  # how often it asked the stand-in check (consult.py): a count
+                   "record_reads",  # and of its issues, pull requests and ledgers (recordreads.py): a count
+                   "run_reads",  # how many reads of the company's runs a session grant made (runreads.py): a count
+                   "used",  # whether a session grant was used beyond the seat's routes (seat_sso.py): a flag
+                   "room",  # the lab forge's repository a session grant's run is a run of (labreads.py): a repository's name
+                   "run_purpose",  # what the run is for (labreads.py): a word of the broker's own list
+                   "paints",  # the painter's job ids a media grant queued, and when: no secret
+                   "renders",  # the GPU render job's job ids a media grant queued, and when: no secret
+                   "workspace",  # the ticket's workspace: a hash of its session anchor
+                   "home", "forge_names", "forge_ended",  # where its repository lived, its forge tokens by name, and that it ended (egress.py)
+                   "held"}  # an egress grant's held credentials: [field, host, stand-in], never the value (egress.py)
         for name in ("media", "sessions", "egress"):
             for entry in data["stores"][name].values():
                 self.assertLessEqual(set(entry), allowed, name)
@@ -232,6 +251,48 @@ class StateFile(unittest.TestCase):
             written = json.loads(handle.read())
         self.assertIn("jti-late", written["stores"]["tickets"]["tokens"], "the ticket it made is in the last write")
 
+    def test_a_stopping_broker_refuses_new_requests_clearly(self):
+        """ticket 401: from the moment the broker begins stopping, a new
+        request is answered 503 `restarting` (with Retry-After and a log
+        line), never a 200 with nothing in it or a dropped connection."""
+        import urllib.error
+        import urllib.request
+        lines, handled = [], []
+
+        class App:
+            def log(self, **fields):
+                lines.append(fields)
+
+            def handle(self, *args, **kwargs):
+                handled.append(args[1])
+                return 200, {"schema": 1, "results": {}}
+
+        server = broker.Server(("127.0.0.1", 0), App())
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/admin/read?x=1"
+
+        def call():
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=5) as response:
+                    return response.status, json.loads(response.read()), response.headers
+            except urllib.error.HTTPError as error:
+                with error:
+                    return error.code, json.loads(error.read()), error.headers
+        self.assertEqual(call()[0], 200)
+        slept = threading.Event()
+        stopping = threading.Thread(target=broker.stop_serving, args=([server], None),
+                                    kwargs={"refuse_seconds": 1.0, "sleep": lambda seconds: (slept.set(), time.sleep(seconds))})
+        stopping.start()
+        self.assertTrue(slept.wait(5))
+        status, body, headers = call()
+        self.assertEqual((status, body, headers.get("Retry-After")), (503, {"error": "restarting", "reason": "restarting"}, "5"))
+        self.assertEqual(handled, ["/v1/admin/read?x=1"], "the refused request never reached the routes")
+        refused = [line for line in lines if line.get("reason") == "restarting"]
+        self.assertEqual([(line["event"], line["route"], line["method"]) for line in refused], [("refused", "/v1/admin/read", "POST")],
+                         "one log line, by its path alone")
+        stopping.join(10)
+        self.assertFalse(stopping.is_alive())
+
     def test_one_writer(self):
         first = self.file(stores())
         self.assertIsNotNone(first)
@@ -286,6 +347,28 @@ class StateFile(unittest.TestCase):
         self.assertFalse(made.write_once())
         fill(held)
         self.assertTrue(made.write_once())
+
+
+
+class SeatFilesKept(unittest.TestCase):
+    def test_what_the_seat_filed_is_in_the_brokers_own_state_file(self):
+        """broker.py `state_file` names it: without that a restart would give the day's limit back."""
+        import seatwrites
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state")
+            found = []
+            for _start in range(2):
+                files = seatwrites.SeatFiles(clock=lambda: NOW)
+                with mock.patch.object(broker, "StateFile", lambda directory, stores, **more: stores):
+                    stores_kept = broker.state_file(mock.MagicMock(seat_files=files), path)
+                made = state.StateFile(path, {"seat_files": stores_kept["seat_files"]}, clock=lambda: NOW)
+                self.assertTrue(made.acquire())
+                made.load()
+                found.append(len(files.filed.get("bromigos", [])))
+                files.take("bromigos", "a" * 32, "ACME", "One")
+                made.write_once()
+                os.close(made._lock_handle)
+        self.assertEqual(found, [0, 1])
 
 
 if __name__ == "__main__":

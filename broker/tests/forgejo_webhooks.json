@@ -1,0 +1,443 @@
+[
+ {
+  "body": {
+   "action": "opened",
+   "number": 1,
+   "pull_request": {
+    "base": {
+     "ref": "main",
+     "sha": "eded97d8b705661cf8e5959af1a5cbdb8871df98"
+    },
+    "body": "",
+    "head": {
+     "ref": "agent/issue-7",
+     "sha": "093b6fdece6683b0978fcda2491f923a3d6cdd65"
+    },
+    "merged": false,
+    "number": 1,
+    "state": "open",
+    "title": "ticket 7: work",
+    "user": {
+     "email": "ghost-builder@x.invalid",
+     "full_name": "",
+     "login": "ghost-builder",
+     "username": "ghost-builder"
+    }
+   },
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "review": null,
+   "sender": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "2aab3442-44fa-429f-9434-3a2ae9289898",
+   "x-forgejo-event": "pull_request",
+   "x-forgejo-event-type": "pull_request"
+  }
+ },
+ {
+  "body": {
+   "action": "created",
+   "comment": {
+    "body": "a comment",
+    "user": {
+     "email": "ghost-reviewer@noreply.localhost",
+     "full_name": "",
+     "login": "ghost-reviewer",
+     "username": "ghost-reviewer"
+    }
+   },
+   "is_pull": true,
+   "issue": {
+    "number": 1,
+    "title": "ticket 7: work"
+   },
+   "pull_request": {
+    "base": {
+     "ref": "main",
+     "sha": "eded97d8b705661cf8e5959af1a5cbdb8871df98"
+    },
+    "body": "",
+    "head": {
+     "ref": "agent/issue-7",
+     "sha": "135d36c47af625511f03aa5037b3b22bc33cab87"
+    },
+    "merged": false,
+    "number": 1,
+    "state": "open",
+    "title": "ticket 7: work",
+    "user": {
+     "email": "ghost-builder@x.invalid",
+     "full_name": "",
+     "login": "ghost-builder",
+     "username": "ghost-builder"
+    }
+   },
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "sender": {
+    "email": "ghost-reviewer@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-reviewer",
+    "username": "ghost-reviewer"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "c8bc0c17-555e-49c8-a450-586bf212224f",
+   "x-forgejo-event": "issue_comment",
+   "x-forgejo-event-type": "pull_request_comment"
+  }
+ },
+ {
+  "body": {
+   "action": "reviewed",
+   "number": 1,
+   "pull_request": {
+    "base": {
+     "ref": "main",
+     "sha": "eded97d8b705661cf8e5959af1a5cbdb8871df98"
+    },
+    "body": "",
+    "head": {
+     "ref": "agent/issue-7",
+     "sha": "135d36c47af625511f03aa5037b3b22bc33cab87"
+    },
+    "merged": false,
+    "number": 1,
+    "state": "open",
+    "title": "ticket 7: work",
+    "user": {
+     "email": "ghost-builder@x.invalid",
+     "full_name": "",
+     "login": "ghost-builder",
+     "username": "ghost-builder"
+    }
+   },
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "review": {
+    "content": "fix it",
+    "type": "pull_request_review_rejected"
+   },
+   "sender": {
+    "email": "ghost-reviewer@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-reviewer",
+    "username": "ghost-reviewer"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "3ae3ecbc-5639-4457-8e60-4b39863a88b8",
+   "x-forgejo-event": "pull_request_rejected",
+   "x-forgejo-event-type": "pull_request_review_rejected"
+  }
+ },
+ {
+  "body": {
+   "action": "reviewed",
+   "number": 1,
+   "pull_request": {
+    "base": {
+     "ref": "main",
+     "sha": "eded97d8b705661cf8e5959af1a5cbdb8871df98"
+    },
+    "body": "",
+    "head": {
+     "ref": "agent/issue-7",
+     "sha": "135d36c47af625511f03aa5037b3b22bc33cab87"
+    },
+    "merged": false,
+    "number": 1,
+    "state": "open",
+    "title": "ticket 7: work",
+    "user": {
+     "email": "ghost-builder@x.invalid",
+     "full_name": "",
+     "login": "ghost-builder",
+     "username": "ghost-builder"
+    }
+   },
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "review": {
+    "content": "ok",
+    "type": "pull_request_review_approved"
+   },
+   "sender": {
+    "email": "ghost-reviewer@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-reviewer",
+    "username": "ghost-reviewer"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "8ef386b3-b86a-495f-b557-439b5bd204b9",
+   "x-forgejo-event": "pull_request_approved",
+   "x-forgejo-event-type": "pull_request_review_approved"
+  }
+ },
+ {
+  "body": {
+   "action": "closed",
+   "number": 1,
+   "pull_request": {
+    "base": {
+     "ref": "main",
+     "sha": "abcd48701aac745c011e4209b01ff88a3a659107"
+    },
+    "body": "",
+    "head": {
+     "ref": "agent/issue-7",
+     "sha": "135d36c47af625511f03aa5037b3b22bc33cab87"
+    },
+    "merged": true,
+    "number": 1,
+    "state": "closed",
+    "title": "ticket 7: work",
+    "user": {
+     "email": "ghost-builder@x.invalid",
+     "full_name": "",
+     "login": "ghost-builder",
+     "username": "ghost-builder"
+    }
+   },
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "review": null,
+   "sender": {
+    "email": "admin1@noreply.localhost",
+    "full_name": "",
+    "login": "admin1",
+    "username": "admin1"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "8198ab78-7a38-4a8f-b7a4-8f07e02e778d",
+   "x-forgejo-event": "pull_request",
+   "x-forgejo-event-type": "pull_request"
+  }
+ },
+ {
+  "body": {
+   "ref": "refs/heads/agent/issue-7",
+   "ref_type": "branch",
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "acme-work@noreply.localhost",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "sender": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   }
+  },
+  "headers": {
+   "x-forgejo-delivery": "79fda020-8f82-4441-9ecb-47b92bc985ca",
+   "x-forgejo-event": "create",
+   "x-forgejo-event-type": "create"
+  }
+ },
+ {
+  "body": {
+   "after": "093b6fdece6683b0978fcda2491f923a3d6cdd65",
+   "before": "0000000000000000000000000000000000000000",
+   "commits": [],
+   "pusher": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   },
+   "ref": "refs/heads/agent/issue-7",
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "sender": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   },
+   "total_commits": 0
+  },
+  "headers": {
+   "x-forgejo-delivery": "303b8738-a69b-4307-b0df-a2a9332b523b",
+   "x-forgejo-event": "push",
+   "x-forgejo-event-type": "push"
+  }
+ },
+ {
+  "body": {
+   "after": "135d36c47af625511f03aa5037b3b22bc33cab87",
+   "before": "093b6fdece6683b0978fcda2491f923a3d6cdd65",
+   "commits": [
+    {
+     "author": {
+      "email": "ghost-builder@x.invalid",
+      "name": "ghost-builder"
+     },
+     "id": "135d36c47af625511f03aa5037b3b22bc33cab87",
+     "message": "more\n"
+    }
+   ],
+   "pusher": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   },
+   "ref": "refs/heads/agent/issue-7",
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "sender": {
+    "email": "ghost-builder@noreply.localhost",
+    "full_name": "",
+    "login": "ghost-builder",
+    "username": "ghost-builder"
+   },
+   "total_commits": 1
+  },
+  "headers": {
+   "x-forgejo-delivery": "ef1c1917-17c7-4682-939e-77133622d057",
+   "x-forgejo-event": "push",
+   "x-forgejo-event-type": "push"
+  }
+ },
+ {
+  "body": {
+   "after": "abcd48701aac745c011e4209b01ff88a3a659107",
+   "before": "eded97d8b705661cf8e5959af1a5cbdb8871df98",
+   "commits": [
+    {
+     "author": {
+      "email": "a@x.invalid",
+      "name": "admin1"
+     },
+     "id": "abcd48701aac745c011e4209b01ff88a3a659107",
+     "message": "Merge pull request 'ticket 7: work' (#1) from agent/issue-7 into main\n"
+    },
+    {
+     "author": {
+      "email": "ghost-builder@x.invalid",
+      "name": "ghost-builder"
+     },
+     "id": "135d36c47af625511f03aa5037b3b22bc33cab87",
+     "message": "more\n"
+    },
+    {
+     "author": {
+      "email": "ghost-builder@x.invalid",
+      "name": "ghost-builder"
+     },
+     "id": "093b6fdece6683b0978fcda2491f923a3d6cdd65",
+     "message": "work\n"
+    }
+   ],
+   "pusher": {
+    "email": "admin1@noreply.localhost",
+    "full_name": "",
+    "login": "admin1",
+    "username": "admin1"
+   },
+   "ref": "refs/heads/main",
+   "repository": {
+    "clone_url": "http://localhost:3000/acme-work/app.git",
+    "full_name": "acme-work/app",
+    "name": "app",
+    "owner": {
+     "email": "",
+     "full_name": "",
+     "login": "acme-work",
+     "username": "acme-work"
+    }
+   },
+   "sender": {
+    "email": "admin1@noreply.localhost",
+    "full_name": "",
+    "login": "admin1",
+    "username": "admin1"
+   },
+   "total_commits": 3
+  },
+  "headers": {
+   "x-forgejo-delivery": "35e3daed-be99-4553-9d09-d0d4c6b7e3d8",
+   "x-forgejo-event": "push",
+   "x-forgejo-event-type": "push"
+  }
+ }
+]

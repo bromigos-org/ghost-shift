@@ -191,7 +191,7 @@ class ThisBusinesssJobs(unittest.TestCase):
         if review is None:
             self.skipTest("this copy keeps no UI review")
         self.assertEqual((review.tools, review.model, review.citations, review.file_to, review.shape, review.may_file),
-                         (("github-read", "tracker-read"), "frontier", True, "tracker", "ticket", 2))
+                         (("github-read", "tracker-read"), "frontier", True, "tracker", "ticket", schedules.ALL))
         self.assertNotIn("web", review.tools, "the job that reads our private design docs never reads the web")
         self.assertIn("brodec:media.toml", review.read_files)
         self.assertEqual(review.digests_from, ("ui-scout",), "the morning's research by its own name, not inside a list that is cut")

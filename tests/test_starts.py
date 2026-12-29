@@ -20,7 +20,7 @@ from fake_github import NOW, FakeGitHub
 
 import act
 import start_check
-from agentlib import config, markers, starts
+from agentlib import config, ledgerread, markers, starts
 from agentlib.github import ACTIONS_BOT, GitHubError
 
 EPOCH = fx.EPOCH
@@ -230,6 +230,24 @@ class StartedByTheBot(unittest.TestCase):
         # If the list of runs is not whole, nothing is taken on trust.
         scene.gh.runs_whole = False
         scene.refused(self, "too many runs")
+
+    def test_a_line_is_good_on_one_side_only(self):
+        """GitHub and the lab's forge each list only their own runs: one line used on both would be two runs."""
+        from agentlib import forgestarts
+        for workflow in ("work", "review", "schedule"):
+            with self.subTest(workflow=workflow):
+                scene = Scene(workflow)
+                forge = {"AGENT_RUN_PLACE": "forge", "GITHUB_REF_NAME": "main"}     # a run there has its branch from its own variables
+                with mock.patch.dict(os.environ, forge):
+                    scene.refused(self, "is for a run on GitHub")
+                for comment in scene.comments:
+                    rows = comment["body"].split("\n")
+                    comment["body"] = "\n".join([*rows[:2], forgestarts.row(workflow, forgestarts.words_of(scene.inputs, scene.inputs["nonce"])), *rows[2:]])
+                scene.refused(self, "is for a run on the lab's forge")
+                with mock.patch.dict(os.environ, forge):
+                    scene.check()
+                with mock.patch.dict(os.environ, {**forge, "GITHUB_REF_NAME": "merge-queue/try"}):
+                    scene.refused(self, "on the default branch")
 
     def test_a_re_run_of_the_same_run_goes_on(self):
         """"Re-run all jobs" keeps the run's id: the docs promise it for a
@@ -560,34 +578,46 @@ class Step(unittest.TestCase):
         self.assertEqual(self.run_step(scene, attempt="7")[0], 1, "a workflow's token re-running it for the seventh time")
 
     def test_the_ledger_is_told_about_a_hand_start_once(self):
-        scene = Scene("review")
-        hand = {"repo": "app", "pr": "12", "sha": SHA, "runner": "acme-lab", "account": "0", "task_hash": "", "epoch": "0", "nonce": ""}
-        code, said, output, summary = self.run_step(scene, "review", "--record-hand", actor=fx.OWNER, inputs=hand)
-        self.assertEqual((code, output), (0, "start=hand\n"))
-        ((_, repo, number, body),) = scene.gh.did("comment")
-        self.assertEqual((repo, number), (fx.CONTROL, 3), "in the Runs ledger")
+        """By the last job, which has the run's pass: the first only reads (review.py `report`; work.py and schedule.py below)."""
+        import review
+        inputs = {"repo": "app", "pr": "12", "sha": SHA}
+        control = FakeGitHub()
+        control.add_repo(fx.CONTROL)
+
+        def told(actor=fx.OWNER, **changes):
+            said = io.StringIO()
+            with mock.patch.dict(os.environ, {"GITHUB_ACTOR": actor, "GITHUB_RUN_ID": str(ME)}), mock.patch.object(review.runtime, "now", lambda: NOW), \
+                    contextlib.redirect_stdout(said):
+                review.note_hand_start(control, fx.cfg(), {**inputs, **changes})
+            return said.getvalue()
+        told()
+        ((_, repo, number, body),) = control.did("comment")
         self.assertEqual(body, f"<!-- agent-hand workflow=review by={fx.OWNER} run={ME} -->\nreview app#12 {SHA}: started by hand by {fx.OWNER}, not by the planner")
         # A re-run of the same run adds nothing.
-        scene.gh.comment_map[(fx.CONTROL, 3)].append(fx.comment(body, user=ACTIONS_BOT, at=markers.iso(NOW), id=77))
-        scene.gh.log.clear()
-        self.assertEqual(self.run_step(scene, "review", "--record-hand", actor=fx.OWNER, inputs=hand, attempt="2")[0], 0)
-        self.assertEqual(scene.gh.log, [])
+        control.comment_map[(repo, number)] = [fx.comment(body, user=ACTIONS_BOT, at=markers.iso(NOW), id=77)]
+        control.log.clear()
+        told()
+        self.assertEqual(control.did("comment"), [])
         # A hand line is no start: the planner's counts do not see it, and it starts nothing.
-        self.assertEqual(markers.run_entries(scene.gh.comment_map[(fx.CONTROL, 3)], ACTIONS_BOT), markers.run_entries(scene.comments, ACTIONS_BOT))
-        self.assertEqual(len(starts.records(scene.gh.comment_map[(fx.CONTROL, 3)])), 1)
-        # If the ledger cannot be written, the run still goes on: it was a person's to start.
-        scene = Scene("review")
-        scene.gh.fail["comment"] = GitHubError(403, "POST", "x", "no")
-        code, said, output, _ = self.run_step(scene, "review", "--record-hand", actor=fx.OWNER, inputs=hand)
-        self.assertEqual((code, output), (0, "start=hand\n"))
-        self.assertIn("::warning::the run ledger was not told", said)
+        self.assertEqual(markers.run_entries(control.comment_map[(repo, number)], ACTIONS_BOT), [])
+        self.assertEqual(starts.records(control.comment_map[(repo, number)]), [])
+        told(actor=ACTIONS_BOT)
+        self.assertEqual(control.did("comment"), [], "a run the planner started gets no such line")
         # What a person types never becomes a command or a mention in the ledger.
-        scene = Scene("review")
-        self.run_step(scene, "review", "--record-hand", actor=fx.OWNER, inputs={**hand, "repo": "x\n::error::boom @bob <!--"})
-        body = scene.gh.did("comment")[0][3]
+        control.comment_map[(repo, number)] = []
+        told(repo="x\n::error::boom @bob <!--")
+        body = control.did("comment")[0][3]
         self.assertEqual(len(body.split("\n")), 2)
         self.assertNotIn("@bob", body)
         self.assertEqual(body.count("<!--"), 1)
+        # If the ledger cannot be written, the run still goes on: it was a person's to start.
+        control.fail["comment"] = GitHubError(403, "POST", "x", "no")
+        self.assertIn("::warning::the run ledger was not told", told())
+        # The store alone has the lines and this job has no copy of them: the line is written, a re-run's twice.
+        with mock.patch.object(starts, "ACTIONS_BOT", ACTIONS_BOT), mock.patch("agentlib.runtime.ledger_comments", side_effect=ledgerread.NoCopy("no copy")), \
+                mock.patch("agentlib.ledgerwrite.append") as append:
+            self.assertTrue(starts.record_hand(control, fx.cfg(), "review", "review app#12", fx.OWNER, ME, NOW))
+        self.assertEqual(append.call_count, 1)
 
     def test_work_and_schedule_tell_the_ledger_in_their_last_job(self):
         import work

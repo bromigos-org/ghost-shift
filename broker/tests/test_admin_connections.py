@@ -107,7 +107,7 @@ class FunnelAdmin(test_admin.FakeAdmin):
             token = f"opaque-token-{client}-" + "t" * 20
             self.tokens[token] = client
             return 200, {"Content-Type": "application/json"}, json.dumps({"access_token": token, "expires_in": 1800}).encode()
-        sent = json.loads(body)
+        sent = json.loads(body) if body else {}
         if sent.get("method") == "tools/call":
             # The client that called it: funnel_health only through the funnel client.
             client = self.tokens[headers["Authorization"].split(" ", 1)[1]]

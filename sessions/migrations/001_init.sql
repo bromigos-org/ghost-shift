@@ -6,7 +6,7 @@
 -- may not delete, and sees only the rows of the tenant named by
 -- `SET LOCAL app.tenant`. Without that setting it sees nothing and can write
 -- nothing. The role itself is made by the database's first-start script
--- (infrastructure helm/session-store), not here: making roles needs more than the
+-- (lab-infra helm/session-store), not here: making roles needs more than the
 -- owner has.
 
 CREATE TABLE tenant (

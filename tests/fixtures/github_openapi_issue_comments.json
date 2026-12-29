@@ -1,0 +1,52 @@
+{
+ "source": "GitHub's official OpenAPI description, as published in the npm package @octokit/openapi 24.0.0 (generated/api.github.com.deref.json, MIT, github:octokit/openapi); read 2026-12-23 for control#5465. The REST docs pages: https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository and https://docs.github.com/en/rest/issues/issues#list-repository-issues (API version 2022-11-28).",
+ "recorded_from": {
+  "tarball": "https://registry.npmjs.org/@octokit/openapi/-/openapi-24.0.0.tgz",
+  "integrity": "sha512-KIpEIm6oND1tyTT3m/xyJZVJuduifs9BKLevaIjm+MBheg4ossTzLrx2leNgJoXccoIx5SjGGH/Esu/yecjirg==",
+  "file": "package/generated/api.github.com.deref.json",
+  "read": [
+   "paths['/repos/{owner}/{repo}/issues/comments'].get: operationId, parameters since and sort, responses, responses['200'] items required and properties id, issue_url",
+   "paths['/repos/{owner}/{repo}/issues'].get: responses['200'] items required and properties comments"
+  ],
+  "checked": "2026-12-24: every value below compared with that file, the tarball's sha512 equal to the npm registry's dist.integrity"
+ },
+ "list_repository_comments": {
+  "path": "/repos/{owner}/{repo}/issues/comments",
+  "operationId": "issues/list-comments-for-repo",
+  "since": {
+   "description": "Only show results that were last updated after the given time. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) format: `YYYY-MM-DDTHH:MM:SSZ`.",
+   "schema": {
+    "type": "string",
+    "format": "date-time"
+   }
+  },
+  "sort_enum": [
+   "created",
+   "updated"
+  ],
+  "responses": [
+   "200",
+   "404",
+   "422"
+  ],
+  "comment_required": [
+   "id",
+   "node_id",
+   "html_url",
+   "issue_url",
+   "user",
+   "url",
+   "created_at",
+   "updated_at"
+  ],
+  "comment_id_type": "integer",
+  "comment_issue_url_type": "string"
+ },
+ "list_repository_issues": {
+  "path": "/repos/{owner}/{repo}/issues",
+  "issue_requires_comments": true,
+  "comments_schema": {
+   "type": "integer"
+  }
+ }
+}

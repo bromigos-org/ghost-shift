@@ -36,6 +36,15 @@ class Shapes(unittest.TestCase):
                     {"schema": 1, "key": KEY, "action": "start", "meet": "https://meet.example.test"}, {"key": KEY, "action": "start"}):
             self.assertIsNotNone(D.check_ask(bad), bad)
 
+    def test_a_sign_in_start(self):
+        """`bromigos desk sign-in`: a start with no call, for the seat's sign-in."""
+        self.assertIsNone(D.check_ask({"schema": 1, "key": KEY, "action": "start", "mode": "sign_in"}))
+        self.assertIsNone(D.check_ask({"schema": 1, "key": KEY, "action": "start", "mode": "call", "date": "2026-12-04"}))
+        for bad in ({"schema": 1, "key": KEY, "action": "stop", "mode": "sign_in"}, {"schema": 1, "key": KEY, "action": "start", "mode": "seat"},
+                    {"schema": 1, "key": KEY, "action": "start", "mode": "sign_in", "date": "2026-12-04"},
+                    {"schema": 1, "key": KEY, "action": "start", "mode": 1}):
+            self.assertIsNotNone(D.check_ask(bad), bad)
+
     def test_its_own_signing_context(self):
         others = {S.RESOLUTION_DOMAIN, S.ORDER_DOMAIN, S.DESK_GRANT_DOMAIN}
         self.assertNotIn(D.DESK_REQUEST_DOMAIN, others)
@@ -103,6 +112,48 @@ class DeskRequests(T.DatabaseCase):
         self.assertEqual(self.read(rid, sub=STRANGER)[0], 404)
         # now a stop may be asked
         self.assertEqual(self.ask("stop", key=secrets.token_hex(16))[0], 202)
+
+    def test_a_sign_in_start_carries_its_mode_in_the_signed_record(self):
+        status, asked = self.ask("start", mode="sign_in")
+        self.assertEqual((status, asked["state"], asked["record"]["mode"]), (202, "queued", "sign_in"), asked)
+        self.assertIn("for its seat's sign-in", asked["say"])
+        self.assertNotIn("date", asked["record"])
+        self.assertTrue(S.verify_resolution(asked["record"], asked["sig"], self.keys(), domain=D.DESK_REQUEST_DOMAIN))
+        # the same key for a call's start is another request
+        self.assertEqual(self.ask("start")[0], 409)
+        (one,) = self.broker("GET", "/v1/desk/requests")[1]["requests"]
+        self.assertEqual(one["record"]["mode"], "sign_in")
+        # a call's start has no mode in its record, as before
+        self.broker("POST", f"/v1/desk/requests/{one['request_id']}/state", {"state": "refused", "line": "test"})
+        status, call = self.ask("start", key=secrets.token_hex(16))
+        self.assertEqual((status, "mode" in call["record"]), (202, False), call)
+
+    def test_the_same_owner_asking_again_follows_their_open_request(self):
+        """2026-12-10: `bromigos desk sign-in` stopped with Ctrl-C and run again
+        a minute later was refused, "another start or stop is being carried
+        out", by its own first start. The same owner's same ask now gets that
+        open request back to follow; anything else still meets the lock, told
+        when it lapses by itself."""
+        status, first = self.ask("start", mode="sign_in")
+        self.assertEqual(status, 202)
+        status, again = self.ask("start", key=secrets.token_hex(16), mode="sign_in")
+        self.assertEqual((status, again["status"], again["request_id"], again["state"]), (202, "open", first["request_id"], "queued"), again)
+        self.assertEqual(len(self.broker("GET", "/v1/desk/requests")[1]["requests"]), 1, "one request, not two")
+        # carried by the broker: still the same one to follow
+        self.broker("POST", f"/v1/desk/requests/{first['request_id']}/state", {"state": "carried", "line": "Asked GitHub."})
+        status, again = self.ask("start", key=secrets.token_hex(16), mode="sign_in")
+        self.assertEqual((status, again["request_id"], again["state"], again["line"]), (202, first["request_id"], "carried", "Asked GitHub."))
+        # another action, mode or date: the lock, with when it lapses
+        given = datetime.strptime(first["at"], "%Y-%m-%dT%H:%M:%SZ")
+        for action, extra, sub in (("stop", {}, None), ("start", {}, None), ("start", {"date": "2026-12-04"}, None)):
+            status, busy = self.ask(action, key=secrets.token_hex(16), sub=sub, **extra)
+            self.assertEqual((status, busy["error"]["code"]), (409, "desk_request_pending"), (action, extra))
+            self.assertEqual(busy["until"], (given + timedelta(seconds=D.LIVE_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        # refused by the broker (its run failed): the lock is gone and a new ask is a new request
+        self.broker("POST", f"/v1/desk/requests/{first['request_id']}/state", {"state": "refused", "line": "its run failed"})
+        status, fresh = self.ask("start", key=secrets.token_hex(16), mode="sign_in")
+        self.assertEqual((status, fresh["status"]), (202, "queued"))
+        self.assertNotEqual(fresh["request_id"], first["request_id"])
 
     def test_a_member_is_told_it_is_an_owners_and_others_get_nothing(self):
         status, refused = self.ask("start", sub=MEMBER)

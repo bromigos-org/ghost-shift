@@ -10,22 +10,24 @@ repository variable AGENT_LANE_AMD64, and it is always `<runners.lane>-amd64`.
     a work or review run, repository `arch: any`      runners.lane (either)
     a work or review run, repository `arch: amd64`    AGENT_LANE_AMD64
     the author's model job, repository `arch: any`    AGENT_SHELL_ANY (either), else AGENT_SHELL
+    work.yml's second reviewer                        the author's set (prepare's `shell`), else AGENT_SHELL
     every other model job                             AGENT_SHELL (unchanged)
 
 With the shell pool's sets listed in business.yml (`runners.shells`: each
 set's own label, its machine's architecture and how many runners it holds),
-the planner picks the author's model job's set itself, for a repository of
-the standard sandbox size: of the sets the repository's architecture may use
-(an `arch: amd64` repository only amd64 sets), the one with the most free
+the planner picks the author's model job's set itself: of the sets that take
+the run's sandbox size (`sizes`) and that the repository's architecture may
+use (an `arch: amd64` repository only amd64 sets), the one with the most free
 room, that is its runners less the work runs in flight on it (`pick_shell`).
 It passes the label as work.yml's input `shell`; the prepare job checks it
 (`check_shell_input`). A shared label let GitHub fill one set while another
-stood idle (3 Dec 2026: five jobs on snap at its maximum, one on construct,
-six queued). No sets listed, and nothing changes.
+stood idle (3 Dec 2026: five jobs on the arm64 machine at its maximum, one on
+the amd64 machine, six queued). No sets listed, and nothing changes.
 
 AGENT_SHELL_ANY is the shell pool's second label, `<AGENT_SHELL>-any`: the
 lab gives it to the shell's sets on machines of either architecture (the
-shell on construct carries it too, so a job always has an amd64 place to go).
+shell on the amd64 machine carries it too, so a job always has an amd64 place
+to go).
 Unset, every model job asks for AGENT_SHELL as before.
 
 `arch` is the repository's entry in projects.yml (agentlib/projects.py);
@@ -42,13 +44,14 @@ Standard library only.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
-from . import projects as projects_mod
+from . import markers, projects as projects_mod
 
 __all__ = ["ENV", "SHELL_ANY_ENV", "SIZES_ENV", "check_shell_sizes", "shell_label", "LaneError", "Lanes", "amd64_label", "check_amd64", "check_shell_any", "load", "model_shell", "of",
-           "shell_any_label", "pick_shell", "check_shell_input", "shell_room"]
+           "shell_any_label", "pick_shell", "own_shell", "check_shell_input", "shell_room"]
 
 ENV = "AGENT_LANE_AMD64"
 SHELL_ANY_ENV = "AGENT_SHELL_ANY"
@@ -72,6 +75,26 @@ def check_amd64(cfg, value: str) -> str:
         raise LaneError(f"repository variable {ENV} is `{value}`, but for the lane `{cfg.lane}` it can only be `{amd64_label(cfg.lane)}` "
                         "(or unset). Set it to that, or remove it.")
     return value
+
+
+# The tick's own runner (lab-infra helm/business `laneTick`, 2026-12-19): tick.yml runs there when it is set.
+TICK_ENV = "AGENT_TICK_LANE"
+
+
+def tick_label(lane: str) -> str:
+    """The one value AGENT_TICK_LANE may hold: the lane's label plus -tick."""
+    return f"{lane}-tick"
+
+
+def check_tick(cfg, value: str) -> str:
+    """The tick's runner: `<runners.lane>-tick` by default (tick.yml asks for it), or AGENT_TICK_LANE's override, which
+    may only be that label or the lane itself. Anything else could send the tick, which holds the plan's tokens, to
+    another pool, so it stops the tick. Returns the label the tick runs on."""
+    value = (value or "").strip()
+    if value and value not in (tick_label(cfg.lane), cfg.lane):
+        raise LaneError(f"repository variable {TICK_ENV} is `{value}`, but for the lane `{cfg.lane}` it can only be `{tick_label(cfg.lane)}` "
+                        f"or `{cfg.lane}` (or unset, for `{tick_label(cfg.lane)}`). Set it to one of those, or remove it.")
+    return value or tick_label(cfg.lane)
 
 
 def shell_any_label(shell: str) -> str:
@@ -138,37 +161,105 @@ def model_shell(arch: str, shell: str, shell_any: str) -> str:
     return (shell_any if arch == "any" and shell_any else "") or shell or ""
 
 
-def _usable(sets, arch: str) -> list:
+def takes_size(shell_set, sandbox: str) -> bool:
+    """Does this set take runs of this sandbox size ('' is standard)?"""
+    return (sandbox or projects_mod.DEFAULT_SANDBOX) in shell_set.sizes
+
+
+def usable(sets, arch: str, sandbox: str, lab: bool = False) -> list:
     """The sets a run of a repository of this `arch` may use: every set for
-    `any`, the amd64 sets for anything else."""
-    return [s for s in sets if arch == "any" or s.arch == "amd64"]
+    `any`, the amd64 sets for anything else; of those, for a `lab` ticket
+    only the sets that read the lab (`lab_read`), whatever its size, and for
+    any other ticket never one (orchestrator plan P2-7), only those that
+    take its size. One with no runners only when every one of them has none."""
+    fit = [s for s in sets if (arch == "any" or s.arch == "amd64")
+            and bool(s.lab_read) == bool(lab) and (lab or takes_size(s, sandbox))]
+    return [s for s in fit if s.runners > 0] or fit
 
 
-def shell_room(sets, busy: dict) -> dict:
+def shell_room(sets, busy: dict, waits: dict | None = None, free: dict | None = None) -> dict:
     """Each set's free room: its runners less the work runs in flight on it
-    (`busy`: label -> count). Negative when more were sent than it holds."""
-    return {s.label: s.runners - int(busy.get(s.label, 0)) for s in sets}
+    (`busy`: label -> count). Negative when more were sent than it holds.
+    A set that runs wait for (`waits`: label -> count) has none, whatever its
+    number says: the lab opens fewer places when the machine is full.
+    `free` (label -> count) is what the lab itself said is free: for a set
+    in it, neither its runners nor `busy` counts. There the runs that wait
+    come on top of those just sent, which `free` has taken off; `busy` holds
+    both already."""
+    waits, free = waits or {}, free or {}
+    room = {}
+    for s in sets:
+        left, waiting = int(free[s.label]) if s.label in free else s.runners - int(busy.get(s.label, 0)), int(waits.get(s.label) or 0)
+        room[s.label] = left if not waiting else min(left, 0) - waiting if s.label in free else min(left, -waiting)
+    return room
 
 
-def pick_shell(sets, arch: str, sandbox: str, busy: dict) -> str:
+def waits_for_sandbox(jobs: list) -> bool:
+    """Do a work run's jobs say its model has not begun and its sandbox is
+    what it waits for? The Agent job is there, queued, on no machine."""
+    agent = [j for j in jobs or [] if isinstance(j, dict) and j.get("name") == "Agent"]
+    return len(agent) == 1 and agent[0].get("status") == "queued" and not agent[0].get("runner_name") and not agent[0].get("steps")
+
+
+def has_sandbox(jobs: list, label: str, by) -> bool:
+    """Had a work run's model its sandbox by this time, with no other job of
+    it waiting for one of this set (`label`) now? Anything that is not
+    plainly so is no: a run whose first jobs still wait for a lane machine,
+    one with no Agent job yet, a shape nobody expected."""
+    jobs = [j for j in jobs or [] if isinstance(j, dict)]
+    agent = [j for j in jobs if j.get("name") == "Agent"]
+    if len(agent) != 1 or not agent[0].get("runner_name") or any(
+            j.get("status") == "queued" and not j.get("runner_name") and label in (j.get("labels") or []) for j in jobs):
+        return False
+    try:
+        return markers.parse_time(agent[0].get("started_at") or "") <= by
+    except (ValueError, TypeError):
+        return False
+
+
+def sandbox_never_came(jobs: list) -> bool:
+    """Was a work run cancelled while its Agent job still waited for a
+    machine? No machine took it and no step of it ran."""
+    agent = [j for j in jobs or [] if isinstance(j, dict) and j.get("name") == "Agent"]
+    return len(agent) == 1 and agent[0].get("conclusion") == "cancelled" and not agent[0].get("runner_name") and not agent[0].get("steps")
+
+
+def pick_shell(sets, arch: str, sandbox: str, busy: dict, lab: bool = False, waits: dict | None = None, free: dict | None = None,
+               places: dict | None = None) -> str:
     """The set the author's model job of a run should ask for, by its own
     label: of the sets this `arch` may use, the one with the most free room,
     the first listed on a tie. A full set is passed over while another has
-    room; when every one is full, the least over its room is still the
-    answer (the run waits there, never on a shared label). '' (the label as
-    before) without sets for it, or for a sandbox size other than standard:
-    the size sets keep their own labels (`shell_label`)."""
-    if sandbox not in ("", "standard"):
+    room. When every one is full the run waits, never on a shared label, and
+    goes where that is likely shortest: the runs in line there and itself, by
+    the places its line shares. Those are what the lab offers now (`places`:
+    label -> count), else what business.yml says the set holds. '' (the label as
+    before, `shell_label`) without a listed set for its architecture and size. A `lab` ticket
+    takes a set that reads the lab whatever its size, and '' when there is
+    none: the planner holds it before that (planner `lane_hold`)."""
+    fit = usable(sets, arch, sandbox, lab)
+    if not fit:
         return ""
-    usable = _usable(sets, arch)
-    if not usable:
-        return ""
-    room = shell_room(usable, busy)
-    best = max(usable, key=lambda s: (room[s.label], -usable.index(s)))
-    return best.label
+    room = shell_room(fit, busy, waits, free)
+    if max(room.values()) > 0:
+        return max(fit, key=lambda s: (room[s.label], -fit.index(s))).label
+
+    def wait(s) -> float:
+        held = int((places or {}).get(s.label, s.holds))
+        return (1 - room[s.label]) / held if held > 0 else math.inf
+    # The first listed on a tie; with no place anywhere, the shortest line.
+    return min(fit, key=lambda s: (wait(s), -room[s.label])).label
 
 
-def check_shell_input(sets, value: str, arch: str) -> str:
+def own_shell(sets, arch: str, sandbox: str) -> str:
+    """The set a run that no planner picked for asks for, by its own label
+    (a run started by hand): `pick_shell` with no run known in flight, so
+    the set with the most runners this `arch` may use. Never a label sets
+    share: a shared label lets GitHub, not the engine, choose the set
+   . '' without a listed set for its architecture and size."""
+    return pick_shell(sets, arch, sandbox, {})
+
+
+def check_shell_input(sets, value: str, arch: str, lab: bool = False) -> str:
     """work.yml's input `shell` as given: '' (the label as before), or the
     label of one of business.yml's sets that a repository of this `arch` may
     use. Anything else could send a model job to a machine it must not run
@@ -181,7 +272,13 @@ def check_shell_input(sets, value: str, arch: str) -> str:
     if value not in by_label:
         named = ", ".join(f"`{s.label}`" for s in sets) or "none"
         raise LaneError(f"input `shell` is `{value}`, which is not one of the shell sets in business.yml's `runners.shells` ({named}).")
-    if by_label[value] not in _usable(sets, arch):
+    if by_label[value].lab_read and not lab:
+        raise LaneError(f"input `shell` is `{value}`, a set that reads the lab, but the issue is not labelled as a lab ticket: "
+                        "only a `lab` ticket's run goes there (docs/how-it-works.md, \"Lab tickets run as ghosts\").")
+    if lab and not by_label[value].lab_read:
+        raise LaneError(f"input `shell` is `{value}`, which does not read the lab, but the issue is a lab ticket: it runs only on a set "
+                        "marked `lab_read` in business.yml's `runners.shells`.")
+    if arch != "any" and by_label[value].arch != "amd64":
         raise LaneError(f"input `shell` is `{value}`, an {by_label[value].arch} set, but the repository is `arch: {arch}`: "
                         "only an `arch: any` repository runs on another architecture.")
     return value

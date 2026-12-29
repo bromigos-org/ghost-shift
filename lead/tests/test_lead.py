@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -84,6 +84,14 @@ class Server:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
 
+def as_read(body: dict) -> dict:
+    """A frontier request as the model reads it: its instructions, whether they came as `instructions` or as the
+    opening developer message of a plan's GPT route (agentlib/responses.py `request_parts`), and the user's input."""
+    opening = [m for m in body.get("input") or [] if m.get("role") == "developer"]
+    return {**body, "instructions": "\n".join(part["text"] for m in opening for part in m["content"]) or body.get("instructions") or "",
+            "input": [m for m in body.get("input") or [] if m.get("role") != "developer"]}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -126,9 +134,11 @@ class Base(unittest.TestCase):
         if path == "/v1/chat/completions":
             status, text = self.local(data)
             payload = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+            if "local_reported" in vars(self):
+                payload["model"] = self.local_reported      # the model the gateway says answered, null included (test_one_reading.py)
             return status, json.dumps(payload).encode(), "application/json"
         if path == "/v1/responses":
-            status, text = self.frontier(data["model"], data)
+            status, text = self.frontier(data["model"], as_read(data))
             if status != 200:
                 return status, text.encode() if isinstance(text, str) else b"", "application/json"
             return 200, stream(text, self.reported_model(data["model"])), "text/event-stream"
@@ -153,7 +163,7 @@ class Base(unittest.TestCase):
         return self.lead.process(job)
 
     def frontier_calls(self):
-        return [json.loads(s["body"]) for s in self.gateway.seen if s["path"] == "/v1/responses"]
+        return [as_read(json.loads(s["body"])) for s in self.gateway.seen if s["path"] == "/v1/responses"]
 
     def log_entries(self):
         with open(self.settings.log_path, encoding="ascii") as handle:
@@ -195,8 +205,20 @@ class Tickets(Base):
                       ticket_reading(kind="fix", repo="app", paths=["src/x.py"], size=5)):
             answer = self.ticket(local=local)
             self.assertEqual(answer["outcome"], "kept", local)
-            self.assertIn("nothing was filed", answer["line"])
+            self.assertIn("nothing is filed yet", answer["line"])
             self.assertEqual(self.taken, [], local)
+
+    def test_a_decision_on_a_card_is_told_how_to_decide_it(self):
+        """2026-12-17: the coordinator's answers on three cards were kept, and the reply asked for a ticket's title."""
+        for text in ("Answers on two proposals. ticket 3293 (the alert): ACCEPT. Smallest fix by PR.\nBROMI-3295: decline.",
+                     "Please accept ticket 3293 and decline ticket 3295."):
+            answer = self.ticket(local=ticket_reading(kind="fix", repo="app", paths=["src/x.py"], size=5), text=text)
+            self.assertEqual((answer["outcome"], self.taken), ("kept", []))
+            self.assertIn("To decide ticket 3293, ticket 3295, press Accept or Decline on the card", answer["line"])
+            self.assertIn("`decide_proposal`", answer["line"])
+        for text in (TICKET_TEXT, "Why did VECTOR decline it? See ticket 3293.", "Restart GS-12, I accept the cost.", "ticket 3293 is late."):
+            answer = self.ticket(local=ticket_reading(title="Rewrite the onboarding emails"), text=text)
+            self.assertNotIn("decide_proposal", answer["line"], text)
 
     def test_words_that_are_not_his_file_nothing(self):
         answer = self.ticket(local=ticket_reading(quote="a quote he never wrote"), frontier=ticket_reading(quote="nor this"))
@@ -234,6 +256,9 @@ class Reads(Base):
         one_call = ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-sol", "copilot-gemini-4-neon"]
         self.assertEqual([call["model"] for call in self.frontier_calls()], one_call * 2)
         self.assertTrue(all(call["stream"] is True and call["store"] is False for call in self.frontier_calls()))
+        # The lead runs this chain itself: the gateway's own fallback chains
+        # (since 2026-12-08) never answer in a frontier model's place.
+        self.assertTrue(all(call["disable_fallbacks"] is True for call in self.frontier_calls()))
         local = [json.loads(call["body"])["model"] for call in self.gateway.seen if call["path"] == "/v1/chat/completions"]
         self.assertEqual(local, ["hive"])
         receipts = [entry for entry in self.log_entries() if entry["event"] == "model_response"]
@@ -275,6 +300,58 @@ class Reads(Base):
                     receipt = [entry for entry in self.log_entries() if entry["event"] == "model_response"][-1]
                     self.assertEqual((receipt["model"], receipt["status"]), (model, "ok" if status == 200 else "error"))
 
+    def test_a_spent_plan_is_skipped_until_it_resets(self) -> None:
+        """2026-12-09: the ChatGPT plan answered 429 "The usage limit has been
+        reached" for hours and the lead asked it first, twice, on every call.
+        Now it is asked once, skipped by every later call until its reset (kept
+        beside the log, so a restart skips it too), then asked again."""
+        self.use_gemini_fallback()
+        limited = json.dumps({"error": {"message": "litellm.RateLimitError: RateLimitError: ChatgptException - The usage limit has been reached"}})
+        cooled = json.dumps({"error": {"message": "No deployments available for selected model, Try again in 300 seconds."}})
+        self.frontier = lambda model, body: ((429, limited) if model == "gpt-6.2-sol" else (429, cooled) if model == "gpt-5.6-sol"
+                                             else (200, json.dumps(brief() if "write the brief" in body["instructions"] else reading())))
+        self.assertEqual(self.process()["outcome"], "starting")
+        # The first call asks each spent route once; the brief, right after, asks neither.
+        self.assertEqual([c["model"] for c in self.frontier_calls()],
+                         ["gpt-6.2-sol", "gpt-5.6-sol", "copilot-gemini-4-neon", "copilot-gemini-4-neon"])
+        receipts = [(e["model"], e["status"]) for e in self.log_entries() if e["event"] == "model_response"]
+        self.assertIn(("gpt-6.2-sol", "skipped_spent"), receipts)
+        spent = self.lead.gateway.spent
+        self.assertAlmostEqual(spent.spent("gpt-5.6-sol") - time.time(), 300, delta=5)
+        self.assertAlmostEqual(spent.spent("gpt-6.2-sol") - time.time(), lead.responses.SPENT_DEFAULT_SECONDS, delta=5)
+        # A restart reads them back.
+        again = lead.responses.SpentRoutes(spent.path)
+        self.assertIsNotNone(again.spent("gpt-6.2-sol"))
+        # Once reset, the route is asked again.
+        spent.until["gpt-6.2-sol"] = time.time() - 1
+        self.frontier = lambda model, body: (200, json.dumps(brief() if "write the brief" in body["instructions"] else reading()))
+        self.gateway.seen.clear()
+        self.process()
+        self.assertEqual(self.frontier_calls()[0]["model"], "gpt-6.2-sol")
+
+    def test_the_copilot_plans_own_words_are_a_spent_plan(self) -> None:
+        """2026-12-23: 402 "You have exceeded your monthly quota" ended the call, and no model after it was asked."""
+        said = json.dumps({"error": {"message": "You have exceeded your monthly quota", "code": "quota_exceeded"}})
+        budget = "litellm.ServiceUnavailableError: No deployments available - crossed budget: Exceeded budget for deployment model_name: gemini-4-neon: 30.02 >= 30.0"
+        for code, words in ((402, said), (429, said), (429, "You have exceeded your monthly quota"), (429, "quota_exceeded"), (402, ""),
+                            *((code, budget) for code in (400, 429, 500, 503))):
+            self.assertEqual(lead.responses.spent_for(code, words), lead.responses.SPENT_DEFAULT_SECONDS, (code, words))
+        self.assertFalse(lead.responses.at_rest(budget), "spent, not the gateway resting a route")
+        self.use_gemini_fallback()
+        self.frontier = lambda model, body: ((402, said) if model != "copilot-gemini-4-neon"
+                                             else (200, json.dumps(brief() if "write the brief" in body["instructions"] else reading())))
+        self.assertEqual(self.process()["outcome"], "starting")
+        self.assertEqual([c["model"] for c in self.frontier_calls()],
+                         ["gpt-6.2-sol", "gpt-5.6-sol", "copilot-gemini-4-neon", "copilot-gemini-4-neon"], "each used-up plan asked once")
+
+    def test_a_moments_rate_limit_is_not_a_spent_plan(self) -> None:
+        self.assertIsNone(lead.responses.spent_for(429, ""))
+        self.assertIsNone(lead.responses.spent_for(429, '{"error": "rate limit exceeded, slow down"}'))
+        self.assertIsNone(lead.responses.spent_for(429, '{"error": "You exceeded your current quota. Please slow down."}'), "Google's words for a minute's limit")
+        self.assertIsNone(lead.responses.spent_for(500, "usage limit"))
+        self.assertEqual(lead.responses.spent_for(429, '{"type": "usage_limit_reached", "resets_in_seconds": 4000}'), 4000)
+        self.assertEqual(lead.responses.spent_for(429, '{"type": "usage_limit_reached", "resets_at": 2000003600}', now=2000000000), 3600)
+
     def test_unavailable_frontier_receipts_do_not_invent_a_served_model(self) -> None:
         self.use_gemini_fallback()
         self.frontier = lambda model, body: (503, "")
@@ -309,7 +386,8 @@ class Reads(Base):
         for reported in (GATEWAY_KEY, GITHUB_SHAPED, "model\nwith-control-text"):
             with self.subTest(reported=reported):
                 self.reported_model = lambda model: reported
-                self.assertEqual(self.process()["outcome"], "starting")
+                # A name the receipt cannot keep is no name: one reading, so it waits (test_one_reading.py).
+                self.assertEqual(self.process()["outcome"], "kept")
                 receipts = [entry for entry in self.log_entries() if entry["event"] == "model_response"]
                 self.assertTrue(receipts)
                 self.assertTrue(all(entry["response_model"] == "" for entry in receipts))
@@ -318,9 +396,11 @@ class Reads(Base):
     def test_a_response_without_model_metadata_keeps_the_requested_alias_only(self) -> None:
         self.use_gemini_fallback()
         self.reported_model = lambda model: ""
-        self.assertEqual(self.process()["outcome"], "starting")
+        # Nobody can tell which model answered: one reading, never two (docs/lead.md, "One reading is not two").
+        self.assertEqual(self.process()["outcome"], "kept")
+        self.assertEqual(self.taken, [])
         receipts = [entry for entry in self.log_entries() if entry["event"] == "model_response" and entry["status"] == "ok"]
-        self.assertEqual([(entry["model"], entry["response_model"]) for entry in receipts], [("copilot-gemini-4-neon", "")] * 2)
+        self.assertEqual([(entry["model"], entry["response_model"]) for entry in receipts], [("copilot-gemini-4-neon", "")], "the reading; no brief is written")
 
     def test_broken_streams_stop_at_the_model_that_answered(self) -> None:
         for payload in (b"data: not json\n\n", b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
@@ -368,7 +448,7 @@ class Reads(Base):
         self.process()
         chat = [json.loads(s["body"]) for s in self.gateway.seen if s["path"] == "/v1/chat/completions"]
         self.assertEqual(chat[0]["model"], "hive")
-        self.assertEqual((chat[0]["temperature"], chat[0]["stream"], chat[0]["no-log"]), (0, False, True))
+        self.assertEqual((chat[0]["temperature"], chat[0]["stream"], chat[0]["user"], "no-log" in chat[0]), (0, False, "lead", False))
         reading_call, brief_call = self.frontier_calls()
         self.assertEqual((reading_call["model"], reading_call["stream"], reading_call["store"]), ("gpt-6.2-sol", True, False))
         self.assertEqual(reading_call["input"][0]["content"][0]["type"], "input_text", "list input")
@@ -527,9 +607,10 @@ class StrictAnswers(unittest.TestCase):
         kinds, repos = ("fix", "release"), ("app",)
         self.assertEqual(lead.parse_reading(json.dumps(reading()), kinds, repos)["repo"], "app")
         self.assertIsNone(lead.parse_reading(json.dumps(reading(repo="other")), kinds, repos)["repo"], "not a name it was given: no repository")
-        for bad in (reading(intent="order"), reading(kind="anything"), reading(size=-1), reading(size=True), reading(title="two\nlines"), reading(paths="src"),
-                    reading(repo="a/b"), reading(quote="x" * 501)):
+        for bad in (reading(intent="command"), reading(kind="anything"), reading(size=-1), reading(size=True), reading(title="two\nlines"), reading(paths="src"),
+                    reading(repo="a/b"), reading(quote="x\x00" * 10)):
             self.assertIsNone(lead.parse_reading(json.dumps(bad), kinds, repos), bad)
+        self.assertEqual(lead.parse_reading(json.dumps(reading(quote="x" * 501)), kinds, repos)["quote"], "x" * 500, "a long quote is cut, not lost")
         cleaned = lead.parse_reading(json.dumps(reading(paths=["src/a.py", "../x", "/etc", "a`b", "src/a.py"])), kinds, repos)
         self.assertEqual(cleaned["paths"], ["src/a.py"], "only paths of a checked shape, once each")
 
@@ -563,9 +644,9 @@ class Keeps(Base):
         self.process()
         self.process()
         entries = self.log_entries()
-        self.assertEqual([e["event"] for e in entries], ["model_response", "model_response", "outcome"] * 2)
+        self.assertEqual([e["event"] for e in entries], ["model_response", "model_response", "follow", "outcome"] * 2)
         self.assertEqual(oct(os.stat(self.settings.log_path).st_mode & 0o777), "0o600")
-        self.assertEqual(entries[2]["request_id"], self.taken[0]["request_id"])
+        self.assertEqual(entries[3]["request_id"], self.taken[0]["request_id"])
 
     def test_a_full_log_takes_no_more_and_says_so(self):
         small = lead.Log(os.path.join(self.dir.name, "small.log"), 200, self.lines.append)
@@ -588,11 +669,123 @@ class Keeps(Base):
         self.assertEqual(self.lead.earlier(), ["Never decided, so nothing was filed: an earlier request."])
 
 
+class HeldBroker:
+    """A broker that holds the lead's results question (`&wait=`) until an
+    outcome is reported, as broker.py does; `old`: one from before the
+    wait, which refuses it with 400 and answers the plain question."""
+
+    def __init__(self, case, old=False):
+        self.old, self.seen, self.results, self.cond = old, [], [], threading.Condition()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.seen.append(self.path)
+                waits = "&wait=" in self.path
+                since = int(self.path.split("since=")[1].split("&")[0])
+                held = waits and int(self.path.split("&wait=")[1]) > 0
+                if waits and outer.old:
+                    status, payload = 400, {"error": "bad request"}
+                else:
+                    with outer.cond:
+                        if held:
+                            outer.cond.wait_for(lambda: any(r["seq"] > since for r in outer.results), timeout=5)
+                        payload = {"schema": 1, "results": [r for r in outer.results if r["seq"] > since], "next": len(outer.results)}
+                    status = 200
+                raw = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        case.addCleanup(self.server.server_close)
+        case.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def report(self, request_id):
+        with self.cond:
+            self.results.append({"seq": len(self.results) + 1, "request_id": request_id, "outcome": "start", "rule": "start_alone.fix",
+                                 "repo": "app", "issue": 12, "at": "2027-01-15T08:10:00Z"})
+            self.cond.notify_all()
+
+
+class FollowsResults(Base):
+    """GS-332: the lead hears its requests' outcomes as the tick
+    reports them, from one question the broker holds."""
+
+    def follow(self, held):
+        settings = lead.parse_settings(json.dumps(self.settings_dict(broker_url=held.url)))
+        self.lead = self.make(settings)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        threading.Thread(target=self.lead.follow_results, args=(stop,), daemon=True).start()
+        return stop
+
+    def heard(self, seconds=3.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with self.lead._results_lock:
+                if self.lead._pending:
+                    return list(self.lead._pending)
+            time.sleep(0.02)
+        return []
+
+    def test_an_outcome_reaches_the_lead_within_a_second(self):
+        held = HeldBroker(self)
+        self.follow(held)
+        deadline = time.monotonic() + 3
+        while not self.lead.results_following and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        self.assertEqual(held.seen, ["/v1/lead/results?since=0&wait=0", "/v1/lead/results?since=0&wait=240"],
+                         "one held question after the broker said it holds one, not one every 5 seconds")
+        self.assertTrue(self.lead.results_following, "the desk's 5-second loop leaves the results to the follower")
+        began = time.monotonic()
+        held.report("a" * 32)
+        self.assertEqual(self.heard(), ["Started: an earlier request (app#12)."])
+        self.assertLess(time.monotonic() - began, 1.0)
+        deadline = time.monotonic() + 2
+        while len(held.seen) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(held.seen[2], "/v1/lead/results?since=1&wait=240", "asked again at once, after the outcome it heard")
+
+    def test_an_older_broker_still_answers_and_the_lead_paces_itself(self):
+        held = HeldBroker(self, old=True)
+        held.report("b" * 32)
+        self.follow(held)
+        deadline = time.monotonic() + 3
+        while not any(line for line in self.lines if '"old_broker"' in line) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(any('"old_broker"' in line for line in self.lines), "said once in the log")
+        self.assertFalse(self.lead.results_following, "the desk's loop asks, every 5 seconds as before")
+        time.sleep(0.3)
+        self.assertEqual(held.seen, ["/v1/lead/results?since=0&wait=0"], "the wait is not asked again and again of an older broker")
+        self.assertEqual(self.lead.poll_results(), "ok")
+        self.assertEqual(held.seen[-1], "/v1/lead/results?since=0", "the plain question, answered at once")
+        self.assertEqual(self.lead.earlier(), ["Started: an earlier request (app#12)."])
+
+    def test_an_outcome_is_told_once_whichever_read_brought_it(self):
+        held = HeldBroker(self)
+        held.report("c" * 32)
+        settings = lead.parse_settings(json.dumps(self.settings_dict(broker_url=held.url)))
+        self.lead = self.make(settings)
+        self.assertEqual(self.lead.poll_results(240), "ok")
+        self.assertEqual(self.lead.poll_results(), "ok")
+        self.assertEqual(self.lead.earlier(), ["Started: an earlier request (app#12)."])
+
+
 class Settings(Base):
     def test_the_example_file_loads(self):
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.example.json")) as handle:
             parsed = lead.parse_settings(handle.read())
-        self.assertEqual((parsed.local_model, parsed.frontier_models), ("hive", ("gpt-6.2-sol", "gpt-5.6-sol")))
+        self.assertEqual((parsed.local_model, parsed.frontier_models), ("hive", ("gpt-6.2-sol", "gpt-6.1-sol")))
 
     def test_what_is_not_allowed(self):
         for changes in ({"extra": 1}, {"business": "Example Co"}, {"broker_url": "ftp://x"}, {"frontier_models": []}, {"local_model": ""},
@@ -643,10 +836,12 @@ class Http(HttpCase):
     def test_an_intake_is_answered_with_one_line(self):
         status, answer = self.call("POST", "/v1/intake", self.intake())
         self.assertEqual(status, 200)
-        self.assertEqual(sorted(answer), ["earlier", "intake_id", "line", "outcome"])
+        self.assertEqual(sorted(answer), ["card", "earlier", "intake_id", "line", "outcome"])
         self.assertEqual(answer["outcome"], "starting")
+        # Said in his chat: the card for its thread (lead/workrequest.py, docs/lead.md "Work from a conversation").
+        self.assertEqual((answer["card"]["thread_root"], answer["card"]["text"]), ("$event:example.org", answer["line"]))
         self.assertEqual(len(self.taken), 1)
-        self.assertEqual([e["event"] for e in self.log_entries()], ["intake", "model_response", "model_response", "outcome"])
+        self.assertEqual([e["event"] for e in self.log_entries()], ["intake", "model_response", "model_response", "follow", "outcome"])
 
     def test_the_bridges_token_is_required(self):
         for token in ("", "wrong-token-" + "w" * 40, BROKER_TOKEN):
@@ -703,7 +898,7 @@ class Repeats(HttpCase):
         self.assertEqual(first["outcome"], "starting")
         self.assertEqual((again["outcome"], again["line"], again["intake_id"], again["earlier"]), (first["outcome"], first["line"], first["intake_id"], []))
         self.assertEqual(len(self.taken), 1, "no second start request")
-        self.assertEqual([e["event"] for e in self.log_entries()], ["intake", "model_response", "model_response", "outcome"])
+        self.assertEqual([e["event"] for e in self.log_entries()], ["intake", "model_response", "model_response", "follow", "outcome"])
         # Another message is another intake.
         other = self.call("POST", "/v1/intake", self.intake(ref="$other:example.org"))[1]
         self.assertNotEqual(other["intake_id"], first["intake_id"])

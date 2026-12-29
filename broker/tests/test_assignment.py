@@ -181,6 +181,20 @@ class Items(Base):
         self.assertIsNone(one["ready_by"], "no ready label on it")
         self.assertNotIn("email", json.dumps(document), "no address leaves the broker")
 
+    def test_who_last_moved_its_state_and_when(self):
+        """ticket 425: a member moving a stopped ticket's item back to Todo
+        restarts it, so the item says who made the newest state move and
+        when; a guest's move says its role, and no move says None."""
+        self.fake.activities[ITEM_A] = [
+            {"field": "state", "verb": "updated", "actor": MEMBER, "created_at": stamp(self.now - 3600)},
+            {"field": "state", "verb": "updated", "actor": GUEST, "created_at": stamp(self.now - 600)},
+            {"field": "name", "verb": "updated", "actor": MEMBER, "created_at": stamp(self.now - 60)},
+        ]
+        found = self.by_id(self.items())
+        moved = found[ITEM_A]["state_by"]
+        self.assertEqual((moved["id"], moved["role"], moved["bot"], moved["at"]), (GUEST, 5, False, stamp(self.now - 600)))
+        self.assertIsNone(found[ITEM_B]["state_by"] if ITEM_B in found else None)
+
     def test_a_bots_assignment_and_label_say_bot(self):
         self.fake.items[1]["assignees"] = [FANDROID]
         self.fake.activities[ITEM_B] = [{"field": "assignees", "verb": "updated", "new_identifier": FANDROID, "actor": SHARED, "created_at": stamp(self.now - 600)}]
@@ -404,7 +418,7 @@ class Intake(Base):
         self.create(self.proposal(title=TRICKY_TITLE, text=TRICKY_TEXT))
         sent = self.fake.intake[0]["issue_detail"]
         self.assertEqual(sent["name"], TRICKY_TITLE)
-        self.assertIn("&lt;b&gt;bold&lt;/b&gt; &amp; &quot;quotes&quot;", sent["description_html"])
+        self.assertIn("&lt;b&gt;bold&lt;/b&gt; &amp; \"quotes\"", sent["description_html"])
         self.assertNotIn("&amp;lt;b", sent["description_html"])
 
     def test_a_persons_decline_from_a_card_reaches_the_intake_by_its_ref(self):

@@ -11,6 +11,7 @@ main { flex: 1 1 auto; display: grid; grid-template-columns: minmax(0, 1fr) 360p
 .stage { position: relative; min-height: 0; border-radius: var(--r-card); background: var(--stage); box-shadow: inset 0 0 0 1px var(--ring); overflow: hidden; display: grid; place-items: center; }
 .stage > div { width: 100%; height: 100%; }
 .stage canvas { display: block; }
+.stage iframe.kasm { display: block; width: 100%; height: 100%; border: 0; background: var(--stage); }
 .away { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--ink2); text-align: center; padding: 24px; }
 .away b { color: var(--ink); font: 600 18px/1.3 var(--sans); }
 aside { display: flex; flex-direction: column; min-height: 0; border-radius: var(--r-card); background: var(--side); box-shadow: inset 0 0 0 1px var(--ring); padding: 14px; gap: 10px; }
@@ -51,3 +52,53 @@ code { font: 400 12.5px var(--mono); color: var(--accent-text); }
 body.app-view main > aside, body.app-view #share { display: none; }
 #code-box .code { font: 600 28px/1.2 "Geist Mono", monospace; letter-spacing: .18em; margin: 6px 0; }
 #code-box .muted { opacity: .7; }
+#signin .card .pill + .pill { background: var(--s2); color: var(--ink); }
+#signin .card .pill + .pill:hover, #signin .card .pill + .pill:focus-visible { background: var(--s3); }
+#signin .card #signin-web[hidden] + .pill { background: var(--accent); color: var(--on-accent); }
+#signin .card #signin-web[hidden] + .pill:hover, #signin .card #signin-web[hidden] + .pill:focus-visible { background: var(--accent-text); }
+/* "Signed in as ...": a moment's word under the header once a sign-in lands. */
+.hello { position: fixed; z-index: 30; top: 70px; left: 50%; transform: translateX(-50%); margin: 0; padding: 10px 16px; border-radius: var(--r-pill);
+  background: var(--accent-tint); color: var(--accent-text); font: 600 13.5px/1.3 var(--sans); box-shadow: 0 10px 20px rgba(0,0,0,.35); }
+/* VECTOR's seat, guided: one step under the header, beside (never over) the desk's screen. */
+.seatbar { display: flex; align-items: center; gap: 12px; margin: 12px 16px 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--amber-tint);
+  color: var(--amber-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 25%, transparent); flex: none; }
+.seatbar svg { width: 22px; height: 22px; flex: none; }
+.seatbar > div { display: grid; gap: 2px; min-width: 0; }
+.seatbar b { font: 600 15px/1.3 var(--sans); color: var(--ink); }
+.seatbar span { font: 400 13.5px/1.4 var(--sans); color: var(--ink2); }
+.seatbar .pill { margin-left: auto; flex: none; }
+.seatbar .pill + .pill { margin-left: 0; }
+.seatbar.ok { background: var(--accent-tint); color: var(--accent-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent); }
+/* "Paste into the desk" when the browser will not read the clipboard: a small box under the header. */
+header .tools { position: relative; }
+.paste-box { position: absolute; z-index: 25; top: calc(100% + 10px); right: 0; display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: var(--r-card);
+  background: var(--side); box-shadow: inset 0 0 0 1px var(--ring), 0 10px 20px rgba(0,0,0,.35); }
+.paste-box[hidden] { display: none; }
+.paste-box input { width: 220px; min-height: 40px; border: 0; border-radius: var(--r-md); background: var(--s2); color: var(--ink); padding: 0 12px; font: 400 14px var(--mono); box-shadow: inset 0 0 0 1px var(--ring); }
+.paste-box input:focus { outline: 2px solid var(--accent-text); }
+.ib.small { width: 36px; height: 36px; }
+
+/* The desk doctor (docs/desk.md, "The desk doctor"): one line per part, green or red, a red line's fix under it. */
+.doctor { margin: 12px 16px 0; padding: 12px 16px; border-radius: var(--r-card); background: var(--s1); box-shadow: inset 0 0 0 1px var(--ring); flex: none; }
+.doctor-head { display: flex; align-items: center; gap: 10px; }
+.doctor-head b { font: 600 15px/1.3 var(--sans); color: var(--ink); margin-right: auto; }
+.doctor ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.doctor li { display: grid; grid-template-columns: 14px 1fr; gap: 2px 10px; font: 400 13.5px/1.4 var(--sans); color: var(--ink2); }
+.doctor li::before { content: ""; width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; background: var(--ink3); }
+.doctor li.ok::before { background: var(--accent); }
+.doctor li.red::before { background: var(--red); }
+.doctor li.red > span:first-child { color: var(--red-text); }
+.doctor li .fix { grid-column: 2; color: var(--amber-text); }
+
+/* A part of the desk that needs a fix (the desk doctor's next red line), and the hand-back bar while a person has the wheel. */
+.seatbar.red { background: var(--red-tint); color: var(--red-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 25%, transparent); }
+.seatbar.hold { background: var(--s1); color: var(--accent-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
+
+/* Type into the desk (docs/desk.md): a password-type box while the wheel is held. */
+.typein { display: flex; align-items: center; gap: 10px; margin: 12px 16px 0; padding: 10px 14px; border-radius: var(--r-card); background: var(--s1);
+  box-shadow: inset 0 0 0 1px var(--ring); flex: none; color: var(--accent-text); }
+.typein svg { width: 20px; height: 20px; flex: none; }
+.typein input { flex: 1; min-width: 0; font: 400 14px/1.4 var(--mono); color: var(--ink); background: var(--canvas); border: 0; border-radius: var(--r-sm);
+  padding: 8px 12px; box-shadow: inset 0 0 0 1px var(--line-soft); }
+.typein input:focus { outline: none; box-shadow: inset 0 0 0 1px var(--accent); }
+.typein .muted { font: 400 13px/1.3 var(--sans); color: var(--ink3); flex: none; }

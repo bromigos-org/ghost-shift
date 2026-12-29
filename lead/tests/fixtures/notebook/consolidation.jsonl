@@ -1,0 +1,192 @@
+{"id": "owner_profile-1", "section": "owner_profile", "text": "prefers written updates for Archive"}
+{"id": "owner_profile-2", "section": "owner_profile", "text": "reviews Archive on Mondays"}
+{"id": "owner_profile-3", "section": "owner_profile", "text": "requests a short summary for Archive"}
+{"id": "owner_profile-4", "section": "owner_profile", "text": "prefers written updates for Billing"}
+{"id": "owner_profile-5", "section": "owner_profile", "text": "reviews Billing on Mondays"}
+{"id": "owner_profile-6", "section": "owner_profile", "text": "requests a short summary for Billing"}
+{"id": "owner_profile-7", "section": "owner_profile", "text": "prefers written updates for Calendar"}
+{"id": "owner_profile-8", "section": "owner_profile", "text": "reviews Calendar on Mondays"}
+{"id": "owner_profile-9", "section": "owner_profile", "text": "requests a short summary for Calendar"}
+{"id": "owner_profile-10", "section": "owner_profile", "text": "prefers written updates for Catalog"}
+{"id": "owner_profile-11", "section": "owner_profile", "text": "reviews Catalog on Mondays"}
+{"id": "owner_profile-12", "section": "owner_profile", "text": "requests a short summary for Catalog"}
+{"id": "owner_profile-13", "section": "owner_profile", "text": "prefers written updates for Dashboard"}
+{"id": "owner_profile-14", "section": "owner_profile", "text": "reviews Dashboard on Mondays"}
+{"id": "owner_profile-15", "section": "owner_profile", "text": "requests a short summary for Dashboard"}
+{"id": "owner_profile-16", "section": "owner_profile", "text": "prefers written updates for Dispatch"}
+{"id": "owner_profile-17", "section": "owner_profile", "text": "reviews Dispatch on Mondays"}
+{"id": "owner_profile-18", "section": "owner_profile", "text": "requests a short summary for Dispatch"}
+{"id": "owner_profile-19", "section": "owner_profile", "text": "prefers written updates for Directory"}
+{"id": "owner_profile-20", "section": "owner_profile", "text": "reviews Directory on Mondays"}
+{"id": "owner_profile-21", "section": "owner_profile", "text": "requests a short summary for Directory"}
+{"id": "owner_profile-22", "section": "owner_profile", "text": "prefers written updates for Exports"}
+{"id": "owner_profile-23", "section": "owner_profile", "text": "reviews Exports on Mondays"}
+{"id": "owner_profile-24", "section": "owner_profile", "text": "requests a short summary for Exports"}
+{"id": "owner_profile-25", "section": "owner_profile", "text": "prefers written updates for Help center"}
+{"id": "owner_profile-26", "section": "owner_profile", "text": "reviews Help center on Mondays"}
+{"id": "owner_profile-27", "section": "owner_profile", "text": "requests a short summary for Help center"}
+{"id": "owner_profile-28", "section": "owner_profile", "text": "prefers written updates for Inventory"}
+{"id": "owner_profile-29", "section": "owner_profile", "text": "reviews Inventory on Mondays"}
+{"id": "owner_profile-30", "section": "owner_profile", "text": "requests a short summary for Inventory"}
+{"id": "owner_profile-31", "section": "owner_profile", "text": "prefers written updates for Mail"}
+{"id": "owner_profile-32", "section": "owner_profile", "text": "reviews Mail on Mondays"}
+{"id": "owner_profile-33", "section": "owner_profile", "text": "requests a short summary for Mail"}
+{"id": "owner_profile-34", "section": "owner_profile", "text": "prefers written updates for Metrics"}
+{"id": "owner_profile-35", "section": "owner_profile", "text": "reviews Metrics on Mondays"}
+{"id": "owner_profile-36", "section": "owner_profile", "text": "requests a short summary for Metrics"}
+{"id": "owner_profile-37", "section": "owner_profile", "text": "prefers written updates for Onboarding"}
+{"id": "owner_profile-38", "section": "owner_profile", "text": "reviews Onboarding on Mondays"}
+{"id": "owner_profile-39", "section": "owner_profile", "text": "requests a short summary for Onboarding"}
+{"id": "owner_profile-40", "section": "owner_profile", "text": "prefers written updates for Planning"}
+{"id": "owner_profile-41", "section": "owner_profile", "text": "reviews Planning on Mondays"}
+{"id": "owner_profile-42", "section": "owner_profile", "text": "requests a short summary for Planning"}
+{"id": "owner_profile-43", "section": "owner_profile", "text": "prefers written updates for Reports"}
+{"id": "owner_profile-44", "section": "owner_profile", "text": "reviews Reports on Mondays"}
+{"id": "owner_profile-45", "section": "owner_profile", "text": "requests a short summary for Reports"}
+{"id": "owner_profile-46", "section": "owner_profile", "text": "prefers written updates for Search"}
+{"id": "owner_profile-47", "section": "owner_profile", "text": "reviews Search on Mondays"}
+{"id": "owner_profile-48", "section": "owner_profile", "text": "requests a short summary for Search"}
+{"id": "standing_order-1", "section": "standing_order", "text": "Review Archive changes before release"}
+{"id": "standing_order-2", "section": "standing_order", "text": "Summarize Archive exceptions weekly"}
+{"id": "standing_order-3", "section": "standing_order", "text": "Log the outcome of each Archive review"}
+{"id": "standing_order-4", "section": "standing_order", "text": "Review Billing changes before release"}
+{"id": "standing_order-5", "section": "standing_order", "text": "Summarize Billing exceptions weekly"}
+{"id": "standing_order-6", "section": "standing_order", "text": "Log the outcome of each Billing review"}
+{"id": "standing_order-7", "section": "standing_order", "text": "Review Calendar changes before release"}
+{"id": "standing_order-8", "section": "standing_order", "text": "Summarize Calendar exceptions weekly"}
+{"id": "standing_order-9", "section": "standing_order", "text": "Log the outcome of each Calendar review"}
+{"id": "standing_order-10", "section": "standing_order", "text": "Review Catalog changes before release"}
+{"id": "standing_order-11", "section": "standing_order", "text": "Summarize Catalog exceptions weekly"}
+{"id": "standing_order-12", "section": "standing_order", "text": "Log the outcome of each Catalog review"}
+{"id": "standing_order-13", "section": "standing_order", "text": "Review Dashboard changes before release"}
+{"id": "standing_order-14", "section": "standing_order", "text": "Summarize Dashboard exceptions weekly"}
+{"id": "standing_order-15", "section": "standing_order", "text": "Log the outcome of each Dashboard review"}
+{"id": "standing_order-16", "section": "standing_order", "text": "Review Dispatch changes before release"}
+{"id": "standing_order-17", "section": "standing_order", "text": "Summarize Dispatch exceptions weekly"}
+{"id": "standing_order-18", "section": "standing_order", "text": "Log the outcome of each Dispatch review"}
+{"id": "standing_order-19", "section": "standing_order", "text": "Review Directory changes before release"}
+{"id": "standing_order-20", "section": "standing_order", "text": "Summarize Directory exceptions weekly"}
+{"id": "standing_order-21", "section": "standing_order", "text": "Log the outcome of each Directory review"}
+{"id": "standing_order-22", "section": "standing_order", "text": "Review Exports changes before release"}
+{"id": "standing_order-23", "section": "standing_order", "text": "Summarize Exports exceptions weekly"}
+{"id": "standing_order-24", "section": "standing_order", "text": "Log the outcome of each Exports review"}
+{"id": "standing_order-25", "section": "standing_order", "text": "Review Help center changes before release"}
+{"id": "standing_order-26", "section": "standing_order", "text": "Summarize Help center exceptions weekly"}
+{"id": "standing_order-27", "section": "standing_order", "text": "Log the outcome of each Help center review"}
+{"id": "standing_order-28", "section": "standing_order", "text": "Review Inventory changes before release"}
+{"id": "standing_order-29", "section": "standing_order", "text": "Summarize Inventory exceptions weekly"}
+{"id": "standing_order-30", "section": "standing_order", "text": "Log the outcome of each Inventory review"}
+{"id": "standing_order-31", "section": "standing_order", "text": "Review Mail changes before release"}
+{"id": "standing_order-32", "section": "standing_order", "text": "Summarize Mail exceptions weekly"}
+{"id": "standing_order-33", "section": "standing_order", "text": "Log the outcome of each Mail review"}
+{"id": "standing_order-34", "section": "standing_order", "text": "Review Metrics changes before release"}
+{"id": "standing_order-35", "section": "standing_order", "text": "Summarize Metrics exceptions weekly"}
+{"id": "standing_order-36", "section": "standing_order", "text": "Log the outcome of each Metrics review"}
+{"id": "standing_order-37", "section": "standing_order", "text": "Review Onboarding changes before release"}
+{"id": "standing_order-38", "section": "standing_order", "text": "Summarize Onboarding exceptions weekly"}
+{"id": "standing_order-39", "section": "standing_order", "text": "Log the outcome of each Onboarding review"}
+{"id": "standing_order-40", "section": "standing_order", "text": "Review Planning changes before release"}
+{"id": "standing_order-41", "section": "standing_order", "text": "Summarize Planning exceptions weekly"}
+{"id": "standing_order-42", "section": "standing_order", "text": "Log the outcome of each Planning review"}
+{"id": "standing_order-43", "section": "standing_order", "text": "Review Reports changes before release"}
+{"id": "standing_order-44", "section": "standing_order", "text": "Summarize Reports exceptions weekly"}
+{"id": "standing_order-45", "section": "standing_order", "text": "Log the outcome of each Reports review"}
+{"id": "standing_order-46", "section": "standing_order", "text": "Review Search changes before release"}
+{"id": "standing_order-47", "section": "standing_order", "text": "Summarize Search exceptions weekly"}
+{"id": "standing_order-48", "section": "standing_order", "text": "Log the outcome of each Search review"}
+{"id": "policy_summary-1", "section": "policy_summary", "text": "Archive changes require a review"}
+{"id": "policy_summary-2", "section": "policy_summary", "text": "Archive incidents need an incident record"}
+{"id": "policy_summary-3", "section": "policy_summary", "text": "Archive access is reviewed quarterly"}
+{"id": "policy_summary-4", "section": "policy_summary", "text": "Billing changes require a review"}
+{"id": "policy_summary-5", "section": "policy_summary", "text": "Billing incidents need an incident record"}
+{"id": "policy_summary-6", "section": "policy_summary", "text": "Billing access is reviewed quarterly"}
+{"id": "policy_summary-7", "section": "policy_summary", "text": "Calendar changes require a review"}
+{"id": "policy_summary-8", "section": "policy_summary", "text": "Calendar incidents need an incident record"}
+{"id": "policy_summary-9", "section": "policy_summary", "text": "Calendar access is reviewed quarterly"}
+{"id": "policy_summary-10", "section": "policy_summary", "text": "Catalog changes require a review"}
+{"id": "policy_summary-11", "section": "policy_summary", "text": "Catalog incidents need an incident record"}
+{"id": "policy_summary-12", "section": "policy_summary", "text": "Catalog access is reviewed quarterly"}
+{"id": "policy_summary-13", "section": "policy_summary", "text": "Dashboard changes require a review"}
+{"id": "policy_summary-14", "section": "policy_summary", "text": "Dashboard incidents need an incident record"}
+{"id": "policy_summary-15", "section": "policy_summary", "text": "Dashboard access is reviewed quarterly"}
+{"id": "policy_summary-16", "section": "policy_summary", "text": "Dispatch changes require a review"}
+{"id": "policy_summary-17", "section": "policy_summary", "text": "Dispatch incidents need an incident record"}
+{"id": "policy_summary-18", "section": "policy_summary", "text": "Dispatch access is reviewed quarterly"}
+{"id": "policy_summary-19", "section": "policy_summary", "text": "Directory changes require a review"}
+{"id": "policy_summary-20", "section": "policy_summary", "text": "Directory incidents need an incident record"}
+{"id": "policy_summary-21", "section": "policy_summary", "text": "Directory access is reviewed quarterly"}
+{"id": "policy_summary-22", "section": "policy_summary", "text": "Exports changes require a review"}
+{"id": "policy_summary-23", "section": "policy_summary", "text": "Exports incidents need an incident record"}
+{"id": "policy_summary-24", "section": "policy_summary", "text": "Exports access is reviewed quarterly"}
+{"id": "policy_summary-25", "section": "policy_summary", "text": "Help center changes require a review"}
+{"id": "policy_summary-26", "section": "policy_summary", "text": "Help center incidents need an incident record"}
+{"id": "policy_summary-27", "section": "policy_summary", "text": "Help center access is reviewed quarterly"}
+{"id": "policy_summary-28", "section": "policy_summary", "text": "Inventory changes require a review"}
+{"id": "policy_summary-29", "section": "policy_summary", "text": "Inventory incidents need an incident record"}
+{"id": "policy_summary-30", "section": "policy_summary", "text": "Inventory access is reviewed quarterly"}
+{"id": "policy_summary-31", "section": "policy_summary", "text": "Mail changes require a review"}
+{"id": "policy_summary-32", "section": "policy_summary", "text": "Mail incidents need an incident record"}
+{"id": "policy_summary-33", "section": "policy_summary", "text": "Mail access is reviewed quarterly"}
+{"id": "policy_summary-34", "section": "policy_summary", "text": "Metrics changes require a review"}
+{"id": "policy_summary-35", "section": "policy_summary", "text": "Metrics incidents need an incident record"}
+{"id": "policy_summary-36", "section": "policy_summary", "text": "Metrics access is reviewed quarterly"}
+{"id": "policy_summary-37", "section": "policy_summary", "text": "Onboarding changes require a review"}
+{"id": "policy_summary-38", "section": "policy_summary", "text": "Onboarding incidents need an incident record"}
+{"id": "policy_summary-39", "section": "policy_summary", "text": "Onboarding access is reviewed quarterly"}
+{"id": "policy_summary-40", "section": "policy_summary", "text": "Planning changes require a review"}
+{"id": "policy_summary-41", "section": "policy_summary", "text": "Planning incidents need an incident record"}
+{"id": "policy_summary-42", "section": "policy_summary", "text": "Planning access is reviewed quarterly"}
+{"id": "policy_summary-43", "section": "policy_summary", "text": "Reports changes require a review"}
+{"id": "policy_summary-44", "section": "policy_summary", "text": "Reports incidents need an incident record"}
+{"id": "policy_summary-45", "section": "policy_summary", "text": "Reports access is reviewed quarterly"}
+{"id": "policy_summary-46", "section": "policy_summary", "text": "Search changes require a review"}
+{"id": "policy_summary-47", "section": "policy_summary", "text": "Search incidents need an incident record"}
+{"id": "policy_summary-48", "section": "policy_summary", "text": "Search access is reviewed quarterly"}
+{"id": "open_commitment-1", "section": "open_commitment", "text": "Confirm the Archive review date"}
+{"id": "open_commitment-2", "section": "open_commitment", "text": "Prepare the next Archive brief"}
+{"id": "open_commitment-3", "section": "open_commitment", "text": "Follow up on the Archive handover"}
+{"id": "open_commitment-4", "section": "open_commitment", "text": "Confirm the Billing review date"}
+{"id": "open_commitment-5", "section": "open_commitment", "text": "Prepare the next Billing brief"}
+{"id": "open_commitment-6", "section": "open_commitment", "text": "Follow up on the Billing handover"}
+{"id": "open_commitment-7", "section": "open_commitment", "text": "Confirm the Calendar review date"}
+{"id": "open_commitment-8", "section": "open_commitment", "text": "Prepare the next Calendar brief"}
+{"id": "open_commitment-9", "section": "open_commitment", "text": "Follow up on the Calendar handover"}
+{"id": "open_commitment-10", "section": "open_commitment", "text": "Confirm the Catalog review date"}
+{"id": "open_commitment-11", "section": "open_commitment", "text": "Prepare the next Catalog brief"}
+{"id": "open_commitment-12", "section": "open_commitment", "text": "Follow up on the Catalog handover"}
+{"id": "open_commitment-13", "section": "open_commitment", "text": "Confirm the Dashboard review date"}
+{"id": "open_commitment-14", "section": "open_commitment", "text": "Prepare the next Dashboard brief"}
+{"id": "open_commitment-15", "section": "open_commitment", "text": "Follow up on the Dashboard handover"}
+{"id": "open_commitment-16", "section": "open_commitment", "text": "Confirm the Dispatch review date"}
+{"id": "open_commitment-17", "section": "open_commitment", "text": "Prepare the next Dispatch brief"}
+{"id": "open_commitment-18", "section": "open_commitment", "text": "Follow up on the Dispatch handover"}
+{"id": "open_commitment-19", "section": "open_commitment", "text": "Confirm the Directory review date"}
+{"id": "open_commitment-20", "section": "open_commitment", "text": "Prepare the next Directory brief"}
+{"id": "open_commitment-21", "section": "open_commitment", "text": "Follow up on the Directory handover"}
+{"id": "open_commitment-22", "section": "open_commitment", "text": "Confirm the Exports review date"}
+{"id": "open_commitment-23", "section": "open_commitment", "text": "Prepare the next Exports brief"}
+{"id": "open_commitment-24", "section": "open_commitment", "text": "Follow up on the Exports handover"}
+{"id": "open_commitment-25", "section": "open_commitment", "text": "Confirm the Help center review date"}
+{"id": "open_commitment-26", "section": "open_commitment", "text": "Prepare the next Help center brief"}
+{"id": "open_commitment-27", "section": "open_commitment", "text": "Follow up on the Help center handover"}
+{"id": "open_commitment-28", "section": "open_commitment", "text": "Confirm the Inventory review date"}
+{"id": "open_commitment-29", "section": "open_commitment", "text": "Prepare the next Inventory brief"}
+{"id": "open_commitment-30", "section": "open_commitment", "text": "Follow up on the Inventory handover"}
+{"id": "open_commitment-31", "section": "open_commitment", "text": "Confirm the Mail review date"}
+{"id": "open_commitment-32", "section": "open_commitment", "text": "Prepare the next Mail brief"}
+{"id": "open_commitment-33", "section": "open_commitment", "text": "Follow up on the Mail handover"}
+{"id": "open_commitment-34", "section": "open_commitment", "text": "Confirm the Metrics review date"}
+{"id": "open_commitment-35", "section": "open_commitment", "text": "Prepare the next Metrics brief"}
+{"id": "open_commitment-36", "section": "open_commitment", "text": "Follow up on the Metrics handover"}
+{"id": "open_commitment-37", "section": "open_commitment", "text": "Confirm the Onboarding review date"}
+{"id": "open_commitment-38", "section": "open_commitment", "text": "Prepare the next Onboarding brief"}
+{"id": "open_commitment-39", "section": "open_commitment", "text": "Follow up on the Onboarding handover"}
+{"id": "open_commitment-40", "section": "open_commitment", "text": "Confirm the Planning review date"}
+{"id": "open_commitment-41", "section": "open_commitment", "text": "Prepare the next Planning brief"}
+{"id": "open_commitment-42", "section": "open_commitment", "text": "Follow up on the Planning handover"}
+{"id": "open_commitment-43", "section": "open_commitment", "text": "Confirm the Reports review date"}
+{"id": "open_commitment-44", "section": "open_commitment", "text": "Prepare the next Reports brief"}
+{"id": "open_commitment-45", "section": "open_commitment", "text": "Follow up on the Reports handover"}
+{"id": "open_commitment-46", "section": "open_commitment", "text": "Confirm the Search review date"}
+{"id": "open_commitment-47", "section": "open_commitment", "text": "Prepare the next Search brief"}
+{"id": "open_commitment-48", "section": "open_commitment", "text": "Follow up on the Search handover"}

@@ -1,5 +1,5 @@
 """Nothing a ghost worked on is left without a next step for two hours
-(EXAMPLE-1234; agentlib/stall.py, agentlib/stallplan.py, act.py `stall`).
+(ticket 1234; agentlib/stall.py, agentlib/stallplan.py, act.py `stall`).
 The owner, 2 Dec 2026: "make sure that all of the work that is worked on gets
 completed and implemented and fully done." That night ghost pull requests sat
 green and unmerged while GitHub had not worked out their mergeability,
@@ -156,6 +156,81 @@ class Stalled(unittest.TestCase):
         (row,) = p["stalled"]["rows"]
         self.assertEqual(row["by"], "the coordinator's lane")
 
+    def lane(self, **kwargs):
+        with mock.patch.object(planner.trackeritems, "target", return_value=("plane", "BROMI")):
+            return self.plan(**kwargs)
+
+    def test_it_is_on_the_lane_the_moment_it_is_ready_with_one_thing_to_do(self):
+        """2026-12-16: five approved changes waited for a person, and the items filed for such ones had no lane, so no list showed them."""
+        self.pull(checks=[fx.check()], hours=0.1, labels=("agent", "agent-gated-path"))["title"] = "Broker: one thing"
+        self.approved(at=fx.ago(minutes=4))
+        p = self.lane()
+        (item,) = kinds(p, "file_tracker_item")
+        self.assertEqual(item["item"]["title"], "Merge it: Broker: one thing")
+        self.assertIn("for:coordinator", item["item"]["labels"])
+        self.assertIn("If accepted: merge it. https://github.com/", item["item"]["text"])
+        self.assertEqual(p["stalled"]["count"], 0, "nothing stalled: it has just become ready")
+
+    def test_one_whose_approval_stands_while_the_base_moves_is_on_the_lane_too(self):
+        """The one rule for that is `approved_unchanged` (tests/test_approved_unchanged.py): the same change, line for line."""
+        for checked in (SHA, SHA2):                 # approved at this head, or at the one before a rebase
+            self.setUp()
+            self.pull(checks=[fx.check()], labels=("agent", "agent-gated-path"))
+            self.gh.state_issue("Reviews", 2, [fx.ledger("app", 7, checked, "approve", "low", at=fx.ago(hours=3), base="e" * 40)])
+            with mock.patch.object(planner._Planner, "approved_unchanged", return_value="it changes a gated engine path: a person merges it"):
+                p = self.lane()
+            self.assertEqual((kinds(p, "review"), kinds(p, "merge")), ([], []))
+            (item,) = kinds(p, "file_tracker_item")
+            self.assertTrue(item["item"]["title"].startswith("Merge it: "), checked)
+
+    def test_a_change_the_system_merges_is_never_on_the_lane(self):
+        self.pull(checks=[fx.check()])
+        self.approved(base="e" * 40)
+        p = self.lane()
+        self.assertEqual((len(kinds(p, "review")), kinds(p, "merge"), kinds(p, "file_tracker_item")), (1, [], []))
+
+    def test_the_lanes_item_closes_with_its_pull_request(self):
+        row = {"id": "00000000-0000-4000-8000-000000000001", "project_id": "00000000-0000-4000-8000-000000000002", "key": stall.item_key("app", 7, 12, SHA)}
+        self.assertEqual(stall.item_of(row["key"]), ("app", 7, 12, SHA[:12]))
+        self.assertIsNone(stall.item_of("stall/owner-ask/2026-12-16"))
+        pull = self.pull(checks=[fx.check()])
+        p = planner._Planner.__new__(planner._Planner)
+        p.gh, p.cfg, p.pull_facts, p.open_issues, p.stall_item_reads = self.gh, self.cfg, {}, {"app": {}}, 0
+        over = lambda: p.stall_item_over(row, "https://github.com", "", "group:completed")  # noqa: E731
+        self.assertIsNone(over(), "open at that head: it waits")
+        for change, state, words in (({"state": "closed", "merged_at": fx.ago(minutes=1)}, "group:completed", "Merged"),
+                                     ({"merged_at": None}, "group:cancelled", "closed without a merge"),
+                                     ({"state": "open", "head": {**pull["head"], "sha": SHA2}}, "group:cancelled", "new commits")):
+            pull.update(change)
+            found = over()
+            self.assertEqual(found["state"], state)
+            self.assertIn(words, found["text"])
+        self.assertIsNone([over() for _ in range(5)][-1], "a few reads a tick, the rest next time")
+
+    def test_a_notice_ends_once_its_work_moves_and_the_same_head_stands(self):
+        """2026-12-23: eleven "its checks never finished" notices were open, and every ticket was somewhere the system moves it."""
+        key = stall.item_key("app", 7, 12, SHA)
+        row = {"id": "00000000-0000-4000-8000-000000000001", "project_id": "00000000-0000-4000-8000-000000000002", "key": key, "name": "Builder: Keep the last line"}
+        p = planner._Planner.__new__(planner._Planner)
+        self.pull(checks=[fx.check()])
+
+        def over(checks="pending", name=row["name"], labels=("agent-ready",), **held):
+            p.gh, p.cfg, p.stall_item_reads, p._links = self.gh, self.cfg, 0, mock.Mock(of=lambda *a: [])
+            p.open_issues = {"app": {7: {"number": 7, "labels": [{"name": n} for n in labels]}}}
+            p.pull_facts = {("app", 12): {"issue": 7, "head": SHA, "sha": SHA, "checks": checks}}
+            p.active_work, p.needs_file_holds, p.stuck_pulls = held.get("work", {}), held.get("file", {}), held.get("stuck", {})
+            found = p.stall_item_over(dict(row, name=name), "https://github.com", "", "group:completed")
+            return found and (found["state"], found["text"])
+        self.assertIsNone(over(), "its checks still run: it waits")
+        for held, words in (({"checks": "success"}, "its checks finished since"), ({"checks": "failure"}, "its checks finished since"),
+                            ({"work": {("app", 7): 1}}, "a ghost's run works on it"), ({"file": {("app", 7): {}}}, "waits for a file to be opened"),
+                            ({"stuck": {("app", 7): 12}}, "the lead's list of stopped work")):
+            state, text = over(**held)
+            self.assertEqual(state, "group:cancelled")
+            self.assertIn(words, text)
+        self.assertIsNone(over("success", name="Merge it: Keep the last line"), "a merge that waits for a person stays")
+        self.assertIsNone(over("success", labels=("agent-builder",)), "off the ghosts' queue: nothing else moves it")
+
     # -- the third failure lanes it with the reason -------------------------
     def test_a_third_failed_try_goes_to_the_coordinators_lane_with_the_reason_and_the_tries(self):
         self.main_has_checks()
@@ -174,6 +249,11 @@ class Stalled(unittest.TestCase):
         (builder,) = kinds(p, "for_builder")
         self.assertEqual((builder["repo"], builder["number"]), ("app", 7))
         self.assertIn("off the ghosts' queue", builder["comment"])
+        with mock.patch.object(planner.trackeritems, "target", return_value=("plane", "BROMI")), \
+                mock.patch.object(planner._Planner, "builder_item", return_value="builder/app/7"):
+            p = self.plan()
+        self.assertEqual(kinds(p, "file_tracker_item"), [], "its ticket has a hand-off item open already: one item a ticket")
+        self.assertEqual([len(kinds(p, kind)) for kind in ("stall", "for_builder")], [1, 1])
 
     def test_a_new_head_starts_the_count_again(self):
         self.main_has_checks()
@@ -199,7 +279,7 @@ class Stalled(unittest.TestCase):
                                                                                      at=fx.ago(minutes=40))]),
             "a run's line": lambda: self.gh.run_ledger(fx.started("app", 7, epoch="20261127T150000Z", mode="fix", at=fx.ago(minutes=40))),
             "a CI run finishing": lambda: self.gh.sha_runs.__setitem__(("app", SHA), [{"name": "CI", "path": ".github/workflows/ci.yml", "status": "completed",
-                                                                                     "conclusion": "cancelled", "updated_at": fx.ago(minutes=40)}]),
+                                                                                     "conclusion": "failure", "updated_at": fx.ago(minutes=40)}]),
         }
         for what, made in progress.items():
             self.gh = FakeGitHub()
@@ -309,6 +389,17 @@ class Acted(unittest.TestCase):
         self.assertIn("(try 1 of 3; after that, the coordinator's lane.)", comments[1][3])
         self.assertNotIn("once for this commit", comments[1][3])
 
+    def test_cancelled_checks_started_again_are_said_so(self):
+        import act
+        gh = FakeGitHub()
+        gh.add_repo("app")
+        gh.state_issue("Stalls", 90, [])
+        with mock.patch("schedule.retrigger", return_value="Closed and reopened it at once (once for this commit)."):
+            act.Actor(fx.cfg(), gh, gh, "main").stall({"type": "stall", "repo": "app", "number": 12, "issue": 7, "pr": 12, "sha": SHA, "shape": "cancelled", "step": "rerun",
+                                                       "try_": 1, "tries": 1, "why": "its checks were cancelled (unit)"})
+        note = [e for e in gh.log if e[0] == "comment"][1][3]
+        self.assertIn("were cancelled, which says nothing about the change", note)
+
     def test_a_lane_line_writes_nothing_in_the_repository(self):
         import act
         gh = FakeGitHub()
@@ -322,3 +413,22 @@ class Acted(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AReviewWithNoReviewerAlive(unittest.TestCase):
+    """A review wait with no reviewer run alive is not "queued or in progress"
+    (another company's ticket read so for 3.4 h, 2026-12-09)."""
+
+    def mover(self, why, active_review=()):
+        from agentlib import planner
+        plan = planner._Planner.__new__(planner._Planner)
+        plan.stall_seen, plan.active_work, plan.active_review = {}, set(), set(active_review)
+        return plan.stall_mover("app", 7, 12, set(), {("app", 12): {"kind": "review", "why": why}})
+
+    def test_stuck_unless_a_retry_is_due_or_a_reviewer_runs(self):
+        self.assertEqual(self.mover("the kept fix archive is no longer eligible; recover its review before starting another writer"),
+                         "the review is stuck: no reviewer run alive (the kept fix archive is no longer eligible; recover its review before "
+                         "starting another writer)")
+        self.assertTrue(self.mover("completed work is preserved; waiting before retrying its unavailable reviewer (at 2026-12-09T03:21:00Z)")
+                        .startswith("a review is queued or in progress: completed work is preserved"))
+        self.assertEqual(self.mover("anything", active_review={("app", 12, "a" * 40)}), "a run is in progress")

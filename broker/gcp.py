@@ -1,5 +1,5 @@
 """Each company's own Google Cloud identity, for the account broker
-(docs/gcp.md; the related change).
+(docs/gcp.md).
 
 A company's agents work on its Google Cloud project as a service account of
 that project, never as a person. Nothing is stored to get there: no key, no
@@ -20,7 +20,7 @@ broker's own Kubernetes service account. So:
 
 Who gets what:
 
-  * `access_token(business, scopes)` is the broker's own use (the related change's
+  * `access_token(business, scopes)` is the broker's own use (ticket 484's
     Pub/Sub puller, the acts below): the token never leaves the broker.
   * `client_token(business, argv)` is for an ordinary gcloud command a ghost,
     a scheduled job's model or a builder runs (scripts/gcloud-wrap): only a
@@ -57,6 +57,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+import linkpasswords  # beside this file: a password in a link
+
 STS_URL = "https://sts.googleapis.com/v1/token"
 IAM_URL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{email}:generateAccessToken"
 # Every host the desk calls, by HTTPS; any other address is refused before it is sent.
@@ -69,6 +71,8 @@ HOSTS = ("sts.googleapis.com", "iamcredentials.googleapis.com", "run.googleapis.
 CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
 READ_ONLY = "https://www.googleapis.com/auth/cloud-platform.read-only"
 SEARCH_CONSOLE_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
+# Google Analytics' Data API, read-only: the broker's `via: ga4` admin reads (admin.py; docs/admin.md, "Google Analytics").
+ANALYTICS_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
 # What a Search Analytics read may be split by (one, or two as date and query),
 # and its most rows: 90 days of two dimensions want more than a top 25.
 SEARCH_DIMENSIONS = ("page", "query", "country", "device", "date")
@@ -76,7 +80,7 @@ SEARCH_MAX_ROWS = 1000
 # The scopes the broker's own use may ask for (access_token).
 SCOPES = frozenset({CLOUD_PLATFORM, READ_ONLY, "https://www.googleapis.com/auth/pubsub", "https://www.googleapis.com/auth/monitoring",
                     "https://www.googleapis.com/auth/monitoring.read", "https://www.googleapis.com/auth/logging.read",
-                    "https://www.googleapis.com/auth/bigquery.readonly", SEARCH_CONSOLE_SCOPE})
+                    "https://www.googleapis.com/auth/bigquery.readonly", SEARCH_CONSOLE_SCOPE, ANALYTICS_SCOPE})
 TOKEN_LIFETIME = 3600
 CLIENT_LIFETIME = 900
 # A cached token is renewed this long before it ends.
@@ -143,7 +147,14 @@ INFRA_SAY = ("Creating or changing infrastructure goes through the company's inf
 WRITE_VERBS = ("rollback_revision", "shift_traffic", "scale_service", "restart_service", "run_job", "set_error_group_status",
                "set_alert_policy_enabled", "pause_scheduler_job", "resume_scheduler_job", "run_scheduler_job", "publish_event")
 READ_ACTS = ("billing_costs", "run_errors", "edge_reads", "search_console", "traces", "image_cves", "scc_findings", "secret_ages", "gke_health",
-             "error_groups")
+             "error_groups", "outside_users", "paying_customers")
+# The platform's daily count of outside users (platform functions/src/outsideUsers.ts):
+# one number a day, no account in it, read with roles/monitoring.viewer.
+OUTSIDE_USERS_METRIC = "custom.googleapis.com/bromigos/outside_daily_users"
+# The platform's daily count of paying customers (platform functions/src/payingCustomers.ts,
+# from live Stripe in production): one number a day, no customer in it, read the same way.
+# No Stripe key ever reaches the lab.
+PAYING_CUSTOMERS_METRIC = "custom.googleapis.com/bromigos/paying_customers"
 # A secret whose newest version is older than this is stale: a rotate step for the founders.
 SECRET_STALE_DAYS = 365
 # The security ghost's finding (agents scripts/agentlib/security.py `finding`):
@@ -154,6 +165,7 @@ VERBS = WRITE_VERBS + READ_ACTS
 
 # Personal data and credentials out of a log line (run_errors).
 _SCRUB = (
+    (linkpasswords.RULE, "[redacted]"),   # first: a password before its host reads as an e-mail address
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "[email]"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[token]"),
     (re.compile(r"(?i)\b(bearer|token|key|secret|password|passwd|authorization|api[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;]+"), r"\1=[redacted]"),
@@ -1042,6 +1054,56 @@ class GcpDesk:
                                              fix=str(found.get("nextSteps") or "")[:300] and scrub(found.get("nextSteps"), 300)))
         return {"count": len(findings), "complete": complete, "findings": findings}
 
+    def _outside_users(self, site: Site, target: str, args: dict) -> dict:
+        """The company's daily counts of outside users, newest first: each
+        day's end (UTC) and the number, from the one metric the platform
+        writes. Numbers only; `complete` false when a point was not one."""
+        return self._daily_count(site, target, args, OUTSIDE_USERS_METRIC)
+
+    def _paying_customers(self, site: Site, target: str, args: dict) -> dict:
+        """The company's daily counts of paying customers (live Stripe,
+        counted by the platform in production), newest first, the same way:
+        numbers only. No point is no count, never 0."""
+        return self._daily_count(site, target, args, PAYING_CUSTOMERS_METRIC)
+
+    def _daily_count(self, site: Site, target: str, args: dict, metric: str) -> dict:
+        """A platform's one-number-a-day metric, newest first: each day's
+        end (UTC) and the number. Two series, a point that is not a whole
+        number, two different numbers for one time (that time is left out)
+        or Google's own execution errors make `complete` false."""
+        _only_args(args, {"days"})
+        days = args.get("days", 14)
+        if target or not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 60:
+            raise GcpRefused("no target; days: a whole number from 1 to 60")
+        now = self.clock()
+        query = urllib.parse.urlencode({"filter": f'metric.type = "{metric}" AND resource.type = "global"',
+                                        "interval.startTime": _utc(now - days * 86400 - 3600),
+                                        "interval.endTime": _utc(now), "view": "FULL"})
+        status, answer = self._read(site, "GET", f"https://monitoring.googleapis.com/v3/projects/{site.project}/timeSeries?{query}")
+        if status != 200:
+            raise GcpUnavailable("google_refused", f"Cloud Monitoring did not answer ({status})")
+        # A 200 can still carry Google's execution errors: a partial answer.
+        points, complete = {}, not answer.get("nextPageToken") and not answer.get("executionErrors")
+        clashed = set()
+        found = [s for s in (answer.get("timeSeries") or []) if isinstance(s, dict)]
+        if len(found) > 1:
+            # One metric, one series: more is not this count, and none is chosen.
+            return {"metric": metric, "days": days, "complete": False, "points": []}
+        for series in found:
+            for point in (series.get("points") or []) if isinstance(series, dict) else []:
+                end = _parse_time(((point.get("interval") or {}).get("endTime")) if isinstance(point, dict) else None)
+                raw = ((point.get("value") or {}).get("int64Value")) if isinstance(point, dict) else None
+                if end is None or not isinstance(raw, (str, int)) or isinstance(raw, bool) or not str(raw).isdigit():
+                    complete = False
+                    continue
+                if points.get(_utc(end), int(raw)) != int(raw):
+                    # Two numbers for one time: neither is that day's count.
+                    complete = False
+                    clashed.add(_utc(end))
+                points[_utc(end)] = int(raw)
+        rows = [{"day_end": end, "count": points[end]} for end in sorted(points, reverse=True) if end not in clashed]
+        return {"metric": metric, "days": days, "complete": complete, "points": rows}
+
     def _secret_ages(self, site: Site, target: str, args: dict) -> dict:
         _only_args(args, set())
         now = self.clock()
@@ -1344,7 +1406,7 @@ def desk() -> GcpDesk | None:
 
 def access_token(business: str, scopes: tuple = (CLOUD_PLATFORM,)) -> str:
     """An access token of the company's service account for the broker's own
-    use (the related change's Pub/Sub pull: scopes ("https://www.googleapis.com/auth/pubsub",)).
+    use (ticket 484's Pub/Sub pull: scopes ("https://www.googleapis.com/auth/pubsub",)).
     Raises GcpUnavailable with a reason."""
     if _DESK is None:
         raise GcpUnavailable("not_configured", "the broker has no Google Cloud configuration")

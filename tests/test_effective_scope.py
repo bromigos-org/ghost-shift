@@ -4,7 +4,7 @@ import json
 import os
 from unittest.mock import patch
 
-from agentlib import effectivescope, unstick
+from agentlib import effectivescope, github, ledgerstore, unstick
 from agentlib.github import ACTIONS_BOT, GitHubError
 import test_rounds as rounds
 import fake_github as fx
@@ -67,7 +67,8 @@ class EffectiveScope(unittest.TestCase):
                     effectivescope.check(changed, scope.digest)
 
     def test_forged_edited_foreign_and_pr_only_decisions_supply_no_scope(self):
-        candidates = [decision(user={"login": "outsider"}), decision(updated_at="2026-12-03T20:58:48Z")]
+        # Edited: past the two seconds every ledger reader allows (unstick.EDIT_SLACK_SECONDS).
+        candidates = [decision(user={"login": "outsider"}), decision(updated_at="2026-12-03T20:58:50Z")]
         for old, new in (("card=app#7", "card=other#7"), ("where=issue", "where=pr")):
             row = decision()
             row["body"] = row["body"].replace(old, new)
@@ -94,14 +95,53 @@ class EffectiveScope(unittest.TestCase):
             with self.subTest(move=move), self.assertRaises(effectivescope.ScopeError):
                 self.resolve([decision(), decision(move, "2026-12-03T20:59:00Z")])
 
-    def test_path_grant_preserves_acceptance_but_changes_decision_binding(self):
+    def test_a_move_that_keeps_the_acceptance_keeps_what_was_given_out_before_it(self):
+        """The digest is another one, and the earlier one still counts: for a running attempt and for a published head.
+        Never the other way round: what the ledger does not say yet covers nothing."""
         old = self.resolve([decision()])
-        for move in ("open", "writer", "again"):
+        for move in effectivescope.KEEPS_ACCEPTANCE:
             with self.subTest(move=move):
-                current = self.resolve([decision(), decision(move, "2026-12-03T20:59:00Z")])
+                current = self.resolve([decision(), decision(move, "2026-12-03T21:01:00Z")])
                 self.assertEqual(current.done_when, old.done_when)
+                self.assertNotEqual(current.digest, old.digest)
+                effectivescope.check(current, old.digest)
+                self.head_published(old.digest, current)
                 with self.assertRaises(effectivescope.ScopeError):
-                    effectivescope.check(current, old.digest)
+                    effectivescope.check(old, current.digest)
+
+    def head_published(self, digest, scope):
+        with patch.object(effectivescope, "published", return_value=[digest]):
+            effectivescope.check_published(None, CFG, INPUTS, "e" * 40, scope)
+
+    def test_another_narrowing_task_or_epoch_keeps_nothing_given_out_before_it(self):
+        old, opened = self.resolve([decision()]), decision("open", "2026-12-03T20:59:00Z")
+        again = decision(at="2026-12-03T20:59:30Z")      # the same words, decided again: another narrowing all the same
+        others = {"narrowing": self.resolve([decision(), opened, again]), "none": effectivescope.Scope("none")}
+        for field, value in (("epoch", "20261203T210100Z"), ("task_hash", "b" * 32)):
+            rows = [decision(task_hash=value), decision("open", "2026-12-03T20:59:00Z")] if field == "task_hash" else [decision(), opened]
+            with patch.object(effectivescope.runtime, "ledger_comments", return_value=rows):
+                others[field] = effectivescope.resolve(GitHub(), CFG, {**INPUTS, field: value})
+        for name, scope in others.items():
+            with self.subTest(other=name):
+                with self.assertRaises(effectivescope.ScopeError):
+                    effectivescope.check(scope, old.digest)
+                with self.assertRaises(effectivescope.ScopeError):
+                    self.head_published(old.digest, scope)
+
+    def test_work_saved_before_a_file_was_opened_is_carried_on(self):
+        """control#4123, 2026-12-18: parked on a question, then VECTOR opened the file it asked for, and every next
+        attempt refused its saved work before the model started."""
+        old = self.resolve([decision()])
+        later = [decision("open", "2026-12-03T20:59:00Z"), decision("writer", "2026-12-03T20:59:20Z")]
+        current = self.resolve([decision(), *later])
+        self.assertNotEqual(current.digest, old.digest)
+        effectivescope.check(current, current.digest, old.digest)
+        effectivescope.check(current, current.digest, self.resolve([decision(), later[0]]).digest)
+        fresh = decision(at="2026-12-03T20:59:30Z")
+        fresh["body"] = fresh["body"].replace("Exact path matches pass", "Only normalized paths match")
+        renarrowed = self.resolve([decision(), later[0], fresh])
+        with self.assertRaises(effectivescope.ScopeError):
+            effectivescope.check(renarrowed, renarrowed.digest, old.digest)      # another narrowing: never
 
     def test_new_narrowing_supersedes_previous_acceptance(self):
         later = decision(at="2026-12-03T20:59:00Z")
@@ -136,14 +176,14 @@ class ScopeRound(rounds.Replay):
         self.control.state_issue("Unstick", 90, [row])
         fx.register(123, "tick.yml", created="2026-11-27T18:55:00Z", updated="2026-11-27T18:59:00Z")
         self.scope_outputs = {}
-        self.changed_at = ""
+        self.changed_at, self.change = "", "rule"
         self.repeat_finish = False
 
     def job(self, run, name, inputs, step, **env):
         if step in ("verify", "review", "finish"):
             env["SCOPE_DIGEST"] = self.scope_outputs[run]
         if step == self.changed_at:
-            self.control.comment_map[(fx.CONTROL, 90)].append(decision("rule", "2026-11-27T19:01:00Z"))
+            self.control.comment_map[(fx.CONTROL, 90)].append(decision(self.change, "2026-11-27T19:01:00Z"))
         result = super().job(run, name, inputs, step, **env)
         if step == "finish" and self.repeat_finish and self.case["rounds"][self.round_no - 1]["gate"].get("verdict") == "approve":
             super().job(run, name, inputs, step, **env)
@@ -168,6 +208,24 @@ class ScopeRound(rounds.Replay):
         self.assertTrue(all(row.get("scope") == self.scope_outputs[601] for row in verdicts))
         self.assertEqual(ticket["original_text"], self.case["issue"]["body"])
         self.assertIn("Exact path matches pass", ticket["text"])
+
+    def test_a_file_opened_while_the_run_goes_does_not_stop_it(self):
+        """The writer worked, and VECTOR opened a file of the ticket before the checks, the review or the push."""
+        for phase in ("verify", "review", "finish"):
+            with self.subTest(phase=phase):
+                self.doCleanups()
+                self.setUp()
+                self.case = json.loads(json.dumps(self.case))
+                self.case["rounds"][0]["gate"] = {"verdict": "approve", "risk": "low", "reasons": []}
+                self.changed_at, self.change = phase, "open"
+                self.one_run(601, self.first_inputs())
+                self.assertEqual(len(self.published()), 1)
+                inputs = {"repo": "app", "issue": 7, "epoch": self.first_inputs()["epoch"], "task_hash": self.task}
+                now = effectivescope.resolve(self.control, fx.cfg(), inputs)
+                self.assertIn(self.scope_outputs[601], now.earlier)
+                bindings = [c["body"] for rows in self.control.comment_map.values() for c in rows if c["body"].startswith("<!-- agent-effective-scope ")]
+                self.assertEqual(len(bindings), 1)
+                self.assertIn(f"digest={now.digest} ", bindings[0], "published under what the ledger says by then")
 
     def test_new_authenticated_ruling_prevents_verify(self):
         from test_scope_hold import run_held
@@ -280,3 +338,43 @@ class PublishedScope(review_cases.Base):
         approvals = [row for row in records if row and row.get("verdict") == "approve"]
         self.assertEqual(len(approvals), 1)
         self.assertEqual(approvals[0].get("scope"), self.scope.digest)
+
+
+class OnTheForge(review_cases.Base):
+    """The same read of a ticket's change on the lab's forge, where nothing can ask GitHub: the ledgers are the store's copy, all there or not there."""
+    module = review
+    TASK = rounds.markers.task_hash("Lookup", "Original integration")
+
+    def setUp(self):
+        super().setUp()
+        self.env(IN_REPO="app", IN_PR="12", IN_SHA=fx.SHA, IN_ACCOUNT="1", IN_EPOCH=fx.EPOCH, IN_TASK_HASH=self.TASK, AGENT_RUN_PLACE="forge")
+        os.environ.pop("CONTROL_TOKEN", None)
+        self.tokens["CONTROL_TOKEN"] = github.NoGitHub("this run is on the lab forge")
+        self.gh.pulls[("app", 12)] = dict(fx.pull(12, 7), title="Lookup", body="Closes #7")
+        self.gh.items["app"] = [dict(fx.issue(7, title="Lookup"), body="Original integration")]
+
+    def store(self, **ledgers):
+        """The store's copy of these ledgers: {name: the lines' texts}."""
+        MONTHS = ledgerstore.months_back(fx.NOW, 6)
+        line = lambda n, text: {"seq": n, "key": "st-" + f"{n:032x}", "comment_id": 10 ** 15 + n, "body": text, "author": ACTIONS_BOT, "at": fx.ago(minutes=90 - n),  # noqa: E731
+                                "mirror_issue": None, "month": "2026-11", "writer": {"workflow": "work.yml", "run": 334}, "direct": True}
+        part = lambda name, texts: {"schema": 1, "ledger": name, "months": MONTHS, "fetched_at": fx.ago(), "revokes": [],  # noqa: E731
+                                    "sources": [{"source": "store", "from": None, "to": None}],
+                                    "complete": {"at": fx.ago(minutes=5), "watermark": 0, "months": MONTHS, "refused": [], "edits": MONTHS},
+                                    "lines": [line(n, text) for n, text in enumerate(texts, 1)]}
+        return patch.object(review.runtime, "STORE_LEDGERS", {name: part(name, texts) for name, texts in ledgers.items()})
+
+    def test_the_contract_comes_from_the_store(self):
+        contract = rounds.markers.contract_marker("original", "app", 7, self.TASK, 334) + "\nExact path matches, and nothing else."
+        with self.store(reviews=[contract], unstick=[]):
+            self.assertEqual(review.fetch(), 0)
+        prompt = self.get("agent-review", "prompt.md")
+        self.assertIn("Exact path matches, and nothing else.", prompt)
+        self.assertNotIn("acceptance contract is not on record", prompt)
+
+    def test_a_ledger_that_is_not_there_is_never_an_empty_one(self):
+        for ledgers in (None, {}, {"unstick": []}, {"reviews": []}):
+            with self.subTest(ledgers=ledgers), patch.object(review.runtime, "STORE_LEDGERS", None) if ledgers is None else self.store(**ledgers):
+                with self.assertRaises(GitHubError):
+                    review.fetch()
+                self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "agent-review", "prompt.md")))

@@ -4,7 +4,7 @@ The one thing in the lab that takes a business's credential from a founder
 and puts it in the lab's Vault, where the account broker reads it. It never
 reads a secret back: its Vault identity may create and update (and delete,
 for Disconnect) the connection entries of the businesses it serves, and
-nothing else, not even read them (infrastructure: ansible role `vault`, policy
+nothing else, not even read them (lab-infra: ansible role `vault`, policy
 `connections-receiver`). It never returns, logs or shows a value: an answer
 says what was stored, by whom and when, and at most a key's last four
 characters.
@@ -24,6 +24,9 @@ the lab's private network:
     GET  /v1/connect/google/callback?state=&code=   (Google sends the browser here)
          -> a page: "Connected as agents@..." or what went wrong, in words
     GET  /v1/connect/flows/{flow}             -> {"state": pending|done|refused, "words", "as_whom"}
+    GET  /v1/connect/google/ready?company=X   -> {"company", "web": bool, "desktop": bool, "words"}
+         (a founder: whether the business's sign-in clients are in the lab, before
+         anyone is asked the customer questions; nothing of a client is answered)
 
 It is the authorization-code flow with PKCE (S256) of the business's own
 "Web application" client, whose one redirect is this receiver's address on
@@ -55,7 +58,11 @@ project it files into beside it), and the stop for every act:
     POST /v1/connect/tools/store  {"company", "connection": ""|name, "client_id", "client_secret" | "token", "project_id"}
          -> {"stored": [{"field", "ends_in"}], "row": "admin" | "tool.<name>" | "notify.<name>", "synced_within_s", "words"}
     POST /v1/connect/acts/stop    {"company", "stopped": true|false, "check"?: true}  (check: every refusal, nothing written)
-    POST /v1/connect/mail/switch  {"company", "switch": send|delete, "on": true|false}: the mail desk's founders' switches
+    POST /v1/connect/mail/switch  {"company", "switch": "delete", "on": true|false}: the mail desk's trash switch
+                                  {"company", "switch": "send", "connection"?: name, "mode": drafts|ask|auto, "auto"?: [rules], "per_day"?}:
+                                  the founder's own send switch for one mailbox (docs/mail.md, "Sending")
+                                  {"company", "switch": "read", "connection"?: name, "scope": all|labels|off, "labels"?: [...]}:
+                                  what the agents may read of one mailbox (docs/mail.md, "Read scope")
                                   (then rings the business's broker's stop port at once:
                                   `in_effect` and `in_effect_s` in the answer)
          -> {"status": "stored"|"lifted", "row": "switches", "synced_within_s", "words"}
@@ -126,6 +133,24 @@ lab's infrastructure repository alone (`github.lab_pins_repository`). Its
 id, key and installation are written create-only beside the others
 (`github-lab-pins-app-id`, `-key`, `-installation`); the broker mints its
 tokens for that one repository, per round, for the pin workflow alone.
+
+The scheduled jobs' App (docs/schedules.md, "The scheduled jobs' own
+budget"): the same flow with `"schedule": true` (`bromigos connect github
+--company NAME --schedule`), for a fourth App whose only job is to give the
+control repository's scheduled jobs (schedule.yml) a GitHub allowance of
+their own, apart from the tick's and the work runs' App: Actions, Issues and
+Pull requests: write; Checks, Commit statuses, Contents and Metadata: read;
+no webhook, private, installed on the same repositories as the fleet's App.
+Its id, key and installation are written create-only beside the others
+(`github-schedule-app-id`, `-key`, `-installation`); the broker mints its
+tokens per job (POST /v1/schedule/token), for schedule.yml's jobs alone.
+
+The merge queue's App (docs/merge-queue.md): the same flow with
+`"merge_queue": true` (`bromigos connect github --company NAME
+--merge-queue`), for the lab's merge queue's own identity: Actions, Contents,
+Issues and Pull requests: write; Checks, Commit statuses and Metadata: read.
+Its entries `github-merge-queue-app-id`, `-key`, `-installation`. The
+scheduled jobs' App and this one are rows of APP_KINDS: one flow, two names.
 
 GitHub's two redirects are the person's own browser's, so they go to the
 address the person's computer reached this receiver on: Start's `base`
@@ -206,6 +231,7 @@ GOOGLE_SCOPES = (
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/meetings.space.readonly",
+    "https://www.googleapis.com/auth/meetings.space.created",
 )
 # Mail, only when a sign-in opts in (broker/google_desk.py MAIL_SCOPES;
 # scripts/google_signin.py). Read, label, archive, draft and trash; filters.
@@ -226,6 +252,15 @@ def google_scopes(mail: bool = False) -> tuple:
     return scopes
 
 
+# What the agents may read of a mailbox (docs/mail.md, "Read scope"): the Accounts tab's three answers; the
+# broker reads the same words (mail_desk.py READ_SCOPES).
+MAIL_READ_SCOPES = ("all", "labels", "off")
+MAIL_READ_MAX_LABELS = 50
+# The founder's send switch per mailbox (docs/mail.md, "Sending"); the broker reads the same words (mail_desk.py).
+MAIL_SEND_MODES = ("drafts", "ask", "auto")
+MAIL_AUTO_RULES = ("follow_ups", "known_contacts")
+MAIL_AUTO_PER_DAY = 10
+MAIL_AUTO_MAX_PER_DAY = 200
 CALLBACK_PATH = "/v1/connect/google/callback"
 FLOW_SECONDS = 600
 MAX_FLOWS = 200
@@ -264,7 +299,7 @@ _PROJECT_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 # broker chart's rule, _CONN_RE), so notify_slack's entry has one.
 # Below the receiver's prefix (Settings.vault_prefix): a path is
 # `<prefix>/<kind>/...`, and the patterns are of what follows the prefix.
-DEFAULT_VAULT_PREFIX = "fleet/arc"
+DEFAULT_VAULT_PREFIX = "fleet"
 _PREFIX_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}(/[a-z0-9][a-z0-9_-]{0,40}){0,2}")
 _PATH_RE = re.compile(r"[a-z0-9-]{1,40}(/[a-z0-9_-]{1,60}){1,3}")
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z .'-]{0,39}")
@@ -354,10 +389,14 @@ class GoogleSite:
 class ToolsSite:
     """What a founder may store for a business's own tools: its admin system's
     client (`admin`), its named connections (name -> "client" or "token"),
-    and the stop for every act (`stop`)."""
+    and the stop for every act (`stop`). `uses`: for a connection no broker
+    reports (its reader is elsewhere, such as the model gateway, or switched
+    off), what reads it, in a line: the answer says so and that there is no
+    report to wait for (`wait: false`)."""
     admin: bool
     connections: dict
     stop: bool
+    uses: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -368,8 +407,54 @@ class SetupSite:
     remains: tuple
 
 
-# The kinds of secret the receiver makes: name -> how many random bytes, as hex.
-GENERATED_KINDS = {"hex32": 32}
+# The kinds of secret the receiver makes: `hex32`, 32 random bytes as hex;
+# `saml-key`, the lab's sign-in key for a company's agent seats
+# (docs/agent-seat-sso.md): an RSA-2048 key (`value`) and its self-signed
+# certificate (`certificate`, public: the one Google holds), one entry, so the
+# two never part.
+GENERATED_KINDS = {"hex32": 32, "saml-key": 0}
+SEAT_SSO_BASE = "https://seat-sso.bromigos.org"     # the broker's (broker/seat_sso.py SIGN_IN_BASE)
+# The SSO profile Google made for a company's agent seats, as an owner records
+# it (POST /v1/connect/seat-sso/profile): Google's exact SP shapes, one profile
+# id (letters, digits, `_`, `-`), the same as broker/seat_sso.py takes.
+SEAT_SSO_PROFILE = "seat-sso-profile"
+_RPID = r"[A-Za-z0-9_-]{1,100}"
+_SSO_ACS_RE = re.compile(rf"https://accounts\.google\.com/samlrp/(?:acs\?rpid=(?P<q>{_RPID})|(?P<p>{_RPID})/acs)")
+_SSO_ENTITY_RE = re.compile(rf"https://accounts\.google\.com/samlrp/(?:metadata\?rpid=(?P<q>{_RPID})|(?P<p>{_RPID}))")
+_SSO_SEAT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}@([a-z0-9.-]{1,200}\.[a-z]{2,63})")
+
+
+def _sso_profile_id(url, pattern) -> str:
+    match = pattern.fullmatch(url) if isinstance(url, str) else None
+    return (match.group("q") or match.group("p")) if match else ""
+
+
+def generated_fields(kind: str, company: str) -> dict:
+    """The fields of one new generated entry of `kind`, made here, written once."""
+    if kind == "saml-key":
+        return seat_sso_pair(company)
+    return {"value": secrets.token_hex(GENERATED_KINDS[kind])}
+
+
+def seat_sso_pair(company: str, now: float | None = None) -> dict:
+    """{value: the private key (PKCS#8 PEM), certificate: its self-signed
+    X.509 certificate (PEM), ten years, SHA-256}: what Google's SSO profile
+    for the company's agent seats verifies the lab's sign-ins with."""
+    from datetime import timedelta
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Bromigos lab"),
+                      x509.NameAttribute(NameOID.COMMON_NAME, f"{company} agent seats sign-in")])
+    start = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).replace(microsecond=0) - timedelta(days=1)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(start).not_valid_after(start + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    return {"value": key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("ascii"),
+            "certificate": cert.public_bytes(serialization.Encoding.PEM).decode("ascii")}
 _GENERATED_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _GENERATED_PATH_RE = re.compile(r"generated/[a-z0-9][a-z0-9-]{0,40}/[a-z][a-z0-9_-]{0,47}")
 _RETIRE_PATH_RE = re.compile(r"generated/[a-z0-9][a-z0-9-]{0,40}/github-app-(id|key|installation)")
@@ -394,6 +479,29 @@ class GitHubSite:
     # installed on, and its name. No repository: no lab-pins App.
     lab_pins_repository: str = ""
     lab_pins_name: str = ""
+    # The scheduled jobs' App (docs/schedules.md): its name. Every company may have one.
+    schedule_name: str = ""
+    # The merge queue's App (docs/merge-queue.md): its name. Every company may have one.
+    merge_queue_name: str = ""
+    # A person's own account instead of an organisation (`account: user`): the personal
+    # space's control repository lives on its owner's account. GitHub's pages for Apps
+    # are then the account's own settings, not an organisation's.
+    user: bool = False
+
+    def apps_new(self, state: str) -> str:
+        """GitHub's page that makes an App from a manifest, on the organisation or the account."""
+        where = "settings" if self.user else f"organizations/{urllib.parse.quote(self.org)}/settings"
+        return f"{GITHUB_WEB}/{where}/apps/new?state={state}"
+
+    def app_page(self, slug: str, page: str = "") -> str:
+        """An App's own settings page (`permissions`, `advanced`, or its main page)."""
+        where = "settings" if self.user else f"organizations/{urllib.parse.quote(self.org)}/settings"
+        return f"{GITHUB_WEB}/{where}/apps/{urllib.parse.quote(slug)}" + (f"/{page}" if page else "")
+
+    def installation_page(self, installation) -> str:
+        """Where an installation's changed permissions are accepted."""
+        where = "settings" if self.user else f"organizations/{urllib.parse.quote(self.org)}/settings"
+        return f"{GITHUB_WEB}/{where}/installations/{installation}"
 
 
 # The egress App (docs/connections.md, "The egress App"): its three entries,
@@ -404,16 +512,41 @@ GITHUB_ENTRIES = ("github-app-id", "github-app-key", "github-app-installation")
 GITHUB_PERMISSIONS = {"contents": "read", "metadata": "read"}
 # The events App (docs/events.md, "The events App"): its entries, each
 # `value`, create-only, in the order they become known; the company's relay
-# key beside them. GitHub sends only events covered by its permissions.
-# Actions write and Variables read let the broker's tick keeper restart
-# the heartbeat on the control repository when the tick has stopped.
+# key beside them; its permissions (every one read: GitHub sends an App only
+# the events its permissions cover; and since ticket 1209 Actions write and
+# Variables read, for the broker's tick keeper, which starts the heartbeat
+# again on the control repository when the tick has stopped) and the
+# events it asks for.
 GITHUB_EVENTS_ENTRIES = ("github-events-app-id", "github-events-app-key", "github-events-webhook-secret", "github-events-app-installation")
 EVENT_RELAY_KEY = "event-relay-key"
-GITHUB_EVENTS_PERMISSIONS = {"actions": "write", "checks": "read", "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read",
-                             "variables": "read"}
-# Older events Apps may lack these permissions; the owner grants them
-# once (`bromigos connect github --events` opens the App's permissions page).
-GITHUB_EVENTS_ADDED = {"actions": "write", "variables": "read"}
+# Variables read is `actions_variables`, GitHub's name for it on an App and
+# its installation (`variables` until ticket 1676: no App holds that name, so
+# the keeper's mint was refused and this asked for a permission already there).
+# Commit statuses read since control#2828: the shift controller's read token is
+# the events App's (broker/shiftcontroller.py), and the planner reads a pull
+# request's combined status as the tick's read-only token does.
+GITHUB_EVENTS_PERMISSIONS = {"actions": "write", "actions_variables": "read", "checks": "read", "contents": "read", "issues": "read",
+                             "metadata": "read", "pull_requests": "read", "statuses": "read"}
+# What an events App made before ticket 1209 (and control#2828) lacks: its owner
+# grants these once (`bromigos connect github --events` opens the App's
+# permissions page), each in the words GITHUB_EVENTS_ADDED_WORDS give.
+GITHUB_EVENTS_ADDED = {"actions": "write", "actions_variables": "read", "statuses": "read"}
+GITHUB_EVENTS_ADDED_WORDS = {"actions": "Actions to Read and write", "actions_variables": "Variables to Read-only",
+                             "statuses": "Commit statuses to Read-only"}
+
+
+def _settings_words(adds: dict) -> str:
+    """'A', 'A and B', 'A, B and C': the settings an App's permissions page is asked to change."""
+    words = [GITHUB_EVENTS_ADDED_WORDS[k] for k in GITHUB_EVENTS_ADDED if k in adds]
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _and_list(names) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
 _LEVELS = {"read": 1, "write": 2, "admin": 3}
 # The events the App sends to the relay. Not `check_run` or `workflow_run`
 # (2026-12-03): each Actions run is its own check suite, so `check_suite`
@@ -430,6 +563,64 @@ GITHUB_EVENTS_DROPPED = {"check_run": "Check run", "workflow_run": "Workflow run
 # one repository it is installed on, and never merges.
 GITHUB_LAB_PINS_ENTRIES = ("github-lab-pins-app-id", "github-lab-pins-app-key", "github-lab-pins-app-installation")
 GITHUB_LAB_PINS_PERMISSIONS = {"contents": "write", "metadata": "read", "pull_requests": "write"}
+# The scheduled jobs' App (docs/schedules.md, "The scheduled jobs' own
+# budget"): its three entries, each `value`, create-only, in the order they
+# become known; its permissions, all of them: what schedule.yml's jobs mint
+# today from the fleet's App (the snapshot's reads; the tickets and the
+# digest's issues; a doctor's reruns and its note on a pull request), and
+# nothing else. No Contents write, no Administration, no Secrets.
+GITHUB_SCHEDULE_ENTRIES = ("github-schedule-app-id", "github-schedule-app-key", "github-schedule-app-installation")
+GITHUB_SCHEDULE_PERMISSIONS = {"actions": "write", "checks": "read", "contents": "read", "issues": "write", "metadata": "read",
+                               "pull_requests": "write", "statuses": "read"}
+# The merge queue's App (docs/merge-queue.md; lab-infra helm/merge-queue): its
+# three entries, each `value`, create-only; its permissions, all of them: what
+# the queue does today with a person's sign-in (pushes its queue commits and
+# merges, comments and labels, re-runs failed jobs; reads checks and
+# statuses), and nothing else. No Administration, no Secrets, no Workflows.
+GITHUB_MERGE_QUEUE_ENTRIES = ("github-merge-queue-app-id", "github-merge-queue-app-key", "github-merge-queue-app-installation")
+GITHUB_MERGE_QUEUE_PERMISSIONS = {"actions": "write", "checks": "read", "contents": "write", "issues": "write", "metadata": "read",
+                                  "pull_requests": "write", "statuses": "read"}
+
+
+@dataclass(frozen=True)
+class AppKind:
+    """One App the lab makes for a single job of its own, by the same flow
+    (Start, Create, Install; each entry create-only), told apart by its
+    names and words: the scheduled jobs' App and the merge queue's. `body`:
+    Start's flag; `name_of`: the GitHubSite field with its name."""
+    kind: str
+    body: str
+    flag: str
+    entries: tuple
+    permissions: dict
+    noun: str           # "scheduled jobs' App"
+    purpose: str        # the record's "for the lab's ..."
+    error: str          # the refusal code's prefix
+    name_of: str
+    about: str          # Start's words: what it is for
+    granted: str        # the refusal's words for its permissions
+    installed: str      # the words once it is installed
+    install_to: str     # where to install it when the fleet's list is unknown
+
+
+APP_KINDS = {
+    "schedule": AppKind(
+        "schedule", "schedule", "--schedule", GITHUB_SCHEDULE_ENTRIES, GITHUB_SCHEDULE_PERMISSIONS, "scheduled jobs' App", "scheduled jobs",
+        "schedule_app", "schedule_name",
+        "This is the scheduled jobs' own App: their GitHub allowance apart from the tick's and the work runs', with the permissions they "
+        "use today and no others.",
+        "the scheduled jobs' (Actions, Issues and Pull requests: write; Checks, Commit statuses, Contents and Metadata: read)",
+        "from then on the scheduled jobs spend their own GitHub allowance, not the fleet's.",
+        "the same repositories as the fleet's App: the control repository and every work repository"),
+    "merge-queue": AppKind(
+        "merge-queue", "merge_queue", "--merge-queue", GITHUB_MERGE_QUEUE_ENTRIES, GITHUB_MERGE_QUEUE_PERMISSIONS, "merge queue's App",
+        "merge queue", "merge_queue_app", "merge_queue_name",
+        "This is the merge queue's own App: it pushes its queue commits, merges on green and labels and comments on queued pull "
+        "requests, with its own GitHub allowance and no person's sign-in.",
+        "the merge queue's (Actions, Contents, Issues and Pull requests: write; Checks, Commit statuses and Metadata: read)",
+        "the merge queue in the lab signs in with it from then on (lab-infra helm/merge-queue).",
+        "the repositories the merge queue serves (lab-infra helm/merge-queue `repos`)"),
+}
 _REPO_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _EVENTS_HOOK_RE = re.compile(r"https://[a-z0-9.-]{1,200}/in/[a-z0-9][a-z0-9-]{0,40}/github")
 _WEBHOOK_SECRET_RE = re.compile(r"[!-~]{16,256}")
@@ -484,6 +675,10 @@ class Settings:
     # accounts entry holds every company's Claude subscriptions, and the
     # businesses that share it. None: no `bromigos connect claude` here.
     claude_pool: "ClaudePool | None" = None
+    # The agent seats' sign-in (docs/agent-seat-sso.md): where the lab's secret
+    # store puts each company's certificate (`<dir>/<company>/certificate`), the
+    # public half of its generated `saml-key`; never the key. '' for none.
+    seat_sso_dir: str = ""
 
     def bases(self) -> tuple:
         return self.public_bases or (self.public_base,)
@@ -497,7 +692,7 @@ class ClaudePool:
 
 def parse_settings(text: str, store: S.Config) -> Settings:
     """The receiver's configuration (CONNECT_CONFIG), strictly. Every Vault
-    path is one the infrastructure policy names: a wrong one would only be refused
+    path is one the lab-infra policy names: a wrong one would only be refused
     by Vault, but it is refused here first, so a typo never reads as a
     working connection."""
     try:
@@ -505,7 +700,7 @@ def parse_settings(text: str, store: S.Config) -> Settings:
     except ValueError as error:
         raise S.ConfigError("the receiver's configuration is not JSON") from error
     keys = {"public_base", "public_bases", "vault", "writer", "businesses", "bridge", "stop_bell", "google_auth_url", "google_token_url", "github_api_url",
-            "claude_pool"}
+            "claude_pool", "seat_sso"}
     if not isinstance(data, dict) or set(data) - keys or not {"public_base", "vault", "writer", "businesses"} <= set(data):
         raise S.ConfigError(f"the receiver's configuration has exactly {sorted(keys)} (the *_url ones for tests)")
     base = data["public_base"]
@@ -539,7 +734,8 @@ def parse_settings(text: str, store: S.Config) -> Settings:
             raise S.ConfigError(f"businesses.{name} has google, tools, generated, remains and github")
         if "github" in entry:
             gh = entry["github"]
-            if (not isinstance(gh, dict) or set(gh) - {"app_name", "events_hook", "events_name", "lab_pins_repository", "lab_pins_name"} != {"org", "site"}
+            if (not isinstance(gh, dict) or set(gh) - {"app_name", "events_hook", "events_name", "lab_pins_repository", "lab_pins_name", "schedule_name",
+                                                       "merge_queue_name", "account"} != {"org", "site"}
                     or not isinstance(gh.get("org"), str)
                     or not _ORG_RE.fullmatch(gh["org"]) or not isinstance(gh.get("site"), str) or not _SITE_RE.fullmatch(gh["site"])
                     or not isinstance(gh.get("app_name", "x"), str) or not _APP_NAME_RE.fullmatch(gh.get("app_name", "x"))):
@@ -555,9 +751,19 @@ def parse_settings(text: str, store: S.Config) -> Settings:
                 raise S.ConfigError(f"businesses.{name}.github.lab_pins_repository is the name of one repository of the organisation")
             if not isinstance(gh.get("lab_pins_name", "x"), str) or not _APP_NAME_RE.fullmatch(gh.get("lab_pins_name", "x")):
                 raise S.ConfigError(f"businesses.{name}.github.lab_pins_name is the lab-pins App's name (at most 34 characters)")
+            if not isinstance(gh.get("schedule_name", "x"), str) or not _APP_NAME_RE.fullmatch(gh.get("schedule_name", "x")):
+                raise S.ConfigError(f"businesses.{name}.github.schedule_name is the scheduled jobs' App's name (at most 34 characters)")
+            if not isinstance(gh.get("merge_queue_name", "x"), str) or not _APP_NAME_RE.fullmatch(gh.get("merge_queue_name", "x")):
+                raise S.ConfigError(f"businesses.{name}.github.merge_queue_name is the merge queue's App's name (at most 34 characters)")
+            if gh.get("account", "organization") not in ("organization", "user"):
+                raise S.ConfigError(f"businesses.{name}.github.account is organization (the default) or user (a person's own account)")
+            if gh.get("account") == "user" and pins:
+                raise S.ConfigError(f"businesses.{name}.github: the lab's pin bot is the lab's own organisation's, never on a person's account")
             github[name] = GitHubSite(gh["org"], gh["site"], gh.get("app_name") or f"{name} lab reader"[:34], hook,
                                       gh.get("events_name") or (f"{name} lab events"[:34] if hook else ""), pins,
-                                      gh.get("lab_pins_name") or (f"{name} lab pins"[:34] if pins else ""))
+                                      gh.get("lab_pins_name") or (f"{name} lab pins"[:34] if pins else ""),
+                                      user=gh.get("account") == "user", schedule_name=gh.get("schedule_name") or f"{name} scheduled jobs"[:34],
+                                      merge_queue_name=gh.get("merge_queue_name") or f"{name} merge queue"[:34])
         if "generated" in entry or "remains" in entry:
             made, left = entry.get("generated") or [], entry.get("remains") or []
             if (not isinstance(made, list) or not all(isinstance(g, dict) and set(g) == {"name", "kind"} and isinstance(g["name"], str)
@@ -570,13 +776,17 @@ def parse_settings(text: str, store: S.Config) -> Settings:
             setup[name] = SetupSite(tuple((g["name"], g["kind"]) for g in made), tuple(left))
         t = entry.get("tools")
         if t is not None:
-            if not isinstance(t, dict) or set(t) - {"admin", "connections", "stop"} or not all(isinstance(t.get(k, False), bool) for k in ("admin", "stop")):
-                raise S.ConfigError(f"businesses.{name}.tools is {{admin: bool, connections: {{name: client|token}}, stop: bool}}")
+            if not isinstance(t, dict) or set(t) - {"admin", "connections", "stop", "uses"} or not all(isinstance(t.get(k, False), bool) for k in ("admin", "stop")):
+                raise S.ConfigError(f"businesses.{name}.tools is {{admin: bool, connections: {{name: client|token}}, stop: bool, uses: {{name: words}}}}")
             conns = t.get("connections") or {}
             if not isinstance(conns, dict) or not all(isinstance(k, str) and _CONN_RE.fullmatch(k) and k != "stop" and v in ("client", "token")
                                                       for k, v in conns.items()):
                 raise S.ConfigError(f"businesses.{name}.tools.connections maps a connection's name (lower case) to client or token")
-            tools[name] = ToolsSite(bool(t.get("admin")), dict(conns), bool(t.get("stop")))
+            uses = t.get("uses") or {}
+            if not isinstance(uses, dict) or not all(k in conns and isinstance(v, str) and 0 < len(v) <= 300 and "\n" not in v
+                                                     for k, v in uses.items()):
+                raise S.ConfigError(f"businesses.{name}.tools.uses maps a connection it names to a line saying what reads it")
+            tools[name] = ToolsSite(bool(t.get("admin")), dict(conns), bool(t.get("stop")), dict(uses))
         g = entry.get("google")
         if g is None:
             continue
@@ -616,7 +826,11 @@ def parse_settings(text: str, store: S.Config) -> Settings:
                 or not all(isinstance(b, str) and _SLUG_RE.fullmatch(b) and b != raw_pool["business"] for b in raw_pool["shared_with"])):
             raise S.ConfigError("claude_pool is {business, shared_with: [the other businesses]}: where the Claude pool's entry is, and who shares it")
         pool = ClaudePool(raw_pool["business"], tuple(raw_pool["shared_with"]))
-    return Settings(store=store, public_base=base, claude_pool=pool, vault_addr=vault["addr"], vault_mount=vault.get("mount") or "secret", vault_auth=auth, vault_prefix=prefix,
+    seat_sso = data.get("seat_sso")
+    if seat_sso is not None and (not isinstance(seat_sso, dict) or set(seat_sso) != {"dir"} or not isinstance(seat_sso["dir"], str)
+                                 or not seat_sso["dir"].startswith("/")):
+        raise S.ConfigError("seat_sso is {dir}: where the agent seats' certificates are, one folder per company")
+    return Settings(store=store, public_base=base, claude_pool=pool, seat_sso_dir=(seat_sso or {}).get("dir", ""), vault_addr=vault["addr"], vault_mount=vault.get("mount") or "secret", vault_auth=auth, vault_prefix=prefix,
                     writer_url=writer["url"], writer_token_file=writer["token_file"], google=google, tools=tools,
                     bridge_token_file=(bridge or {}).get("token_file", ""),
                     stop_brokers=dict((bell or {}).get("brokers") or {}), stop_token_file=(bell or {}).get("token_file", ""), setup=setup,
@@ -1051,7 +1265,7 @@ class GitHubFlow:
     surface: str
     expires: float
     status: str = "pending"            # pending (Create next) | installing (Install next) | done | refused
-    kind: str = "egress"               # egress (the reads App) | events (the events App) | lab-pins (the pin bot's App)
+    kind: str = "egress"               # egress (the reads App) | events (the events App) | lab-pins (the pin bot's App) | an APP_KINDS kind
     app_name: str = ""
     app_slug: str = ""
     install_url: str = ""
@@ -1151,9 +1365,19 @@ def github_lab_pins_manifest(site: GitHubSite, base: str) -> dict:
             "setup_url": base + GITHUB_INSTALLED_PATH}
 
 
+def github_app_manifest(spec: AppKind, site: GitHubSite, base: str) -> dict:
+    """An AppKind's manifest, exactly: its permissions, nothing else; no
+    webhook and no event; private."""
+    return {"name": getattr(site, spec.name_of), "url": site.site, "public": False, "default_permissions": dict(spec.permissions),
+            "default_events": [], "hook_attributes": {"url": site.site, "active": False}, "redirect_url": base + GITHUB_CREATED_PATH,
+            "setup_url": base + GITHUB_INSTALLED_PATH}
+
+
 def flow_entries(flow) -> tuple:
     if flow.kind == "lab-pins":
         return GITHUB_LAB_PINS_ENTRIES
+    if flow.kind in APP_KINDS:
+        return APP_KINDS[flow.kind].entries
     return GITHUB_EVENTS_ENTRIES + (EVENT_RELAY_KEY,) if flow.kind == "events" else GITHUB_ENTRIES
 
 
@@ -1470,6 +1694,32 @@ class Receiver:
             return page(400, "Not connected", refused.words)
         return page(200, "Connected", flow.words)
 
+    def google_ready(self, headers: dict, query: str) -> tuple:
+        """Whether the business's Google sign-in clients are in the lab: the web
+        client (the browser's sign-in) and the desktop client (this computer's
+        loopback). Asked by `bromigos connect google` before the customer
+        questions, so a sign-in that would be refused `no_client` costs nobody
+        any typing. A founder only, as for a start; it answers two booleans and
+        never an id, a secret or how one ends."""
+        values = urllib.parse.parse_qs(query or "", keep_blank_values=True)
+        company = (values.get("company") or [""])[0]
+        if set(values) - {"company"} or not _SLUG_RE.fullmatch(company):
+            raise Refused("bad_request", "Ask with ?company=<the business's short name>.")
+        self.caller(headers, company, {})
+        site = self.google_site(company)
+        ready = {}
+        for kind in ("web", "desktop"):
+            try:
+                self.client(site, kind)
+                ready[kind] = True
+            except Refused:
+                ready[kind] = False
+        missing = [k for k, ok in ready.items() if not ok]
+        words = ("Both sign-in clients are in the lab." if not missing else
+                 f"The business's Google sign-in ({' and '.join(missing)} client{'s' if len(missing) > 1 else ''}) isn't set up in the lab "
+                 "yet: hand it the client files first (bromigos connect google setup, or bromigos connect google --clients ...).")
+        return _answer(200, {"company": company, **ready, "words": words})
+
     def flow_state(self, flow_id: str, headers: dict) -> tuple:
         flow = self.flows.get(flow_id) if _FLOW_RE.fullmatch(flow_id) else None
         if flow is None:
@@ -1639,8 +1889,15 @@ class Receiver:
         stored = [{"field": k, "ends_in": ends_in(v)} for k, v in fields.items()]
         surface = data.get("surface") if data.get("surface") in SURFACES else "cli"
         label = f"the {name} connection" if name else "the admin system's client"
-        self.record(company, caller.sub, row, "connected", f"{caller.who} stored {label}", surface)
+        uses = site.uses.get(name) if name else None
+        # A connection whose reader no broker reports is recorded `stored`: the
+        # store shows it "stored, not in use yet" (connection_feed.py), never a
+        # connected row that nothing confirms.
+        self.record(company, caller.sub, row, "stored" if uses else "connected", f"{caller.who} stored {label}", surface)
         self.log(event="tool_store", result="stored", company=company, connection=row, fields=sorted(fields))
+        if uses:
+            return _answer(200, {"stored": stored, "row": row, "synced_within_s": SYNC_SECONDS, "wait": False, "uses": uses,
+                                 "words": f"Stored {label}. What uses it: {uses.rstrip('.')}."})
         return _answer(200, {"stored": stored, "row": row, "synced_within_s": SYNC_SECONDS,
                              "words": f"Stored {label}. The lab uses it within about {SYNC_SECONDS // 60} minutes."})
 
@@ -1698,36 +1955,113 @@ class Receiver:
                                       "and the planner counts it from then on."})
 
     def mail_switch(self, headers: dict, body: bytes) -> tuple:
-        """A founder turns the mail desk's `send` or `delete` switch on or off
-        (docs/mail.md, "Send and delete"): Vault
-        <prefix>/admin/<company>-mail-<switch> (field `mail_<switch>`),
-        which the lab mounts beside the admin client for the broker. Both
-        start off; off removes the entry."""
+        """A founder sets the mail desk's switches (docs/mail.md, "Send and
+        delete" and "Sending"), only by the founder's own sign-in or the
+        bridge's checked device, never a ghost's or a ticket's word:
+
+        - `delete`, business-wide, on or off: Vault
+          <prefix>/admin/<company>-mail-delete (field `mail_delete`);
+        - `send`, per mailbox (`connection`: a further Google account's name;
+          none for the default account): `drafts` (draft only, the default),
+          `ask` (each send is a card the founder taps Send on) or `auto`
+          (sends by itself under the rules he lists, `follow_ups` and
+          `known_contacts`, at most `per_day` a day). Vault
+          <prefix>/admin/<company>-mail-send[-<connection>] (field
+          `mail_send`, the setting as JSON); `drafts` removes the entry;
+        - `read`, per mailbox: what the agents may read of it (the Accounts
+          tab's answer): `all`, `labels` (only the Gmail labels in `labels`,
+          by id or name, 1 to 50) or `off` (not now, the keeper too). Vault
+          <prefix>/admin/<company>-mail-read[-<connection>] (field
+          `mail_read`, the scope as JSON); every answer is kept, `off` too,
+          since no entry means no choice recorded.
+
+        The lab mounts each entry beside the admin client for the broker.
+        An older body {switch: send, on} still works: on is `ask`, off is
+        `drafts`."""
         data = _json(body)
-        if not data or set(data) - {"company", "switch", "on", "surface", "who"} or data.get("switch") not in ("send", "delete") \
-                or not isinstance(data.get("on"), bool):
-            raise Refused("bad_request", "The body is {company, switch: send or delete, on: true or false}.")
+        keys = {"company", "switch", "on", "connection", "mode", "auto", "per_day", "scope", "labels", "surface", "who"}
+        if not data or set(data) - keys or data.get("switch") not in ("send", "delete", "read"):
+            raise Refused("bad_request", "The body is {company, switch: delete, on} or {company, switch: send, connection?, mode: drafts|ask|auto, "
+                                         "auto?: [follow_ups, known_contacts], per_day?} or {company, switch: read, connection?, "
+                                         "scope: all|labels|off, labels?: [...]}.")
         company = data.get("company") if isinstance(data.get("company"), str) and _SLUG_RE.fullmatch(data["company"]) else ""
+        switch = data["switch"]
+        if switch != "read" and set(data) & {"scope", "labels"}:
+            raise Refused("bad_request", "scope and labels go with the read switch only.")
+        if switch == "read":
+            if set(data) & {"on", "mode", "auto", "per_day"} or data.get("scope") not in MAIL_READ_SCOPES:
+                raise Refused("bad_request", "scope is all (read everything), labels (only the Gmail labels you pick) or off (not now).")
+            labels = data.get("labels", [])
+            if data["scope"] == "labels":
+                if not isinstance(labels, list) or not 1 <= len(labels) <= MAIL_READ_MAX_LABELS \
+                        or not all(isinstance(l, str) and _MAIL_LABEL_RE.fullmatch(l) for l in labels):
+                    raise Refused("bad_request", f"labels are the Gmail labels the agents may read, by name or id, 1 to {MAIL_READ_MAX_LABELS}.")
+            elif labels not in ([], None):
+                raise Refused("bad_request", "labels go with scope labels only.")
+            connection = connection_name(data.get("connection"))
+            setting = {"scope": data["scope"], **({"labels": list(dict.fromkeys(labels))} if data["scope"] == "labels" else {})}
+        elif switch == "delete":
+            if not isinstance(data.get("on"), bool) or set(data) & {"connection", "mode", "auto", "per_day"}:
+                raise Refused("bad_request", "The delete switch is {company, switch: delete, on: true or false}.")
+            setting, connection = None, ""
+        else:
+            mode = data.get("mode")
+            if mode is None and isinstance(data.get("on"), bool):
+                mode = "ask" if data["on"] else "drafts"
+            elif "on" in data:
+                raise Refused("bad_request", "Say mode (drafts, ask or auto), not on.")
+            if mode not in MAIL_SEND_MODES:
+                raise Refused("bad_request", "mode is drafts (draft only), ask (you tap Send on each) or auto (sends by itself under your rules).")
+            connection = connection_name(data.get("connection"))
+            rules, per_day = data.get("auto", []), data.get("per_day")
+            if mode == "auto":
+                if not isinstance(rules, list) or not rules or not all(r in MAIL_AUTO_RULES for r in rules) or len(set(rules)) != len(rules):
+                    raise Refused("bad_request", f"auto needs the rules it may send by itself: {', '.join(MAIL_AUTO_RULES)}.")
+                if per_day is None:
+                    per_day = MAIL_AUTO_PER_DAY
+                if not isinstance(per_day, int) or isinstance(per_day, bool) or not 1 <= per_day <= MAIL_AUTO_MAX_PER_DAY:
+                    raise Refused("bad_request", f"per_day is how many it may send by itself a day, 1 to {MAIL_AUTO_MAX_PER_DAY}.")
+            elif rules not in ([], None) or per_day is not None:
+                raise Refused("bad_request", "auto rules and per_day go with mode auto only.")
+            setting = {"mode": mode, **({"auto": rules, "per_day": per_day} if mode == "auto" else {})}
         caller = self.caller(headers, company, data)
         self.tools_site(company)
-        switch, on = data["switch"], data["on"]
-        path = f"{self.settings.vault_prefix}/admin/{company}-mail-{switch}"
+        path = f"{self.settings.vault_prefix}/admin/{company}-mail-{switch}" + (f"-{connection}" if connection else "")
+        on = data["on"] if switch == "delete" else True if switch == "read" else setting["mode"] != "drafts"
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            if on:
-                self.vault.put(path, {f"mail_{switch}": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
-            else:
+            if not on:
                 self.vault.delete(path)
+            elif switch == "delete":
+                self.vault.put(path, {"mail_delete": stamp})
+            elif switch == "read":
+                self.vault.put(path, {"mail_read": json.dumps({**setting, "at": stamp}, separators=(",", ":"))})
+            else:
+                self.vault.put(path, {"mail_send": json.dumps({**setting, "at": stamp}, separators=(",", ":"))})
         except VaultError as error:
-            self.log(event="mail_switch", result="vault_refused", company=company, switch=switch, reason=error.reason, vault_status=error.status)
+            self.log(event="mail_switch", result="vault_refused", company=company, switch=switch, connection=connection or None, reason=error.reason,
+                     vault_status=error.status)
             raise Refused("vault_refused", "The lab couldn't change the switch (its Vault refused): nothing changed.", 502) from error
         surface = data.get("surface") if data.get("surface") in SURFACES else "cli"
-        words = {("send", True): "let the mail keeper send its own drafts (at most 5 a day, in their own threads)",
-                 ("send", False): "turned the mail keeper's sending off",
-                 ("delete", True): "let the mail keeper move mail to Gmail's trash (30 days, undoable)",
-                 ("delete", False): "turned the mail keeper's trash off"}[(switch, on)]
-        self.record(company, caller.sub, "switches", "changed", f"{caller.who} {words}", surface)
-        self.log(event="mail_switch", result="on" if on else "off", company=company, switch=switch)
-        return _answer(200, {"status": "on" if on else "off", "switch": switch, "row": "switches", "synced_within_s": SYNC_SECONDS,
+        box = f"the {connection} mailbox" if connection else "the default mailbox"
+        if switch == "delete":
+            words = "let the mail keeper move mail to Gmail's trash (30 days, undoable)" if on else "turned the mail keeper's trash off"
+            row, status = "switches", "on" if on else "off"
+        elif switch == "read":
+            words = {"all": f"let the agents read everything in {box}",
+                     "labels": f"let the agents read only {len(setting.get('labels', []))} chosen label(s) of {box}",
+                     "off": f"set {box} to not now: no agent reads it"}[setting["scope"]]
+            row, status = (f"mail.{connection}" if connection else "mail"), f"read_{setting['scope']}"
+        else:
+            words = {"drafts": f"set sending for {box} to drafts: the keeper drafts and never sends",
+                     "ask": f"set sending for {box} to ask: each send waits for a founder's Send",
+                     "auto": f"set sending for {box} to auto for {' and '.join(r.replace('_', ' ') for r in setting.get('auto', []))}, "
+                             f"at most {setting.get('per_day')} a day; anything else waits for a founder's Send"}[setting["mode"]]
+            row, status = (f"mail.{connection}" if connection else "mail"), setting["mode"]
+        self.record(company, caller.sub, row, "changed", f"{caller.who} {words}", surface)
+        self.log(event="mail_switch", result=status, company=company, switch=switch, connection=connection or None)
+        return _answer(200, {"status": status, "switch": switch, "row": row, **({"connection": connection or "default", **setting} if setting else {}),
+                             "synced_within_s": SYNC_SECONDS,
                              "words": f"{words[0].upper()}{words[1:]}: in effect once the lab has it, within about {SYNC_SECONDS // 60} minutes."})
 
     def acts_stop(self, headers: dict, body: bytes) -> tuple:
@@ -1811,7 +2145,7 @@ class Receiver:
                     if not allowed:
                         row["why"] = "the receiver's Vault policy does not let it make this one"
                 else:
-                    row["state"] = self.vault.create(path, {"value": secrets.token_hex(GENERATED_KINDS[kind])})
+                    row["state"] = self.vault.create(path, generated_fields(kind, company))
                     made += row["state"] == "made"
             except VaultError as error:
                 row["state"], row["why"] = "failed", error.reason + (f" ({error.status})" if error.status else "")
@@ -1828,6 +2162,74 @@ class Receiver:
         self.log(event="company_setup", result="checked" if check else "done", company=company,
                  states={r["name"]: r["state"] for r in out})
         return _answer(200, {"schema": 1, "company": company, "check": check, "secrets": out, "remains": list(site.remains), "words": words})
+
+    # ---- the agent seats' sign-in
+    def seat_sso(self, headers: dict, body: bytes) -> tuple:
+        """`bromigos desk sso --company <c>` (docs/agent-seat-sso.md): for an
+        owner of the company, what Google Admin's SSO profile for its agent
+        seats takes: the sign-in page, the entity ID and the certificate (the
+        public half of the company's generated `saml-key`, as the lab's secret
+        store copied it here). Never the key: this receiver is never given it."""
+        data = _json(body)
+        if not data or set(data) - {"company", "surface", "who"}:
+            raise Refused("bad_request", "The body is {company}.")
+        company = data.get("company") if isinstance(data.get("company"), str) and _SLUG_RE.fullmatch(data["company"]) else ""
+        self.caller(headers, company, data)
+        if not self.settings.seat_sso_dir:
+            raise Refused("not_set_up", "This lab has no seat sign-in yet (the receiver's settings have no seat_sso).", 409)
+        try:
+            with open(os.path.join(self.settings.seat_sso_dir, company, "certificate"), "rb") as handle:
+                pem = handle.read(16384)
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes
+            cert = x509.load_pem_x509_certificate(pem)
+        except (OSError, ValueError):
+            raise Refused("no_certificate", f"The lab has not made this company's seat sign-in key yet, or has not copied it here: "
+                                            f"`bromigos company setup {company}` makes it; it reaches this receiver within ten minutes.", 409) from None
+        answer = {"schema": 1, "company": company, "sign_in_url": f"{SEAT_SSO_BASE}/{company}/sso", "entity_id": f"{SEAT_SSO_BASE}/{company}",
+                  "certificate": pem.decode("ascii"), "certificate_sha256": cert.fingerprint(hashes.SHA256()).hex(),
+                  "not_after": _iso(cert.not_valid_after_utc.timestamp())}
+        self.log(event="seat_sso", result="answered", company=company)
+        return _answer(200, {**answer, "words": "What Google Admin's SSO profile for the agent seats takes."})
+
+    def seat_sso_profile(self, headers: dict, body: bytes) -> tuple:
+        """`bromigos desk sso --company <c>`, after Google Admin made the SSO
+        profile (docs/agent-seat-sso.md): an owner records the profile's SP
+        entity ID and ACS and the one seat the lab may sign in. Written once,
+        create-only, to <prefix>/generated/<company>/seat-sso-profile (field
+        `value`, JSON); the broker signs nothing without it, and only for that
+        profile and that seat. The seat must be on the company's own Google
+        domain. A change: the owner destroys the entry with their own Vault
+        login, then records it again."""
+        data = _json(body)
+        if not data or set(data) - {"company", "seat", "sp_entity_id", "acs", "surface", "who"}:
+            raise Refused("bad_request", "The body is {company, seat, sp_entity_id, acs}.")
+        company = data.get("company") if isinstance(data.get("company"), str) and _SLUG_RE.fullmatch(data["company"]) else ""
+        self.caller(headers, company, data)
+        site = self.settings.google.get(company)
+        seat = data.get("seat").strip().lower() if isinstance(data.get("seat"), str) else ""
+        match = _SSO_SEAT_RE.fullmatch(seat)
+        if site is None or not site.domain:
+            raise Refused("not_set_up", "This company has no Google Workspace domain in the lab's settings: an agent seat is a Workspace account.", 409)
+        if match is None or match.group(1) != site.domain:
+            raise Refused("not_own_domain", f"The seat is one address of {site.domain}, the company's own Workspace.")
+        entity, acs = data.get("sp_entity_id"), data.get("acs")
+        rpid = _sso_profile_id(acs, _SSO_ACS_RE)
+        if not rpid or rpid != _sso_profile_id(entity, _SSO_ENTITY_RE):
+            raise Refused("not_a_profile", "Copy the SSO profile's Entity ID and ACS URL as Google Admin shows them under SP details: "
+                                           "https://accounts.google.com/samlrp/... of one profile (never the legacy /a/<domain>/acs).")
+        path = f"{self.settings.vault_prefix}/generated/{company}/{SEAT_SSO_PROFILE}"
+        try:
+            state = self.vault.create(path, {"value": json.dumps({"seat": seat, "sp_entity_id": entity, "acs": acs}, sort_keys=True)})
+        except VaultError as error:
+            raise Refused("vault", f"The lab could not record it ({error.reason}).", 502) from None
+        self.log(event="seat_sso_profile", result=state, company=company)
+        if state == "already":
+            words = ("A profile is recorded already and is never changed here. To record another, remove it first with your own Vault login "
+                     f"(`vault kv metadata delete secret/{path}`), then run this again.")
+        else:
+            words = f"Recorded: the lab signs in {seat} with this profile only. It reaches the broker within ten minutes."
+        return _answer(200, {"schema": 1, "company": company, "state": state, "seat": seat, "words": words})
 
     # ---- a test message through the stored webhook
     def _store_call(self, company: str, method: str, path: str, body: dict | None) -> dict:
@@ -1963,10 +2365,10 @@ class Receiver:
         check does. When the company's broker already holds an App, nothing
         starts: each entry is `already` and the answer says what it reads."""
         data = _json(body)
-        if (not data or set(data) - {"company", "check", "surface", "who", "base", "events", "lab_pins"} or not isinstance(data.get("check", False), bool)
-                or not isinstance(data.get("events", False), bool) or not isinstance(data.get("lab_pins", False), bool)
-                or (data.get("events") and data.get("lab_pins"))):
-            raise Refused("bad_request", "The body is {company, check: true or false, base, events or lab_pins: true or false}.")
+        kinds = ("events", "lab_pins", *(k.body for k in APP_KINDS.values()))
+        if (not data or set(data) - {"company", "check", "surface", "who", "base", *kinds} or not isinstance(data.get("check", False), bool)
+                or not all(isinstance(data.get(k, False), bool) for k in kinds) or sum(bool(data.get(k)) for k in kinds) > 1):
+            raise Refused("bad_request", "The body is {company, check: true or false, base, and at most one of events, lab_pins, schedule or merge_queue: true}.")
         company = data.get("company") if isinstance(data.get("company"), str) and _SLUG_RE.fullmatch(data["company"]) else ""
         caller = self.caller(headers, company, data)
         site = self.github_site(company)
@@ -1976,6 +2378,9 @@ class Receiver:
             return self._github_events_start(company, site, caller, base, surface, bool(data.get("check")))
         if data.get("lab_pins"):
             return self._github_lab_pins_start(company, site, caller, base, surface, bool(data.get("check")))
+        for spec in APP_KINDS.values():
+            if data.get(spec.body):
+                return self._github_kind_start(spec, company, site, caller, base, surface, bool(data.get("check")))
         if data.get("check"):
             entries = []
             for name in GITHUB_ENTRIES:
@@ -2033,7 +2438,7 @@ class Receiver:
         self.github_states.add(flow)
         state = self.github_states.issue(flow, "created")
         manifest = github_manifest(site, base)
-        post_url = f"{GITHUB_WEB}/organizations/{urllib.parse.quote(site.org)}/settings/apps/new?state={state}"
+        post_url = site.apps_new(state)
         self.log(event="github_start", result="ok", company=company, via=caller.via, returns_to=base, retired=bool(retired))
         words = (f"GitHub opens next: press Create GitHub App for {site.org}, then install it on the company's "
                  "repositories (Only select repositories).")
@@ -2041,7 +2446,7 @@ class Receiver:
             words = (f"The App the lab held for {company} is gone from GitHub, so the lab retired it and makes a new one now. If GitHub says "
                      "the name is taken, an App of that name is still in the organisation's settings: delete it there (the lab can't use "
                      "it), or add a number to the name on GitHub's page. " + words)
-        answer = {"company": company, "check": False, "status": "started", "flow": flow.flow_id, "org": site.org, "post_url": post_url,
+        answer = {"company": company, "check": False, "status": "started", "flow": flow.flow_id, "org": site.org, **({"account": "user"} if site.user else {}), "post_url": post_url,
                   "manifest": manifest, "permissions": dict(GITHUB_PERMISSIONS), "expires_at": _iso(flow.expires), "words": words}
         if retired:
             answer["retired"] = retired
@@ -2070,7 +2475,7 @@ class Receiver:
                                {"name": name, "state": "failed", "why": "the receiver's Vault policy does not let it make this one"})
             would = sum(1 for e in entries if e["state"] == "would_make")
             self.log(event="github_start", result="checked", company=company, kind="events", states={e["name"]: e["state"] for e in entries})
-            return _answer(200, {"company": company, "check": True, "kind": "events", "org": site.org, "entries": entries,
+            return _answer(200, {"company": company, "check": True, "kind": "events", "org": site.org, **({"account": "user"} if site.user else {}), "entries": entries,
                                  "permissions": dict(GITHUB_EVENTS_PERMISSIONS), "events": list(GITHUB_EVENTS), "hook": site.events_hook,
                                  "returns_to": base,
                                  "words": f"Checked: the lab would make {would} of the events App's {len(entries)} entries if missing. Nothing "
@@ -2082,9 +2487,9 @@ class Receiver:
                           self.github_states.clock() + GITHUB_FLOW_SECONDS, kind="events")
         self.github_states.add(flow)
         state = self.github_states.issue(flow, "created")
-        post_url = f"{GITHUB_WEB}/organizations/{urllib.parse.quote(site.org)}/settings/apps/new?state={state}"
+        post_url = site.apps_new(state)
         self.log(event="github_start", result="ok", company=company, kind="events", via=caller.via, returns_to=base)
-        return _answer(200, {"company": company, "check": False, "status": "started", "kind": "events", "flow": flow.flow_id, "org": site.org,
+        return _answer(200, {"company": company, "check": False, "status": "started", "kind": "events", "flow": flow.flow_id, "org": site.org, **({"account": "user"} if site.user else {}),
                              "post_url": post_url, "manifest": github_events_manifest(site, base), "permissions": dict(GITHUB_EVENTS_PERMISSIONS),
                              "events": list(GITHUB_EVENTS), "expires_at": _iso(flow.expires),
                              "words": (f"GitHub opens next: press Create GitHub App for {site.org}. This is the events App: it sends GitHub's "
@@ -2153,7 +2558,7 @@ class Receiver:
                           self.github_states.clock() + GITHUB_FLOW_SECONDS, kind="lab-pins")
         self.github_states.add(flow)
         state = self.github_states.issue(flow, "created")
-        post_url = f"{GITHUB_WEB}/organizations/{urllib.parse.quote(site.org)}/settings/apps/new?state={state}"
+        post_url = site.apps_new(state)
         self.log(event="github_start", result="ok", company=company, kind="lab-pins", via=caller.via, returns_to=base)
         return _answer(200, {"company": company, "check": False, "status": "started", "kind": "lab-pins", "flow": flow.flow_id, "org": site.org,
                              "repository": repo, "post_url": post_url, "manifest": github_lab_pins_manifest(site, base),
@@ -2187,6 +2592,104 @@ class Receiver:
         self.log(event="github_connect", result="created", company=flow.company, kind="lab-pins", app=flow.app_slug, entries=dict(flow.entries))
         return redirect(flow.install_url)
 
+    def _github_kind_start(self, spec: AppKind, company: str, site: GitHubSite, caller: Caller, base: str, surface: str, check: bool) -> tuple:
+        """`bromigos connect github --company NAME --schedule|--merge-queue
+        [--check]` (APP_KINDS; docs/schedules.md, "The scheduled jobs' own
+        budget"; docs/merge-queue.md): the kind's App's manifest, with a state for GitHub's first callback; or,
+        with `check`, whether the receiver's policy lets it make each entry.
+        An App the broker holds already is never made again: installed,
+        nothing starts; not installed, the answer is its install page.
+        `to_tick`: the repositories to choose at Install, when the egress
+        App's listing gives them (its project list and the control
+        repository), else empty and the words say which."""
+        again = f"`bromigos connect github --company {company} {spec.flag}`"
+        if check:
+            entries = []
+            for name in spec.entries:
+                try:
+                    allowed = "create" in self.vault.capabilities(f"{self.settings.vault_prefix}/generated/{company}/{name}")
+                except VaultError as error:
+                    allowed = False
+                    self.log(event="github_start", result="vault_refused", company=company, reason=error.reason, kind=spec.kind)
+                entries.append({"name": name, "state": "would_make"} if allowed else
+                               {"name": name, "state": "failed", "why": "the receiver's Vault policy does not let it make this one"})
+            would = sum(1 for e in entries if e["state"] == "would_make")
+            self.log(event="github_start", result="checked", company=company, kind=spec.kind, states={e["name"]: e["state"] for e in entries})
+            return _answer(200, {"company": company, "check": True, "kind": spec.kind, "org": site.org, "entries": entries,
+                                 "permissions": dict(spec.permissions), "returns_to": base,
+                                 "words": f"Checked: the lab would make {would} of the {spec.noun}'s {len(entries)} entries if missing. "
+                                          "Nothing was written."})
+        reads = self.github_reads_of(company)
+        to_tick = list(reads.get("to_tick") or [])
+        if reads.get("control") and reads["control"] not in to_tick:
+            to_tick.append(reads["control"])
+        words_install = "Only select repositories, then " + _and_list(to_tick) if to_tick else spec.install_to
+        held = self.github_held_of(company, site.org, kind=spec.kind)
+        if held.get("held") and held.get("alive"):
+            slug, name = held["slug"], held.get("name") or held["slug"]
+            answer = {"company": company, "check": False, "kind": spec.kind, "org": site.org, "to_tick": to_tick,
+                      "app": {"name": name, "slug": slug}}
+            if held.get("installation"):
+                self.log(event="github_start", result="already", company=company, kind=spec.kind, app=slug)
+                return _answer(200, dict(answer, status="already", words=f"{company}'s {spec.noun} is there already and installed: "
+                                                                          "nothing was started."))
+            flow = GitHubFlow("gfl_" + secrets.token_urlsafe(16), company, caller.sub, caller.who, surface,
+                              self.github_states.clock() + GITHUB_FLOW_SECONDS, kind=spec.kind)
+            flow.app_slug, flow.app_name = slug, name
+            flow.entries.update({spec.entries[0]: "already", spec.entries[1]: "already"})
+            self.github_states.add(flow)
+            state = self.github_states.issue(flow, "installed")
+            flow.status = "installing"
+            flow.install_url = f"{GITHUB_WEB}/apps/{urllib.parse.quote(slug)}/installations/new?state={state}"
+            flow.words = f"{name} was made before; install it on {site.org}: {words_install}."
+            self.log(event="github_start", result="install_existing", company=company, kind=spec.kind, app=slug)
+            return _answer(200, dict(answer, status="install", flow=flow.flow_id, install_url=flow.install_url, words=flow.words,
+                                     expires_at=_iso(flow.expires)))
+        if held.get("held"):
+            # Made before but not usable (gone from GitHub, or the lab's copy unreadable): nothing is retired here.
+            self.log(event="github_start", result="held_unusable", company=company, kind=spec.kind)
+            raise Refused(f"{spec.error}_unusable", f"The lab holds a {spec.noun} for this company that it can't use (GitHub doesn't "
+                                                    "know it, or the lab's copy can't be read), so nothing was started. The lab's operator "
+                                                    f"removes its three entries ({spec.entries[0].rsplit('-', 1)[0]}-*), then run this again.", 409)
+        if held.get("why") in ("unknown", "broker_unreachable", "broker_answer"):
+            raise Refused("github_unchecked", f"The lab couldn't check with GitHub whether it holds a {spec.noun} for this company "
+                                              f"already, so nothing was started. Try again in a minute: {again}.", 503)
+        flow = GitHubFlow("gfl_" + secrets.token_urlsafe(16), company, caller.sub, caller.who, surface,
+                          self.github_states.clock() + GITHUB_FLOW_SECONDS, kind=spec.kind)
+        self.github_states.add(flow)
+        state = self.github_states.issue(flow, "created")
+        post_url = site.apps_new(state)
+        self.log(event="github_start", result="ok", company=company, kind=spec.kind, via=caller.via, returns_to=base)
+        return _answer(200, {"company": company, "check": False, "status": "started", "kind": spec.kind, "flow": flow.flow_id, "org": site.org,
+                             **({"account": "user"} if site.user else {}), "to_tick": to_tick, "post_url": post_url,
+                             "manifest": github_app_manifest(spec, site, base), "permissions": dict(spec.permissions),
+                             "expires_at": _iso(flow.expires),
+                             "words": f"GitHub opens next: press Create GitHub App for {site.org}. {spec.about} Then install it: {words_install}."})
+
+    def _github_kind_created(self, spec: AppKind, flow: GitHubFlow, site: GitHubSite, app_id: int, owner: str, granted: dict, pem: str, settings_url: str):
+        """After Create, for an AppKind's App: its id, then its key,
+        each create-only; then on to Install."""
+        again = f"`bromigos connect github --company {flow.company} {spec.flag}`"
+        if owner.lower() != site.org.lower() or granted != spec.permissions:
+            why = (f"it belongs to {owner or 'another account'}, not {site.org}" if owner.lower() != site.org.lower()
+                   else "its permissions aren't exactly " + spec.granted)
+            return self._github_failed(flow, "wrong_app", f"The new App wasn't kept: {why}. Delete it ({settings_url}), then run {again} again.")
+        made = self._github_write(flow, spec.entries[0], str(app_id))
+        if made != "made":
+            return self._github_failed(flow, "already" if made == "already" else "vault_refused",
+                                       (f"The lab holds a {spec.noun} for {flow.company} already, so this new one couldn't be kept. "
+                                        f"Delete it ({settings_url}).") if made == "already" else
+                                       f"The lab couldn't store the App (its Vault refused). Delete it ({settings_url}), then run {again} again.")
+        if self._github_write(flow, spec.entries[1], pem) != "made":
+            return self._github_failed(flow, "vault_refused", f"The lab stored the {spec.noun}'s id but couldn't store its key. "
+                                       f"Delete the App ({settings_url}) and the id's entry, then run {again} again.")
+        state = self.github_states.issue(flow, "installed")
+        flow.status = "installing"
+        flow.install_url = f"{GITHUB_WEB}/apps/{flow.app_slug}/installations/new?state={state}"
+        flow.words = f"GitHub made {flow.app_name}, and the lab stored it. Now install it on {spec.install_to}."
+        self.log(event="github_connect", result="created", company=flow.company, kind=spec.kind, app=flow.app_slug, entries=dict(flow.entries))
+        return redirect(flow.install_url)
+
     def _github_events_held(self, company: str, site: GitHubSite, held: dict) -> tuple:
         """An events App the lab holds already (its broker says GitHub knows
         it): nothing is made. When the App lacks what was added since it was
@@ -2199,12 +2702,11 @@ class Receiver:
         the App has them and its installation hasn't accepted them yet, the
         installation's page (`review`). Otherwise `already`."""
         slug, name = held["slug"], held.get("name") or held["slug"]
-        org = urllib.parse.quote(site.org)
         app, installed = held.get("permissions") or {}, held.get("installation_permissions") or {}
 
         def lacks(have: dict) -> dict:
             return {k: v for k, v in GITHUB_EVENTS_ADDED.items() if _LEVELS.get(have.get(k, ""), 0) < _LEVELS[v]}
-        base = {"company": company, "check": False, "kind": "events", "org": site.org, "app": {"name": name, "slug": slug}}
+        base = {"company": company, "check": False, "kind": "events", "org": site.org, **({"account": "user"} if site.user else {}), "app": {"name": name, "slug": slug}}
         installation = held.get("installation")
         drops = [e for e in held.get("events") or [] if e in GITHUB_EVENTS_DROPPED]
         if drops and not lacks(app):
@@ -2212,7 +2714,7 @@ class Receiver:
             untick = " and ".join(GITHUB_EVENTS_DROPPED[e] for e in drops)
             self.log(event="github_start", result="update", company=company, kind="events", app=slug, drops=drops)
             return _answer(200, dict(base, status="update", adds={}, drops=drops,
-                                     update_url=f"{GITHUB_WEB}/organizations/{org}/settings/apps/{urllib.parse.quote(slug)}/permissions",
+                                     update_url=site.app_page(slug, "permissions"),
                                      words=(f"{name} still sends an event for every CI job and step, more than the lab's relay may answer "
                                             f"in a day. On the page that opens, under Subscribe to events, untick {untick}, and press Save "
                                             "changes. Nothing else about the App changes, and GitHub asks no approval for it.")))
@@ -2220,16 +2722,16 @@ class Receiver:
             self.log(event="github_start", result="update", company=company, kind="events", app=slug, adds=sorted(lacks(app)))
             also = (f" Under Subscribe to events on the same page, untick {' and '.join(GITHUB_EVENTS_DROPPED[e] for e in drops)}." if drops else "")
             return _answer(200, dict(base, status="update", adds=lacks(app), **({"drops": drops} if drops else {}),
-                                     update_url=f"{GITHUB_WEB}/organizations/{org}/settings/apps/{urllib.parse.quote(slug)}/permissions",
-                                     words=(f"{name} was made before the lab's planner could be restarted by it. On the page that opens, set "
-                                            f"Actions to Read and write and Variables to Read-only.{also} Press Save changes. GitHub then asks "
+                                     update_url=site.app_page(slug, "permissions"),
+                                     words=(f"{name} was made before the lab asked it for more. On the page that opens, set "
+                                            f"{_settings_words(lacks(app))}.{also} Press Save changes. GitHub then asks "
                                             "once to approve the new permissions on its installation: press Review request, then Accept new "
                                             "permissions. Nothing else about the App changes. Install it on the company's control repository "
                                             "too, if it isn't there yet.")))
         if installation and lacks(installed):
             self.log(event="github_start", result="review", company=company, kind="events", app=slug)
             return _answer(200, dict(base, status="review",
-                                     review_url=f"{GITHUB_WEB}/organizations/{org}/settings/installations/{installation}",
+                                     review_url=site.installation_page(installation),
                                      words=(f"{name} has the new permissions, but its installation on {site.org} hasn't accepted them yet. "
                                             "On the page that opens, press Review request, then Accept new permissions.")))
         self.log(event="github_start", result="already", company=company, kind="events", app=slug)
@@ -2408,11 +2910,13 @@ class Receiver:
                                        + GITHUB_STALE.format(company=flow.company))
         flow.app_slug = slug
         flow.app_name = name if isinstance(name, str) and len(name) <= 80 else slug
-        settings_url = f"{GITHUB_WEB}/organizations/{urllib.parse.quote(site.org)}/settings/apps/{slug}/advanced"
+        settings_url = site.app_page(slug, "advanced")
         if flow.kind == "events":
             return self._github_events_created(flow, site, app_id, owner, granted, pem, hook_secret, settings_url)
         if flow.kind == "lab-pins":
             return self._github_lab_pins_created(flow, site, app_id, owner, granted, pem, settings_url)
+        if flow.kind in APP_KINDS:
+            return self._github_kind_created(APP_KINDS[flow.kind], flow, site, app_id, owner, granted, pem, settings_url)
         if owner.lower() != site.org.lower() or granted != GITHUB_PERMISSIONS:
             pem = None
             why = (f"it belongs to {owner or 'another account'}, not {site.org}" if owner.lower() != site.org.lower()
@@ -2465,7 +2969,8 @@ class Receiver:
             return self._github_failed(flow, "no_installation", "GitHub sent no installation: install the App from its page "
                                        f"({GITHUB_WEB}/apps/{flow.app_slug}/installations/new), then run "
                                        f"`bromigos connect github --company {flow.company}` again to see what it reads.")
-        entry = {"events": "github-events-app-installation", "lab-pins": "github-lab-pins-app-installation"}.get(flow.kind, "github-app-installation")
+        entry = {"events": "github-events-app-installation", "lab-pins": "github-lab-pins-app-installation",
+                 **{k: spec.entries[2] for k, spec in APP_KINDS.items()}}.get(flow.kind, "github-app-installation")
         state = self._github_write(flow, entry, installation)
         if state == "failed":
             return self._github_failed(flow, "vault_refused", "The lab couldn't store the installation (its Vault refused). The App is made "
@@ -2480,7 +2985,9 @@ class Receiver:
         if flow.kind == "lab-pins" and state == "made":
             flow.words = (f"{flow.app_name} is installed. The lab picks it up within {SYNC_SECONDS // 60} minutes; the pin bot's next round "
                           "then opens its pull request.")
-        purpose = {"events": "events", "lab-pins": "pin bot"}.get(flow.kind, "reads")
+        if flow.kind in APP_KINDS and state == "made":
+            flow.words = f"{flow.app_name} is installed. The lab picks it up within {SYNC_SECONDS // 60} minutes; {APP_KINDS[flow.kind].installed}"
+        purpose = {"events": "events", "lab-pins": "pin bot", **{k: spec.purpose for k, spec in APP_KINDS.items()}}.get(flow.kind, "reads")
         self.record(flow.company, flow.sub, "github", "connected", f"{flow.who} made the GitHub App {flow.app_name} for the lab's {purpose}", flow.surface)
         self.log(event="github_connect", result="installed", company=flow.company, kind=flow.kind, app=flow.app_slug, entries=dict(flow.entries))
         return page(200, "Installed", flow.words)
@@ -2662,6 +3169,8 @@ class Receiver:
                 return self.github_start(headers, body)
             if rest == ["github", "reads"] and method == "POST":
                 return self.github_reads(headers, body)
+            if rest == ["google", "ready"] and method == "GET":
+                return self.google_ready(headers, query)
             if rest == ["ping"] and method == "GET":
                 return _answer(200, {"words": "The lab's receiver answers: this device can reach it."})
             if len(rest) == 2 and rest[0] == "flows" and method == "GET":
@@ -2674,6 +3183,10 @@ class Receiver:
                 return self.mail_switch(headers, body)
             if rest == ["company", "setup"] and method == "POST":
                 return self.company_setup(headers, body)
+            if rest == ["seat-sso"] and method == "POST":
+                return self.seat_sso(headers, body)
+            if rest == ["seat-sso", "profile"] and method == "POST":
+                return self.seat_sso_profile(headers, body)
             if rest == ["claude", "store"] and method == "POST":
                 return self.store_claude(headers, body)
             if rest == ["notify", "test"] and method == "POST":
@@ -2724,7 +3237,7 @@ def make_generated(receiver: "Receiver") -> bool:
         for name, kind in site.generated:
             try:
                 states[name] = receiver.vault.create(f"{receiver.settings.vault_prefix}/generated/{company}/{name}",
-                                                     {"value": secrets.token_hex(GENERATED_KINDS[kind])})
+                                                     generated_fields(kind, company))
             except VaultError as error:
                 states[name] = "failed: " + error.reason + (f" ({error.status})" if error.status else "")
                 ok = False

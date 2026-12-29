@@ -1,0 +1,47 @@
+[
+ {
+  "id": 501,
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "body": "<!-- agent-review repo=agents issue=101 verdict=request_changes risk=medium sha=0000000000000000000000000000000000000101 run=501 -->\nagents, issue #101, commit 000000000000: Changes requested (engine gate)\n- a reason",
+  "created_at": "2026-12-15T12:00:00Z",
+  "updated_at": "2026-12-15T12:00:00Z"
+ },
+ {
+  "id": 502,
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "body": "<!-- agent-review repo=agents issue=102 verdict=approve risk=low sha=0000000000000000000000000000000000000102 run=502 -->\nagents, issue #102, commit 000000000000: Approved (engine gate)\n- a reason",
+  "created_at": "2026-12-16T12:00:00Z",
+  "updated_at": "2026-12-16T12:00:00Z"
+ },
+ {
+  "id": 503,
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "body": "<!-- agent-review repo=agents issue=103 verdict=request_changes risk=medium sha=0000000000000000000000000000000000000103 error=checks run=503 -->\nagents, issue #103, commit 000000000000: Changes requested (engine none)\n- a reason",
+  "created_at": "2026-12-17T11:00:00Z",
+  "updated_at": "2026-12-17T11:00:00Z"
+ },
+ {
+  "id": 504,
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "body": "<!-- agent-review repo=agents issue=103 verdict=approve risk=low sha=0000000000000000000000000000000000000103 run=504 -->\nagents, issue #103, commit 000000000000: Approved (engine gate)\n- a reason",
+  "created_at": "2026-12-17T13:00:00Z",
+  "updated_at": "2026-12-17T13:00:00Z"
+ },
+ {
+  "id": 505,
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "body": "<!-- agent-review repo=agents issue=104 verdict=request_changes risk=medium sha=0000000000000000000000000000000000000104 run=505 -->\nagents, issue #104, commit 000000000000: Changes requested (engine second)\n- a reason",
+  "created_at": "2026-12-18T13:00:00Z",
+  "updated_at": "2026-12-18T13:00:00Z"
+ }
+]

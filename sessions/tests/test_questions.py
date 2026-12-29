@@ -1,5 +1,5 @@
 """The question on every waiting card (sessions/questions.py; docs/sessions.md,
-"The question a card asks"; EXAMPLE-911): what is decided, the recommended
+"The question a card asks"): what is decided, the recommended
 answer, who it waits on and when it closes, in fixed words per class, and
 cards of the same decision grouped with a count. No database."""
 

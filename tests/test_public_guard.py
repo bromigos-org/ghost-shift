@@ -98,10 +98,10 @@ class Intake(unittest.TestCase):
     def test_a_docs_fix_holding_a_private_term_is_refused(self):
         self.gh.state_issue("Reviews", 4, [schedule_line([docs_fix(repo="site", why="The page says the runner is lantern; it moved.")])])
         (found,) = self.filed(self.plan())
-        self.assertEqual((found["outcome"], found["rule"]), ("never", "repo-public (public.private-term)"),
+        self.assertEqual((found["outcome"], found["rule"]), ("never", "repo-public.public.private-term"),
                          "without a tracker nothing is filed where anyone can read it")
         self.gh.state_issue("Reviews", 4, [schedule_line([docs_fix(repo="site", acceptance="Mentions " + LAN10 + " nowhere.")])])
-        self.assertEqual(self.filed(self.plan())[0]["rule"], "repo-public (public.private-term)")
+        self.assertEqual(self.filed(self.plan())[0]["rule"], "repo-public.public.private-term")
 
     def test_switched_off_a_public_repository_gets_nothing_as_before(self):
         self.gh.state_issue("Reviews", 4, [schedule_line([docs_fix(repo="site")])])
@@ -112,7 +112,7 @@ class Intake(unittest.TestCase):
         self.gh.state_issue("Reviews", 4, [request_line(items(proposal("Parser docs miss the empty case", kind="docs", paths=["docs/parser.md"],
                                                                          **{"repo": "site"})))])
         (found,) = self.filed(self.plan())
-        self.assertEqual(found["rule"], "repo-public (public.outsider-origin)")
+        self.assertEqual(found["rule"], "repo-public.public.outsider-origin")
         self.gh.items["app"] = []
         self.gh.add_issue("app", 7, user=fx.OWNER)
         self.assertEqual(self.filed(self.plan())[0]["outcome"], "start", "the same from work our own people opened")

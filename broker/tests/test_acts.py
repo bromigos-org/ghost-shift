@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import acts  # noqa: E402
 import admin  # noqa: E402
+import mcp_fake  # noqa: E402
 import broker  # noqa: E402
 import test_admin  # noqa: E402
 import test_broker  # noqa: E402
@@ -98,6 +99,8 @@ class FakeStudio:
 
     def __init__(self):
         self.calls, self.cost, self.extra, self.made, self.slow = [], 25, {}, 0, 0.0
+        # A test's gate: while set to an unset Event, every tool call waits on it.
+        self.gate = None
         self.image_cost, self.image_estimate = 4, 5
         self.lock = threading.Lock()
 
@@ -113,13 +116,15 @@ class FakeStudio:
             return 200, {}, json.dumps({"id": str(7000 + self.made), "url": f"https://studio.example/a/{7000 + self.made}", "state": "done",
                                         "cost": {"credits": self.image_cost}}).encode()
         assert url == STUDIO_MCP and headers["Authorization"] == f"Bearer {STUDIO_TOKEN}", url
-        if sent["method"] == "initialize":
-            return self.reply(sent["id"], {"protocolVersion": admin.PROTOCOL_VERSION, "capabilities": {}}, {"Mcp-Session-Id": "studio-1"})
+        if sent["method"] in ("server/discover", "initialize"):
+            return mcp_fake.login_answer(sent, "studio-1")
         if sent["method"] == "notifications/initialized":
             return 202, {}, b""
         tool, arguments = sent["params"]["name"], sent["params"]["arguments"]
         if self.slow:
             time.sleep(self.slow)
+        if self.gate is not None:
+            self.gate.wait(10)
         with self.lock:
             self.made += 1
             number = 9000 + self.made
@@ -255,7 +260,13 @@ class Desk(unittest.TestCase):
         self.assertEqual(self.studio.tools(), [])
 
     def test_parallel_runs_never_overspend(self):
-        self.studio.slow = 0.05
+        # Every call the product gets waits at the gate until all eight runs
+        # have reserved or been refused: the count does not depend on how
+        # fast the machine is. (With a sleep instead, a slow runner let the
+        # first two settle at 25 each before the last runs reserved; 50 + 40
+        # fits in 100, so a third was made, rightly, and the count read 3.)
+        gate = threading.Event()
+        self.studio.gate = gate
         results = []
 
         def one(n):
@@ -264,11 +275,25 @@ class Desk(unittest.TestCase):
         threads = [threading.Thread(target=one, args=(n,)) for n in range(8)]
         for thread in threads:
             thread.start()
+        # The refusals come back at once; the reserved runs wait at the gate.
+        # More than two held at once would leave fewer than six refusals.
+        deadline = time.monotonic() + 10
+        while len(results) < 6 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        refused_while_held = len(results)
+        gate.set()
         for thread in threads:
             thread.join()
+        self.assertEqual(refused_while_held, 6, "40 is held per act: two fit in 100 at once, never a third")
         made = [r for r in results if r["result"] == "made"]
-        self.assertEqual(len(made), 2, "40 is held per act: two fit in 100 at once, a third only after one settles")
+        self.assertEqual(len(made), 2, "40 is held per act: two fit in 100 at once")
         self.assertTrue(all(r["why"] == "over_budget" for r in results if r["result"] == "refused"))
+        self.assertEqual(self.total()["spent"], 50)
+        # Once both settled at 25, 50 + 40 fits: a third is made, and the
+        # count still never passes the budget.
+        self.studio.gate = None
+        self.assertEqual(self.act(key="schedule/r9/1/1", who="schedule/r9/1")["result"], "made")
+        self.assertEqual(self.act(key="schedule/r10/1/1", who="schedule/r10/1")["why"], "over_budget", "75 + 40 held > 100")
         self.assertLessEqual(self.total()["spent"], 100)
 
     def test_a_period_rolls_over_at_the_business_s_own_midnight(self):
@@ -648,7 +673,7 @@ class Routes(Case):
         self.studio, reads = FakeStudio(), test_admin.FakeAdmin()
 
         def send(method, url, headers, body, timeout):
-            return (reads if url in (test_admin.TOKEN_URL, test_admin.MCP_URL) else self.studio)(method, url, headers, body, timeout)
+            return (reads if url in (test_admin.TOKEN_URL, test_admin.MCP_URL) or mcp_fake.METADATA in url else self.studio)(method, url, headers, body, timeout)
 
         self.broker.admin = admin.AdminDesk(admin.parse_admin_config(json.dumps(config()), {"example", "empty"}), creds, send=send,
                                             monotonic=lambda: self.mono)

@@ -7,9 +7,11 @@
 
 `write`: the step after Plan, after a failed Plan too. It turns the file
 scripts/plan.py left beside the plan (agentlib/plancost.py `snapshot`) into
-one comment on this month's `Plan cost` issue here, with this workflow's
-own token, as Act writes the Waits ledger. A measurement: whatever goes
-wrong is a warning, never a failed tick. The file is removed either way.
+one line of this month's `Plan cost` ledger, in the control repository
+wherever it lives, as Act writes the Waits ledger. The next tick's pace
+reads it (agentlib/pace.py): without it two full Plans run back to back.
+Whatever goes wrong is a warning, never a failed tick. The file is removed
+either way.
 
 `summary`: the median and the worst of every field over this month's and
 last month's lines (or the last `--days`), so the next measurement is one
@@ -29,8 +31,8 @@ from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agentlib import config, plancost, prompts, runtime  # noqa: E402
-from agentlib.github import ACTIONS_BOT, GitHub, GitHubError  # noqa: E402
+from agentlib import brokerclient, config, forgewrite, homes, ledgerread, ledgerwrite, plancost, prompts, runtime  # noqa: E402
+from agentlib.github import ACTIONS_BOT, GitHub, GitHubError, api as github_api  # noqa: E402
 
 # plan.py's file is a few kilobytes; anything much larger is not its.
 MAX_FILE_BYTES = 64 * 1024
@@ -38,6 +40,10 @@ MAX_FILE_BYTES = 64 * 1024
 
 def warn(message: str) -> None:
     print(f"::warning::{prompts.one_line(message, 400)}", flush=True)
+
+
+def _mint(broker: str) -> str:
+    return brokerclient.identity_token(broker)
 
 
 def write(path: str) -> int:
@@ -52,12 +58,14 @@ def write(path: str) -> int:
         line = plancost.ledger_line(cost)
         cfg = config.load()
         runtime.require_control_repo(cfg)
-        control = runtime.github_from_env("CONTROL_TOKEN")
-        issue = runtime.state_issue(control, cfg, plancost.PLAN_COST_TITLE, plancost.PLAN_COST_BODY)
-        control.comment(cfg.org, cfg.control_repo, issue["number"], line)
+        control = homes.by_home(runtime.github_from_env("CONTROL_TOKEN"), cfg, _mint, writer=lambda broker: forgewrite.ForgeWrite(broker, _mint))
+        ledgerwrite.identify(_mint)
+        ledgerwrite.append(control, cfg, plancost.PLAN_COST_TITLE, line, plancost.PLAN_COST_BODY)
         print(f"Written down in {runtime.ledger_title(plancost.PLAN_COST_TITLE, runtime.now())}: {line}")
     except runtime.Stop:
         warn("what Plan cost was not written down: the step could not run (see above)")
+    except ledgerwrite.NotWritten as error:
+        warn(f"what Plan cost was not written down: {error}")
     except GitHubError as error:
         warn(f"what Plan cost was not written down: GitHub answered {error.status} {error.message}")
     except Exception as error:  # noqa: BLE001 - a measurement never fails the tick
@@ -121,9 +129,14 @@ def summary(days: float | None) -> int:
     if not token:
         print("::error::GH_TOKEN is not set")
         return 1
-    gh = GitHub(token, api=runtime.env("GITHUB_API_URL", "https://api.github.com"))
+    gh = GitHub(token, api=github_api())
     now = runtime.now()
-    entries = [e for e in plancost.entries(runtime.ledger_comments(gh, cfg, plancost.PLAN_COST_TITLE, now), ACTIONS_BOT) if e["at"]]
+    try:
+        # By hand, from a computer: GitHub's comments alone, so nothing once some of the lines are the store's alone.
+        entries = [e for e in plancost.entries(ledgerread.comments(gh, cfg, plancost.PLAN_COST_TITLE, now, None)[0], ACTIONS_BOT) if e["at"]]
+    except ledgerread.NoCopy as error:
+        print(f"::error::{error.message}")
+        return 1
     if days is not None:
         entries = [e for e in entries if now - e["at"] <= timedelta(days=days)]
     entries.sort(key=lambda e: e["at"])

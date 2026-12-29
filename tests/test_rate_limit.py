@@ -27,7 +27,7 @@ import act as act_script
 import plan as plan_script
 import status as status_script
 import work as work_script
-from agentlib import github, plancost
+from agentlib import forgestarts, github, plancost
 from agentlib.github import GitHub, GitHubError, RateLimited
 
 NOW = 1796145600.0      # 2026-12-01 17:20 UTC
@@ -106,6 +106,25 @@ class Refusals(unittest.TestCase):
         for status, headers in ((403, Headers({"x-ratelimit-remaining": "12", "x-ratelimit-reset": str(int(NOW + 60))})), (404, primary()[1]),
                                 (403, Headers({})), (500, secondary()[1])):
             self.assertIsNone(github.limit_wait(status, headers, NOW), (status, dict(headers)))
+
+
+class UnsaidLimit(unittest.TestCase):
+    def test_a_refusal_that_only_says_rate_limit_is_the_limit(self):
+        """No headers that say when it ends: still the limit, for a minute,
+        so Act stops between actions instead of failing."""
+        words = (403, Headers({}), b'{"message":"API rate limit exceeded for installation ID 186676323."}')
+        gh, clock, sent, patcher = client([words])
+        with patcher, self.assertRaises(RateLimited) as caught:
+            gh.get("repos/acme/app/issues/7")
+        self.assertEqual(caught.exception.reset, NOW + github.UNSAID_LIMIT_SECONDS)
+        self.assertIs(gh.exhausted, caught.exception)
+
+    def test_another_403_is_not_the_limit(self):
+        gh, clock, sent, patcher = client([(403, Headers({}), b'{"message":"Resource not accessible by integration"}')])
+        with patcher, self.assertRaises(GitHubError) as caught:
+            gh.get("repos/acme/app/issues/7")
+        self.assertNotIsInstance(caught.exception, RateLimited)
+        self.assertIsNone(gh.exhausted)
 
 
 class Waiting(unittest.TestCase):
@@ -240,6 +259,7 @@ class Act(unittest.TestCase):
     def test_after_the_allowance_runs_out_no_action_is_begun(self):
         actor = act_script.Actor.__new__(act_script.Actor)
         actor.cfg = fx.cfg()
+        actor.place, actor.forge_silent = forgestarts.Place(actor.cfg), False
         actor.write, actor.control, actor.results, actor.failed = FakeGitHub(), FakeGitHub(), [], False
         done = []
 
@@ -254,8 +274,71 @@ class Act(unittest.TestCase):
         actor.record, actor.stuck = record, stuck
         actor.run({"actions": [{"type": "stuck", "repo": "app", "number": n} for n in (1, 2, 3, 4)]})
         self.assertEqual(done, [1, 2])
-        self.assertEqual([r[0] for r in actor.results], ["stuck failed", "not done", "not done"])
+        self.assertEqual([r[0] for r in actor.results], ["not done", "not done", "not done"])
+        self.assertIn("GitHub's allowance ran out in it", actor.results[0][2])
         self.assertIn("no GitHub allowance left this tick; the next tick plans it again", actor.results[-1][2])
+
+    def test_a_plan_that_starts_runs_waits_for_the_tokens_reset_when_it_is_near(self):
+        """2026-12-14 19:56Z: 18 selected, this workflow's own token at 0
+        with its reset at 19:59; Act waited 10 seconds, left all 18 undone,
+        and no work run was created from 18:27 to past 20:00."""
+        self.assertEqual(act_script.control_wait({"actions": [{"type": "work", "repo": "app", "issue": 7}]}), 6 * 60)
+        self.assertEqual(act_script.control_wait({"actions": [{"type": "schedule", "id": "x"}, {"type": "label"}]}), 6 * 60)
+        self.assertEqual(act_script.control_wait({"actions": [{"type": "clear_working", "repo": "app", "number": 1}]}), act_script.ACT_LIMIT_WAIT)
+        self.assertEqual(act_script.control_wait({}), act_script.ACT_LIMIT_WAIT)
+        # The client then waits the three minutes to the reset and dispatches.
+        gh, clock, _sent, patcher = client([primary(180), OK], limit_wait=act_script.control_wait({"actions": [{"type": "work"}]}))
+        with patcher, contextlib.redirect_stdout(io.StringIO()):
+            gh.get("repos/acme/agents")
+        self.assertEqual([round(s) for s in clock.slept], [181], "it waited for the reset and went on")
+        gh, _clock, _sent, patcher = client([primary(180)], limit_wait=act_script.ACT_LIMIT_WAIT)
+        with patcher, self.assertRaises(RateLimited):
+            gh.get("repos/acme/agents")
+
+    def actor(self):
+        actor = act_script.Actor.__new__(act_script.Actor)
+        actor.cfg = fx.cfg()
+        actor.place, actor.forge_silent = forgestarts.Place(actor.cfg), False
+        actor.write, actor.control, actor.results, actor.failed = FakeGitHub(), FakeGitHub(), [], 0
+        return actor
+
+    def test_a_spent_allowance_is_not_a_failed_round(self):
+        """2026-12-12, tick 49040046684: "clear_working failed: control#2794:
+        403 API rate limit exceeded for installation" failed Act, exit 1."""
+        actor, done = self.actor(), []
+
+        def clear_working(a):
+            done.append(a["number"])
+            if a["number"] == 2:
+                actor.write.exhausted = refused()
+                raise actor.write.exhausted
+        actor.clear_working = clear_working
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            actor.run({"actions": [{"type": "clear_working", "repo": "agents", "number": n} for n in (1, 2, 3)]})
+        self.assertEqual((done, actor.failed), ([1, 2], 0))
+        self.assertEqual([r[0] for r in actor.results], ["not done", "not done"])
+        self.assertIn("GitHub's allowance ran out during Act (403 ", out.getvalue())
+        self.assertIn("2 actions left undone for the next tick to plan again; not a failed round.", out.getvalue())
+
+    def test_a_handler_that_caught_the_refusal_itself_does_not_fail_the_round(self):
+        actor = self.actor()
+
+        def stuck(a):
+            actor.write.exhausted = refused()
+            actor.record("stuck failed", "app#1", "403 API rate limit exceeded for installation", ok=False)
+        actor.stuck = stuck
+        with contextlib.redirect_stdout(io.StringIO()):
+            actor.run({"actions": [{"type": "stuck", "repo": "app", "number": 1}]})
+        self.assertEqual(actor.failed, 0)
+
+    def test_any_other_failure_still_fails_the_round(self):
+        actor = self.actor()
+
+        def stuck(a):
+            raise GitHubError(422, "POST", "repos/acme/app/issues/1/labels", "Validation Failed")
+        actor.stuck = stuck
+        actor.run({"actions": [{"type": "stuck", "repo": "app", "number": 1}]})
+        self.assertEqual((actor.failed, actor.results[0][0]), (1, "stuck failed"))
 
 
 class Status(unittest.TestCase):
@@ -269,8 +352,9 @@ class Status(unittest.TestCase):
 class WorkRun(unittest.TestCase):
     def test_each_step_waits_its_own_time(self):
         self.assertEqual((work_script.LIMIT_WAITS["finish"], work_script.LIMIT_WAITS["kept"]), (70 * 60, 70 * 60))
-        self.assertEqual((work_script.LIMIT_WAITS["preflight"], work_script.LIMIT_WAITS["prepare"]), (300, 300))
-        self.assertNotIn("verify", work_script.LIMIT_WAITS)
+        self.assertEqual((work_script.LIMIT_WAITS["preflight"], work_script.LIMIT_WAITS["prepare"]), (930, 930), "as long before the reset as a start may be made without the reserve")
+        self.assertEqual(work_script.LIMIT_WAITS["verify"], 17 * 60, "the writer has committed: checking its commits waits for the allowance")
+        self.assertEqual(work_script.LIMIT_WAITS["review"], 15 * 60, "the gate has answered: its verdict waits for the allowance")
         seen = {}
 
         def step():
@@ -280,13 +364,41 @@ class WorkRun(unittest.TestCase):
             self.assertEqual(work_script.main(["finish"]), 0)
         self.assertEqual((seen["wait"], GitHub.default_limit_wait), (4200, 0.0))
 
+    def test_checking_the_commits_waits_within_its_jobs_limit(self):
+        """2026-12-25, 03:51 to 04:01 PT: nine runs that had written for 9 to 45 minutes failed on the first read of the
+        job that checks the commits, the hour's allowance spent, and their writers ran again after 04:20. Its wait and
+        three minutes of the check's own work (at most 120 seconds in the week to then) fit the job's limit as work.yml
+        has it: neither is raised without the other."""
+        import re
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".github", "workflows", "work.yml"), encoding="utf-8") as handle:
+            text = handle.read()
+        job = text[text.index("    name: Check the commits\n"):]
+        head = job[:job.index("    steps:")]
+        minutes = int(re.search(r"\n    timeout-minutes: (\d+)", head).group(1))
+        self.assertLessEqual(work_script.LIMIT_WAITS["verify"] + 3 * 60, minutes * 60)
+        self.assertIn("runs-on: ${{ inputs.runner }}", head, "the runners a run's light jobs share, never a ghost's shell")
+
+    def test_a_review_the_limit_cut_names_the_allowance(self):
+        outputs = {}
+
+        def review():
+            raise refused("repos/acme/agents/issues/2755/comments")
+        with mock.patch.dict(work_script.COMMANDS, {"review": review}), \
+                mock.patch.object(work_script.runtime, "set_output", lambda k, v: outputs.__setitem__(k, v)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(work_script.main(["review"]), 1)
+        self.assertEqual(outputs, {"cause": "github_allowance", "reset": "20261201T173000Z"},
+                         "publish names it, never 'the reviewer could not answer', and when GitHub said it comes back")
+
     def test_a_publish_the_limit_cut_takes_its_start_back(self):
         control = FakeGitHub()
         control.state_issue("Runs", 3, [])
 
         def finish():
             raise refused("repos/acme/app/pulls")
+        # The real `finish` clears TAKEN_BACK as it starts. This stand-in doesn't, and another test may have left it set.
         with mock.patch.dict(work_script.COMMANDS, {"finish": finish}), \
+                mock.patch.object(work_script, "TAKEN_BACK", [False]), \
                 mock.patch.object(work_script, "setup", lambda: (fx.cfg(), {"repo": "app", "issue": 7, "epoch": fx.EPOCH})), \
                 mock.patch.object(work_script.runtime, "github_from_env", lambda name, limit_wait=None: control), \
                 mock.patch.object(work_script.runtime, "now", lambda: fx.NOW), \

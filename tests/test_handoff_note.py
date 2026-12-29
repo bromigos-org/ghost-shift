@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
@@ -122,6 +122,25 @@ class Ledger(unittest.TestCase):
         self.assertEqual(handoffnote.latest(found, "app", 7, "f" * 32)["run"], 81, "an issue rewritten since has its own notes")
         self.assertIsNone(handoffnote.latest(found, "app", 9, TASK))
 
+    def test_a_ticket_rewritten_since_keeps_its_newest_note_for_a_while(self):
+        """VECTOR's narrowing rewrites the issue, so its fingerprint changes:
+        the next run still reads the ticket's newest note, told so."""
+        older = "e" * 32
+        found = handoffnote.entries([
+            ledger_comment(handoffnote.comment("app", 7, older, a_note(run=70)), at=fx.ago(days=20)),
+            ledger_comment(handoffnote.comment("app", 7, older, a_note(run=71)), at=fx.ago(days=2)),
+            ledger_comment(handoffnote.comment("app", 8, older, a_note(run=72)), at=fx.ago(days=1)),
+        ], ACTIONS_BOT)
+        note, rewritten = handoffnote.for_ticket(found, "app", 7, TASK, fx.NOW)
+        self.assertEqual((note["run"], rewritten), (71, True))
+        self.assertEqual(handoffnote.for_ticket(found, "app", 7, older, fx.NOW)[0]["run"], 71)
+        self.assertFalse(handoffnote.for_ticket(found, "app", 7, older, fx.NOW)[1], "its own wording")
+        self.assertEqual(handoffnote.for_ticket(found, "app", 7, TASK, fx.NOW + timedelta(days=11))[0]["run"], 71)
+        self.assertEqual(handoffnote.for_ticket(found, "app", 7, TASK, fx.NOW + timedelta(days=13)), (None, False), "not for ever: 14 days")
+        exact = handoffnote.entries([ledger_comment(handoffnote.comment("app", 7, older, a_note(run=73)), at=fx.ago(hours=1)),
+                                     ledger_comment(handoffnote.comment("app", 7, TASK, a_note(run=74)), at=fx.ago(hours=2))], ACTIONS_BOT)
+        self.assertEqual(handoffnote.for_ticket(exact, "app", 7, TASK, fx.NOW), (exact[0]["note"], False), "this wording's own note first")
+
     def test_a_line_whose_note_is_not_of_its_shape_is_not_read(self):
         head = handoffnote.marker("app", 7, TASK, 77)
         for data in ("not json", json.dumps(dict(a_note(), schema=2)), json.dumps(dict(a_note(), ghost={"done": "x"})), json.dumps(dict(a_note(), run=True))):
@@ -217,7 +236,8 @@ class NextRun(WorkBase):
         self.gh.branch_pulls[("app", "agent/issue-7")] = [dict(fx.pull(12, 7), state="closed", closed_at=fx.ago(hours=1))]
         text = self.prompt(dict(NEW, attempt=4, reason="restart"))
         self.assertLess(text.index("BEGIN HANDOFF FROM THE LAST RUN"), text.index("BEGIN WHAT FAILED BEFORE THE RESTART"))
-        self.assertIn("none of the commits the note speaks of is on your branch", text)
+        self.assertIn("its branch is kept, so the commits the note speaks of are on your branch", text)
+        self.assertIn("its commits are kept on your branch (nothing is deleted)", text)
         # A restart with no note still says what failed.
         self.control.comment_map.clear()
         text = self.prompt(dict(NEW, attempt=4, reason="restart"))
@@ -231,6 +251,15 @@ class NextRun(WorkBase):
             self.assertNotIn("BEGIN HANDOFF", work.build_round_prompt(fx.cfg(), dict(NEW, round=2), issue, ["Add a test."], "contract"),
                              "a round carries its own note in OUT")
             self.assertIn("BEGIN HANDOFF", work.build_round_prompt(fx.cfg(), dict(NEW, round=2, tries=2), issue, ["Add a test."], "contract"))
+
+    def test_a_run_after_a_rewrite_reads_the_note_told_it_was_for_an_earlier_wording(self):
+        self.control.state_issue("Reviews", 2, [ledger_comment(handoffnote.comment("app", 7, "e" * 32, a_note()), at=fx.ago(hours=3))])
+        text = self.prompt()
+        self.assertIn("BEGIN HANDOFF FROM THE LAST RUN", text)
+        self.assertIn("written for an earlier wording of this ticket", text)
+        self.control.comment_map.clear()
+        self.stored(a_note())
+        self.assertNotIn("earlier wording", self.prompt())
 
     def test_a_ledger_that_cannot_be_read_starts_the_run_without_a_note(self):
         from agentlib.github import GitHubError

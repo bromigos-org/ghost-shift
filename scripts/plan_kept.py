@@ -12,8 +12,8 @@ first, at most MOST_RUNS recent runs plus MOST_RECOVERY_RUNS older successful
 runs, and none started more than a day ago (the
 artifact's own life), for the newest that kept a file: its own artifact
 `plan-kept`, which only that run could upload. Only a full Plan keeps one
-(scripts/plan.py `KEPT_AFTER`); a tick that yielded to the pace has none and
-is passed over. It checks the artifact's digest against GitHub's, that the
+(scripts/plan.py `KEPT_AFTER`); a tick that yielded to the pace, or missed a
+ledger, has none and is passed over. It checks the artifact's digest against GitHub's, that the
 file is the one file it should be, the run's own, and every answer's digest
 against its body (agentlib/kept.py `Kept.load`), and writes it beside the
 plan for Plan.
@@ -94,7 +94,7 @@ def candidates(gh, cfg, branch: str, own: int, now=None) -> list:
     kept file's life, newest first."""
     now = now or runtime.now()
     runs = [r for r in gh.workflow_runs(cfg.org, cfg.control_repo, workflow=TICK_WORKFLOW) if isinstance(r.get("id"), int) and r["id"] != own]
-    ours = [r for r in runs if starts.run_checks_out(r, (TICK_WORKFLOW,), branch) and within_life(r, now)]
+    ours = [r for r in runs if starts.a_tick(r) and starts.run_checks_out(r, (TICK_WORKFLOW,), branch) and within_life(r, now)]
     return sorted(ours, key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
 
 
@@ -143,7 +143,7 @@ def fetch_with(gh, cfg, path: str, words: str) -> None:
     # The calls this step makes with the token: the repository and the runs
     # listing, then each run looked at, then the download.
     looked = []
-    branch = (gh.repo(cfg.org, cfg.control_repo) or {}).get("default_branch") or "main"
+    branch = starts.own_branch(gh, cfg.org, cfg.control_repo)
     own = runtime.run_id()
     recent = candidates(gh, cfg, branch, own)
     recovery = [run for run in recent[MOST_RUNS:] if run.get("status") == "completed" and run.get("conclusion") == "success"]

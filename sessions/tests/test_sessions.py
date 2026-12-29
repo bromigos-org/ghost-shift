@@ -38,9 +38,12 @@ REQUEST_ID = "0123456789abcdef0123456789abcdef"
 OTHER_REQUEST = "fedcba9876543210fedcba9876543210"
 OWNER, STRANGER, OUTSIDER = "uid-owner-0001", "uid-stranger-0002", "uid-example-co-0003"
 COFOUNDER, MEMBER, VIEWER = "uid-cofounder-0004", "uid-member-0005", "uid-viewer-0006"
-GHOST_IDS = ["fandroid", "koschei", "tsarina", "revolver_lynx", "vector"]
+# As the lab's chart lists them during the move (lab-infra session-store ghostIds): the cast's ids and the old roster ids it maps.
+with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ghosts", "cast.json"), encoding="utf-8") as _cast:
+    _CAST = json.load(_cast)
+GHOST_IDS = sorted({g["id"] for g in _CAST["ghosts"]} | {"fandroid", "koschei", "tsarina", "revolver_lynx"})
 TOKEN_FILES = ("writer_broker", "writer_broker_one", "writer_lead_bromigos", "writer_broker_ghosts", "writer_bridge", "reader_board", "reader_bridge",
-               "writer_publisher", "writer_connect", "introspect_key")
+               "writer_publisher", "writer_connect", "writer_rounds_bromigos", "writer_rounds_example_co", "introspect_key")
 
 
 def b64url(raw: bytes) -> str:
@@ -152,7 +155,7 @@ class IdsTest(unittest.TestCase):
 
     def test_anchors(self):
         for good in (f"lead:{REQUEST_ID}", "plane:0d6b7a3e-1f2a-4b5c-9d8e-7f6a5b4c3d2e", "github:1475073738#12", "assistant:vector",
-                     "brodec:construct/0192f0a1-2b3c-7d4e-8f90-a1b2c3d4e5f6", "claude:construct/0d6b7a3e-1f2a-4b5c-9d8e-7f6a5b4c3d2e"):
+                     "brodec:desk-1/0192f0a1-2b3c-7d4e-8f90-a1b2c3d4e5f6", "claude:desk-1/0d6b7a3e-1f2a-4b5c-9d8e-7f6a5b4c3d2e"):
             self.assertTrue(ids.valid_anchor(good), good)
         for bad in ("lead:XYZ", "github:app#12", "github:0#1", "plane:PROJ-1", "", None, "assistant:other", "github:1#2 "):
             self.assertFalse(ids.valid_anchor(bad), bad)
@@ -189,6 +192,17 @@ class ConfigTest(unittest.TestCase):
         bad({"tenants": {"a": {}}, "writers": {"w": {"profile": "relay", "token_file": "/t", "tenants": ["b"]}}})
         bad({"tenants": {"a": {}, "b": {}}, "writers": {"w": {"profile": "lead", "token_file": "/t", "tenants": ["a", "b"]}}})
         bad({"tenants": {"a": {"retention": {"index_days": 0}}}, "writers": {}})
+
+
+    def test_the_gateway_for_ones_own_computers(self):
+        data = {"tenants": {"a": {"members": [{"sub": OWNER, "role": "owner"}]}}, "writers": {}}
+        self.assertIsNone(S.parse_config(json.dumps(data)).own_gateway, "nobody is given it unless it is set")
+        good = {"url": "https://lab.example/gateway/v1", "key_file": "/own/gateway_key", "subs": [OWNER]}
+        kept = S.parse_config(json.dumps({**data, "own_gateway": good})).own_gateway
+        self.assertEqual((kept.url, kept.key_file, kept.subs), (good["url"], good["key_file"], frozenset([OWNER])))
+        for change in ({"url": "http://lab.example/v1"}, {"url": "https://lab.example/v1/"}, {"key_file": "rel/path"}, {"subs": []}, {"subs": "everyone"}, {"more": 1}):
+            with self.assertRaises(S.ConfigError, msg=str(change)):
+                S.parse_config(json.dumps({**data, "own_gateway": {**good, **change}}))
 
 
 class CheckEventTest(unittest.TestCase):
@@ -233,6 +247,21 @@ class CheckEventTest(unittest.TestCase):
         card = goaling.card_event("bromigos", "0" * 32, preview, {"repo": "agents", "number": 14}, "2026-11-29T18:00:00Z", "2026-12-06T18:00:00Z")
         event = S.check_event(card, self.tenant, self.lead)
         self.assertEqual((event.payload["category"], event.payload["eligible"]["roles"]), ("direction", ["owner"]))
+
+    def test_every_class_the_tick_holds_a_ticket_in_is_a_held_class_the_store_takes(self):
+        """A state.changed event's `held.class` is one of the tick's classes
+        (agentlib/held.py CLASSES). `needs-lane` was missing here, so every
+        card held for a lane its ticket needs was refused (2026-12-11)."""
+        from agentlib import held as heldmod
+        self.assertEqual(sorted(set(heldmod.CLASSES) - set(S.HELD_CLASSES)), [])
+        sid = ids.session_id(self.tenant.id, "github:42#7")
+        for n, cls in enumerate(("needs-lane", "queued-slots")):
+            event = fleet_event(type_="state.changed", source={"adapter": "feed", "key": f"state/{sid}/{str(n) * 64}"}, actor={"kind": "system", "id": "tick"},
+                                payload={"repo": "app", "issue": 7, "lane": "waiting", "phrase": "Not started", "plain": "Not started.",
+                                         "held": {"class": cls, "words": "its lane lacks what it needs", "who": "builder"}})
+            self.assertEqual(S.check_event(event, self.tenant, self.relay).payload["held"]["class"], cls)
+        self.refused(fleet_event(type_="state.changed", source={"adapter": "feed", "key": f"state/{sid}/{'f' * 64}"}, actor={"kind": "system", "id": "tick"},
+                                 payload={"repo": "app", "issue": 7, "lane": "waiting", "held": {"class": "no-such-class", "who": "system"}}))
 
     def test_the_digest_ignores_key_order(self):
         one = fleet_event(payload={"repo": "app", "issue": 7})
@@ -433,7 +462,8 @@ class DatabaseCase(unittest.TestCase):
             conn.close()
         cls.pool = S.Pool(cls.connect)
         cls.store = S.Store(cls.config, cls.pool, log=lambda **f: cls.logs.append(f))
-        cls.notifier = S.Notifier(cls.connect, log=lambda **f: cls.logs.append(f))
+        cls.store.screens.keep = 0      # a test reads right after it wrote, often past the ports (test_shared_screens.py tests the keeping)
+        cls.notifier = S.Notifier(cls.connect, log=lambda **f: cls.logs.append(f), changed=cls.store.screens.changed)
         threading.Thread(target=cls.notifier.run, daemon=True).start()
         cls.jwks = S.Jwks(lambda: KEYS.jwks, 3600, 86400, 30)
         cls.writer = S.WriterPort(cls.store, cls.config, log=lambda **f: cls.logs.append(f))
@@ -468,15 +498,17 @@ class DatabaseCase(unittest.TestCase):
         return answer[0], answer[1]
 
 
-# The schema version the store migrates to: the newest migration's number.
-# MigrationFiles checks it is, and that the image smoke step pins the same.
-SCHEMA_VERSION = 79
+# The schema version the store migrates to: the newest migration's number,
+# read from the files. It was a pinned number here and in sessions.yml, so
+# every new migration needed an edit to two files no ghost may change
+#. AppendTest checks that migrate() really reaches it.
+SCHEMA_VERSION = max(int(n[:3]) for n in os.listdir(S.MIGRATIONS) if re.fullmatch(r"[0-9]{3}_[a-z0-9_]{1,60}\.sql", n))
 
 
 class MigrationFiles(unittest.TestCase):
     """Two migrations with one number clash in the merge queue, not here:
-    each file has its own number, the newest is SCHEMA_VERSION, and the
-    image's smoke step (sessions.yml) pins that version. No database."""
+    each file has its own number, and the image's smoke step (sessions.yml)
+    reads the newest from the files instead of pinning one. No database."""
 
     def test_each_number_once_and_the_newest_pinned(self):
         names = sorted(n for n in os.listdir(S.MIGRATIONS) if n.endswith(".sql"))
@@ -484,13 +516,16 @@ class MigrationFiles(unittest.TestCase):
             self.assertRegex(name, r"^[0-9]{3}_[a-z0-9_]{1,60}\.sql$", "a name migrate() reads")
         numbers = [int(n[:3]) for n in names]
         shared = sorted({n for n in numbers if numbers.count(n) > 1})
-        self.assertEqual(shared, [], "migrations sharing a number: renumber the newer one, after reserving in /tmp/example-workspace/build/MIGRATIONS.md")
-        self.assertEqual(max(numbers), SCHEMA_VERSION, "the newest migration is the pinned schema version")
+        self.assertEqual(shared, [], "migrations sharing a number: renumber the newer one, after reserving in the team's list of reserved migration numbers")
+        self.assertEqual(max(numbers), SCHEMA_VERSION, "the newest migration is the schema version")
         workflow = os.path.join(os.path.dirname(S.__file__), "..", ".github", "workflows", "sessions.yml")
         if os.path.exists(workflow):
             with open(workflow, encoding="utf-8") as handle:
-                pins = {int(n) for n in re.findall(r'"status":"ok",(?:"database":"ok",)?"schema":([0-9]+)', handle.read())}
-            self.assertEqual(pins, {SCHEMA_VERSION}, "the image smoke step pins the same version")
+                text = handle.read()
+            pins = re.findall(r'"status":"ok",(?:"database":"ok",)?"schema":([0-9]+)', text)
+            self.assertEqual(pins, [], "the image smoke step pins no schema number: it reads the newest migration's")
+            self.assertIn("ls sessions/migrations", text, "the image smoke step reads the schema from the migration files")
+            self.assertIn('\\"schema\\":$schema,', text, "the readiness check compares against that schema")
 
 
 class AppendTest(DatabaseCase):

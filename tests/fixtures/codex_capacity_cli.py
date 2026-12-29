@@ -22,6 +22,11 @@ def emit(value: dict) -> None:
     print(json.dumps(value), flush=True)
 
 
+if mode == "lost_session" and args[1:2] == ["fork"]:
+    # Codex 0.180.0 on a fork whose parent's file is not there: this on stderr, nothing on stdout.
+    print("Error: thread/fork: thread/fork failed: invalid paginated history lineage: missing source rollout (code -32600)", file=sys.stderr)
+    sys.exit(1)
+
 emit({"type": "thread.started", "thread_id": "12345678-1234-1234-1234-123456789abc"})
 emit({"type": "turn.started"})
 if model == "gpt-6.2-sol" or mode == "all_capacity":

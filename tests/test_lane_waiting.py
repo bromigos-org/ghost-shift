@@ -55,6 +55,16 @@ class Events(unittest.TestCase):
         later = sessions.keeper_waiting_event(CTX, WAITING, {"readied": ["ACME-253"], "closed": []}, "2026-12-01T05:10:00Z", "2026-11-30")
         self.assertNotEqual(later[0]["source"]["key"], event["source"]["key"], "a later tick's reading is its own event")
 
+    def test_a_verified_line_goes_as_a_line_code_checks_and_the_store_takes_it(self):
+        """ticket 415: `waits-on: verified lab-infra#<n>` is a line code checks, as
+        `pr` is; the store names no `verified`, so it goes as `pr` with its own words."""
+        waiting = [{"ref": "ACME-70", "created_at": "2026-12-01T00:00:00Z", "waits": ["verified"], "lines": ["verified lab-infra#704"]}]
+        (event,) = sessions.keeper_waiting_event(CTX, waiting, {}, "2026-12-01T05:00:00Z", "2026-11-30")
+        self.assertEqual(event["payload"]["items"][0]["kind"], "pr")
+        self.assertEqual(event["payload"]["items"][0]["line"], "verified lab-infra#704")
+        tenant, writer = relay()
+        store.check_event(event, tenant, writer)
+
     def test_one_key_is_one_content_for_the_store(self):
         """The store's digest of an event holds its time (sessions/sessions.py
         `check_event`). The key once left the time out, and every later tick's

@@ -7,6 +7,7 @@ The database tests need a Postgres (SESSIONS_TEST_DSN)."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
@@ -75,10 +76,10 @@ class Checks(unittest.TestCase):
         self.assertTrue(set(S.AGENT_REACTIONS) <= set(S.REACTIONS))
 
     def test_names_never_ids(self):
-        # The public roster's callsign when it has one ("DYNAMO", as written there), else the id in words.
-        index = {g["id"]: g["callsign"] for g in json.load(open(os.path.join(os.path.dirname(os.path.dirname(HERE)), "ghosts", "public-index.json")))["ghosts"]}
-        self.assertEqual(S.ghost_name("dynamo"), index["dynamo"])
-        self.assertEqual(S.ghost_name("revolver_lynx"), index.get("revolver_lynx", "Revolver Lynx"))
+        # The cast's "Job · Name"; an old roster id reads as its role's ghost; else the id in words, never "a ghost".
+        index = {g["id"]: g["display"] for g in json.load(open(os.path.join(os.path.dirname(os.path.dirname(HERE)), "ghosts", "cast.json")))["ghosts"]}
+        self.assertEqual(S.ghost_name("builder"), index["builder"])
+        self.assertEqual(S.ghost_name("reviewer"), index["reviewer"])
         self.assertEqual(S.ghost_name("not_on_the_roster"), "Not On The Roster")
         self.assertEqual(S.job_name("founders-brief"), "Founders brief")
 
@@ -108,7 +109,7 @@ class ChannelsTest(T.DatabaseCase):
             status, answer = cls.post(cls, [fleet_event(key=f"{n}/1", anchor=anchor, kind=kind)])
             assert status == 200, answer
         status, answer = cls.post(cls, [fleet_event(type_="ghost.assigned", key="9300/2", anchor=cls.ghost_anchor,
-                                                    payload={"repo": "app", "issue": 7, "id": "fandroid", "roster": "public", "assigned_by": "rotation",
+                                                    payload={"repo": "app", "issue": 7, "id": "builder", "roster": "public", "assigned_by": "rotation",
                                                              "identity_version": "a" * 40})])
         assert status == 200, answer
         # A members' page to attach, and an owners' one.
@@ -151,21 +152,25 @@ class ChannelsTest(T.DatabaseCase):
         return self.store.events(self.bromigos, session, 0, 500)["events"]
 
     def test_a_member_messages_a_line_with_links_to_a_ghost_and_the_lead_answers(self):
-        status, sent = self.message(1, {"kind": "line", "line": LINE}, sub=MEMBER, to="fandroid",
+        status, sent = self.message(1, {"kind": "line", "line": LINE}, sub=MEMBER, to="builder",
                                     links=["https://example.org/spec", "https://example.org/spec"])
         self.assertEqual((status, sent["status"]), (202, "queued"), sent)
         # The line's own session: kind line, titled with the line's name, the event without words or links.
         given = [e for e in self.events(f"line:{LINE}") if e["type"] == "direction.given"]
         self.assertEqual(given[-1]["payload"]["target"], {"kind": "line", "ref": LINE})
-        self.assertEqual(given[-1]["payload"]["to"], "fandroid")
+        self.assertEqual(given[-1]["payload"]["to"], "builder")
         self.assertNotIn("Can we ship", json.dumps(given[-1]))
         self.assertNotIn("example.org", json.dumps(given[-1]))
         # The lead reads it with where it went, to whom, its links and who sent it in words.
         status, page = self.writer.handle("GET", "/v1/directions?after=0&limit=500", {"authorization": f"Bearer {self.tokens['writer_lead_bromigos']}",
                                                                                          "session-tenant": "bromigos"}, "192.0.2.5", b"")[:2]
         mine = [d for d in page["directions"] if d["direction_id"] == sent["direction_id"]][0]
-        self.assertEqual((mine["target"], mine["to"], mine["links"]), ({"kind": "line", "ref": LINE}, "fandroid", ["https://example.org/spec"]))
+        self.assertEqual((mine["target"], mine["to"], mine["links"]), ({"kind": "line", "ref": LINE}, "builder", ["https://example.org/spec"]))
         self.assertEqual(mine["receipt"]["role"], "member")
+        # Sent by VECTOR's seat or not is the account's, as the configuration has it (docs/lead.md, "Who proposed it").
+        self.assertNotIn("from_seat", mine)
+        seated = dataclasses.replace(self.bromigos, coordinators=(MEMBER,))
+        self.assertIs([d for d in self.store.lead_directions(seated, 0, 500)["directions"] if d["direction_id"] == sent["direction_id"]][0]["from_seat"], True)
         # The lead answers with what it did; the line's session hears it, without the words.
         status, answered = self.lead(f"/v1/directions/{sent['direction_id']}/answer",
                                      {"key": "a1", "text": "Yes: filed it on this line.", "did": {"kind": "ticket", "ref": "ACME-12", "title": "Ship the symbols"}})
@@ -177,18 +182,18 @@ class ChannelsTest(T.DatabaseCase):
         status, read = self.read(f"line={LINE}", sub=MEMBER)
         self.assertEqual(status, 200, read)
         item = [i for i in read["items"] if i["id"] == sent["direction_id"]][0]
-        self.assertEqual((item["kind"], item["author"]["kind"], item["to"], item["state"]), ("message", "person", {"kind": "ghost", "name": S.ghost_name("fandroid")},
+        self.assertEqual((item["kind"], item["author"]["kind"], item["to"], item["state"]), ("message", "person", {"kind": "ghost", "name": S.ghost_name("builder")},
                                                                                           "answered"))
         self.assertNotIn("sub", json.dumps(item["author"]))
         self.assertEqual(item["answers"][0]["author"], {"kind": "vector", "name": "VECTOR"})
         self.assertEqual(item["answers"][0]["did"]["kind"], "ticket")
 
     def test_the_named_ghost_answers_through_its_grant_and_no_other_does(self):
-        status, sent = self.message(2, {"kind": "company"}, to="fandroid")
+        status, sent = self.message(2, {"kind": "company"}, to="builder")
         self.assertEqual(status, 202, sent)
         status, answer = self.grant(f"/v1/ghost/directions/{sent['direction_id']}/answer", {"key": "g1", "text": "On it."}, self.ghost_anchor, "ghost")
         self.assertEqual((status, answer.get("status")), (200, "answered"), answer)
-        status, other = self.message(3, {"kind": "company"}, to="koschei")
+        status, other = self.message(3, {"kind": "company"}, to="designer")
         self.assertEqual(self.grant(f"/v1/ghost/directions/{other['direction_id']}/answer", {"key": "g2", "text": "Mine?"}, self.ghost_anchor, "ghost")[0],
                          403, "only the ghost a message names")
         self.assertEqual(self.grant(f"/v1/ghost/directions/{other['direction_id']}/answer", {"key": "g3", "text": "x"}, self.job_anchor, "job")[0], 400,
@@ -218,7 +223,34 @@ class ChannelsTest(T.DatabaseCase):
         self.assertEqual(post["attachments"], [{"kind": "page", "page_id": self.page, "title": "Overnight", "version": 1}])
         status, line = self.read(f"line={LINE}")
         authors = {i["author"]["kind"]: i["author"]["name"] for i in line["items"] if i["kind"] == "post"}
-        self.assertEqual((authors.get("ghost"), authors.get("vector")), (S.ghost_name("fandroid"), "VECTOR"))
+        self.assertEqual((authors.get("ghost"), authors.get("vector")), (S.ghost_name("builder"), "VECTOR"))
+
+    def test_an_old_post_reads_with_the_new_ghosts_and_no_old_callsign(self):
+        """The 2381 posts written before the cast (docs/ghosts.md, "Moving to the
+        cast"): stored as written, by an old roster id with old callsigns in its
+        words; read, every author, mention and tag is the new ghost."""
+        status, posted = self.grant("/v1/ghost/post", {"key": "old-2381", "target": {"kind": "line", "line": LINE}, "text": "x"},
+                                    self.ghost_anchor, "ghost")
+        self.assertEqual(status, 200, posted)
+        old = "@FANDROID I narrowed control#1286 to the parser fix. @Governor Voss approved control#1136, low risk. Revolver Lynx on the shift."
+        with self.store.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, self.bromigos.id)
+            conn.execute("UPDATE line_post SET by_id = 'fandroid', text = %s WHERE tenant_id = %s AND id = %s", (old, self.bromigos.id, posted["post_id"]))
+        status, line = self.read(f"line={LINE}")
+        (post,) = [i for i in line["items"] if i["id"] == posted["post_id"]]
+        self.assertEqual(post["author"], {"kind": "ghost", "name": S.ghost_name("builder")})
+        self.assertTrue(post["text"].startswith(f"@{S.ghost_name('builder')} I narrowed control#1286"), post["text"])
+        with open(os.path.join(os.path.dirname(os.path.dirname(HERE)), "ghosts", "legacy-callsigns.json"), encoding="utf-8") as handle:
+            old_names = json.load(handle)["callsigns"]
+        shown = json.dumps(line, ensure_ascii=False)
+        for name in old_names:
+            if " " in name or name.isupper():   # the unmistakable ones; "Sage" or "Lynx" may be a plain word
+                self.assertNotIn(name, shown)
+        self.assertNotIn("fandroid", shown)
+        with self.store.pool.connection() as conn, conn.transaction():
+            S.as_tenant(conn, self.bromigos.id)
+            kept = conn.execute("SELECT by_id, text FROM line_post WHERE tenant_id = %s AND id = %s", (self.bromigos.id, posted["post_id"])).fetchone()
+        self.assertEqual(kept, ("fandroid", old), "the stored history stays as written")
 
     def test_a_post_with_the_same_words_as_the_authors_last_is_not_posted_again(self):
         first = {"key": "brief-2026-12-03", "target": {"kind": "company"}, "text": "No call today: the brief.", "unless_same": True}

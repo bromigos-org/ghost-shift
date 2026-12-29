@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-__all__ = ["compute", "render", "ghost_work", "FILE", "MAX_PER_LIST"]
+from . import letthrough
+
+__all__ = ["compute", "render", "ghost_work", "cycles", "FILE", "MAX_PER_LIST"]
 
 FILE = "_week.json"
 MAX_PER_LIST = 25        # links rendered per list in the digest
-MAX_KEPT = 200           # kept in _week.json: every one of them is a source a line may cite
+MAX_KEPT = 200           # kept in _week.json (beside its true count): every one of them is a source a line may cite
 
 
 def _time(value) -> datetime | None:
@@ -44,24 +46,31 @@ def compute(repos: dict, now: datetime, days: int, bot_login: str, closed_key: s
         moment = _time(value)
         return moment is not None and since <= moment <= now + timedelta(minutes=5)
 
-    def entry(item: dict, repo: str = "") -> dict:
-        return {"number": item.get("number"), "title": str(item.get("title") or "")[:200], "url": item.get("url"),
-                "agent": (repo, item.get("number")) in ghosts}
+    def entry(item: dict, repo: str = "", when: str = "") -> dict:
+        # With its own time (`merged_at`, `closed_at`, `created_at`): "since <a call>" is then exact, by time, not a date.
+        out = {"number": item.get("number"), "title": str(item.get("title") or "")[:200], "url": item.get("url"),
+               "agent": (repo, item.get("number")) in ghosts}
+        moment = _time(item.get(when)) if when else None
+        if moment is not None:
+            out[when] = moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return out
 
     out = []
     for name, data in sorted(repos.items()):
         closed = data.get(closed_key) or []
-        merged = [entry(i, name) for i in closed if "merged_at" in i and i.get("merged_at") and inside(i["merged_at"])]
-        done = [entry(i) for i in closed if "merged_at" not in i and "draft" not in i and inside(i.get("closed_at"))]
-        problems = [entry(i) for i in data.get("open_issues") or [] if inside(i.get("created_at"))]
+        merged = [entry(i, name, "merged_at") for i in closed if "merged_at" in i and i.get("merged_at") and inside(i["merged_at"])]
+        done = [entry(i, when="closed_at") for i in closed if "merged_at" not in i and "draft" not in i and inside(i.get("closed_at"))]
+        problems = [entry(i, when="created_at") for i in data.get("open_issues") or [] if inside(i.get("created_at"))]
         releases = [{"name": str(r.get("name") or r.get("tag") or "")[:100], "url": r.get("url")} for r in data.get("releases") or []
                     if isinstance(r, dict) and inside(r.get("published_at"))]
         if merged or done or problems or releases:
-            out.append({"repo": name, "merged": merged[:MAX_KEPT], "merged_count": len(merged), "closed_issues": done[:MAX_KEPT],
+            out.append({"repo": name, "merged": merged[:MAX_KEPT], "merged_count": len(merged),
+                        "merged_by_ghosts": sum(1 for i in merged if i["agent"]), "closed_issues": done[:MAX_KEPT],
                         "closed_issue_count": len(done), "open_problems": problems[:MAX_KEPT], "open_problem_count": len(problems),
                         "releases": releases[:20]})
-    return {"since": since.strftime("%Y-%m-%d"), "until": now.strftime("%Y-%m-%d"), "days": days, "repos": out,
-            "totals": {"merged": sum(r["merged_count"] for r in out), "merged_by_ghosts": sum(1 for r in out for i in r["merged"] if i["agent"]),
+    return {"since": since.strftime("%Y-%m-%d"), "until": now.strftime("%Y-%m-%d"), "days": days,
+            "since_at": since.strftime("%Y-%m-%dT%H:%M:%SZ"), "until_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "repos": out,
+            "totals": {"merged": sum(r["merged_count"] for r in out), "merged_by_ghosts": sum(r["merged_by_ghosts"] for r in out),
                        "closed_issues": sum(r["closed_issue_count"] for r in out), "open_problems": sum(r["open_problem_count"] for r in out)}}
 
 
@@ -81,6 +90,38 @@ def ghost_work(run_entries: list, pulls_by_repo: dict, issue_from_branch) -> set
     return out
 
 
+def cycles(snapshot) -> list[dict] | None:
+    """This week's cycle of each project, as the tracker counts it (the
+    snapshot's catalog, agentlib/trackercatalog.py): {project, name, done,
+    total}, the projects in order; a current cycle without counts has None
+    for both. None when there is no snapshot (the job read no tracker)."""
+    if not isinstance(snapshot, dict):
+        return None
+    out = []
+    for tracker in snapshot.get("trackers") or []:
+        for project in (tracker or {}).get("projects") or []:
+            if not isinstance(project, dict):
+                continue
+            for cycle in (project.get("catalog") or {}).get("cycles") or []:
+                if isinstance(cycle, dict) and cycle.get("when") == "current":
+                    out.append({"project": str(project.get("identifier") or project.get("key") or "")[:20], "name": str(cycle.get("name") or "")[:80],
+                                "done": cycle.get("done"), "total": cycle.get("total")})
+    return out
+
+
+def cycle_line(listed) -> str:
+    """The recap's line on this week's cycle: "This week's cycle: ACME
+    (Week of 2026-12-07) 5 of 12 done", or that there is none; '' when the
+    job read no tracker."""
+    if listed is None:
+        return ""
+    if not listed:
+        return "This week's cycle: none current in the tracker."
+    parts = [f"{c['project']} ({c['name']}) " + (f"{c['done']} of {c['total']} done" if isinstance(c.get("done"), int) and isinstance(c.get("total"), int)
+                                                 else "progress not counted") for c in listed]
+    return "This week's cycle: " + "; ".join(parts) + "."
+
+
 def render(week: dict) -> str:
     """The lists of links, as computed, for under the model's summary."""
     def line(item: dict) -> str:
@@ -91,6 +132,11 @@ def render(week: dict) -> str:
              f"{week['totals']['merged']} pull request(s) merged: {week['totals']['merged_by_ghosts']} by ghosts · "
              f"{week['totals']['merged'] - week['totals']['merged_by_ghosts']} by people and their sessions; "
              f"{week['totals']['closed_issues']} issue(s) closed, {week['totals']['open_problems']} new issue(s) still open.", ""]
+    said = cycle_line(week.get("cycles"))
+    if said:
+        lines[-1:-1] = [said]
+    if week.get("let_through"):
+        lines += [*letthrough.render(week["let_through"]), ""]
     for repo in week["repos"]:
         lines.append(f"### {repo['repo']}")
         if repo["merged"]:

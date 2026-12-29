@@ -41,7 +41,7 @@ class FakeGitHub:
             return 200, {}, json.dumps({"id": 4242}).encode()
         if method == "POST" and path == "/app/installations/4242/access_tokens":
             return 201, {}, json.dumps({"token": TOKEN, "expires_at": "2026-12-03T19:00:00Z"}).encode()
-        if method == "POST" and path == f"/repos/{REPO}/actions/workflows/desk.yml/dispatches":
+        if method == "POST" and path in (f"/repos/{REPO}/actions/workflows/{w}/dispatches" for w in ("desk.yml", "desk-prepare.yml")):
             return self.dispatch, {}, b"" if self.dispatch == 204 else b'{"message":"no"}'
         return 404, {}, b"{}"
 
@@ -105,6 +105,23 @@ class Starter(unittest.TestCase):
         self.assertEqual(self.relay.said[-1][1]["state"], "done")
         self.assertNotIn(TOKEN, json.dumps(self.lines))
         self.assertNotIn("A" * 86, json.dumps(self.lines), "never the signature in a line")
+
+    def test_a_sign_in_start_dispatches_the_desk_in_sign_in_mode(self):
+        """`bromigos desk sign-in`: the record's mode becomes the run's input; a call's start names none."""
+        rec = record(mode="sign_in")
+        del rec["date"]
+        self.queue(rec=rec)
+        self.assertEqual(self.starter.once("example"), ["dispatched"])
+        (call,) = self.github.dispatches()
+        self.assertEqual((call[3]["inputs"]["mode"], call[3]["inputs"]["date"]), ("sign-in", ""))
+        self.assertIn("for its seat's sign-in: this is the desk that starts for each call", self.relay.said[-1][1]["line"])
+        self.assertLessEqual(len(self.relay.said[-1][1]["line"]), 200)
+        self.queue()
+        self.starter.once("example")
+        self.assertNotIn("mode", self.github.dispatches()[-1][3]["inputs"])
+        for bad in (record(mode="seat"), record(action="stop", mode="sign_in")):
+            self.queue(action=bad["action"], rec=bad)
+            self.assertEqual(self.starter.once("example"), ["refused"], bad)
 
     def test_a_start_not_spent_in_its_time_is_never_spent(self):
         self.queue()
@@ -172,6 +189,65 @@ class Starter(unittest.TestCase):
         self.queue("stop")
         self.assertEqual(self.starter.once("example"), ["refused"])
         self.assertEqual(self.github.dispatches(), [], "a stop never dispatches")
+
+    def test_a_start_whose_run_failed_before_its_ticket_is_refused_with_the_runs_error(self):
+        """2026-12-09, run 48357204002: the prepare job refused a sign-in 20 s in; `bromigos desk sign-in` waited on and the
+        store kept "another start or stop is being carried out" for ten minutes. The broker reads the run and refuses the request."""
+        runs, jobs, notes = [], [], []
+        real = self.github.__call__
+
+        def github(method, url, headers, body, timeout):
+            path = url.replace("https://api.github.com", "")
+            if method == "GET" and path.startswith(f"/repos/{REPO}/actions/workflows/desk.yml/runs?"):
+                self.github.calls.append((method, path, "", None))
+                return 200, {}, json.dumps({"workflow_runs": runs}).encode()
+            if method == "GET" and path.startswith(f"/repos/{REPO}/actions/runs/77/jobs"):
+                return 200, {}, json.dumps({"jobs": jobs}).encode()
+            if method == "GET" and path.startswith(f"/repos/{REPO}/check-runs/88/annotations"):
+                return 200, {}, json.dumps(notes).encode()
+            return real(method, url, headers, body, timeout)
+
+        self.starter.send = github
+        rec = record(mode="sign_in")
+        del rec["date"]
+        self.queue(rec=rec)
+        self.assertEqual(self.starter.once("example"), ["dispatched"])
+        self.relay.pending = []
+        reads = lambda: [c for c in self.github.calls if "/desk.yml/runs?" in c[1]]  # noqa: E731
+        self.assertEqual(reads(), [], "not read in the pass that dispatched")
+        at = deskstarter._iso(NOW + 2)
+        self.now += deskstarter.WATCH_SECONDS
+        runs[:] = [{"id": 76, "display_title": "desk 2026-12-03", "created_at": at, "status": "completed", "conclusion": "failure"},
+                   {"id": 77, "display_title": "desk sign-in", "created_at": at, "status": "in_progress", "conclusion": None}]
+        self.assertEqual(self.starter.watch("example"), [], "still running; another kind of run's failure is not this start's")
+        self.assertIn("event=workflow_dispatch", reads()[-1][1])
+        runs[1].update(status="completed", conclusion="failure")
+        jobs[:] = [{"id": 88, "name": "Prepare the call", "conclusion": "failure",
+                    "steps": [{"name": "The call, its page and what earlier calls left", "conclusion": "failure"}]}]
+        notes[:] = [{"annotation_level": "failure", "message": "bromigos-lab-events[bot] may start VECTOR's desk only for an owner's start "
+                                                              "from the app, and its request is another company's."},
+                    {"annotation_level": "failure", "message": "Process completed with exit code 1."}]
+        self.assertEqual(self.starter.watch("example"), [], "read at most every WATCH_SECONDS")
+        self.now += deskstarter.WATCH_SECONDS
+        self.assertEqual(self.starter.watch("example"), [RID])
+        self.assertEqual(self.relay.said[-1], (RID, {"schema": 1, "state": "refused", "line":
+                         "VECTOR's desk didn't start: its run failed in Prepare the call: bromigos-lab-events[bot] may start VECTOR's desk "
+                         "only for an owner's start from the app, and its request is another company's."}))
+        self.assertLessEqual(len(self.relay.said[-1][1]["line"]), 200)
+        self.assertFalse(self.starter.consume("example", RID), "a refused start has no ticket")
+        self.now += deskstarter.WATCH_SECONDS
+        n = len(reads())
+        self.assertEqual(self.starter.watch("example"), [])
+        self.assertEqual(len(reads()), n, "watched no more")
+
+    def test_a_start_whose_ticket_was_spent_is_watched_no_more(self):
+        self.queue()
+        self.starter.once("example")
+        self.assertTrue(self.starter.consume("example", RID))
+        self.now += deskstarter.WATCH_SECONDS * 3
+        self.assertEqual(self.starter.watch("example"), [])
+        self.assertEqual([c for c in self.github.calls if "/desk.yml/runs?" in c[1]], [])
+        self.assertEqual(self.starter.watched, {})
 
 
 class Switch(unittest.TestCase):

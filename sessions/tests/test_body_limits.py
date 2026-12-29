@@ -22,17 +22,22 @@ The other ports' POST routes (the readers' port) are held the same way.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
 import sys
 import threading
 import unittest
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import sessions as S  # noqa: E402
+import companyfiles  # noqa: E402
+import meetingrequests  # noqa: E402
 import pages  # noqa: E402
+import runwords  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
 import broker as B  # noqa: E402  (standard library only)
@@ -55,7 +60,24 @@ def path_of(route: str) -> str:
     for prefix, tag in kind.items():
         if route.startswith(prefix):
             return route.replace("{id}", tag + ID)
+    if route.startswith("/v1/seat/reads/"):
+        return route.replace("{id}", "srd_" + "0a" * 12)      # the coordinator's seat's reads: their own id (seatqueue.py)
+    if route.startswith("/v1/seat/writes/"):
+        return route.replace("{id}", "stw_" + "0a" * 12)      # VECTOR's seat's tracker writes: their own id (seattracker.py)
+    if route.startswith("/v1/vector/asks/"):
+        return route.replace("{id}", "vra_" + "0a" * 12)      # an ask of VECTOR's own rounds (rounds.py)
+    if route.startswith("/v1/calendar/requests/"):
+        return route.replace("{id}", "mtr_" + "0a" * 12)      # an owner's ask for a meeting (meetingrequests.py)
     return route.replace("{id}", "42")
+
+
+ADDRESS = "a" * 64 + "@" + ".".join(["d" * 63] * 6)       # the longest address the meeting asks take
+LAB = {"accounts": [{"connection": "google." + "c" * 31, "address": ADDRESS, "marked": False}] * 10, "act": False, "outside": False, "seat": ADDRESS,
+       "time_zone": "z" * 64, "own_domains": [ADDRESS[65:]] * 10, "own_addresses": [ADDRESS] * 10, "people": [{"name": EMOJI * 80, "address": ADDRESS}] * 20}
+AT = "2026-12-02T10:00:00+00:00"
+MEETING_STATES = [{"schema": 1, "state": "done", "line": EMOJI * 200, "result": result} for result in (
+    {"slots": [{"start": AT, "end": AT}] * 20, "time_zone": "z" * 64},
+    {"url": "https://calendar.google.com/" + "x" * 1000, "meet": "https://meet.google.com/abc-defg-hij", "people": 100, "seat": False, "guests_waiting": 20})]
 
 
 class Probe:
@@ -162,8 +184,10 @@ class ThroughTheListener(unittest.TestCase):
         post = {"schema": 1, "key": "k" * 64, "target": {"kind": "line", "line": "L" * 64}, "text": EMOJI * S.MAX_POST_CHARS,
                 "attachments": [{"kind": "page", "page": page}] * S.MAX_ATTACHMENTS, "reply_to": "dir_" + ID, "unless_same": True}
         answer = {"schema": 1, "key": "k" * 64, "text": EMOJI * S.MAX_ANSWER_CHARS, "did": {"kind": "ticket", "ref": "r" * 120, "title": EMOJI * 200}}
+        words = {"schema": 1, "open": {"repo": "r" * 100, "ticket": 2 ** 31 - 1, "facts": {name: False for name in runwords.FACTS},
+                                       "powers": list(runwords.POWERS), "took_up": [f"{10 ** 18 - 1}.999"] * runwords.MAX_TOOK_UP}}
         largest = {
-            "/v1/posts": post, "/v1/ghost/post": post,
+            "/v1/posts": post, "/v1/ghost/post": post, "/v1/ghost/words": words,
             "/v1/directions/{id}/answer": answer, "/v1/ghost/directions/{id}/answer": answer,
             "/v1/ghost/page/comment": {"page": page, "body": EMOJI * pages.MAX_COMMENT, "parent": 1000, "widget": "w" * 60},
             "/v1/ghost/page/item": {"page": page, "title": EMOJI * 200},
@@ -174,8 +198,20 @@ class ThroughTheListener(unittest.TestCase):
             "/v1/ghost/page/live": {"page": page, "keep": {"occasion": "call", "label": EMOJI * 120}},
             "/v1/choices/{id}/outcome": {"state": "done", "line": EMOJI * 200, "url": "https://github.com/" + "o" * 200},
             "/v1/purpose": {"session_id": "ses_" + ID, "source_seq": 10 ** 9, "goal": EMOJI * 200, "state": EMOJI * 200, "stage": "s" * 40},
+            "/v1/relay/answer": {"schema": 1, "tenant": "t" * 63, "on_behalf_of": "s" * 128, "request_id": "req_" + ID, "version": 10 ** 6, "choice": "c" * 24,
+                                 "choices": ["c" * 24] * 5, "answer_key": "a" * 32, "via": "phone", "device": "d" * 64, "note": EMOJI * S.MAX_ANSWER_NOTE,
+                                 "evidence": {"room": "r" * 255, "event_id": "e" * 255}},
+            "/v1/yeses/use": {"schema": 1, "what": "gateway:" + "a" * 100, "by": "schedule:" + "j" * 100, "task": "t" * 100, "says": EMOJI * 200,
+                              "asks": "money", "yes": "yes_" + ID, "refused": True},
             "/v1/learn/predictions": {"card_key": "c" * 120, "choice": "x" * 40, "why": EMOJI * 300},
+            "/v1/documents/thumbs/keep": {"schema": 1, "thumbs": [
+                {"account": "a" * 31, "id": "f" * 200, "digest": "0" * 64, "content_type": "image/jpeg",
+                 "data": base64.b64encode(b"x" * companyfiles.THUMB_MAX_BYTES).decode()}] * companyfiles.MAX_THUMBS_A_POST},
         }
+        self.assertTrue(meetingrequests.check_lab(LAB))
+        self.assertTrue(meetingrequests._slots_ok(MEETING_STATES[0]["result"]) and meetingrequests._made_ok(MEETING_STATES[1]["result"]))
+        largest["/v1/calendar/requests/take"] = {"schema": 1, "lab": LAB}
+        largest["/v1/calendar/requests/{id}/state"] = max(MEETING_STATES, key=lambda body: len(wire(body)))
         self.assertEqual(set(largest) - post_routes(), set())
         for route, body in largest.items():
             size = len(wire(body))
@@ -185,6 +221,7 @@ class ThroughTheListener(unittest.TestCase):
         # The checks themselves take those bodies: the text routes' figures are theirs, not guesses.
         self.assertIsNotNone(S.check_post(post))
         self.assertIsNotNone(S.check_answer(answer))
+        self.assertIsNotNone(runwords.check(words))
 
 
 class TheReadersPort(unittest.TestCase):
@@ -194,12 +231,20 @@ class TheReadersPort(unittest.TestCase):
         port = S.ReaderPort.__new__(S.ReaderPort)
         listener = Listener(port)
         self.addCleanup(listener.close)
-        for path in ("/v1/t/acme/own/append", "/v1/t/acme/pages", "/v1/t/acme/sessions/ses_x/messages", "/v1/t/acme/sessions/ses_x/editions",
-                     "/v1/t/acme/direction", "/v1/t/acme/emoji", "/v1/t/acme/emoji-packs", "/v1/t/acme/feedback"):
+        for path in ("/v1/t/acme/own/append", "/v1/t/acme/own/transcript", "/v1/t/acme/pages", "/v1/t/acme/sessions/ses_x/messages", "/v1/t/acme/sessions/ses_x/editions",
+                     "/v1/t/acme/direction", "/v1/t/acme/requests/Q-1/answer", "/v1/t/acme/emoji", "/v1/t/acme/emoji-packs", "/v1/t/acme/feedback",
+                     "/v1/t/acme/calendar/requests"):
             limit = port.body_limit("POST", path)
             with self.subTest(path=path, limit=limit):
                 self.assertEqual(listener.post(path, limit), 200)
                 self.assertEqual(listener.post(path, limit + 1), 413)
+
+    def test_the_largest_ask_for_a_meeting_fits(self):
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        ask = {"schema": 1, "key": "0" * 32, "kind": "meeting", "account": ADDRESS, "title": EMOJI * 200, "start": AT, "minutes": 480,
+               "guests": [ADDRESS] * meetingrequests.MAX_GUESTS}
+        self.assertIsNone(meetingrequests.check_ask(ask, now))
+        self.assertLessEqual(len(wire(ask)), S.ReaderPort.__new__(S.ReaderPort).body_limit("POST", "/v1/t/acme/calendar/requests"))
 
 
 if __name__ == "__main__":

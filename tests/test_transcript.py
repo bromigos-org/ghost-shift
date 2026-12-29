@@ -281,5 +281,22 @@ class Switch(unittest.TestCase):
         self.assertEqual(ctx.capabilities("app", 1, True)["transcript"]["state"], "unavailable", "runs before transcripts have none")
 
 
+
+
+class ErrorAnnotation(unittest.TestCase):
+    """The tick's Plan and Act write one `::error::` line for an error they
+    did not expect, which the broker's tick keeper reads from the failed
+    job's annotations (broker/tickkeeper.py, 2026-12-07)."""
+
+    def test_type_and_first_line_scrubbed_one_line(self):
+        self.assertEqual(scrub.error_annotation("Plan", KeyError("https://api.github.com/repos/o/r/issues/705/comments?per_page=100")),
+                         "::error title=Plan::KeyError: 'https://api.github.com/repos/o/r/issues/705/comments?per_page=100'")
+        line = scrub.error_annotation("Act", RuntimeError("token ghp_" + "a" * 36 + " refused\nsecond line 100%"))
+        self.assertNotIn("ghp_", line)
+        self.assertNotIn("second line", line)
+        self.assertTrue(line.startswith("::error title=Act::RuntimeError: token "))
+        self.assertEqual(scrub.error_annotation("Plan", ValueError()), "::error title=Plan::ValueError")
+        self.assertLessEqual(len(scrub.error_annotation("Plan", ValueError("x" * 500))), len("::error title=Plan::") + 200)
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,12 @@ it was written. A choice came only from the store's relay, so only an
 owner's choice ever writes one. The line also records the outcome the card
 shows, and for `drop` the branch's last commit, so it can be restored.
 
-Standard library only.
+Closing a card (`close_done`, `close_not_planned`) closes a ghost's issue
+like `drop` does, or, with a `target`, a tracker item through the tracker
+(`close_update`), with the person's reason as the comment.
+
+Standard library only, but for `close_update`, which takes the update's
+shape from trackers.py.
 """
 
 from __future__ import annotations
@@ -31,19 +36,24 @@ import re
 
 from . import markers
 
-__all__ = ["TITLE", "BODY", "MONTHS", "KINDS", "RETRIES", "ISSUE_KINDS", "ITEM_KINDS", "JOB_KINDS", "EDIT_KINDS", "comment", "lines", "parse", "issue_of",
-           "paused", "LINES", "detail_of"]
+__all__ = ["TITLE", "BODY", "MONTHS", "KINDS", "RETRIES", "ISSUE_KINDS", "ITEM_KINDS", "CLOSE_KINDS", "JOB_KINDS", "EDIT_KINDS", "comment", "lines",
+           "parse", "issue_of", "paused", "LINES", "detail_of", "close_words", "close_detail", "close_update", "restart_id"]
 
 TITLE = "Choices"
 BODY = ("The tick's ledger of the choices people made on cards (docs/sessions.md, \"Choices\"): one line per choice, written before it is "
         "carried out; written by the tick only. Do not edit.")
 MONTHS = 2
 KINDS = ("retry", "retry_narrow", "handoff", "drop", "accept", "decline", "run_again", "pause_job", "resume_job", "stop", "pause", "resume",
-         "edit_job", "duplicate_job", "remove_job", "add_job")
+         "edit_job", "duplicate_job", "remove_job", "add_job", "close_done", "close_not_planned")
 RETRIES = ("retry", "retry_narrow")
-ISSUE_KINDS = ("retry", "retry_narrow", "handoff", "drop", "stop", "pause", "resume")     # on a ticket's GitHub issue
+# On a ticket's GitHub issue; a close with a `target` is a tracker item's instead (CLOSE_KINDS).
+ISSUE_KINDS = ("retry", "retry_narrow", "handoff", "drop", "stop", "pause", "resume", "close_done", "close_not_planned")
 ORDER_KINDS = ("stop", "pause", "resume")                      # an owner's order on a ghost's work (docs/sessions.md, "Orders")
-ITEM_KINDS = ("accept", "decline")                             # on a proposal in the tracker's intake
+ITEM_KINDS = ("accept", "decline")                             # on a tracker item that waits for a decision (its intake, or a lane)
+# Closing a card (docs/sessions.md, "Closing a card"): a ghost's ticket (its
+# GitHub issue) or, with a `target`, a tracker item (through Plane or Linear).
+CLOSE_KINDS = ("close_done", "close_not_planned")
+CLOSE_TRACKERS = ("plane", "linear")
 JOB_KINDS = ("run_again", "pause_job", "resume_job")           # on a scheduled job
 # A change to a scheduled job from the Schedules screen (docs/sessions.md):
 # made as a pull request to this repository, merged on that choice.
@@ -63,13 +73,19 @@ LINES = {
     "drop": "Dropped: the ticket and its pull request are closed.",
     "drop_kept": "Dropped: the ticket and its pull request are closed; its branch is kept because it has newer commits.",
     "closed": "Refused: this ticket was already closed.",
+    "running": "Refused: a ghost started on {ref} meanwhile ({where}); stop it first.",
     "not_stuck": "Refused: it isn't stuck any more, so there is nothing to start again.",
     "no_coordinator": "Refused: no coordinator is set up for this company.",
     "no_ticket": "Refused: this card has no ticket the system can act on.",
     "not_ours": "Refused: the system doesn't work on that repository.",
     "accept": "Accepted: {ref} is in the backlog.",
+    "accept_filed": "Accepted when it was filed: {ref} waits for a free place.",
     "decline": "Declined: {ref} is cancelled with your reason.",
     "decline_plain": "Declined: {ref} is cancelled.",
+    "owners_now": "Refused: {ref} is on the owner's list now (`needs-owner`), so only an owner decides it.",
+    "back": "Reopened: {ref} is in the backlog again.",
+    "closed_by_owner": "Refused: an owner closed {ref}, so only an owner takes it back.",
+    "no_reopen": "Refused: {ref} is closed, and the lab's broker can't take a closed ticket back yet.",
     "item_gone": "Refused: {ref} isn't waiting in the intake any more.",
     "run_again": "Started: {job} runs now.",
     "run_busy": "Not started: {job} is running already.",
@@ -89,17 +105,95 @@ LINES = {
     "make_failed": "Refused: GitHub would not let the tick make the change: {why}",
     "no_app": "Refused: {why}.",
     "template_gone": "Refused: this company's engine has no such template.",
+    "close_done": "Closed as done: {what}.",
+    "close_not_planned": "Closed as not planned: {what}.",
 }
 
 
-def tracker_words(kind: str, brief: str | None) -> str:
+# The store's `by`, in words (sessions.by_words): the shared account's sign-in is any session's, `vector` is VECTOR's own key.
+_BY_WORDS = {"coordinator": "a session using VECTOR's account", "vector": "VECTOR"}
+
+
+def _by_words(by: str | None, else_: str) -> str:
+    """`by` as close_by gives it (a word, or its words with ", asked by <name>"), in words."""
+    by = by or ""
+    return by if any(by == words or by.startswith(f"{words}, asked by ") for words in _BY_WORDS.values()) else _BY_WORDS.get(by, else_)
+
+
+def tracker_words(kind: str, brief: str | None, by: str | None = None, back: bool = False, filed: bool = False) -> str:
     """The comment a tracker item gets for a person's accept or decline from
-    a card (docs/sessions.md, "Choices"): a decline carries the owner's
-    reason. One wording for Act's first send and the planner's re-send."""
-    if kind == "accept":
-        return "Accepted by the owner from the Command Center."
+    a card (docs/sessions.md, "Choices"), with the reason they gave and, for
+    VECTOR's account, who decided (`close_by`). `back`: the accept took a
+    closed item back. `filed`: the yes came with the filing (docs/lead.md,
+    "Accepted when it is filed"). One wording for Act's first send and the
+    planner's re-send."""
+    if filed and kind == "accept":
+        return f"Accepted when it was filed, by {_by_words(by, 'the owner')}. A ghost takes it when a place is free, under the same checks as any ticket."
+    who = _by_words(by, "the owner")
     reason = " ".join((brief or "").split())[:300]
-    return "Declined by the owner from the Command Center" + (f": {reason}" if reason else ".")
+    return (f"{'Reopened' if back else 'Accepted' if kind == 'accept' else 'Declined'} by {who}{',' if ', asked by ' in who else ''} from the Command Center"
+            + (f": {reason}" if reason else "."))
+
+
+def close_words(kind: str, brief: str | None, by: str | None) -> str:
+    """The comment a closed card's issue or tracker item gets (docs/sessions.md,
+    "Closing a card"): how it was closed, by whom, and the person's reason."""
+    who = _by_words(by, "an owner")
+    how = "done" if kind == "close_done" else "not planned"
+    reason = " ".join((brief or "").split())[:300]
+    return f"Closed as {how} by {who}{',' if ', asked by ' in who else ''} from a card" + (f": {reason}" if reason else ".")
+
+
+def close_detail(value) -> dict:
+    """A close's detail from the store, held to its shape: `by` (`coordinator`:
+    a session using VECTOR's account; `vector`: VECTOR itself) with who it says asked (`asked_by_name`, a name in words), and for a tracker item
+    `tracker` and its `item` id; `reopen`: an accept of an item the store has as closed; `filed`: an accept VECTOR's seat gave with the filing. Anything else is left out."""
+    value = value if isinstance(value, dict) else {}
+    out = {}
+    if value.get("by") in _BY_WORDS:
+        out["by"] = value["by"]
+        name = value.get("asked_by_name")
+        if isinstance(name, str) and re.fullmatch(r"[^\x00-\x1f<>]{1,80}", name):
+            out["asked_by_name"] = name
+    if value.get("reopen") is True:
+        out["reopen"] = True
+    if value.get("filed") is True and out.get("by"):
+        out["filed"] = True
+    if value.get("tracker") in CLOSE_TRACKERS and isinstance(value.get("item"), str) and re.fullmatch(r"[0-9A-Za-z-]{1,64}", value["item"]):
+        out.update(tracker=value["tracker"], item=value["item"])
+    return out
+
+
+def close_by(detail: dict) -> str:
+    """Who closed it, for close_words, from a held close_detail: the words with who asked, "coordinator",
+    "vector", or "" (an owner)."""
+    by = detail.get("by") or ""
+    return f"{_BY_WORDS[by]}, asked by {detail['asked_by_name']}" if by in _BY_WORDS and detail.get("asked_by_name") else by
+
+
+def close_update(tracker: str, ref: str, item: str, project: str, choice_id: str, kind: str, brief: str | None, by: str | None,
+                 lead: str) -> dict:
+    """The tracker update that closes an item from a card: Plane's found by
+    its ref (and its lane label taken off), Linear's by its own id; keyed by
+    the choice, so a second send is the same update; as the lead's account."""
+    from . import trackers  # here: trackers is not standard library only
+
+    state = "group:completed" if kind == "close_done" else "group:cancelled"
+    return trackers.update(f"ref:{ref}" if tracker == "plane" else item, project, f"choice/{choice_id}", close_words(kind, brief, by), (), state,
+                           ghost=lead, lane="none" if tracker == "plane" else "")
+
+
+_ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+
+
+def restart_id(request_id: str) -> str:
+    """The Choices ledger id of a founder's "restart GS-n" to VECTOR
+   , from the lead's request id: the same request always the
+    same id, so its line is written once and the restart happens once. Of
+    the store's id shape (`cho_` and 26 characters), never one it made."""
+    import hashlib
+    digest = int.from_bytes(hashlib.sha256(("restart\n" + request_id).encode()).digest()[:17], "big")
+    return "cho_" + "".join(_ID_ALPHABET[(digest >> (5 * n)) & 31] for n in range(26))
 
 
 def issue_of(display, org: str) -> tuple[str, int] | None:
@@ -160,8 +254,11 @@ def parse(document) -> list[dict]:
         out.append({"choice_id": entry["choice_id"], "choice": entry["choice"], "brief": " ".join(brief.split())[:MAX_BRIEF] if brief else None,
                     "issue": entry.get("issue") if isinstance(entry.get("issue"), str) else None, "target": target, "item": item,
                     **({"detail": detail_of(entry.get("detail")), "at": markers.parse_time(entry.get("at") or "")}
-                       if entry["choice"] in EDIT_KINDS else {})})
-    return out[:50]
+                       if entry["choice"] in EDIT_KINDS else {}),
+                    **({"detail": close_detail(entry.get("detail"))} if entry["choice"] in CLOSE_KINDS + ITEM_KINDS else {})})
+    # A founder's own choice before a close: 2026-12-17, queued closes filled the 50 read a tick, and
+    # the choices behind them waited (their tracker step never got to them).
+    return sorted(out, key=lambda c: c["choice"] in CLOSE_KINDS)[:50]
 
 
 def paused(lines_: list[dict], counts) -> set:
@@ -186,13 +283,18 @@ def paused_issues(lines_: list[dict], counts) -> set:
     return {key for key, kind in latest.items() if kind == "pause"}
 
 
-def comment(choice_id: str, kind: str, repo: str, issue: int, run: int, sha: str | None, brief: str | None, line: str, url: str | None = None) -> str:
+def comment(choice_id: str, kind: str, repo: str, issue: int, run: int, sha: str | None, brief: str | None, line: str, url: str | None = None,
+            key: str = "", by: str = "", filed: bool = False) -> str:
     """The ledger line for one choice. `--` is escaped inside the JSON so
     nothing in it can end the comment. `url`: the pull request a change to
-    a job was made in."""
+    a job was made in. `key`: the creation key of the tracker item an accept
+    or a decline is about, when the system made it. `by`: who chose, when it
+    was not an owner (VECTOR's seat), so its yes is never read as his. `filed`:
+    that yes came with the ticket's filing."""
     if not re.fullmatch(_ID, choice_id) or kind not in KINDS or not re.fullmatch(_NAME, repo):
         raise ValueError("bad Choices ledger line")
-    data = json.dumps({"brief": (brief or "")[:MAX_BRIEF] or None, "line": line[:MAX_LINE], **({"url": url} if url else {})}, ensure_ascii=True,
+    data = json.dumps({"brief": (brief or "")[:MAX_BRIEF] or None, "line": line[:MAX_LINE], **({"url": url} if url else {}),
+                       **({"key": key} if key else {}), **({"by": by[:80]} if by else {}), **({"filed": True} if filed else {})}, ensure_ascii=True,
                       sort_keys=True)
     data = data.replace("--", "-\\u002d").replace("`", "\\u0060")
     return f"<!-- agent-choice id={choice_id} kind={kind} repo={repo} issue={int(issue)} run={int(run)} sha={sha or '-'} -->\n```json\n{data}\n```"
@@ -206,7 +308,7 @@ def _edited(entry: dict) -> bool:
 def lines(comments: list[dict], author: str) -> list[dict]:
     """Every well-formed line `author` wrote and never edited, oldest first,
     each choice once (the first): {id, kind, repo, issue, run, sha, brief,
-    line, at}. Whether its run checks out is the caller's to ask."""
+    line, by, at}. Whether its run checks out is the caller's to ask."""
     out, seen = [], set()
     for entry in comments:
         if (entry.get("user") or {}).get("login") != author or _edited(entry):
@@ -224,6 +326,8 @@ def lines(comments: list[dict], author: str) -> list[dict]:
         out.append({"id": found.group(1), "kind": found.group(2), "repo": found.group(3), "issue": int(found.group(4)), "run": int(found.group(5)),
                     "sha": None if found.group(6) == "-" else found.group(6), "brief": data.get("brief") if isinstance(data.get("brief"), str) else None,
                     "line": data["line"][:MAX_LINE], "at": at,
+                    "key": data["key"] if isinstance(data.get("key"), str) and len(data["key"]) <= 220 else "",
+                    "by": data["by"][:80] if isinstance(data.get("by"), str) else "", "filed": data.get("filed") is True,
                     "url": data["url"] if isinstance(data.get("url"), str) and re.fullmatch(r"https://github\.com/[!-~]{1,300}", data["url"]) else None})
     out.sort(key=lambda line: line["at"])
     kept = []

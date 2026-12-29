@@ -13,7 +13,11 @@ import json
 
 from . import contract
 
-MAX_CHARS = 4000
+# The longest contract, and the most bytes it may have as it is stored. A contract is kept in one ledger comment, as its display text and
+# again in base64, and GitHub takes 65,536 characters of a comment: MAX_BYTES of text and a third more of it fit. The design judge reads
+# as many characters (visionjudge.MAX_ACCEPTANCE). It was 4,000 until 2026-12-27, for no such reason: six finished runs a day were lost to it.
+MAX_CHARS = 12000
+MAX_BYTES = 26000
 _PREFIX = "\n\n<!-- agent-contract-source "
 _SUFFIX = " -->"
 
@@ -22,8 +26,12 @@ class SourceError(ValueError):
     pass
 
 
+def too_long(text: str) -> bool:
+    return len(text) > MAX_CHARS or len(json.dumps(text, ensure_ascii=False).encode("utf-8", "replace")) > MAX_BYTES
+
+
 def checked(text: str) -> str:
-    if not isinstance(text, str) or len(text) > MAX_CHARS:
+    if not isinstance(text, str) or too_long(text):
         raise SourceError(f"acceptance source must be text of at most {MAX_CHARS} characters; it cannot be truncated for execution")
     return text
 

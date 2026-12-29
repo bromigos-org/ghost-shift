@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import broker  # noqa: E402
 import test_broker  # noqa: E402
 from test_broker import CONFIG, REPO, claims, sign  # noqa: E402
-from test_media import BUSINESSES, MEDIA, MediaCase  # noqa: E402
+from test_media import BUSINESSES, MEDIA, SECRET, MediaCase  # noqa: E402
 from test_meeting import PlaneMeeting  # noqa: E402
 
 DESK = f"{REPO}/.github/workflows/desk.yml@refs/heads/main"
@@ -94,6 +94,9 @@ class DeskMedia(MediaCase):
         class Starter:
             spent = []
 
+            def offered(self, request_id):
+                return False
+
             def consume(self, business, request_id):
                 ok = (business, request_id) == ("example", rid) and request_id not in self.spent
                 self.spent.append(request_id)
@@ -164,6 +167,82 @@ class DeskMedia(MediaCase):
         self.assertEqual(self.call("GET", "/v1/media/library/pictures/gone.png", grant), broker.NOT_FOUND)
         self.assertEqual(self.call("GET", "/v1/media/library/pictures/logo.png", self.grant("author")), broker.FORBIDDEN, "VECTOR's desk only")
         self.assertEqual(self.call("PUT", "/v1/media/library/pictures/logo.png", grant, b"x", "image/png"), broker.NOT_ALLOWED)
+
+    # docs/desk.md, "The profile's backup": the seat's sign-in files, sealed by the broker, one copy per business.
+    def _storage(self):
+        kept = {}
+
+        def send(method, url, headers, body, timeout, max_bytes):
+            self.lab.calls.append({"method": method, "url": url, "headers": dict(headers), "body": body})
+            if method == "PUT":
+                kept[url] = body
+                return 200, {}, b""
+            return (200, {}, kept[url]) if url in kept else (404, {}, b"")
+        self.broker.media.send = send
+        return kept
+
+    def test_the_desk_profile_is_kept_sealed_and_given_back(self):
+        kept = self._storage()
+        bundle = b"Cookies and Local State, a tar" * 40
+        status, answer = self.call("PUT", "/v1/media/desk-profile", self.desk_grant(run_id="702"), bundle, "application/octet-stream")
+        self.assertEqual((status, answer), (200, {"stored": True, "bytes": len(bundle)}))
+        url = "http://rustfs-svc.rustfs.svc.cluster.local:9000/agent-media/example/desk-profile/chrome.sealed"
+        self.assertEqual(list(kept), [url], "one copy per business, at a key no other route reaches")
+        self.assertNotIn(b"Cookies", kept[url], "ciphertext at rest")
+        self.assertTrue(kept[url].startswith(broker.DESK_PROFILE_MAGIC))
+        self.assertNotIn("Cookies", json.dumps(self.lines))
+        # a later desk run (another grant) gets it back
+        status, body, headers = self.call("GET", "/v1/media/desk-profile", self.desk_grant(run_id="703"))
+        self.assertEqual((status, body, headers["Content-Type"]), (200, bundle, "application/octet-stream"))
+        # the object routes never reach it
+        self.assertEqual(self.call("GET", "/v1/media/objects/example/desk-profile/chrome.sealed", self.desk_grant(run_id="704"))[0], 400)
+
+    def test_no_backup_yet_is_a_404_and_a_damaged_or_foreign_copy_is_unreadable(self):
+        kept = self._storage()
+        grant = self.desk_grant()
+        status, answer = self.call("GET", "/v1/media/desk-profile", grant)
+        self.assertEqual((status, answer["reason"]), (404, "no_backup"))
+        url = "http://rustfs-svc.rustfs.svc.cluster.local:9000/agent-media/example/desk-profile/chrome.sealed"
+        # sealed under another business's key (its name bound in): never opens as this one's
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        other = os.path.join(self.keys, "other")
+        os.makedirs(other)
+        for name, value in (("s3_access_key", "agent-media-other"), ("s3_secret_key", "t" * 40)):
+            with open(os.path.join(other, name), "w", encoding="ascii") as handle:
+                handle.write(value)
+        nonce = b"\0" * 12
+        kept[url] = broker.DESK_PROFILE_MAGIC + nonce + AESGCM(self.broker.media.profile_key("other")).encrypt(
+            nonce, b"theirs", broker.DESK_PROFILE_MAGIC + b"|other")
+        status, answer = self.call("GET", "/v1/media/desk-profile", grant)
+        self.assertEqual((status, answer["reason"]), (422, "unreadable"))
+        kept[url] = b"plain bytes"
+        self.assertEqual(self.call("GET", "/v1/media/desk-profile", grant)[0], 422)
+
+    def test_the_profile_key_is_its_own_file_when_mounted_else_derived(self):
+        derived = self.broker.media.profile_key("example")
+        self.assertEqual(len(derived), 32)
+        self.assertNotIn(derived.hex(), SECRET)
+        with open(os.path.join(self.keys, "example", broker.DESK_PROFILE_KEY_FILE), "w", encoding="ascii") as handle:
+            handle.write("ab" * 32 + "\n")
+        self.assertEqual(self.broker.media.profile_key("example"), bytes.fromhex("ab" * 32))
+        with open(os.path.join(self.keys, "example", broker.DESK_PROFILE_KEY_FILE), "w", encoding="ascii") as handle:
+            handle.write("too short")
+        self.assertIsNone(self.broker.media.profile_key("example"))
+        self._storage()
+        self.assertEqual(self.call("PUT", "/v1/media/desk-profile", self.desk_grant(run_id="705"), b"x", "application/octet-stream")[0], 503)
+
+    def test_only_the_desk_and_only_put_and_get(self):
+        self._storage()
+        author = self.grant("author")
+        self.assertEqual(self.call("PUT", "/v1/media/desk-profile", author, b"x", "application/octet-stream"), broker.FORBIDDEN)
+        self.assertEqual(self.call("GET", "/v1/media/desk-profile", author), broker.FORBIDDEN)
+        self.assertEqual(self.call("GET", "/v1/media/desk-profile"), broker.FORBIDDEN, "no grant")
+        desk = self.desk_grant(run_id="706")
+        self.assertEqual(self.call("POST", "/v1/media/desk-profile", desk, b"x"), broker.NOT_ALLOWED)
+        self.assertEqual(self.call("PUT", "/v1/media/desk-profile", desk, b"", "application/octet-stream")[0], 400)
+        self.assertEqual(self.port.body_limit("PUT", "/v1/media/desk-profile"), broker.MAX_DESK_PROFILE_BYTES + 1)
+        os.remove(os.path.join(self.keys, "example", "s3_secret_key"))
+        self.assertEqual(self.call("GET", "/v1/media/desk-profile", desk)[0], 503)
 
     def test_an_authors_grant_reads_nothing(self):
         grant = self.grant("author")

@@ -160,6 +160,17 @@ def mint(env: dict, api=cf, graphql=None, store_call=None) -> int:
         log(step="opened", counting="no", reason="not_configured")
         return 0
     call = (store_call or publisher.store_call)(env.get("PUBLISHER_STORE_URL", "http://session-store:8091"), env["PUBLISHER_TOKEN_FILE"])
+    try:
+        return _opened(call, files, zone, host, graphql)
+    except (urllib.error.URLError, OSError) as error:
+        # The keys are written: this part is optional, and the publisher's own run says whether the store is there
+        # (2026-12-17 05:15 and 08:20 PT: the store went away mid-run, and the keys step's traceback failed the Job).
+        log(step="opened", counting="unknown", reason="store_unreachable", error=type(error).__name__)
+        return 0
+
+
+def _opened(call, files: list, zone: str, host: str, graphql) -> int:
+    """When each shared page was last opened, to the store (mint's optional last part)."""
     since = _since()
     for path in files:
         candidate = objstore.read_key(path)

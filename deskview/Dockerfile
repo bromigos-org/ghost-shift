@@ -45,6 +45,9 @@ FROM gcr.io/distroless/python3-debian13:nonroot@sha256:72de1dda9d4c52c370e2ef2d9
 COPY --from=deps /deps /app/deps
 COPY deskview/deskview.py /app/deskview.py
 COPY deskview/static/ /app/static/
+# The desk's end-to-end check (docs/desk-always-on.md): not run here. The lab's check Job copies it
+# from this image (an init container), so the check always matches the page this view serves.
+COPY deskview/check/deskcheck.py /app/check/deskcheck.py
 COPY --from=novnc /out/ /app/static/novnc/
 COPY --from=novnc /fonts/ /app/static/fonts/
 COPY --from=echarts /out/ /app/static/
