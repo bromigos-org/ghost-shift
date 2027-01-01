@@ -39,7 +39,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from . import egress as egress_mod, machine as machine_mod
+from . import claude_cli, egress as egress_mod, labread, machine as machine_mod, progresswatch
 
 __all__ = ["ensure_cli", "write_config", "run_exec", "parse_events", "summary", "RELEASE_URL", "KEY_ENV", "PACKAGES"]
 
@@ -50,6 +50,10 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MEMBER = "opencode"
 KEY_ENV = "LAB_GATEWAY_KEY"
 PROVIDER = "lab"
+# Who called, for the gateway's counters (codex_cli.END_USER_HEADER): sent as
+# the provider's own header on every request.
+END_USER_HEADER = "x-litellm-end-user-id"
+END_USER_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 # OpenCode's built-in provider packages (packages/core/src/provider.ts): the
 # only package names the config ever names.
 PACKAGES = {
@@ -138,10 +142,17 @@ def _mcp(name: str, server: dict) -> dict:
     raise ValueError(f"MCP server {name}: neither a url nor a command")
 
 
-def _plugin(path: str) -> str:
+def _plugin(path) -> str | dict:
     """A local plugin path, absolute (OpenCode loads an absolute target as a
     local plugin, packages/core/src/plugin/module.ts); a package name is
-    refused, so nothing is ever installed from npm."""
+    refused, so nothing is ever installed from npm. `{"path", "options"}`
+    is the same with the plugin's options: OpenCode's `{package, options}`
+    entry, which it hands the plugin as `ctx.options`."""
+    if isinstance(path, dict):
+        options = path.get("options") or {}
+        if set(path) - {"path", "options"} or not isinstance(options, dict):
+            raise ValueError("a plugin with options is {path, options}")
+        return {"package": _plugin(path.get("path")), "options": options}
     if not isinstance(path, str) or not path:
         raise ValueError("a plugin is a local path")
     if path.startswith("file://"):
@@ -152,20 +163,26 @@ def _plugin(path: str) -> str:
 
 
 # The agents a headless `opencode run` may act as: `build` (its default) and
-# the `general` subagent it may hand work to. Each gets the turn limit.
+# the `general` subagent it may hand work to. Each gets the turn limit, when
+# the run has one (a quick ticket's own, agentlib/quicktrial.py); a writer's
+# run otherwise has none and ends when it stops making progress
+# (agentlib/progresswatch.py).
 STEP_LIMIT_AGENTS = ("build", "general")
 
 
 def write_config(config_dir: str, gateway_url: str, model: str, api: str, mcp_servers: dict | None = None,
-                 context_tokens: int = 128_000, plugins: list | None = None, max_turns: int = 0) -> str:
+                 context_tokens: int = 128_000, plugins: list | None = None, max_turns: int = 0, end_user: str = "") -> str:
     """OpenCode's config (`opencode.json`): the lab's gateway as its one
     provider and every other provider denied, the key from the environment,
     no web search, no update, every tool permitted (the job's machine is the
-    sandbox, docs/security.md)."""
+    sandbox, docs/security.md). `end_user`: the name the gateway counts
+    this writer's calls under, as the provider's header `END_USER_HEADER`."""
     if api not in PACKAGES:
         raise ValueError(f"api is one of {sorted(PACKAGES)}")
     if not model or "#" in model:
         raise ValueError("bad model name")
+    if end_user and not END_USER_RE.fullmatch(end_user):
+        raise ValueError("end_user is a short lowercase name")
     context_tokens = int(context_tokens)
     if context_tokens <= 0:
         raise ValueError("context_tokens is a positive number")
@@ -175,6 +192,11 @@ def write_config(config_dir: str, gateway_url: str, model: str, api: str, mcp_se
         "update": "disable",
         "share": "disabled",
         "websearch": False,
+        # The `todowrite` tool, off unless asked for (OpenCode's config docs,
+        # "Todos"). The layer's keep-going behaviour (harness/opencode-layer,
+        # todoContinuation) reads the model's own todo list from it, so
+        # without it that behaviour never fires.
+        "experimental": {"todo": True},
         "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
         "policies": [
             {"action": "provider.use", "resource": "*", "effect": "deny"},
@@ -184,6 +206,7 @@ def write_config(config_dir: str, gateway_url: str, model: str, api: str, mcp_se
             PROVIDER: {
                 "name": "the lab gateway",
                 "settings": {"baseURL": _base_url(gateway_url), "apiKey": "{env:%s}" % KEY_ENV},
+                **({"headers": {END_USER_HEADER: end_user}} if end_user else {}),
                 "models": {
                     model: {
                         "name": model,
@@ -238,6 +261,21 @@ def _part(event: dict) -> dict:
 
 def _number(value) -> float:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+STEP_TOKEN_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def step_usage(event) -> tuple[str, dict] | None:
+    """(step id, its tokens) of a `step_finish` event, as `summary` counts them."""
+    if not isinstance(event, dict) or event.get("type") != "step_finish":
+        return None
+    part = _part(event)
+    tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    row = {"input": tokens.get("input"), "output": tokens.get("output"), "reasoning": tokens.get("reasoning"),
+           "cache_read": cache.get("read"), "cache_write": cache.get("write")}
+    return str(part.get("id") or ""), {name: n for name, value in row.items() if (n := claude_cli._count(value)) is not None}
 
 
 def summary(events: list) -> dict:
@@ -386,7 +424,7 @@ def session_of(events: list) -> str:
 
 
 def run_env(binary: str, *, key: str, gateway_url: str, model: str, api: str, home: str, context_tokens: int, extra_env: dict | None = None,
-            egress_temp: str = "", mcp_servers: dict | None = None, plugins: list | None = None, max_turns: int = 0) -> dict:
+            egress_temp: str = "", mcp_servers: dict | None = None, plugins: list | None = None, max_turns: int = 0, end_user: str = "") -> dict:
     """OpenCode's environment for a run under `home` (its config written
     there): the run's own, and `export_session` / `import_session`'s."""
     os.makedirs(home, exist_ok=True)
@@ -394,8 +432,8 @@ def run_env(binary: str, *, key: str, gateway_url: str, model: str, api: str, ho
            "XDG_CACHE_HOME": os.path.join(home, ".cache"), "XDG_STATE_HOME": os.path.join(home, ".local", "state")}
     for path in xdg.values():
         os.makedirs(path, exist_ok=True)
-    config = write_config(os.path.join(xdg["XDG_CONFIG_HOME"], "opencode"), gateway_url, model, api, mcp_servers, context_tokens, plugins, max_turns)
-    gateway_host = urllib.parse.urlsplit(gateway_url).hostname or ""
+    config = write_config(os.path.join(xdg["XDG_CONFIG_HOME"], "opencode"), gateway_url, model, api, mcp_servers, context_tokens, plugins, max_turns,
+                          end_user=end_user)
     env = {
         "PATH": os.path.dirname(binary) + ":" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": home,
@@ -410,11 +448,14 @@ def run_env(binary: str, *, key: str, gateway_url: str, model: str, api: str, ho
         "OPENCODE_DISABLE_CLAUDE_CODE": "1",
         KEY_ENV: key,
     }
+    # The image's Rust, found under the run's own HOME (claude_cli.toolchain_env).
+    env.update(claude_cli.toolchain_env(os.environ))
     env.update(egress_mod.proxy_env(os.environ, egress_temp))
-    if gateway_host:
-        # The gateway is inside the lab: never through the egress proxy.
-        for name in ("NO_PROXY", "no_proxy"):
-            env[name] = ",".join(part for part in (env.get(name, ""), gateway_host) if part)
+    # A lab ticket's run on the lab-read shell (agentlib/labread.py, P2-7): kubectl and Vault reads, past the proxy.
+    env.update(labread.tools_env(os.environ))
+    # The gateway is inside the lab: reached directly, but through the egress
+    # proxy's run port when the run's gateway key is held there.
+    egress_mod.route_gateway(env, os.environ, egress_temp, gateway_url)
     env.update(extra_env or {})
     return env
 
@@ -451,7 +492,8 @@ def import_session(binary: str, env: dict, workdir: str, path: str, session_id: 
 
 def run_exec(binary: str, prompt: str, *, key: str, gateway_url: str, model: str, api: str, workdir: str, home: str, timeout: int,
              stall_seconds: float = 600, context_tokens: int, extra_env: dict | None = None, egress_temp: str = "",
-             mcp_servers: dict | None = None, plugins: list | None = None, on_message=None, on_start=None, resume: str = "", max_turns: int = 0) -> dict:
+             mcp_servers: dict | None = None, plugins: list | None = None, on_message=None, on_start=None, resume: str = "", max_turns: int = 0,
+             token_limit: int = 0, cached_input_weight: float = 1.0, progress=None, no_progress: dict | None = None, end_user: str = "") -> dict:
     """One headless run of OpenCode in `workdir`, the prompt on stdin, its
     own private server (`--standalone`), every permission granted (`--auto`
     and the config's rules: the job's machine is the sandbox, as for Claude
@@ -460,8 +502,21 @@ def run_exec(binary: str, prompt: str, *, key: str, gateway_url: str, model: str
     an unknown id is refused, "Session not found", never made anew). The
     answer's `session_id` is this run's."""
     nothing = {"usage": None, "usage_windows": [], "resets_at": None, "sources": [], "session_id": ""}
+    # The run's token limit, from each step's own tokens as it ends, never
+    # told to the model (ticket 1571; claude_cli.TokenMeter). 0: none.
+    # Cache reads weigh `cached_input_weight` (limits.cached_input_weight).
+    # `progress`: the progress check, as for Claude Code.
+    meter = (claude_cli.TokenMeter(token_limit, read=step_usage, fields=STEP_TOKEN_FIELDS, weights={"cache_read": cached_input_weight},
+                                     progress=progress)
+             if token_limit and token_limit > 0 else None)
+    if meter is not None:
+        on_message, on_start = meter.wrap(on_message, on_start)
+    # `no_progress`: the no-progress check, as for Claude Code (agentlib/progresswatch.py).
+    watch = progresswatch.make(no_progress, moved=progress)
+    if watch is not None:
+        on_message, on_start = watch.wrap(on_message, on_start)
     env = run_env(binary, key=key, gateway_url=gateway_url, model=model, api=api, home=home, context_tokens=context_tokens, extra_env=extra_env,
-                  egress_temp=egress_temp, mcp_servers=mcp_servers, plugins=plugins, max_turns=max_turns)
+                  egress_temp=egress_temp, mcp_servers=mcp_servers, plugins=plugins, max_turns=max_turns, end_user=end_user)
     args = [binary, "run", "--standalone", "--format", "json", "--auto", "-m", f"{PROVIDER}/{model}", "--title", "ghost", "--archived"]
     if resume:
         args += ["--session", resume, "--fork"]
@@ -472,7 +527,18 @@ def run_exec(binary: str, prompt: str, *, key: str, gateway_url: str, model: str
     events = parse_events(stdout)
     found = summary(events)
     nothing["session_id"] = session_of(events)
+    if meter is not None:
+        # What the run counted against its limit, cache reads weighed: on every answer, for the spent line.
+        nothing["counted"] = meter.total
     turns = found["turns"] or None
+    if meter is not None and meter.hit:
+        # Ended by the engine at the run's token limit: its own end, never a memory kill or a stall.
+        return {"ok": False, "text": "", "turns": turns, "subtype": "token_limit", "limited": False,
+                "error": f"{meter.ended()} (cached input weighed at {cached_input_weight:g})", "stalled": meter.stalled, **nothing, "tokens": found["usage"]}
+    ended = progresswatch.stopped(watch, turns=turns, **nothing, tokens=found["usage"])
+    if ended is not None:
+        # Ended by the engine: the run had stopped making progress. Its own end, never a stall or a memory kill.
+        return ended
     if why == "timeout":
         return {"ok": False, "text": "", "turns": turns, "subtype": "timeout", "limited": False, "error": f"timed out after {int(timeout) // 60} min", **nothing}
     if why == "stalled":

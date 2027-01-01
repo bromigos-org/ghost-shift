@@ -1,0 +1,212 @@
+name: Desk image
+
+# VECTOR's desk, always on (desk/Dockerfile; docs/desk-always-on.md, "The
+# image: agent-desk"): everything desk/ensure-desk.sh installs at the start of
+# a desk job, baked into one image, so the lab's always-on desk starts with
+# nothing to install.
+#
+#   test     On pull requests that touch what it exercises, and on pushes
+#            to main that touch anything the image carries (`on:` below): the image
+#            built, then started the way the lab runs it (read-only but for
+#            its scratch space, not root, no capabilities), with its display
+#            stack brought up inside it: KasmVNC's Xvnc answers on its
+#            display and serves its client and WebSocket, Chrome comes up on
+#            that display and answers on its DevTools port, the kept x11vnc
+#            path answers the VNC banner, and the CLI, the MCP SDK and
+#            Playwright are there, so nothing is installed at start.
+#   publish  On pushes to main only, after `test`: builds the image again
+#            from the same commit and pushes it to this organisation's
+#            package registry as agent-desk:sha-<commit>. The job summary has
+#            the digest; the lab pins that digest, never a tag.
+#
+# Like deskview.yml this runs on hosted runners, never a lane, and gets nothing of the
+# agents': no environment, no secret, no variable but CI_RUNNER (a private repository's runner label; a public one always runs on GitHub's). `publish` holds this
+# run's own job token with `packages: write`.
+
+on:
+  # Pull requests: only what the build-and-start test below exercises, so the
+  # docker pool (an hour's queue at busy times, 2026-12-14) is not held by a
+  # change the test cannot see: desk/ (deskd and its modules, the Dockerfile,
+  # ensure-desk.sh, image-check.sh), the two kits' scripts and their
+  # requirements, and the agentlib modules the build (claude_cli, pins) and
+  # `import deskd, meet, livecall, voice` load at import time. tests/
+  # test_desk_image.py computes that list from the code and holds it equal,
+  # so a new import there adds its module here. The image carries more
+  # (all of agentlib, the ghosts tool, prompts, shellmedia); those run in
+  # the desk, not in this test, and their own tests run in ci.yml.
+  # Pushes to main: everything the image carries, so `publish` makes a new
+  # image whenever its contents change. Not the merge queue's branches
+  # (merge-queue/**): the queue would wait on the docker pool for changes
+  # this test cannot see, and main's push tests the image before it
+  # publishes.
+  push:
+    branches: [main]
+    paths:
+      - "desk/**"
+      - "scripts/agentlib/**"
+      - "scripts/ghosts_mcp.py"
+      - "scripts/ensure-mcp.sh"
+      - "scripts/mcp-requirements.txt"
+      - "prompts/**"
+      - "deskview/static/**"
+      - "shell/ensure-media.sh"
+      - "shell/requirements.txt"
+      - "shell/shellmedia/**"
+      - ".github/workflows/desk-image.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "desk/**"
+      - "scripts/ensure-mcp.sh"
+      - "scripts/mcp-requirements.txt"
+      - "shell/ensure-media.sh"
+      - "shell/requirements.txt"
+      - ".github/workflows/desk-image.yml"
+      - "scripts/agentlib/cachelife.py"
+      - "scripts/agentlib/clarity.py"
+      - "scripts/agentlib/claude_cli.py"
+      - "scripts/agentlib/clitools.py"
+      - "scripts/agentlib/config.py"
+      - "scripts/agentlib/contract.py"
+      - "scripts/agentlib/contractsource.py"
+      - "scripts/agentlib/controlpaths.py"
+      - "scripts/agentlib/desk.py"
+      - "scripts/agentlib/egress.py"
+      - "scripts/agentlib/envfit.py"
+      - "scripts/agentlib/filing.py"
+      - "scripts/agentlib/failcause.py"
+      - "scripts/agentlib/ghbody.py"
+      - "scripts/agentlib/ghosts.py"
+      - "scripts/agentlib/geminiapi.py"
+      - "scripts/agentlib/gitmirror.py"
+      - "scripts/agentlib/globs.py"
+      - "scripts/agentlib/groom.py"
+      - "scripts/agentlib/guardwords.py"
+      - "scripts/agentlib/labread.py"
+      - "scripts/agentlib/linkpasswords.py"
+      - "scripts/agentlib/localmodel.py"
+      - "scripts/agentlib/machine.py"
+      - "scripts/agentlib/markers.py"
+      - "scripts/agentlib/miniyaml.py"
+      - "scripts/agentlib/orgrule.py"
+      - "scripts/agentlib/outsidelane.py"
+      - "scripts/agentlib/ownerlane.py"
+      - "scripts/agentlib/pins.py"
+      - "scripts/agentlib/policy.py"
+      - "scripts/agentlib/progresswatch.py"
+      - "scripts/agentlib/protected.py"
+      - "scripts/agentlib/routingrules.py"
+      - "scripts/agentlib/saidday.py"
+      - "scripts/agentlib/sanitizer.py"
+      - "scripts/agentlib/snapshotfiles.py"
+      - "scripts/agentlib/task.py"
+      - "scripts/agentlib/thread.py"
+      - "scripts/agentlib/ticketshape.py"
+      - "scripts/agentlib/ticketstyle.py"
+      - "scripts/agentlib/trackeritems.py"
+      - "scripts/agentlib/triage.py"
+      - "scripts/agentlib/usage.py"
+      - "scripts/agentlib/wrapup.py"
+      - "scripts/agentlib/workorder.py"
+      - "scripts/agentlib/worth.py"
+      - "scripts/agentlib/writerfallback.py"
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Image build and start
+    # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
+    # is set on the engine's repository alone).
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.pull_request.draft != true)
+    # A private repository's Docker pool (CI_RUNNER_DOCKER), where lead.yml
+    # publishes: the general pools build in a Docker daemon held to 1 GiB, and
+    # unpacking Chrome and KasmVNC was killed there for memory (2026-12-09).
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build --pull -f desk/Dockerfile -t agent-desk:test .
+
+      # As the lab runs it: a read-only root filesystem but for its scratch
+      # space (/tmp, its home), the image's own non-root user, no
+      # capabilities. desk/image-check.sh brings the display stack up inside
+      # it and asks each part; it installs nothing and needs no network.
+      - name: Start it the way the lab does, and ask it
+        run: |
+          set -euo pipefail
+          test "$(docker inspect --format '{{.Config.User}}' agent-desk:test)" = "1000:1000"
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --network none \
+            --tmpfs /tmp:rw,mode=1777 --tmpfs /home/desk:rw,uid=1000,gid=1000 --shm-size 512m \
+            --entrypoint bash agent-desk:test /opt/desk/desk/image-check.sh
+
+      # The lab's pod, whole: deskd's container and the model's beside it, each as its own
+      # user with every capability dropped and no new privileges. VECTOR's brain must really
+      # start there (2026-12-16: under those limits it could not, and no test said so), and
+      # the image's own entrypoint must come up ready (it had no desk.yml to read, and died).
+      - name: VECTOR's brain starts under the lab pod's limits
+        run: bash desk/pod-check.sh agent-desk:test
+
+  publish:
+    name: Publish the image
+    needs: test
+    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # GitHub's hosted runner: the publish job's recorded choice.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/agent-desk"
+          docker build --pull -f desk/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" .
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## agent-desk"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice (the job's annotation) for the digest
+          # to pin with the commit, instead of the push line in this log.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

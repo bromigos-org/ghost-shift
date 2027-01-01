@@ -8,6 +8,7 @@ after. No network."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -113,13 +114,15 @@ class FindingsRounds(unittest.TestCase):
         lead = unstick.comment(("app", 7), "turned_down", "rule", True, "pr", 12, "", 46888779776, {"why": "Ruled on the findings.", "done_when": "", "title": ""}, None)
         comments = {"Reviews": reviews, "Unstick": [fx.comment(lead, user=ACTIONS_BOT, at=fx.ago(hours=2, minutes=30))]}
 
-        def ledger(control, cfg, title, when=None):
+        def ledger(control, cfg, title, when=None, **_kwargs):
             return comments["Unstick" if title == unstick.TITLE else "Reviews"]
 
         gh = fx.FakeGitHub()
         with mock.patch.object(work.runtime, "ledger_comments", ledger):
-            used, cap, asked, last = work.review_counts(fx.cfg(), None, gh, "app", 7)
-        self.assertEqual((used, asked, last), (1, 1, True))
+            used, cap, asked, last, fewer = work.review_counts(fx.cfg(), None, gh, "app", 7)
+            self.assertEqual((used, asked, last, fewer), (1, 1, True, False))
+            shrinking = dataclasses.replace(fx.cfg(), fix_rounds_while_findings_shrink=True)
+            self.assertFalse(work.review_counts(shrinking, None, gh, "app", 7)[4], "the first send-back after a reset is not fewer than anything")
 
 
 class LaterAttempt(unittest.TestCase):

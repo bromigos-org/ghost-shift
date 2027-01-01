@@ -1,11 +1,11 @@
-"""Nothing a ghost worked on is left without a next step (the related change;
+"""Nothing a ghost worked on is left without a next step (ticket 1234;
 docs/how-it-works.md, "Work that stalls"). The owner, 2 Dec 2026: "make sure
 that all of the work that is worked on gets completed and implemented and
 fully done."
 
 That night ghost pull requests sat for hours: green and unmerged while GitHub
 had not worked out whether they could merge, conflicting with no rebase
-(the related change waited on checks that a conflicting pull request never gets),
+(control#1057 waited on checks that a conflicting pull request never gets),
 waiting on checks that never ran. Each waited on something no one moved.
 
 An open ghost pull request, or a ticket a ghost worked on, with no progress
@@ -20,11 +20,11 @@ A stalled one gets its next step by its shape, always an existing step:
     too_large      too large for one change       the size check's split
     no_checks      no CI ran on its head          its checks started again, as the
                                                   doctor's `no_checks` does
-    unknown_merge  mergeability not worked out    read again (the related change)
+    unknown_merge  mergeability not worked out    read again (control#1168)
     pending        its CI never finished          the coordinator's lane (a runner's
                                                   matter; starting it again would not help)
-    gate           approved and green, waits for  the coordinator's lane
-                   a person's merge
+    gate           approved and green, waits for  the coordinator's lane, at once
+                   a person's merge               ("Merge it: ...")
     ledger         its run ledger is short        the coordinator's lane
 
 Every step the stall pass queues is one line of the `Stalls <yyyy-mm>`
@@ -37,7 +37,10 @@ After `unstick.stall_tries` (3) tries of the same step on the same head with
 no progress, the next is the coordinator's lane (`step=lane`): a tracker item
 for a builder, with the reason and the tries, as `for_builder` files one.
 A new head starts the count again. A pull request a person holds (a draft, or
-one a person labelled stuck) is left alone.
+one a person labelled stuck) is left alone. A change that only a person may
+merge has nothing to wait for (`AT_ONCE`): it is on the lane the tick it is
+green and approved, and grooming closes the item when the pull request is
+merged, closed or has another head (`item_of`).
 
 Standard library only.
 """
@@ -47,7 +50,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-__all__ = ["TITLE", "BODY", "MONTHS", "SHAPES", "STEPS", "MOVERS", "RETRY", "comment", "lines", "tries", "laned", "last_try", "stalled",
+__all__ = ["AT_ONCE", "item_key", "item_of", "TITLE", "BODY", "MONTHS", "SHAPES", "STEPS", "MOVERS", "RETRY", "comment", "lines", "tries", "laned", "last_try", "stalled",
            "latest", "words", "lane_text"]
 
 TITLE = "Stalls"
@@ -55,9 +58,12 @@ BODY = ("Each step the tick queued by itself for a ghost's pull request or ticke
         "\"Work that stalls\"): one comment per try, written by the tick before the step. Written by the tick only. Do not edit.")
 MONTHS = 2
 # Each shape and the existing step that moves it (docs/how-it-works.md, "Work that stalls").
-STEPS = {"conflict": "fix", "stale_approval": "review", "red": "fix", "too_large": "split", "no_checks": "rerun", "pending": "lane",
+STEPS = {"conflict": "fix", "stale_approval": "review", "red": "fix", "too_large": "split", "no_checks": "rerun", "cancelled": "rerun", "pending": "lane",
          "unknown_merge": "reread", "gate": "lane", "ledger": "lane"}
 SHAPES = tuple(STEPS)
+# Shapes with no one to wait for: no `stall_hours` first (five approved changes sat unseen on 2026-12-16, one through 17
+# reviews, each of which counted as progress).
+AT_ONCE = frozenset({"gate"})
 STEP_NAMES = ("fix", "review", "split", "rerun", "reread", "lane")
 # A wait whose kind names who moves it next (planner `wait`): not a stall's step to take. `checks`, `merge` and `ledger` wait on
 # GitHub or on nothing: those are the stall pass's.
@@ -74,7 +80,9 @@ MOVERS = {
     "split": "split into parts; it waits on them",
     "needs-split": "the size check is cutting it",
     "needs-lane": "waits for a machine that has what it needs",
+    "public-words": "the coordinator reads public wording before anyone starts it",
     "paused": "an owner paused it",
+    "not-told": "waits for someone who may start it to read it again",
     "experiment": "waits for the replay suite",
     "owner-ask": "the owner's",
     "has-pr": "its pull request is the one that waits",
@@ -134,8 +142,9 @@ def _same(line: dict, repo: str, issue: int, pr: int, sha: str) -> bool:
 
 
 def tries(found: list, repo: str, issue: int, pr: int, sha: str, step: str) -> list:
-    """The tries of `step` on this pull request's head (or this ticket, pr 0), oldest first."""
-    return [line for line in found if _same(line, repo, issue, pr, sha) and line["step"] == step]
+    """The tries of `step` on this pull request's head (or this ticket, pr 0), oldest first. A second line of the same tick
+    about the same try (it did not happen: act.py `stall`) is that try's word, not another try."""
+    return list({(line["run"], line["try"]): line for line in found if _same(line, repo, issue, pr, sha) and line["step"] == step}.values())
 
 
 def laned(found: list, repo: str, issue: int, pr: int, sha: str) -> dict | None:
@@ -164,8 +173,9 @@ STEP_WORDS = {"fix": "a fix run", "review": "a review", "split": "the size check
               "reread": "read again", "lane": "the coordinator's lane"}
 SHAPE_WORDS = {"conflict": "it conflicts with its base branch", "stale_approval": "its approval is for a base that moved",
                "red": "a check failed", "too_large": "it is too large for one change", "no_checks": "no checks ran on its head",
+               "cancelled": "its checks were cancelled, so they say nothing",
                "pending": "its checks never finished", "unknown_merge": "GitHub has not worked out whether it can merge",
-               "gate": "approved and green, it waits for a person's merge (the coordinator's gate)",
+               "gate": "approved and green, it waits for a person's merge",
                "ledger": "its run ledger has fewer starts than there were runs, so nothing more starts until that is explained"}
 
 
@@ -173,6 +183,29 @@ def words(shape: str, step: str, hours: float, try_: int, most: int) -> str:
     """The Stalls line's why, and the plan's: what stalled and what is tried."""
     return (f"no progress for {hours:.1f} h: {SHAPE_WORDS.get(shape, shape)}; next: {STEP_WORDS.get(step, step)}"
             + (f" (try {try_} of {most})" if step != "lane" else ""))
+
+
+def item_key(repo: str, issue: int, pr: int, sha: str) -> str:
+    """The tracker item's key on the coordinator's lane: one per head."""
+    return f"stall/{repo}/{int(issue)}/{int(pr)}/{(sha or 'ticket')[:12]}"
+
+
+def item_of(key) -> tuple | None:
+    """(repo, issue, pr, the head's first 12) from such a key, or None."""
+    match = re.fullmatch(r"stall/([A-Za-z0-9._-]{1,100})/([0-9]{1,9})/([0-9]{1,9})/([0-9a-f]{12}|ticket)", str(key or ""))
+    return (match.group(1), int(match.group(2)), int(match.group(3)), match.group(4)) if match else None
+
+
+def merge_text(card: str, pr: int, sha: str, url: str) -> str:
+    """The item's text for a change only a person may merge: one thing to do."""
+    return "\n".join([
+        f"Why: {card}'s change is finished: every check is green and the reviewers approved it. It touches a guarded path, so only a person may merge it.",
+        f"If accepted: merge it. {url} at {sha[:12]}, through the merge queue, which tests it on the newest main.",
+        "If declined: close the pull request with the reason, so nothing waits on it.",
+        "Size: one action.",
+        "", "---", "Machine text (the trail):",
+        f"Where: pull request #{pr} at {sha[:12]}", "Shape: gate; step: lane",
+    ])
 
 
 def lane_text(card: str, pr: int, sha: str, shape: str, step: str, used: list, hours: float, title: str) -> str:

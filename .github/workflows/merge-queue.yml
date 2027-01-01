@@ -1,0 +1,193 @@
+name: Merge queue
+
+# The merge queue (mergequeue/; docs/merge-queue.md): the service in the lab
+# that tests each queued pull request merged onto the default branch with the
+# ones ahead of it and squash-merges it on green, under its own GitHub App.
+#
+#   test     On pull requests and pushes that touch mergequeue/ or this
+#            file: the queue's tests, an image build, and the image started
+#            the way the lab runs it (read-only, not root, no capabilities).
+#   publish  On pushes to main only, after `test`: builds the image again
+#            from the same commit and pushes it as merge-queue:sha-<commit>.
+#            The lab pins the digest (lab-infra pins/sources.yaml), never a tag.
+#
+# Like broker.yml these run on CI runners, never a lane, and get nothing of
+# the agents': no environment, no secret, no variable but CI_RUNNER. `publish` holds this run's own job token with `packages:
+# write`, nothing more. No third-party actions.
+
+on:
+  # merge-queue/**: the merge queue tests each queued pull request here.
+  # Never publishes: publishing needs a push to main.
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "mergequeue/**"
+      - ".github/workflows/merge-queue.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "mergequeue/**"
+      - ".github/workflows/merge-queue.yml"
+  merge_group:
+  # All of main, four times a day, whatever changed: a push here runs this only for its own
+  # files, so two changes that break each other across suites would pass unseen
+  # (docs/merge-queue.md, "The safety net"). Tested, never published.
+  schedule:
+    - cron: "24 1,13,17,21 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # the scheduled run in a group of its own: it never takes the place of a waiting push, which publishes
+  group: merge-queue-${{ github.event_name == 'schedule' && 'whole-main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tested:
+    name: Did the merge queue test exactly this
+    # A push to main lands what the merge queue tested on a commit of its own: then only
+    # `publish` has work here (scripts/tested_tree.py; docs/merge-queue.md, "Main tests nothing twice").
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Ask
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py merge-queue.yml
+
+  test:
+    name: Tests and image build
+    # The engine's own build: never in a business's copy.
+    needs: tested
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event.pull_request.draft != true && needs.tested.outputs.same != 'yes')
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The image's own pins, hashes checked, wheels only: what the tests run on and what the image runs on cannot
+      # drift apart. A runner's python3 may have no PyYAML, and no ensurepip (then as ci.yml makes its venv).
+      - name: Install what the image has
+        run: |
+          if python3 -c 'import ensurepip' >/dev/null 2>&1; then
+            python3 -m venv "$RUNNER_TEMP/test-venv"
+          else
+            (cd scripts && python3 -m agentlib.mcpkit venv "$RUNNER_TEMP/test-venv")
+          fi
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r mergequeue/requirements.txt
+          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run the tests
+        run: bash tests/run_suite.sh mergequeue/tests
+
+      - name: Build the image
+        run: docker build --pull -f mergequeue/Dockerfile -t merge-queue:test .
+
+      # What reads the workflow files needs PyYAML, which the image has and a runner may not.
+      - name: Test what a push must start, in the image
+        run: |
+          docker run --rm --network none -e MERGE_QUEUE_STATE=/tmp/state --entrypoint python3 -v "$PWD/mergequeue:/src:ro" -v "$PWD/.github:/.github:ro" \
+            merge-queue:test -B -m unittest discover -s /src/tests -p 'triggers_cases.py' -v
+
+      # As the lab runs it: read-only root, its own non-root user, no
+      # capabilities, its settings read-only and a volume for its state. With
+      # no identity it must refuse to start rather than fall back to anything,
+      # and its status command must parse.
+      - name: Start it the way the lab does
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/mq"
+          mkdir -p "$base/config" "$base/state"
+          printf 'app shadow\n' > "$base/config/merge-queue.repos"
+          printf 'app build=6\n' > "$base/config/merge-queue.conf"
+          chmod -R a+rX "$base/config"
+          chmod 0777 "$base/state"
+          test "$(docker inspect --format '{{.Config.User}}' merge-queue:test)" = "65532:65532"
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$base/config:/config:ro" -v "$base/state:/state" merge-queue:test --help > "$base/help"
+          grep -q "merge queue" "$base/help"
+          if docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --network none \
+               -v "$base/config:/config:ro" -v "$base/state:/state" merge-queue:test status app > "$base/out" 2>&1; then
+            echo "::error::it ran with no identity"; cat "$base/out"; exit 1
+          fi
+          grep -q "no identity" "$base/out"
+          # What a new image does before the lab lets it take over (docs/forge-main.md), here with nothing to look at.
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --network none \
+            -v "$base/config:/config:ro" -v "$base/state:/state" merge-queue:test check | tee "$base/check"
+          grep -q "this image may take over" "$base/check"
+          docker run --rm --entrypoint git merge-queue:test --version
+          docker run --rm --entrypoint python3 merge-queue:test -c "import cryptography"
+
+  publish:
+    name: Publish the image
+    needs: [tested, test]
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.tested.outputs.same == 'yes' || needs.test.result == 'success'))
+    # GitHub's hosted runner: the publish job's recorded choice.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/merge-queue"
+          docker build --pull -f mergequeue/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" .
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## merge-queue"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice for the digest to pin with the commit.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

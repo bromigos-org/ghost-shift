@@ -167,6 +167,12 @@ class Shape(unittest.TestCase):
                                             "refs": ["acme/app#14"]})
         self.assertNotIn("the whole payload", json.dumps(event))
 
+    def test_a_pull_requests_engine_branch_and_head_commit(self):
+        _event, facts = relay.store_event(self.source, item(kind="pull_request.closed", facts={"merged": "true", "head": "agent/issue-7", "sha": "9b1c2d3"}))
+        self.assertEqual(facts, {"merged": "true", "head": "agent/issue-7", "sha": "9b1c2d3"})
+        _event, facts = relay.store_event(self.source, item(kind="pull_request.opened", facts={"head": "someone/launch-plan", "sha": "9b1c2d3e4f5a"}))
+        self.assertEqual(facts, {}, "only the engine's own branch, and a 7-character sha")
+
     def test_refused_shapes(self):
         for bad, why in ((item(kind="Check Suite"), "type_not_valid"), (item(subject=""), "subject_not_valid"),
                          (item(delivery="../x"), "delivery_not_valid"), (dict(item(), at="yesterday"), "time_not_valid")):

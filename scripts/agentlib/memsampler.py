@@ -26,7 +26,7 @@ import re
 import threading
 import time
 
-__all__ = ["FAMILIES", "INTERVAL", "Sampler", "checked", "family", "line", "read_meminfo", "sample"]
+__all__ = ["FAMILIES", "INTERVAL", "Sampler", "checked", "family", "line", "machine_words", "read_meminfo", "sample"]
 
 INTERVAL = 15
 MAX_SAMPLES = 240            # one hour at 15 s; a longer run keeps every other sample
@@ -233,3 +233,17 @@ def line(memory: dict | None) -> str:
     if memory.get("oom_kills"):
         text += f"; the sandbox's out-of-memory killer ended {memory['oom_kills']} process(es) during the run"
     return text
+
+
+def machine_words(proc: str = "/proc", cpus: int | None = None) -> str:
+    """What the writer is told of its machine's size, or '' when it can't be read. The machine shows the host's CPUs, so
+    tools that start one job a CPU fill its memory, and the kernel ends one of its processes: 12 runs in the week to
+    2026-12-24 (up to 29 processes in one), and all a writer saw was `Killed` or exit 137, or a red test."""
+    total = read_meminfo(proc).get("total")
+    cpus = cpus or os.cpu_count()
+    if not total or not cpus:
+        return ""
+    return (f"\n\nYour machine has {_gib(total)} of memory for everything you run at once, and shows {cpus} CPUs: the memory is what runs out. "
+            "Many tools start one job a CPU by themselves (cargo, some test runners): give a build or a test run a few jobs, never `nproc`, and "
+            "run heavy commands one after another. A command that ends with `Killed`, signal 9 or exit 137 most likely ran out of memory: run it again with fewer jobs, "
+            "and don't read it as a fault of your change.\n")

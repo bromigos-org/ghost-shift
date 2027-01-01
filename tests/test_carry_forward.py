@@ -69,6 +69,14 @@ class Standing(unittest.TestCase):
         self.assertEqual(next(r for r in result["rows"] if r["identity"].endswith("L0165"))["evidence"]["ref"], "ABC-50")
         self.assertIsNone(next(r for r in result["rows"] if r["identity"].endswith("L0408"))["evidence"], "a title alone is never a match")
 
+    def test_an_item_closed_since_the_call_is_done(self):
+        """The snapshot's `closed` (done in its window), known by its key."""
+        snapshot = {"schema": 1, "could_not_fetch": [], "trackers": [{"kind": "linear", "projects": [dict(SNAPSHOT["trackers"][0]["projects"][0], closed=[
+            dict(tracked("ABC-60", "", "completed", "2026-12-02T10:00:00Z", state="Done"), key="meeting/2026-11-29/L0401", closed_at="2026-12-02T10:00:00Z"),
+            dict(tracked("ABC-61", "", "cancelled", "2026-12-02T10:00:00Z", state="Canceled"), key="meeting/2026-11-29/L0408")])]}]}
+        states = {r["identity"][-5:]: r["state"] for r in carryforward.standing(carry(), snapshot, date(2026, 12, 3), 3)["rows"]}
+        self.assertEqual((states["L0401"], states["L0408"], states["L0165"]), ("done", "declined", "moving"))
+
     def test_from_a_few_days_after_the_call_what_has_not_moved_is_listed(self):
         early = carryforward.standing(carry(), SNAPSHOT, date(2026, 12, 1), 3)
         self.assertEqual((early["due"], early["still"], early["due_on"]), (False, [], "2026-12-02"))

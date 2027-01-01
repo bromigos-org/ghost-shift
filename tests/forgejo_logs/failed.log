@@ -1,0 +1,8 @@
+2026-12-22T09:08:44.9927830Z Runner d3b2a3d7-570f-4f39-9c67-1dda7671bb18 (version:v13.3.0) received task 2 of job bad, triggered by event: push
+2026-12-22T09:08:44.9986788Z workflow prepared
+2026-12-22T09:08:45.0042369Z ⭐ Run Main echo "::error::a raw error line"\nexit 3
+2026-12-22T09:08:45.0154339Z   ❗  ::error::a raw error line
+2026-12-22T09:08:45.0155285Z ::error::a raw error line
+2026-12-22T09:08:45.0245943Z ⚙️ [runner]: RUN exit status 3
+2026-12-22T09:08:45.0246518Z 🏁  Job failed
+2026-12-22T09:08:45.0284575Z Job 'bad' failed

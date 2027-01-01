@@ -1,0 +1,285 @@
+{
+ "schema": 1,
+ "items": [
+  {
+   "id": "mcp",
+   "name": "Model Context Protocol",
+   "kind": "standard",
+   "cadence": "daily",
+   "lane": "system",
+   "repo": "control",
+   "status": "current",
+   "ours": {
+    "version": "2026-07-28 through the mcp 2.3.0 SDK; the app's server on SDK 1.28.1",
+    "where": [
+     "control:scripts/mcp_server.py",
+     "control:scripts/mcp-requirements.txt",
+     "app:src/mcp_server.py"
+    ]
+   },
+   "sources": [
+    "https://modelcontextprotocol.io/specification/versioning",
+    "https://modelcontextprotocol.io/specification/2026-07-28/deprecated",
+    "https://modelcontextprotocol.io/development/roadmap"
+   ],
+   "feeds": [
+    "https://blog.modelcontextprotocol.io/index.xml"
+   ],
+   "changes": [
+    {
+     "id": "mcp-2026-07-28-deprecations",
+     "date": "2026-07-28",
+     "noticed": "2026-12-09",
+     "deadline": "2027-07-28",
+     "deadline_what": "MCP may remove Roots, Sampling, Logging and Dynamic Client Registration",
+     "what": "MCP 2026-07-28 deprecated Roots, Sampling, Logging and Dynamic Client Registration, removable from the first release on or after 2027-07-28.",
+     "affects": "The engine's server speaks 2026-07-28; the app's server is on SDK 1.28.1 and speaks 2025-11-25 at most.",
+     "source": [
+      "https://modelcontextprotocol.io/specification/2026-07-28/deprecated"
+     ],
+     "work": [
+      {
+       "repo": "control",
+       "title": "Guard the engine's MCP server against features MCP 2026-07-28 deprecated",
+       "do": "Add a test that fails when the server uses Sampling, Roots or Logging.",
+       "paths": [
+        "scripts/mcp_server.py"
+       ],
+       "size": "Small: one test file.",
+       "done_when": "The test is merged and passes on main."
+      },
+      {
+       "repo": "app",
+       "title": "Move the app's MCP server to the MCP 2.x SDK, or retire it",
+       "do": "Upgrade the app's server to the 2.x SDK, or retire it if nothing calls it.",
+       "paths": [
+        "src/mcp_server.py"
+       ],
+       "size": "Medium: one server.",
+       "done_when": "The app's server speaks 2026-07-28, or it is retired.",
+       "lane": "product"
+      }
+     ]
+    },
+    {
+     "id": "mcp-http-sse-removal",
+     "date": "2026-07-28",
+     "noticed": "2026-12-09",
+     "deadline": "2027-03-30",
+     "deadline_what": "MCP may remove the old HTTP+SSE transport",
+     "what": "The old HTTP+SSE transport is deprecated; its removal is allowed from the 2027-03-30 spec.",
+     "affects": "Nothing of ours should speak it; a check confirms it.",
+     "source": [
+      "https://modelcontextprotocol.io/specification/2026-07-28/deprecated"
+     ],
+     "work": []
+    }
+   ],
+   "pins": []
+  },
+  {
+   "id": "coding-cli",
+   "name": "The coding CLI",
+   "kind": "toolchain",
+   "cadence": "daily",
+   "lane": "system",
+   "repo": "control",
+   "status": "current",
+   "ours": {
+    "version": "2.4.1",
+    "where": [
+     "control:scripts/run_cli.py"
+    ]
+   },
+   "sources": [
+    "https://docs.example-cli.dev/changelog"
+   ],
+   "feeds": [
+    "https://github.com/example/cli/releases.atom"
+   ],
+   "changes": [],
+   "pins": []
+  },
+  {
+   "id": "gateway",
+   "name": "The model gateway",
+   "kind": "platform",
+   "cadence": "daily",
+   "lane": "system",
+   "repo": "lab",
+   "status": "watch",
+   "ours": {
+    "version": "1.80.0",
+    "where": [
+     "lab:charts/gateway/values.yaml"
+    ]
+   },
+   "sources": [
+    "https://docs.example-gateway.dev/release-notes"
+   ],
+   "feeds": [],
+   "changes": [],
+   "pins": []
+  },
+  {
+   "id": "ci",
+   "name": "CI runners",
+   "kind": "platform",
+   "cadence": "weekly",
+   "lane": "system",
+   "repo": "control",
+   "status": "watch",
+   "ours": {
+    "version": "runner 2.330",
+    "where": [
+     "control:.github/workflows/ci.yml"
+    ]
+   },
+   "sources": [
+    "https://docs.github.com/en/actions"
+   ],
+   "feeds": [],
+   "changes": [],
+   "pins": [],
+   "day": "tue"
+  },
+  {
+   "id": "calendar-api",
+   "name": "Calendar API",
+   "kind": "api",
+   "cadence": "weekly",
+   "lane": "system",
+   "repo": "control",
+   "status": "at-risk",
+   "ours": {
+    "version": "v3",
+    "where": [
+     "control:scripts/calendar_read.py"
+    ]
+   },
+   "sources": [
+    "https://developers.google.com/workspace/calendar/api/release-notes"
+   ],
+   "feeds": [],
+   "changes": [
+    {
+     "id": "calendar-push-shutdown",
+     "date": "2026-10-15",
+     "noticed": "2026-12-09",
+     "deadline": "2027-01-15",
+     "deadline_what": "The Calendar push API shuts down",
+     "what": "The Calendar push API shuts down on 2027-01-15.",
+     "affects": "The calendar reader polls; nothing should use push.",
+     "source": [
+      "https://developers.google.com/workspace/calendar/api/release-notes"
+     ],
+     "work": [
+      {
+       "repo": "control",
+       "title": "Confirm nothing of ours uses the Calendar push API before it shuts down",
+       "do": "Search the code for the push API and remove any use.",
+       "paths": [
+        "scripts/calendar_read.py"
+       ],
+       "size": "Small: a search.",
+       "done_when": "No code of ours calls the push API."
+      }
+     ]
+    }
+   ],
+   "pins": [],
+   "day": "fri"
+  },
+  {
+   "id": "boot-shim",
+   "name": "The boot shim",
+   "kind": "packaging",
+   "cadence": "weekly",
+   "lane": "system",
+   "repo": "os",
+   "status": "current",
+   "ours": {
+    "version": "16.1-7",
+    "where": [
+     "os:packaging/shim.sh"
+    ]
+   },
+   "sources": [
+    "https://src.fedoraproject.org/rpms/shim"
+   ],
+   "feeds": [],
+   "changes": [
+    {
+     "id": "shim-pin-deleted",
+     "date": "2026-12-01",
+     "noticed": "2026-12-09",
+     "what": "The pinned shim build was deleted upstream and the image build broke.",
+     "affects": "The OS image build fetches the shim by a pinned address.",
+     "source": [
+      "https://src.fedoraproject.org/rpms/shim"
+     ],
+     "work": [
+      {
+       "repo": "control",
+       "title": "Watch every pinned upstream download, not only the shim",
+       "do": "Name every pinned download in the watch list's pins.",
+       "paths": [],
+       "size": "Small: the watch list.",
+       "done_when": "Every pinned download is in the watch list."
+      }
+     ]
+    }
+   ],
+   "pins": [
+    {
+     "url": "https://kojipkgs.fedoraproject.org/packages/shim/16.1/7/x86_64/shim-x64-16.1-7.x86_64.rpm",
+     "what": "shim 16.1-7 (x86_64)",
+     "where": "os:packaging/shim.sh"
+    }
+   ],
+   "day": "mon"
+  },
+  {
+   "id": "chat-sdk",
+   "name": "The chat SDK",
+   "kind": "api",
+   "cadence": "weekly",
+   "lane": "product",
+   "repo": "app",
+   "status": "watch",
+   "ours": {
+    "version": "4.2",
+    "where": [
+     "app:src/chat.ts"
+    ]
+   },
+   "sources": [
+    "https://docs.example-chat.dev/changelog"
+   ],
+   "feeds": [],
+   "changes": [],
+   "pins": []
+  },
+  {
+   "id": "container-runtime",
+   "name": "The container runtime",
+   "kind": "platform",
+   "cadence": "weekly",
+   "lane": "system",
+   "repo": "lab",
+   "status": "watch",
+   "ours": {
+    "version": "1.33",
+    "where": [
+     "lab:ansible/k8s.yml"
+    ]
+   },
+   "sources": [
+    "https://kubernetes.io/releases/"
+   ],
+   "feeds": [],
+   "changes": [],
+   "pins": []
+  }
+ ]
+}

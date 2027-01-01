@@ -1,5 +1,4 @@
-"""When the reads run short (docs/pages.md, "When the reads run short";
-EXAMPLE-948): the store's wanted list marks how much each broker source
+"""When the reads run short (docs/pages.md, "When the reads run short"): the store's wanted list marks how much each broker source
 matters (`live` for a live call's page, `open`, `pinned`) and orders the due
 reads so; the broker keeps its day's last reads for `live`. The ordering
 needs no database; the wanted list needs a Postgres (SESSIONS_TEST_DSN)."""

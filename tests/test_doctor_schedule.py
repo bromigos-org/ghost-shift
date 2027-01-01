@@ -4,9 +4,13 @@ its hash matches) and the observe job's numbers, acts only in act mode, keeps
 its own issue, and files a digest only when something changed."""
 
 import base64
+import contextlib
+import io
 import json
+import zlib
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 import urllib.parse
@@ -18,7 +22,8 @@ from test_review_and_schedule import Base
 
 import doctor as doctor_steps
 import schedule
-from agentlib import doctor, handoff, markers, schedules
+from agentlib import doctor, handoff, jobclients, markers, quiet, repotools, schedules
+from agentlib.github import GitHubError, NoGitHub, RateLimited
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,6 +42,22 @@ Write the opening paragraph from findings.md, bluntly.
 def fixture(name):
     with open(os.path.join(HERE, "fixtures", "doctor", name), encoding="utf-8") as handle:
         return json.load(handle)
+
+
+class LeftAtGitHub(unittest.TestCase):
+    def test_what_stays_at_github_is_asked_with_a_token_of_githubs_alone(self):
+        """A run on the forge has the forge's own token beside it: never one to send to GitHub."""
+        class Home:
+            def lives_on_forge(self, _repo):
+                return True
+        self.assertIsNone(schedule.github_left(object()), "nothing moved: one client, as before")
+        for token, asks in (("f" * 40, False), ("", False), ("ghs_" + "a" * 36, True)):
+            with self.subTest(asks=asks, token=token[:4]), mock.patch.dict(os.environ, {"AGENT_RUN_PLACE": "forge", "GH_TOKEN": token}):
+                left = schedule.github_left(Home())
+                self.assertEqual(isinstance(left, NoGitHub), not asks)
+                if not asks:
+                    with self.assertRaisesRegex(GitHubError, "no GitHub token in GH_TOKEN"):
+                        left.get("search/commits", q="x")
 
 
 class DoctorRun(Base):
@@ -126,7 +147,9 @@ class DoctorRun(Base):
         self.assertEqual(self.run_file_job("act"), 0)
         self.assertEqual(self.outputs["repos"], "lab")
         (ticket,) = [e for e in self.writer.log if e[0] == "create_issue"]
-        self.assertEqual((ticket[1], ticket[4]), ("lab", ("agent-filed", "agent-ready")))
+        # `lanes` reads the lab's numbers: its ticket carries the `lab` label, so its run goes to the shell
+        # set that reads the lab.
+        self.assertEqual((ticket[1], ticket[4]), ("lab", ("agent-filed", "agent-ready", "lab")))
         self.assertIn("raise `lab-ci-docker`'s `maxRunners` from 1 to 3", ticket[3])
         (digest,) = self.digests()
         # The marker is how the planner knows the bot's start label is the system's.
@@ -202,6 +225,32 @@ class DoctorRun(Base):
         self.run_file_job("act")
         self.assertIn("the App needs `Actions: Read and write`", self.digests()[0][3])
 
+    def test_open_tickets_the_forge_does_not_list_stop_that_repository_alone(self):
+        self.hand_over()
+        real = schedule.runtime.labelled_issues
+
+        def listed(gh, org, name, *more):
+            if name == "lab":
+                raise schedule.ForgeError(502, "issues", "away")
+            return real(gh, org, name, *more)
+        with mock.patch.object(schedule.runtime, "labelled_issues", listed):
+            self.assertEqual(self.run_file_job("act"), 0)
+        self.assertEqual([e for e in self.writer.log if e[0] == "create_issue"], [])
+        self.assertIn("no ticket in lab this time", self.digests()[0][3])
+
+    def test_nothing_is_run_again_in_a_repository_that_moved(self):
+        self.github["moved"] = ["app"]
+        run = {"repo": "app", "run_id": 77, "attempt": 1, "workflow": "Release", "head_branch": "main", "url": "u", "superseded": False, "same_repo": True,
+               "jobs": [{"job_id": 1, "name": "bundle", "failed_step": "Sign", "url": "u", "log_tail": "Self-suppression not permitted\n"}]}
+        for place in ({}, {"place": "forge"}):          # one that isn't stamped is held by the plan
+            self.github["failed_runs"] = [{**run, **place}]
+            self.hand_over()
+            calls = []
+            self.writer.request = lambda method, path, params=None, body=None: calls.append((method, path))
+            os.environ["RERUN_TOKEN"] = "r"
+            self.assertEqual(self.run_file_job("act"), 0)
+            self.assertEqual((self.outputs["rerun_repos"], calls), ("", []))
+
     def test_a_collection_whose_hash_does_not_match_is_never_read(self):
         self.hand_over(tamper=True)
         self.assertEqual(self.run_file_job("act"), 1)
@@ -222,6 +271,45 @@ class DoctorRun(Base):
         with mock.patch.object(schedule.doctor_steps, "Collector", Recorder):
             self.assertEqual(schedule.prepare_doctor(fx.cfg(), schedules.parse("shift-doctor", text), self.gh, fx.NOW, []), 0)
         self.assertEqual((seen["lab_repo"], seen["lab_ignore"]), ("lab", ("*other-co*",)))
+
+    def first_run(self, on_forge: bool, here: list, at_github):
+        """prepare_doctor on the forge or at GitHub, its own issue `here` and at GitHub (a list of issues, or an error)."""
+        listed = mock.Mock(side_effect=lambda gh, *_args: at_github() if gh == "github" else here)
+        # Every other client refuses, unsent, what it is asked about a repository that moved.
+        made = lambda _variable, leftovers=False: "github" if leftovers else self.fail("a client that may not read what stayed at GitHub")  # noqa: E731
+        with mock.patch.object(schedule.forgejobs, "on_forge", return_value=on_forge), mock.patch.object(schedule.runtime, "labelled_issues", listed), \
+                mock.patch.object(schedule.runtime, "github_from_env", made), mock.patch.object(schedule.doctor_steps, "Collector") as collector, \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            collector.return_value.collect.return_value = {"schema": 1, "jobs": [], "failed_runs": [], "stacked_pulls": [], "pins": [], "could_not_fetch": []}
+            schedule.prepare_doctor(fx.cfg(), schedules.parse("shift-doctor", DOCTOR), self.gh, fx.NOW, [])
+        with tarfile.open(schedule.temp("schedule-in.tar")) as archive:
+            kept = json.load(archive.extractfile(next(m for m in archive.getmembers() if m.name.endswith("doctor/state.json"))))
+        return kept, said.getvalue()
+
+    def test_the_first_run_on_the_forge_starts_from_the_state_at_github(self):
+        """The issue doesn't move with the repository. Without its state the doctor would file every open finding again."""
+        def issue(number, first_seen, login="github-actions[bot]"):
+            state = {"schema": 1, "findings": {"arch:app": {"first_seen": first_seen, "fingerprint": "f", "ticket": "tracker:ACME-7"}}}
+            return {"number": number, "title": "Shift doctor", "user": {"login": login}, "body": f"text\n{doctor.STATE_START}\n{doctor.pack_state(state)}\n{doctor.STATE_END}\n"}
+        there = issue(4711, "2026-12-20T00:00:00Z")
+        kept, said = self.first_run(True, [], lambda: [issue(9, "2026-12-01T00:00:00Z", "someone"), there])
+        self.assertEqual(kept["state"], doctor.read_state(there["body"]))
+        self.assertEqual((kept["issue"], kept["read"]), (None, jobclients.digest("")), "its own issue here is still to be made")
+        self.assertIn("it starts from #4711 at GitHub, 1 finding(s) known", said)
+        # From the second run on, and always at GitHub itself, nothing is asked there.
+        never = mock.Mock(side_effect=AssertionError("GitHub was asked"))
+        kept, _said = self.first_run(True, [issue(100001, "2026-12-27T00:00:00Z")], never)
+        self.assertEqual((kept["issue"], kept["state"]["findings"]["arch:app"]["first_seen"]), (100001, "2026-12-27T00:00:00Z"))
+        self.assertEqual(self.first_run(False, [], never)[0]["state"], {})
+        # A new job has none. An answer that can't be had is no state, and is never taken for an empty one.
+        self.assertIn("starts from none", self.first_run(True, [], lambda: [])[1])
+        with self.assertRaises(schedule.runtime.Stop):
+            self.first_run(True, [], mock.Mock(side_effect=GitHubError(502, "GET", "issues", "away")))
+        # One here that lost its label is no reason to start from the older one at GitHub.
+        with mock.patch.object(schedule.runtime, "not_lost", side_effect=GitHubError(0, "GET", "issues/100001", "its label is gone")), self.assertRaises(schedule.runtime.Stop):
+            self.first_run(True, [], never)
+        with self.assertRaises(RateLimited):
+            self.first_run(True, [], mock.Mock(side_effect=RateLimited(403, "GET", "issues", "spent", 0)))
 
     def test_a_public_repository_gets_no_lab_facts(self):
         self.gh.repos = [r for r in self.gh.repos if r["name"] != "lab"]
@@ -247,11 +335,34 @@ class Observe(unittest.TestCase):
     def test_numbers_travel_as_a_job_output_and_back(self):
         lab = fixture("lane-lab.json")
         text = doctor_steps.pack_lab(lab)
-        self.assertRegex(text, r"^[A-Za-z0-9+/=]+$")
+        self.assertRegex(text, r"^z:[A-Za-z0-9+/=]+$")
         self.assertEqual(doctor_steps.unpack_lab(text), lab)
         for bad in ("", "not base64!", doctor_steps.pack_lab({"schema": 2, "results": {}}), "eyJ4IjogMX0="):
             self.assertIsNone(doctor_steps.unpack_lab(bad), bad)
         self.assertEqual(doctor_steps.pack_lab({"schema": 1, "results": {"x": "y" * (doctor_steps.MAX_LAB_BYTES + 1)}}), "")
+        plain = base64.b64encode(json.dumps(lab).encode()).decode()
+        self.assertEqual(doctor_steps.unpack_lab(plain), lab, "an uncompressed one reads as before")
+        bomb = "z:" + base64.b64encode(zlib.compress(b" " * (doctor_steps.MAX_LAB_BYTES * 20) + b"{}")).decode()
+        self.assertIsNone(doctor_steps.unpack_lab(bomb), "never unpacked past the limit")
+        self.assertIsNone(doctor_steps.unpack_lab(text[:-12]), "cut short")
+
+    def test_the_labs_numbers_of_2026_12_17_all_fit(self):
+        """64.7 KB that day, over the 64 KB handed on uncompressed: every run left out some of the Copilot month, the alarms and two
+        more, the digest said they "gave no answer", and the new warning about the Copilot plan was blind."""
+        names = [*doctor_steps.doctor.LAB_QUERIES, *doctor_steps.doctor.OPTIONAL_LAB_QUERIES]
+        rows = [{"labels": {"name": f"workload-{n}-{n * 7919 % 9973:x}", "namespace": f"space-{n % 23}", "status": "Healthy"}, "value": n * 1.37} for n in range(90)]
+        lab = {"schema": 1, "results": {name: {"status": "ok", "series": rows} for name in names}}
+        self.assertGreater(len(json.dumps(lab)), 4 * 64 * 1024)
+        text, dropped = doctor_steps.pack_lab_kept(lab)
+        self.assertEqual((dropped, doctor_steps.unpack_lab(text)), ([], lab))
+        self.assertLess(len(text), 128 * 1024, "one environment variable")
+
+    def test_a_query_left_out_for_size_is_not_called_unanswered(self):
+        results = {name: {"status": "ok", "series": []} for name in doctor_steps.doctor.LAB_QUERIES}
+        lab = {"schema": 1, "results": {**results, "copilot_credits_month": {"status": "error", "reason": "too_large"}, "lab_alarms": {"status": "error", "reason": "OSError"}}}
+        _, problems = doctor_steps.findings_from({"checks": ["stuck"]}, lab)
+        self.assertTrue([p for p in problems if p.startswith("lab queries copilot_credits_month were answered and left out")], problems[:3])
+        self.assertTrue([p for p in problems if p == "lab queries lab_alarms gave no answer"], problems[:3])
 
 
 class Collector(unittest.TestCase):
@@ -266,7 +377,7 @@ class Collector(unittest.TestCase):
         return doctor_steps.Collector(self.api, "acme", repos, self.now, lab_repo="lab", control_repo=CONTROL).collect()
 
     def test_open_pull_requests_with_no_checks(self):
-        """EXAMPLE-1115: an open pull request whose head has no run, check or
+        """ticket 1115: an open pull request whose head has no run, check or
         status, in a repository whose pull requests get runs."""
         api = self.api
         api.open_prs = {"app": [{"number": 12, "title": "A change", "html_url": "u", "head": {"sha": "a" * 40, "repo": {"full_name": "acme/app"}},
@@ -304,13 +415,23 @@ class Collector(unittest.TestCase):
         (pull,) = data["stacked_pulls"]
         self.assertEqual((pull["number"], pull["base_pull"]["number"], pull["content"]["checked"], pull["content"]["found"]), (190, 189, 2, 0))
         findings, _ = doctor.run_checks(data, None)
-        # The week's GitHub cost line is there every run (agentlib/ghcost.py), report only.
-        self.assertEqual(sorted(f.key for f in findings if f.check != "github_cost"), ["flakes:app:1", "stranded:app#190"])
+        # The week's GitHub cost line is there every run (agentlib/ghcost.py), report only;
+        # and with no lab numbers a doctor that reads the lab says it is blind (`lab_read`).
+        # Who spent GitHub's allowances in the last hour too (agentlib/ghspend.py), report only.
+        # Every run also says whether the planner runs (`planner_stopped`): here, with no tick in the day, that it stopped.
+        # And the week's broker restart refunds (`broker_restarts:refund_report`), with none too, report only.
+        self.assertIn("planner_stopped:stopped", {f.key for f in findings})
+        self.assertEqual([(f.key, f.severity, f.action) for f in findings if f.check == "broker_restarts"], [("broker_restarts:refund_report", "info", "none")])
+        self.assertEqual(sorted(f.key for f in findings if f.check not in ("github_cost", "github_spend", "planner_stopped", "broker_restarts")),
+                         ["flakes:app:1", "lab_read", "stranded:app#190"])
+        self.assertEqual([(f.severity, f.action) for f in findings if f.check == "github_spend"], [("info", "none")])
         self.assertEqual([(f.severity, f.action) for f in findings if f.check == "github_cost"], [("info", "none")])
 
     def test_the_newest_finished_publish_on_the_default_branch_is_what_counts(self):
+        # The workflow's id from its path by crc32, not hash(): hash()'s seed differs per
+        # process, and two paths could then share an id, merging their runs (a flake on CI).
         def run(id_, name, path, conclusion, at, sha, status="completed", event="push", branch="main"):
-            return {"id": id_, "name": name, "path": path, "workflow_id": hash(path) % 1000, "event": event, "status": status, "conclusion": conclusion,
+            return {"id": id_, "name": name, "path": path, "workflow_id": zlib.crc32(path.encode()), "event": event, "status": status, "conclusion": conclusion,
                     "head_branch": branch, "created_at": at, "updated_at": at, "head_sha": sha * 40, "run_attempt": 1, "html_url": f"u{id_}"}
         self.api.pages["repos/acme/app/actions/runs"] = [
             run(1, "Desktop package", ".github/workflows/desktop-package.yml", "success", "2026-11-27T18:00:00Z", "a"),
@@ -325,6 +446,106 @@ class Collector(unittest.TestCase):
         (item,) = data["unpublished"]
         self.assertEqual((item["workflow"], item["run_id"], item["head_sha"][:1], item["published_sha"][:1]), ("Desktop package", 2, "b", "a"))
         self.assertEqual(sorted((p["workflow"], p["run_id"]) for p in data["published"]), [("Deploy", 4), ("Desktop package", 1)])
+
+    def test_a_publish_waits_from_the_first_push_that_did_not_go_out(self):
+        def run(id_, path, conclusion, at, status="completed"):
+            return {"id": id_, "name": path.split("/")[-1], "path": path, "workflow_id": zlib.crc32(path.encode()), "event": "push", "status": status,
+                    "conclusion": conclusion, "head_branch": "main", "created_at": at, "updated_at": at, "head_sha": str(id_) * 40, "run_attempt": 1, "html_url": f"u{id_}"}
+        store, suite, fresh = (f".github/workflows/{n}.yml" for n in ("store", "ci", "lab-image"))
+        ago = lambda minutes: fx.ago(minutes=minutes)  # noqa: E731
+        self.api.pages["repos/acme/app/actions/runs"] = [
+            run(1, store, "success", ago(90)), run(2, store, "cancelled", ago(60)), run(3, store, None, ago(40), "queued"), run(4, store, None, ago(5), "pending"),
+            run(5, suite, "success", ago(90)), run(6, suite, None, ago(60), "queued"),
+            run(7, fresh, "success", ago(90)), run(8, fresh, None, ago(10), "in_progress")]
+        self.api.pages["repos/acme/app/actions/runs/1/jobs"] = [{"id": 1, "name": "Publish the image", "status": "completed", "conclusion": "success"}]
+        self.api.pages["repos/acme/app/actions/runs/5/jobs"] = [{"id": 5, "name": "Unit tests", "status": "completed", "conclusion": "success"}]
+        self.api.pages["repos/acme/app/actions/runs/3/jobs"] = [{"id": 3, "name": "Tests", "status": "queued", "labels": ["lab-any"]},
+                                                                {"id": 4, "name": "Image build", "status": "completed", "conclusion": "success", "labels": ["lab"]}]
+        (item,) = self.collect([{"name": "app", "private": True, "default_branch": "main"}])["publish_waits"]
+        self.assertEqual((item["path"], item["since"], item["pushes"], item["url"], item["head_sha"][:1], item["published_sha"][:1], item["waiting"]),
+                         (store, ago(60), 3, "u3", "4", "1", [{"name": "Tests", "labels": ["lab-any"]}]))
+
+    def test_a_publish_that_waits_after_a_quiet_week_is_seen_too(self):
+        path = ".github/workflows/store.yml"
+        self.api.pages["repos/acme/app/actions/runs"] = [{"id": 3, "name": "Store", "path": path, "workflow_id": 9, "event": "push", "status": "queued", "conclusion": None,
+                                                          "head_branch": "main", "created_at": fx.ago(minutes=40), "updated_at": fx.ago(minutes=40), "head_sha": "3" * 40, "html_url": "u3"}]
+        self.api.pages["repos/acme/app/actions/workflows/9/runs"] = [{"id": 1, "head_sha": "1" * 40, "conclusion": "success", "status": "completed"}]
+        self.api.pages["repos/acme/app/actions/runs/1/jobs"] = [{"id": 1, "name": "Publish the image", "status": "completed", "conclusion": "success"}]
+        (item,) = self.collect([{"name": "app", "private": True, "default_branch": "main"}])["publish_waits"]
+        self.assertEqual((item["path"], item["pushes"], item["published_sha"]), (path, 1, "1" * 40))
+
+    def test_a_scheduled_publish_counts_until_one_goes_out(self):
+        """bromigOS's weekly ISO of 2026-12-21, and the runs around it."""
+        def run(id_, event, conclusion, hour, status="completed", name="iso", path=".github/workflows/iso.yml"):
+            at = f"2026-11-27T{hour:02}:00:00Z"
+            return {"id": id_, "name": name, "path": path, "workflow_id": zlib.crc32(path.encode()), "event": event, "status": status, "conclusion": conclusion,
+                    "head_branch": "main", "created_at": at, "updated_at": at, "head_sha": "a" * 40, "run_attempt": 1, "html_url": f"u{id_}"}
+        failed = run(1, "schedule", "failure", 10)
+        plain_get, asked, state, broken = self.api.get, [], "active", ""
+
+        def get(path, **params):
+            if path.endswith("/actions/workflows/%d" % failed["workflow_id"]):
+                asked.append(path)
+                return {"state": state}
+            if path.endswith("/actions/workflows"):
+                asked.append(path)
+                return {"workflows": [{"id": failed["workflow_id"], "name": "iso", "path": failed["path"], "state": state}, {"id": 5, "name": "tests", "path": ".github/workflows/tests.yml", "state": "active"}]}
+            if not params.get("event"):
+                return plain_get(path, **params)
+            asked.append(path)
+            if path.endswith(broken or "nothing") and params["event"] == "workflow_dispatch":
+                raise GitHubError(502, "GET", path, "away")
+            found = [r for r in runs if r["event"] == params["event"] and params.get("status") in (None, r["conclusion"], r["status"])
+                     and ("/workflows/" not in path or path.endswith("/workflows/%d/runs" % r["workflow_id"]))]
+            return {"workflow_runs": found[100 * (params.get("page", 1) - 1):][:params["per_page"]]}
+        self.api.get = get
+        text = "on:\n  schedule:\n    - cron: '0 0 * * 1'\n"
+        self.api.file_text = lambda owner, repo, path, ref: (text, "sha")
+        app = [{"name": "app", "private": False, "default_branch": "main"}]
+        # The day's runs are all others: a failure is asked for by what it is, however old it is.
+        self.api.pages["repos/acme/app/actions/runs"] = [run(100 + n, "workflow_run", "skipped", 12) for n in range(400)]
+        for after, seen in (([], True), ([run(2, "push", "success", 11)], True), ([run(2, "workflow_dispatch", "failure", 11)], True),
+                            ([run(2, "schedule", "cancelled", 11)], True), ([run(2, "schedule", "success", 11)], False), ([run(2, "workflow_dispatch", "success", 11)], False),
+                            ([run(2, "workflow_dispatch", None, 11, "in_progress")], True), ([run(2, "schedule", None, 11, "in_progress")], True)):
+            runs = [*after, failed]
+            self.assertEqual([(i["run_id"], i.get("event")) for i in self.collect(app)["unpublished"]], [(1, "schedule")] if seen else [], after)
+        for ended in ("timed_out", "startup_failure"):
+            runs = [dict(failed, conclusion=ended)]
+            self.assertEqual(len(self.collect(app)["unpublished"]), 1, ended)
+        runs = [run(200 + n, "schedule", "failure", 12, name="faces publish", path=".github/workflows/faces.yml") for n in range(150)] + [failed]
+        self.assertIn("iso", [i["workflow"] for i in self.collect(app)["unpublished"]], "under another workflow's 150 failures")
+        for later, seen in (("skipped", True), ("success", False)):
+            runs = [run(300 + n, "schedule", "skipped", 12) for n in range(60)] + [run(2, "schedule", later, 11), failed]
+            self.assertEqual(bool(self.collect(app)["unpublished"]), seen, f"under 60 skipped ones, then {later}")
+        runs, broken = [failed], "/runs"
+        got = self.collect(app)
+        self.assertEqual(got["unpublished"], [], "a pass by hand could not be ruled out")
+        self.assertIn("its scheduled publishes: 502", " ".join(got["could_not_fetch"]))
+        ran = doctor.checks_that_ran({**got, "checks": ["unpublished", "workflows"]}, None, got["could_not_fetch"])
+        self.assertNotIn("unpublished", ran, "not read is not passed: it closes no ticket")
+        runs, broken = [failed], ""
+        state = "deleted"
+        self.assertEqual(self.collect(app)["unpublished"], [], "the workflow is gone")
+        state, text = "active", "on:\n  push:\n  workflow_dispatch:\n"
+        self.assertEqual(self.collect(app)["unpublished"], [], "its schedule was taken out: no run can make it good")
+        text = None
+        self.assertEqual(len(self.collect(app)["unpublished"]), 1, "a file that cannot be read counts")
+        runs = []
+        asked.clear()
+        self.collect(app)
+        self.assertEqual(len(asked), 5, "what it costs a repository where none failed")
+        for status, conclusion in (("in_progress", None), ("queued", None), ("waiting", None), ("completed", "cancelled")):
+            for after, read in (([], False), ([run(2, "push", "success", 11)], False), ([run(2, "workflow_dispatch", "success", 11)], True)):
+                runs = [*after, dict(failed, status=status, conclusion=conclusion, run_attempt=2)]
+                got = self.collect(app)
+                self.assertEqual("unpublished" in doctor.checks_that_ran({**got, "checks": ["unpublished"]}, None, got["could_not_fetch"]), read,
+                                 f"the failed run itself, started again and {status}, then {after}")
+        runs = [dict(failed, status="in_progress", conclusion=None)]
+        got = self.collect(app)
+        self.assertIn("unpublished", doctor.checks_that_ran({**got, "checks": ["unpublished"]}, None, got["could_not_fetch"]), "this week's, under way")
+        runs = [run(1, "schedule", "failure", 10, name="CI", path=".github/workflows/ci.yml")]
+        self.assertEqual(self.collect(app)["unpublished"], [], "not a publish: the CI doctor's")
+        self.api.get = plain_get
 
     def test_a_lab_runners_job_comes_with_its_annotations_and_the_runs_pull_requests(self):
         self.api.pages["repos/acme/app/actions/runs"] = [
@@ -346,7 +567,7 @@ class Collector(unittest.TestCase):
         self.assertNotIn("repos/acme/app/check-runs/22/annotations", self.api.asked)
 
     def test_a_job_cancelled_because_its_lab_runner_was_stopped_is_read(self):
-        """EXAMPLE-1244: brodec run 47043775271's shape. GitHub calls the job whose
+        """ticket 1244: brodec run 47043775271's shape. GitHub calls the job whose
         runner was stopped cancelled, and a run with no failed job ends cancelled
         too; the doctor read only failures, so the stop went unseen. A cancelled
         run is read unless a newer run of its workflow and branch superseded it,
@@ -376,6 +597,47 @@ class Collector(unittest.TestCase):
         lanes = [{"label": "lab-ci-kvm"}, {"label": "lab-ci-general"}]
         (finding,) = doctor.check_flakes(dict(data, lanes=lanes))
         self.assertEqual((finding.check, finding.action, finding.rerun["job_id"]), ("preempted", "rerun", 51))
+
+    def test_a_kata_runner_stopped_without_a_word_is_read_with_the_runs_cancel_state(self):
+        """ticket 1724: northwind-admin job 147122577719's shape (lab-infra#713). A
+        Kata runner killed at once wrote no line: one annotation "The
+        operation was canceled.", an empty log, "Unit tests" cancelled and
+        "Complete job" success. The job is kept as cancelled while it ran
+        (`cut`); the run says whether someone cancelled it, by GitHub's own
+        words on its cancelled jobs."""
+        steps = [{"name": "Set up job", "status": "completed", "conclusion": "success"},
+                 {"name": "Unit tests", "status": "completed", "conclusion": "cancelled"},
+                 {"name": "Complete job", "status": "completed", "conclusion": "success"}]
+        done = [dict(steps[0]), dict(steps[1], conclusion="success"), dict(steps[2])]
+        run = lambda id_, branch: {"id": id_, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "cancelled",
+                                   "workflow_id": 9, "head_branch": branch, "run_attempt": 1, "created_at": "2026-12-08T01:15:00Z",
+                                   "head_repository": {"full_name": "acme/app"}, "html_url": f"u{id_}", "pull_requests": [{"number": 532}]}
+        job = lambda id_, name, runner, steps: {"id": id_, "name": name, "status": "completed", "conclusion": "cancelled", "runner_name": runner,
+                                                "run_attempt": 1, "html_url": f"j{id_}", "started_at": "2026-12-08T01:15:41Z", "steps": steps}
+        self.api.pages["repos/acme/app/actions/runs"] = [run(8, "kata"), run(9, "someone"), run(10, "unread")]
+        self.api.pages["repos/acme/app/actions/runs/8/jobs"] = [job(81, "Unit tests", "lab-ci-docker-s77hg-runner-q6t5s", steps),
+                                                                job(82, "Lint", "lab-ci-general-vzdzm-runner-ccccc", done)]
+        # run 9: a person cancelled it; GitHub says so on its cancelled jobs
+        self.api.pages["repos/acme/app/actions/runs/9/jobs"] = [job(91, "Unit tests", "lab-ci-docker-s77hg-runner-aaaaa", steps),
+                                                                job(92, "Lint", "lab-ci-general-vzdzm-runner-bbbbb", steps)]
+        # run 10: the job's annotations could not be read
+        self.api.pages["repos/acme/app/actions/runs/10/jobs"] = [job(101, "Unit tests", "lab-ci-docker-s77hg-runner-ddddd", steps)]
+        for id_ in (81, 82, 91, 101):
+            self.api.pages[f"repos/acme/app/check-runs/{id_}/annotations"] = [{"message": "The operation was canceled."}]
+        self.api.pages["repos/acme/app/check-runs/92/annotations"] = [{"message": "The run was canceled by @someone."}]
+        self.api.fail.add("repos/acme/app/check-runs/101/annotations")
+        for id_ in (81, 82, 91, 92, 101):
+            self.api.logs[id_] = ""
+        data = self.collect([{"name": "app", "private": True, "default_branch": "main"}])
+        found = {r["run_id"]: r for r in data["failed_runs"]}
+        self.assertEqual(sorted(found), [8, 9, 10])
+        self.assertEqual((found[8]["cancelled_by_someone"], [(j["job_id"], j["cut"], j["conclusion"]) for j in found[8]["jobs"]]),
+                         (False, [(81, True, "cancelled")]), "a job its runner ended with no step cancelled is not kept")
+        self.assertEqual((found[9]["cancelled_by_someone"], [j["job_id"] for j in found[9]["jobs"]]), (True, [91, 92]))
+        self.assertIsNone(found[10]["cancelled_by_someone"])
+        lanes = [{"label": "lab-ci-docker"}, {"label": "lab-ci-general"}]
+        findings = [f for f in doctor.check_flakes(dict(data, lanes=lanes)) if f.key != "preempted:lab"]
+        self.assertEqual([(f.key, f.action, (f.rerun or {}).get("job_id")) for f in findings], [("preempted:app:8", "rerun", 81)])
 
     def test_a_workflow_file_github_refused_on_the_default_branch(self):
         """GitHub names a run of a file it cannot read after the file, fails it
@@ -409,7 +671,7 @@ class Collector(unittest.TestCase):
         workflow = "jobs:\n  publish:\n    steps:\n      - with:\n          images: ghcr.io/acme/warden\n          platforms: linux/amd64\n"
         self.api.get = lambda path, **params: ({"encoding": "base64", "content": base64.b64encode(workflow.encode()).decode()} if "contents/" in path else {})
         source = {"repo": "app", "workflow": 9, "path": ".github/workflows/warden.yml"}
-        self.assertEqual(collector.platforms(source, "warden", {"job_labels": ["infrastructure-amd64-docker"]}), ["linux/amd64"])
+        self.assertEqual(collector.platforms(source, "warden", {"job_labels": ["lab-infra-amd64-docker"]}), ["linux/amd64"])
         workflow = "jobs:\n  publish:\n    steps:\n      - run: docker build -t ghcr.io/acme/broker . && docker push ghcr.io/acme/broker\n"
         self.assertEqual(collector.platforms(source, "broker", {"job_labels": ["ubuntu-latest"], "manifest_list": False}), ["linux/amd64"])
         self.assertEqual(collector.platforms(source, "broker", {"job_labels": ["ubuntu-24.04-arm"], "manifest_list": False}), ["linux/arm64"])
@@ -474,6 +736,9 @@ class Collector(unittest.TestCase):
         self.assertEqual(data["workflow_cache"]["bare"], {"tree": "", "branch": "main", "gaps": []}, "no .github: a 404, nothing to read")
         findings, _ = doctor.run_checks(data, None)
         self.assertIn("ci_gap:app", [f.key for f in findings])
+        # The tools its CI needs (agentlib/repotools.py), kept with the files for `shell_tools`.
+        self.assertEqual(item["tools"], {**repotools.needed(PUSH_ONLY), **repotools.needed(COVERED)})
+        self.assertEqual(data["workflow_cache"]["app"]["tools"], item["tools"])
         # The next run, with the tree unchanged: one call for the repository.
         self.api.asked.clear()
         again = doctor_steps.Collector(self.api, "acme", repos, self.now, lab_repo="lab", control_repo=CONTROL,
@@ -497,13 +762,15 @@ class Collector(unittest.TestCase):
              "status": "completed", "conclusion": "success", "html_url": "r5"},
             {"id": 6, "display_title": "work app#3 new 1", "created_at": "2026-11-27T19:21:00Z"}]
         self.api.pages[f"repos/acme/{CONTROL}/issues"] = [
-            {"number": 9, "title": "Shift doctor: 2026-11-27 11:30", "created_at": "2026-11-27T19:29:00Z", "user": {"login": "github-actions[bot]"}, "html_url": "i9"},
+            {"number": 9, "title": "Shift doctor: 2026-11-27 11:30", "created_at": "2026-11-27T19:29:00Z", "user": {"login": "github-actions[bot]"}, "html_url": "i9",
+             "body": "Words.\n" + quiet.lost_marker(["runs", "grants"])},
             {"number": 10, "title": "planted", "created_at": "2026-11-27T19:29:00Z", "user": {"login": "someone"}}]
         collector = doctor_steps.Collector(self.api, "acme", [], self.now, control_repo=CONTROL, schedules_dir=directory, schedules_seen={"gone": "x"})
         health = collector.schedule_health()
         doctor_item = next(s for s in health["schedules"] if s["id"] == "shift-doctor")
         self.assertEqual(([r["id"] for r in doctor_item["runs"]], [d["number"] for d in doctor_item["digests"]]), ([5], [9]), "only the bot's digests")
         self.assertEqual(doctor_item["interval_hours"], 1.0)
+        self.assertEqual(doctor_item["digests"][0]["lost"], ["grants", "runs"], "the ledgers its run had no copy of")
         self.assertNotIn("gone", collector.schedules_seen, "a schedule that is gone is forgotten")
         self.assertIn("shift-doctor", collector.schedules_seen)
 
@@ -550,7 +817,7 @@ class PipelineHealth(Base):
         self.assertEqual(title, "Run the checks of app on pull requests, not only after merge", "the decision-ready title, no prefix")
         self.assertIn("for:coordinator", labels)
         self.assertNotIn("agent-ready", labels, "a person decides")
-        self.assertTrue(body.startswith("### For the coordinator\n\nThis is the coordinator's to decide"), body[:200])
+        self.assertTrue(body.startswith("### For the lead\n\nNot the owner's to decide"), body[:200])
         self.assertIn("ci-fix", body)
 
     def test_filed_once(self):
@@ -618,7 +885,9 @@ class PipelineHealth(Base):
             json.dump({"state": self.state, "issue": None, "mode": "observe"}, handle)
         os.environ["LAB_NUMBERS"] = doctor_steps.pack_lab(self.lab)
         called = []
-        result = schedule.run_doctor_model(None, area, lambda result, answer="": result, lambda: called.append(1) or ({"ok": True, "turns": 2}, "text"))
+        folders = self.folders = []
+        result = schedule.run_doctor_model(None, area, lambda result, answer="": result,
+                                           lambda folder="": folders.append(folder) or called.append(1) or ({"ok": True, "turns": 2}, "text"))
         findings = ""
         if os.path.exists(os.path.join(area, "data", "findings.md")):
             with open(os.path.join(area, "data", "findings.md"), encoding="utf-8") as handle:
@@ -639,6 +908,11 @@ class PipelineHealth(Base):
         _result, called, findings = self.model_job()
         self.assertEqual(called, [1], "new findings")
         self.assertNotIn("daily write-up", findings)
+        # The opening reads the findings alone, never the whole collection (2026-12-23: 2.2 M tokens for 150 words).
+        (folder,) = self.folders
+        self.assertEqual(sorted(os.listdir(folder)), ["findings.md"])
+        with open(os.path.join(folder, "findings.md"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), findings)
 
 
 class FakeApi:
@@ -680,7 +954,14 @@ class FakeApi:
     def closed_pulls(self, owner, name):
         return list(self.closed.get(name, []))
 
-    # Open pull requests and what ran on their head (the `no_checks` check, EXAMPLE-1115):
+    # The whole status feed the newest tick kept (`status_feed`): no tick yet.
+    def repo(self, owner, name):
+        return {"default_branch": "main"}
+
+    def workflow_runs(self, owner, name, workflow=None, created=None):
+        return []
+
+    # Open pull requests and what ran on their head (the `no_checks` check):
     # nothing unless a test sets `open_prs`, and then counted like any call.
     open_prs: dict = {}
     sha_runs: dict = {}
@@ -696,6 +977,13 @@ class FakeApi:
         if found is None:
             raise doctor_steps.GitHubError(404, "GET", f"repos/{owner}/{name}/pulls/{number}", "not found")
         return {"mergeable": True, **found}
+
+    def pull_conflicts(self, owner, name):
+        """What GitHub says of each open pull request in one query: mergeable unless the test says otherwise."""
+        return {p["number"]: "CONFLICTING" if p.get("mergeable") is False else "MERGEABLE" for p in self.open_prs.get(name, [])}
+
+    def behind_many(self, owner, name, pairs):
+        return {}
 
     def runs_for_sha(self, owner, name, sha):
         self._check(f"repos/{owner}/{name}/actions/runs?head_sha={sha}")
@@ -722,3 +1010,65 @@ class FakeApi:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# A business's own stopped-pods doctor: the smallest valid form,
+# for a business whose broker answers only its own namespace and that cannot
+# read the lab's repository.
+STOPPED_PODS_DOCTOR = """---
+name: Lab pods doctor
+purpose: "Says when one of our lab pods was stopped while it ran, with the job and branch"
+category: doctor
+when: daily 07:10
+kind: doctor
+tools: [github-read, lab-read]
+checks: [stopped_pods]
+repos: any
+visibility: any
+---
+Write the opening of today's lab pods digest from `findings.md`: each pod stopped while it ran, the job it ran and the branch to look at.
+"""
+
+
+class StoppedPodsDoctor(unittest.TestCase):
+    def test_the_smallest_form_is_valid_with_no_lab_repo(self):
+        s = schedules.parse("lab-pods-doctor", STOPPED_PODS_DOCTOR)
+        self.assertEqual((s.kind, s.checks, s.lab_repo, s.name), ("doctor", ("stopped_pods",), "", "Lab pods doctor"))
+        self.assertIn("lab-read", s.tools)
+        # A doctor reads GitHub's records: `lab-read` alone is refused.
+        with self.assertRaises(schedules.ScheduleError):
+            schedules.parse("lab-pods-doctor", STOPPED_PODS_DOCTOR.replace("tools: [github-read, lab-read]", "tools: [lab-read]"))
+
+    def test_it_collects_the_job_records_alone(self):
+        """Nothing of a lab repository, no failed runs' logs, ledgers, pins or releases: the job records only."""
+        gh = mock.Mock()
+        collector = doctor_steps.Collector(gh, "acme", [{"name": "agents", "private": True}], fx.NOW, control_repo="agents", checks=["stopped_pods"], lab_read=True)
+        collector.window_runs = lambda name: [{"id": 7, "name": "Work", "display_title": "work app#42 new a1", "head_branch": "main", "status": "completed",
+                                               "conclusion": "failure", "created_at": "2026-11-27T17:00:00Z", "run_attempt": 1}]
+        jobs = [{"id": 70, "name": "author", "runner_name": "acme-agents-a1b2c-runner-d3e4f", "labels": ["acme-agents"], "html_url": "https://x/job/70"}]
+        gh.paginate.side_effect = lambda path, *args, **kw: jobs if path.endswith("/jobs") else []
+        for heavy in ("lanes", "failed_runs", "pins", "stacked_pulls", "tags_and_releases", "arch", "mirrors", "ledger"):
+            setattr(collector, heavy, mock.Mock(side_effect=AssertionError(f"{heavy} read")))
+        data = collector.collect()
+        self.assertEqual((data["checks"], data["lab_read"], data["lab_repo"], data["failed_runs"]), (["stopped_pods"], True, "", []))
+        (job,) = data["jobs"]
+        self.assertEqual((job["runner_name"], job["title"], job["head_branch"]), ("acme-agents-a1b2c-runner-d3e4f", "work app#42 new a1", "main"))
+        lab = {"schema": 1, "results": {"lane_pods_stopped_24h": {"status": "ok", "series": [
+            {"labels": {"namespace": "business-acme", "pool": "acme-agents", "pod": "acme-agents-a1b2c-runner-d3e4f", "reason": "TerminationByKubelet"}, "value": 1}]}},
+            "credentials": {}}
+        findings, problems = doctor_steps.findings_from(data, lab)
+        self.assertEqual([f.key for f in findings], ["stopped-pods:business-acme"])
+        self.assertIn("branch `agent/issue-42` in `app`", findings[0].summary)
+        self.assertFalse([p for p in problems if "gave no answer" in p], problems)
+
+    def test_nothing_found_twice_spends_no_model_even_after_a_day(self):
+        github = {"taken_at": "2026-11-28T07:10:00Z", "checks": ["stopped_pods"]}
+        quiet, _ = doctor.update_state({"written_at": "2026-11-20T07:10:00Z"}, [], fx.NOW)
+        self.assertEqual(schedule.write_up(github, {"state": quiet}, []), (False, "nothing found, as at the last run"))
+        # The first run, a finding, or one cleared still writes; and a doctor of every check keeps its daily write-up.
+        self.assertTrue(schedule.write_up(github, {"state": {}}, [])[0])
+        found = doctor.Finding("stopped-pods:business-acme", "stopped_pods", "slow", "t", "s")
+        self.assertTrue(schedule.write_up(github, {"state": quiet}, [found])[0])
+        before, _ = doctor.update_state({"written_at": "2026-11-28T06:10:00Z"}, [found], fx.NOW)
+        self.assertTrue(schedule.write_up(github, {"state": before}, [])[0], "cleared")
+        self.assertTrue(schedule.write_up({"taken_at": github["taken_at"]}, {"state": quiet}, [])[0], "the shift doctor's daily write-up stays")

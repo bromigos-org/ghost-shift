@@ -3,7 +3,9 @@ answer is untrusted: the answer must be, as a whole, exactly one verdict
 object. Nothing is ever searched for inside it."""
 
 import json
+import os
 import unittest
+from unittest import mock
 
 import fake_github as fx
 from fake_github import SHA, TIP  # noqa: F401  (sets up the import path)
@@ -330,6 +332,14 @@ class Comments(unittest.TestCase):
         body = "Some text\n" + markers.review_marker("approve", "low", SHA, repo="app", issue=7)
         self.assertEqual(self.entries(body), [])
 
+    def test_on_the_forge_the_run_s_page_is_the_forge_s(self):
+        ours, github = "https://git.example.org:8443/o/agents/actions/runs/41", "https://github.com/o/agents/actions/runs/41"
+        for place, linked, dropped in (("forge", ours, github), ("", github, ours)):
+            with mock.patch.dict(os.environ, {"AGENT_RUN_PLACE": place}):
+                self.assertIn(f"[Run]({linked})", verdict.render_pr_comment(evaluate(APPROVE_LOW), "a" * 40, "gate", linked))
+                for url in (dropped, "http://git.example.org/o/agents/actions/runs/41", linked + ") [x](https://example.org", *([linked + "\n"] if place else []), "javascript:alert(1)"):
+                    self.assertNotIn("[Run]", verdict.render_pr_comment(evaluate(APPROVE_LOW), "a" * 40, "gate", url), url)
+
     def test_engine_name_and_run_url_of_the_wrong_shape_are_dropped(self):
         body = verdict.render_pr_comment(evaluate(APPROVE_LOW), SHA, "claude) [x](https://evil.example", "https://evil.example/run")
         self.assertIn("engine unknown", body)
@@ -453,7 +463,11 @@ class RoundRule(unittest.TestCase):
     def test_what_still_blocks(self):
         serious = {"reason": 2, "class": "serious", "category": "test_faked", "why": "The stand-in accepts a Posted time the database refuses."}
         cases = {
-            "a point from last round still open": (["[prior] The test still passes when sorted by Posted.", self.MINOR[1]], [{"reason": 2, "class": "minor"}]),
+            "an unclassed point from last round still open": (["[prior] The test still passes when sorted by Posted.", self.MINOR[1]],
+                                                              [{"reason": 2, "class": "minor"}]),
+            "a serious point from last round still open": (["[prior] The test still passes when sorted by Posted.", self.MINOR[1]],
+                                                           [{"reason": 1, "class": "serious", "category": "test_faked", "why": "It passes either way."},
+                                                            {"reason": 2, "class": "minor"}]),
             "a regression": (["[regression] Seen lost its formatting.", self.MINOR[1]], [{"reason": 2, "class": "minor"}]),
             "a serious new point": (self.MINOR, [serious]),
             "an unclassed new point": (self.MINOR, []),
@@ -468,6 +482,18 @@ class RoundRule(unittest.TestCase):
         for why, (reasons, classes) in cases.items():
             result = self.ask(reasons, classes)
             self.assertEqual((result["verdict"], result.get("by")), ("request_changes", None), why)
+
+    def test_a_minor_point_from_last_round_still_open_does_not_hold_the_change(self):
+        """lab-infra#759, 2026-12-09, review 3: every acceptance check passed and
+        two minor earlier points were left; the attempt was thrown away."""
+        reasons = ["[prior] spend.py:283 deduplicates exact strings; repository names are case-insensitive.",
+                   "[prior] spend.py:189 uses the primary reset for a secondary-limit 403.",
+                   "[ok] All five system-run acceptance checks passed."]
+        result = self.ask(reasons, [{"reason": 1, "class": "minor"}, {"reason": 2, "class": "minor"}], round_no=3, risk="medium")
+        self.assertEqual((result["verdict"], result.get("by")), ("approve", "round_rule"))
+        self.assertEqual(result["reasons"], reasons, "the points are kept")
+        line = verdict.render_ledger_comment(result, "lab-infra", 759, SHA, "gate", base=TIP, run=900, round_=3)
+        self.assertIn("Approved by the round rule (0 minor new point(s), 2 minor earlier point(s) still open, nothing serious), but risk medium", line)
 
     def test_round_one_and_a_decision_record_keep_the_verdict(self):
         self.assertEqual(self.ask(self.MINOR, [{"reason": 2, "class": "minor"}], round_no=1)["verdict"], "request_changes", "the first review")

@@ -1,0 +1,8 @@
+# pip itself, for the MCP kit in the sandbox cache (docs/caches.md, "The MCP
+# kit"): cache.yml keeps its wheel beside the wheels scripts/mcp-requirements.txt
+# pins, and a sandbox runs pip from that wheel to install them with
+# --no-index, so it needs no ensurepip and no apt. Exact version, by its
+# SHA-256 (PyPI's own, from https://pypi.org/pypi/pip/<version>/json). Bump it
+# with mcp-requirements.txt or alone; either one is another cache's key.
+pip==26.3 \
+    --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13

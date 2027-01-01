@@ -48,6 +48,8 @@ import xml.etree.ElementTree as ET
 from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 
+from . import egress
+
 __all__ = ["fetch_all", "parse_feed", "parse_reddit_json", "parse_lemmy_json", "candidates", "tools_in", "FILE", "MAX_FEEDS", "TOOLS", "PALETTES"]
 
 FILE = "_feeds.json"
@@ -112,6 +114,12 @@ def public(url: str) -> bool:
         return ipaddress.ip_address(host).is_global
     except ValueError:
         return True
+
+
+def _why(error) -> str:
+    """Why an address gave nothing: the site's status, what the lab's proxy refuses it for, or that nobody answered."""
+    why = egress.why_refused(error)
+    return "could not connect" if why == "no answer" else why
 
 
 def _word(name: str) -> re.Pattern:
@@ -256,11 +264,8 @@ def _github_topics(topics: list[str], opener, sleep, now: datetime) -> tuple[lis
         try:
             found = json.loads(_get(url, opener, headers={"Accept": "application/vnd.github+json"})).get("items") or []
             tried.append({"url": url, "result": "ok" if found else "empty"})
-        except urllib.error.HTTPError as error:
-            tried.append({"url": url, "result": f"HTTP {error.code}"})
-            continue
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            tried.append({"url": url, "result": "could not connect"})
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+            tried.append({"url": url, "result": _why(error)})
             continue
         for repo in found:
             if isinstance(repo, dict) and isinstance(repo.get("full_name"), str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo["full_name"]):
@@ -292,10 +297,8 @@ def _search(query: str, search_url: str, opener) -> tuple[list[dict], list[dict]
     shown = f"search: {query}"
     try:
         results = json.loads(_get(url, opener)).get("results") or []
-    except urllib.error.HTTPError as error:
-        return [], [{"url": shown, "result": f"HTTP {error.code}"}]
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return [], [{"url": shown, "result": "could not connect"}]
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        return [], [{"url": shown, "result": _why(error)}]
     items = []
     for result in results[:MAX_ITEMS]:
         link = str((result or {}).get("url") or "")
@@ -354,10 +357,8 @@ def fetch_all(urls: list, opener=urllib.request.urlopen, sleep=time.sleep, searc
                     entry.update(fetched_from=shown, ok=True, items=items)
                     out.append(entry)
                     continue
-            except urllib.error.HTTPError as error:
-                entry["tried"].append({"url": shown, "result": f"HTTP {error.code}"})
-            except (urllib.error.URLError, TimeoutError, OSError):
-                entry["tried"].append({"url": shown, "result": "could not connect"})
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                entry["tried"].append({"url": shown, "result": _why(error)})
             except (ValueError, KeyError, TypeError, AttributeError):
                 entry["tried"].append({"url": shown, "result": "not a listing"})
         for url in candidates(source):
@@ -374,10 +375,8 @@ def fetch_all(urls: list, opener=urllib.request.urlopen, sleep=time.sleep, searc
                     parsed = (parse_reddit_json(raw) if path.endswith(".json") else parse_lemmy_json(raw) if path.endswith("/api/v3/post/list")
                               else parse_feed(raw))
                     cache[url] = (parsed, "ok")
-                except urllib.error.HTTPError as error:
-                    cache[url] = ([], f"HTTP {error.code}")
-                except (urllib.error.URLError, TimeoutError, OSError):
-                    cache[url] = ([], "could not connect")
+                except (urllib.error.URLError, TimeoutError, OSError) as error:
+                    cache[url] = ([], _why(error))
                 except (ET.ParseError, ValueError, KeyError, TypeError, AttributeError):
                     cache[url] = ([], "not a feed")
             items, result = cache[url]

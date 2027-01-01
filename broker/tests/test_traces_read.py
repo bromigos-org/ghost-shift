@@ -126,7 +126,7 @@ class Quality(unittest.TestCase):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
         from agentlib import traces
         self.assertEqual(tracesread.run_trace_id("bromigos", 4242), traces.run_trace_id("Bromigos", 4242))
-        self.assertNotEqual(tracesread.run_trace_id("bromigos", 4242), tracesread.run_trace_id("exampleco", 4242), "a business names only its own")
+        self.assertNotEqual(tracesread.run_trace_id("bromigos", 4242), tracesread.run_trace_id("northwind", 4242), "a business names only its own")
 
 
 class ScoresRoute(test_broker.Case):

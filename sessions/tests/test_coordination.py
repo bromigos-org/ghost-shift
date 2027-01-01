@@ -277,5 +277,25 @@ class Coordination(TalkCase):
             self.assertIn(notes[0]["message_id"], {r["message_id"] for r in final["receipts"]})
 
 
+class SessionTicket(TalkCase):
+    """A founder's "restart GS-n" to VECTOR: the lead asks which
+    ticket a session of its own company works on; another company's
+    session, or anyone but a lead, is never told."""
+
+    def ticket(self, ref, token="writer_lead_bromigos"):
+        headers = {"authorization": f"Bearer {self.tokens[token]}"}
+        if token != "writer_lead_bromigos":
+            headers["session-tenant"] = "bromigos"
+        return self.writer.handle("POST", "/v1/session/ticket", headers, "192.0.2.1", json.dumps({"ref": ref}).encode())[:2]
+
+    def test_the_lead_is_told_its_own_sessions_ticket(self):
+        _anchor, session_id = self.work(9921)
+        short = self.store.session(self.config.tenants["bromigos"], session_id)["short_id"]
+        self.assertEqual(self.ticket(short), (200, {"schema": 1, "session": short, "ticket": "bromigos-org/app#7"}))
+        self.assertEqual(self.ticket("GS-987654")[0], 404, "no such session in its company")
+        self.assertEqual(self.ticket("ses_x")[0], 400)
+        self.assertEqual(self.ticket(short, token="writer_broker")[0], 403, "a lead's route only")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,16 +19,30 @@ second reviewer judged, how often they agreed; and of the gate's approvals
 that merged, how many were later reverted. That is how far to trust a
 judge's score on a replay before the replay judge exists.
 
+A third set, `outcome`, comes from what happened after a merge
+rather than from the reviews: a merged change that a later change reverted
+within OUTCOME_DAYS. Its cases are checked in by hand, verified against git
+history (data/outcome-cases.json; `outcome_cases` reads them), and a replay
+of the gate on the change as it merged should send it back. The gate's
+verdict at the time, if any, is history only, never a pass condition.
+
 Standard library only.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 
-__all__ = ["cases", "agreement", "expected", "score", "compare", "DAYS"]
+__all__ = ["cases", "agreement", "expected", "score", "compare", "outcome_cases", "score_outcomes", "outcome_line", "DAYS", "OUTCOME_DAYS",
+           "OUTCOME_FILE"]
 
 DAYS = 30
+# An `outcome` case: reverted at most this many days after it merged.
+OUTCOME_DAYS = 14
+# The checked-in outcome cases, under the repository root.
+OUTCOME_FILE = "data/outcome-cases.json"
+_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _counted(entry) -> bool:
@@ -88,6 +102,9 @@ def expected(case: dict) -> tuple[str, str, str]:
     the later rounds showed it needed changes)."""
     if case["set"] == "regression":
         return case["base"], case["merged_sha"], "approve"
+    if case["set"] == "outcome":
+        # The change as it merged, from the commit before it: a later revert says it should have gone back.
+        return case["base"], case["merged_sha"], "request_changes"
     return case["first_base"], case["first_sha"], "request_changes"
 
 
@@ -116,3 +133,65 @@ def compare(baseline: dict, candidate: dict) -> tuple[bool, str]:
              f"{baseline['second']}; candidate: {candidate['right']} of {candidate['answered']} right, {candidate['second_agreed']} of "
              f"{candidate['second']}")
     return worse, words
+
+
+def _day(text) -> datetime | None:
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def outcome_cases(data, org: str) -> list[dict]:
+    """The `outcome` set from the checked-in file's contents (OUTCOME_FILE):
+    {"org", "cases": [{"repo", "pr", "issue"?, "merged_sha", "base",
+    "merged_at", "reverted_by", "reverted_at", "how", "why",
+    "original_verdict"?}]}. `base` is the commit the change merged onto (its
+    merge commit's parent), so the replay shows the change exactly as it
+    landed. A file for another company, or a case that is not whole, or
+    whose revert came before its merge or more than OUTCOME_DAYS after it,
+    is left out."""
+    if not isinstance(data, dict) or str(data.get("org") or "").lower() != (org or "").lower() or not org:
+        return []
+    out = []
+    for row in data.get("cases") or []:
+        if not isinstance(row, dict):
+            continue
+        repo, pr, by = row.get("repo"), row.get("pr"), row.get("reverted_by")
+        merged, reverted = _day(row.get("merged_at")), _day(row.get("reverted_at"))
+        sha, base, why = row.get("merged_sha"), row.get("base"), row.get("why")
+        if not (isinstance(repo, str) and repo and type(pr) is int and type(by) is int and merged and reverted
+                and isinstance(sha, str) and _SHA.fullmatch(sha) and isinstance(base, str) and _SHA.fullmatch(base)
+                and isinstance(why, str) and why.strip()):
+            continue
+        if not timedelta(0) <= reverted - merged <= timedelta(days=OUTCOME_DAYS):
+            continue
+        issue = row.get("issue") if type(row.get("issue")) is int else pr
+        out.append({"id": f"{repo}#{pr}", "repo": repo, "issue": issue, "pr": pr, "set": "outcome", "merged_sha": sha, "base": base,
+                    "first_sha": sha, "first_base": base, "merged_at": row["merged_at"], "reverted_by": by, "reverted_at": row["reverted_at"],
+                    "how": str(row.get("how") or "revert"), "why": why.strip(),
+                    # History only: what the gate said then, if it reviewed the change at all.
+                    "first_gate": str(row.get("original_verdict") or ""), "second": ""})
+    return out
+
+
+def score_outcomes(cases_: list[dict], verdicts: dict) -> dict:
+    """How many outcome cases today's reviewer sends back: {cases, answered,
+    caught, missed, unavailable}. A case it could not answer is counted
+    apart, never as caught or missed."""
+    outcome = [c for c in cases_ if c.get("set") == "outcome"]
+    answered = [c for c in outcome if verdicts.get(c["id"]) in ("approve", "request_changes")]
+    caught = [c for c in answered if verdicts[c["id"]] == "request_changes"]
+    return {"cases": len(outcome), "answered": len(answered), "caught": len(caught),
+            "missed": sorted(c["id"] for c in answered if c not in caught),
+            "unavailable": sorted(c["id"] for c in outcome if c not in answered)}
+
+
+def outcome_line(scored: dict) -> str:
+    """The Experiments report's line for the outcome set."""
+    line = f"Today's reviewer sends back {scored['caught']} of {scored['answered']} merged change(s) that were later reverted"
+    if scored["unavailable"]:
+        line += f" ({len(scored['unavailable'])} more could not be asked: {', '.join(scored['unavailable'])})"
+    if scored["missed"]:
+        line += f"; it would approve {', '.join(scored['missed'])}"
+    return line + "."

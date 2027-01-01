@@ -85,7 +85,7 @@ class Measures(unittest.TestCase):
     def test_the_schedule_keys(self):
         job = schedules.parse("goal-keeper", JOB)
         self.assertEqual((job.goals, [key for key, _ in job.goal_checks]), ("keep", ["O1", "O2"]))
-        for old, new in (("tools: [github-read, tracker-read, goals-read]", "tools: [github-read, goals-read]"), ("may_file: 3", "may_file: 4"),
+        for old, new in (("tools: [github-read, tracker-read, goals-read]", "tools: [github-read, goals-read]"), ("may_file: 3", "may_file: 11"),
                          ("citations: true\n", ""), ("goals: keep", "goals: yes"), ("O1: merged app in 7d at least 4", "O1: merged app"),
                          ("shape: ticket\n", "")):
             with self.assertRaises(schedules.ScheduleError, msg=new):
@@ -126,6 +126,19 @@ class Numbers(unittest.TestCase):
         missing = gk.measure(gk.parse_check("merged gone in 7d at least 1"), {}, [], NOW)
         self.assertEqual((missing["value"], missing["missing"]), (0, ["gone"]))
 
+    def test_what_is_in_flight_is_held_to_the_work_slots(self):
+        """Three in flight stopped five of six runs from 16 to 21 December 2026."""
+        held = gk.numbers(schedules.parse("goal-keeper", JOB).goal_checks, OBJECTIVES, repos(), [], NOW)
+        flying = [{"ref": f"ABC-{n}", "title": "Tag releases", "labels": ["goal:O1"], "text": ""} for n in range(1, 6)]
+        today = gk.plan(held, tracker(*flying), 10, 24)
+        self.assertEqual((today["mode"], today["room"]), ("file", 10))
+        self.assertEqual(gk.plan(held, tracker(*flying), 10, 8)["room"], 8 - today["objectives"][0]["in_flight"], "never more in flight than slots")
+        full = gk.plan(held, tracker(*flying), 10, 5)
+        self.assertEqual((full["mode"], full["room"]), ("narrow", 1))
+        kept, notes = gk.hold([ticket(goal="O1")], full)
+        self.assertEqual(kept, [])
+        self.assertIn("as many items in flight as there are work slots (5)", notes[0])
+
     def test_names_of(self):
         self.assertEqual(gk.names_of("Kind: fix; goal O3", "Objective: o12", labels=["goal:O4", "goal:x", "bug"]), {"O3", "O12", "O4"})
         self.assertEqual(gk.names_of("Go to O3 and the goalpost O2"), set())
@@ -134,7 +147,7 @@ class Numbers(unittest.TestCase):
 class Plan(unittest.TestCase):
     def test_the_biggest_gap_with_room(self):
         held = gk.numbers(schedules.parse("goal-keeper", JOB).goal_checks, OBJECTIVES, repos(flying_issue=True), [], NOW)
-        today = gk.plan(held, tracker({"ref": "ABC-1", "title": "Tag releases", "labels": ["goal:O1"], "text": ""}), 3)
+        today = gk.plan(held, tracker({"ref": "ABC-1", "title": "Tag releases", "labels": ["goal:O1"], "text": ""}), 3, 3)
         self.assertEqual((today["target"], today["mode"], today["room"], today["parents"]), ("O1", "file", 1, ["ABC-1"]))
         o1 = today["objectives"][0]
         self.assertEqual(([f["ref"] for f in o1["tracker_items"]], [f["ref"] for f in o1["github"]], o1["in_flight"]), (["ABC-1"], ["app#7"], 2))
@@ -144,21 +157,21 @@ class Plan(unittest.TestCase):
     def test_narrow_when_the_cap_is_reached_and_nothing_when_all_met(self):
         held = gk.numbers(schedules.parse("goal-keeper", JOB).goal_checks, OBJECTIVES, repos(), [], NOW)
         flying = [{"ref": f"ABC-{n}", "title": "x", "labels": [], "text": "goal O1"} for n in range(3)]
-        today = gk.plan(held, tracker(*flying), 3)
+        today = gk.plan(held, tracker(*flying), 3, 3)
         self.assertEqual((today["target"], today["mode"], today["room"]), ("O1", "narrow", 1))
         met = gk.numbers(schedules.parse("goal-keeper", JOB).goal_checks, OBJECTIVES, repos(merged=5, site_red=False), [], NOW)
-        self.assertEqual((gk.plan(met, tracker(), 3)["target"], gk.plan(met, tracker(), 3)["why"]), ("", "every objective with a number meets its target"))
+        self.assertEqual((gk.plan(met, tracker(), 3, 3)["target"], gk.plan(met, tracker(), 3, 3)["why"]), ("", "every objective with a number meets its target"))
         none = gk.numbers((), OBJECTIVES, {}, [], NOW)
-        self.assertIn("no objective has a number yet", gk.plan(none, None, 3)["why"])
+        self.assertIn("no objective has a number yet", gk.plan(none, None, 3, 3)["why"])
 
     def test_ties_go_to_fewer_in_flight_and_a_tracker_measure_counts_at_plan_time(self):
         checks = gk.parse_checks({"O1": "open tracker label bug at most 0", "O2": "open tracker label debt at most 0"})
         held = gk.numbers(checks, OBJECTIVES[:2], {}, [], NOW)
         items = [{"ref": "ABC-1", "labels": ["bug"], "title": "a", "text": "goal O1"}, {"ref": "ABC-2", "labels": ["debt"], "title": "b", "text": ""}]
-        today = gk.plan(held, tracker(*items), 3)
+        today = gk.plan(held, tracker(*items), 3, 3)
         self.assertEqual([(e["id"], e["value"], e["gap"]) for e in today["objectives"]], [("O1", 1, 1.0), ("O2", 1, 1.0)])
         self.assertEqual((today["target"], today["room"]), ("O2", 3))
-        self.assertEqual(gk.plan(held, None, 3)["target"], "")
+        self.assertEqual(gk.plan(held, None, 3, 3)["target"], "")
 
 
 class Hold(unittest.TestCase):
@@ -206,7 +219,7 @@ class FileJob(unittest.TestCase):
         with mock.patch.object(sched, "setup", lambda: (cfg, job, 0)), \
                 mock.patch.object(sched.runtime, "require_actor", lambda cfg: None), \
                 mock.patch.object(sched, "load_result", lambda: (answer, {"ok": True})), \
-                mock.patch.object(sched, "archived_goal_plan", lambda schedule: today), \
+                mock.patch.object(sched, "archived_goal_plan", lambda cfg, schedule: today), \
                 mock.patch.object(sched, "cite", lambda cfg, digest, notes, *a: (digest, notes)), \
                 mock.patch.object(sched, "shaped_tracker_items", shaped), \
                 mock.patch.object(sched, "filed_titles", lambda cfg, notes: {}), \

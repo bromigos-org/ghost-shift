@@ -20,12 +20,16 @@ Nothing here runs a model or writes anywhere. Standard library only.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
+import posixpath
 import re
 import tomllib
 import urllib.parse
+
+from . import homes
+from .forgechecks import FOLDERS
+from .forgeread import ForgeError
 
 __all__ = ["glob_re", "sources_digest", "assess", "fetch_repo", "reshoot_state", "snapshot", "MANIFEST", "LOCK", "RESHOOT_WORKFLOW", "RESHOOT_BRANCH"]
 
@@ -168,23 +172,25 @@ def assess(manifest_text: str, lock_text: str | None, blobs: dict, org: str = ""
     return {"assets": rows, "counts": counts}
 
 
-def _blob_text(gh, org: str, repo: str, sha: str) -> str:
-    data = gh.get(f"repos/{org}/{repo}/git/blobs/{sha}")
-    if not isinstance(data, dict) or data.get("encoding") != "base64" or (data.get("size") or 0) > MAX_BLOB_BYTES:
-        raise ValueError("not a readable blob")
-    return base64.b64decode(data.get("content") or "").decode("utf-8", "replace")
+def _text(gh, org: str, repo: str, path: str, ref: str) -> str:
+    data = gh.file_bytes(org, repo, path, ref, MAX_BLOB_BYTES)
+    if data is None:
+        raise ValueError("not a readable file")
+    return data.decode("utf-8", "replace")
 
 
 def fetch_repo(gh, org: str, repo: dict) -> dict:
     """One repository's media, read at its default branch's tip. The calls:
     one to see whether it has a manifest; for one that does, the tip, the
-    tree and two blobs."""
+    tree and its two files. By names every client has: the repository may
+    live on the lab forge (agentlib/homes.py)."""
     name, branch = repo["name"], repo.get("default_branch") or "main"
     try:
-        gh.get(f"repos/{org}/{name}/contents/{MANIFEST}", ref=branch)
-    except Exception as error:  # noqa: BLE001 - GitHubError, or a network error
-        if getattr(error, "status", None) == 404:
+        if gh.file_text(org, name, MANIFEST, branch)[1] is None:
+            if homes.on_forge(gh, name) and not gh.branch_sha(org, name, branch):        # nothing there at all is no answer about the file
+                raise ForgeError(404, f"{name} {branch}", "Branch not found")
             return {"repository": name, "manifest": False}
+    except Exception as error:  # noqa: BLE001 - GitHubError, or a network error
         return {"repository": name, "manifest": None, "error": f"could not look for {MANIFEST}: {getattr(error, 'status', type(error).__name__)}"}
     try:
         head = gh.branch_sha(org, name, branch)
@@ -192,8 +198,8 @@ def fetch_repo(gh, org: str, repo: dict) -> dict:
         if tree.get("truncated"):
             return {"repository": name, "manifest": True, "head": head, "error": "the tree is too large for one read, so no digest could be made"}
         blobs = {e["path"]: e["sha"] for e in tree.get("tree") or [] if e.get("type") == "blob" and isinstance(e.get("path"), str)}
-        manifest_text = _blob_text(gh, org, name, blobs[MANIFEST])
-        lock_text = _blob_text(gh, org, name, blobs[LOCK]) if LOCK in blobs else None
+        manifest_text = _text(gh, org, name, MANIFEST, head or branch)
+        lock_text = _text(gh, org, name, LOCK, head or branch) if LOCK in blobs else None
     except Exception as error:  # noqa: BLE001
         return {"repository": name, "manifest": True, "error": f"could not read the manifest or the tree: {getattr(error, 'status', type(error).__name__)}"}
     result = assess(manifest_text, lock_text, blobs, org, name, head or "")
@@ -201,7 +207,10 @@ def fetch_repo(gh, org: str, repo: dict) -> dict:
                    "manifest_url": f"https://github.com/{org}/{name}/blob/{(head or branch)[:12]}/{MANIFEST}"})
     if lock_text is None:
         result["note"] = f"no {LOCK}: every asset is unlocked"
-    if RESHOOT_WORKFLOW in blobs:
+    workflow = RESHOOT_WORKFLOW
+    if homes.on_forge(gh, name):        # it runs the workflows of the first of its folders there is, and of no other
+        workflow = next((f"{folder}/" for folder in FOLDERS if any(path.startswith(f"{folder}/") for path in blobs)), "") + posixpath.basename(workflow)
+    if workflow in blobs:
         result["reshoot"] = reshoot_state(gh, org, name, branch, head or "")
     return result
 

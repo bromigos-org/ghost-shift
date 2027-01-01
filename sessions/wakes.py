@@ -35,7 +35,8 @@ COUNTS = {
     "verdicts": ("review.verdict", None),
     "answers": ("request.answered", None),
     "choices": ("choice.made", None),
-    "notes": ("message.sent", None),
+    # A ghost's note to another is also kept on its own session (`out`): counted once, where it went.
+    "notes": ("message.sent", "coalesce(payload->>'out', 'false') <> 'true'"),
     "intake": ("intake.received", None),
     "directions": ("direction.given", None),
     "feedback": ("feedback.given", None),

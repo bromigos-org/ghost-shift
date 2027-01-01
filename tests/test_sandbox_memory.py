@@ -1,6 +1,8 @@
 """A run killed for memory retries once on the next sandbox size up, its start
 taken back, and the repository's size is flagged (lab #397)."""
 
+import contextlib
+import io
 import unittest
 from datetime import timedelta
 from unittest import mock
@@ -12,12 +14,42 @@ import test_rounds
 import work
 from agentlib import doctor, markers, planner
 
+# Its tests that build a plan, the only ones tests/test_batched_reads.py runs again with batched reads
+# (fake_github.py: one that builds a plan and is not named here fails).
+BATCHED_READS_ONLY = (
+    "Parts.test_the_next_start_asks_for_the_bigger_size_once",
+)
+
 MEMORY = {"total": 6144, "peak": {"t": 300, "used": 6000, "cache": 900, "anon": 4800, "by": {}}}
 
 
 class Parts(unittest.TestCase):
-    def test_the_next_size_up(self):
-        self.assertEqual([work.next_sandbox(s) for s in ("small", "standard", "large", "")], ["standard", "large", "", ""])
+    def test_the_next_size_up_is_the_largest(self):
+        """small and standard are the same 6 GiB VM at Bromigos: a second start there would die as the first, and there is no third."""
+        self.assertEqual([work.next_sandbox(s) for s in ("small", "standard", "large", "")], ["large", "large", "", ""])
+
+    def test_a_shell_that_died_and_one_that_was_pushed_out(self):
+        """As GitHub's record of each job stood on 2026-12-28."""
+        def died(**job):
+            job = {"name": "Agent", "status": "completed", "conclusion": "failure", "runner_name": "shell-x-runner-dpjgd", "steps": [], **job}
+            cfg, control = fx.cfg(), mock.Mock(spec=["run_jobs"])
+            control.run_jobs.return_value = [{"name": "Prepare", "conclusion": "success", "runner_name": "r", "steps": []}, job]
+            with mock.patch.object(work.runtime, "run_id", return_value=1):
+                found = work.shell_died(control, cfg)
+            control.run_jobs.assert_called_once_with(cfg.org, cfg.control_repo, 1)
+            return found
+        ended = {"name": "Complete job", "status": "completed", "conclusion": "success"}
+        self.assertTrue(died(), "brodec#812, run 49558276007: 29 minutes on a machine, no step, no log")
+        self.assertFalse(died(steps=[{"name": "Run Claude Code", "status": "completed", "conclusion": "cancelled"}, ended]), "run 52368468580, pushed out")
+        self.assertFalse(died(steps=[{"name": "Fetch what the earlier job prepared", "status": "completed", "conclusion": "failure"},
+                                     {"name": "Keep the workspace for the next attempt", "status": "completed", "conclusion": "cancelled"}, ended]), "run 52366657254, pushed out")
+        self.assertFalse(died(runner_name=None), "no machine took it; the lab's forge names none either")
+        self.assertFalse(died(conclusion="cancelled"))
+        failing = mock.Mock(run_jobs=mock.Mock(side_effect=work.GitHubError(502, "GET", "jobs", "")))
+        with mock.patch.object(work.runtime, "run_id", return_value=1), contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertFalse(work.shell_died(failing, fx.cfg()), "not read: not said")
+        self.assertRegex(log.getvalue(), r"^::warning::this run's jobs could not be read \(502\)")
+
 
     def test_the_lines(self):
         line = markers.run_marker("refund", "app", 7, EPOCH, run=601, sandbox="large")
@@ -28,6 +60,22 @@ class Parts(unittest.TestCase):
         text = markers.sandbox_line("app", 7, 601, "standard", MEMORY, killed=True)
         (seen,) = markers.sandbox_entries([{"body": text, "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(minutes=5)}], ACTIONS_BOT)
         self.assertEqual((seen["size"], seen["peak"], seen["total"], seen["killed"]), ("standard", 6000, 6144, True))
+
+    def test_a_command_killed_while_the_run_went_on_is_counted(self):
+        def entry(text):
+            return markers.sandbox_entries([{"body": text, "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(minutes=5)}], ACTIONS_BOT)[0]
+        text = markers.sandbox_line("app", 7, 601, "standard", {**MEMORY, "oom_kills": 5}, killed=False)
+        self.assertIn("5 process(es) the run started were killed for memory, and the run went on", text)
+        self.assertEqual((entry(text)["killed"], entry(text)["children"]), (False, 5))
+        # A line written before the count was there.
+        old = markers.sandbox_line("app", 8, 602, "standard", MEMORY, killed=False)
+        self.assertNotIn("children=", old)
+        self.assertEqual(entry(old)["children"], 0)
+        lines = [dict(entry(t), at=fx.ago(hours=1)) for t in (old, text)]
+        (finding,) = doctor.check_sandbox({"sandbox": lines, "control_repo": "control", "taken_at": markers.iso(NOW)})
+        self.assertIn("0 run(s) killed for memory, 1 whose commands were killed for memory while the run went on, 1 at 80% or more", finding.summary)
+        self.assertIn("5 of its commands' processes killed, the run went on", finding.ticket_body)
+        self.assertIn("first find what filled the machine", finding.ticket_body)
 
     def test_the_next_start_asks_for_the_bigger_size_once(self):
         gh = FakeGitHub()
@@ -48,9 +96,20 @@ class Parts(unittest.TestCase):
                  for n in (7, 8)]
         (finding,) = doctor.check_sandbox({"sandbox": lines, "control_repo": "control", "taken_at": markers.iso(NOW)})
         self.assertEqual(finding.key, f"sandbox:app:{NOW.isocalendar()[0]}w{NOW.isocalendar()[1]:02d}")
-        self.assertIn("1 run(s) killed for memory, 1 at 80% or more", finding.summary)
+        self.assertIn("1 run(s) killed for memory (1 on `standard`), 1 at 80% or more", finding.summary)
         self.assertEqual((finding.action, finding.repo), ("ticket", "control"))
         self.assertEqual(doctor.check_sandbox({"sandbox": [], "taken_at": markers.iso(NOW)}), [])
+
+
+    def test_the_doctor_says_on_which_size_each_was_killed(self):
+        def found(sizes):
+            lines = [dict(markers.sandbox_entries([{"body": markers.sandbox_line("app", n, 600 + n, size, None, killed=True),
+                                                    "user": {"login": ACTIONS_BOT}, "created_at": fx.ago(hours=n)}], ACTIONS_BOT)[0], at=fx.ago(hours=n))
+                     for n, size in enumerate(sizes, 1)]
+            return doctor.check_sandbox({"sandbox": lines, "control_repo": "control", "taken_at": markers.iso(NOW)})
+        (week,) = found(["small", "small", "large", "large", "large"])
+        self.assertIn("5 run(s) killed for memory (2 on `small`, 3 on `large`)", week.summary)
+        self.assertIn("run 601 on `small`, no peak known (killed)", week.ticket_body)
 
 
 class KilledInARun(test_rounds.Replay):
@@ -59,7 +118,13 @@ class KilledInARun(test_rounds.Replay):
     CASE = "acme-admin-475"
 
     def author(self, binary, prompt_text, **kwargs):
-        super().author(binary, prompt_text, **kwargs)
+        try:
+            super().author(binary, prompt_text, **kwargs)
+        except test_rounds.subprocess.CalledProcessError:
+            # The second attempt carries on from the first one's pushed work (agentlib/stoppedwork.py):
+            # the same files again change nothing, so there is nothing to commit.
+            if test_rounds.sh(kwargs["workdir"], "status", "--porcelain"):
+                raise
         return {"ok": False, "text": "", "turns": None, "subtype": "", "limited": False, "error": "the CLI exited -9 without JSON output", "killed": True}
 
     def lines(self):
@@ -78,19 +143,49 @@ class KilledInARun(test_rounds.Replay):
         self.assertIn("killed for memory in its `standard` sandbox", record)
         self.assertIn("the next start runs once on the `large` sandbox", record)
         # Killed again on the bigger size: no second bump; a failure around the model, as before.
+        # It carries on from the work the killed attempt pushed, never from the default branch.
         self.finish_only(702, dict(inputs, sandbox="large"))
+        started = test_rounds.os.path.join(self.tmp.name, "702", "agent", "agent-area", work.STARTED_FROM_FILE)
+        self.assertEqual(work.read_text(started), "handed-on")
         entries, sandbox = self.lines()
         self.assertEqual([e["sandbox"] for e in entries if e["kind"] == "refund"][0], "large")
         self.assertEqual(len([e for e in entries if e["kind"] == "refund" and e["sandbox"]]), 1)
         self.assertEqual(len(sandbox), 2)
 
-    def finish_only(self, run, inputs):
-        """The agent's job reported a killed CLI (no commits); the finish job decides."""
+    def test_a_shell_that_died_without_a_log_goes_to_the_largest_size_too(self):
+        inputs = dict(self.first_inputs(), sandbox="small")
+        self.control.jobs[701] = [{"id": 7, "name": "Agent", "status": "completed", "conclusion": "failure", "runner_name": "shell-small-runner-x", "steps": []}]
+        self.finish_only(701, inputs, died=True)
+        entries, sandbox = self.lines()
+        self.assertEqual([(e["run"], e["sandbox"]) for e in entries if e["kind"] == "refund"], [(701, "large")])
+        self.assertEqual([(s["repo"], s["size"], s["killed"]) for s in sandbox], [("app", "small", True)])
+        said = [c["body"] for (name, _n), cs in self.control.comment_map.items() if name == test_rounds.CONTROL for c in cs]
+        self.assertTrue([b for b in said if "its shell died without a log on `small`; this start does not count, and the next runs on `large`" in b])
+        record = [e[3] for e in self.gh.did("comment") if e[2] == 7 and "Agent run" in e[3]][-1]
+        self.assertIn("its `small` sandbox died under the agent's job and left no log", record)
+        self.assertIn("the next start runs once on the `large` sandbox", record)
+
+    def test_a_shell_that_was_pushed_out_keeps_its_size(self):
+        inputs = dict(self.first_inputs(), sandbox="small")
+        self.control.jobs[701] = [{"id": 7, "name": "Agent", "status": "completed", "conclusion": "failure", "runner_name": "shell-small-runner-x",
+                                   "steps": [{"name": "Run Claude Code", "status": "completed", "conclusion": "cancelled"},
+                                             {"name": "Complete job", "status": "completed", "conclusion": "success"}]}]
+        self.finish_only(701, inputs, died=True)
+        entries, sandbox = self.lines()
+        self.assertEqual([(e["run"], e["sandbox"]) for e in entries if e["kind"] == "refund"], [(701, "")], "taken back as a failure around the model")
+        self.assertEqual(sandbox, [])
+
+    def finish_only(self, run, inputs, died=False):
+        """The agent's job reported a killed CLI (no commits), or `died` with its shell; the finish job decides."""
         fx.register(run, "work.yml", "work app#7 new a1", created=markers.iso(NOW), status="in_progress")
         self.job(run, "prepare", inputs, "preflight")
         _m, prep = self.job(run, "prepare", inputs, "prepare")
         agent_dir = test_rounds.os.path.join(self.tmp.name, str(run), "agent")
         work.handoff.unpack(test_rounds.os.path.join(self.tmp.name, str(run), "prepare", "agent-in.tar"), test_rounds.os.path.join(agent_dir, "agent-area"))
+        if died:
+            return self.job(run, "finish", inputs, "finish", STARTED=str(int(test_rounds.time.time())), STARTED_ISO=markers.iso(NOW), AGENT_RESULT="failure",
+                            VERIFY_RESULT="skipped", REVIEW_RESULT="skipped", REVIEW_STATE="", CLAUDE_RESULT="skipped", PREPARE_STATUS="ready", PREPARE_MEGABYTES="1",
+                            BASE_SHA=prep["base_sha"], LEAD_SCOPE=prep["lead_scope"], ROUND_CONTRACT="")
         self.round_no = 1
         self.job(run, "agent", inputs, "run", CLAUDE_CODE_OAUTH_TOKEN="claude-token")
         self.job(run, "agent", inputs, "collect", BASE_SHA=prep["base_sha"])

@@ -36,10 +36,11 @@ class AdminRead(unittest.TestCase):
         outputs = {}
         answer = {"schema": 1, "taken_at": "2026-11-30T08:00:00Z", "results": {"comment_trends": {"status": "ok", "data": {"total": 41}}}}
         with mock.patch.object(brokerclient, "post", lambda broker, path, token, body, timeout=None, max_bytes=None: (200, answer) if path == "/v1/admin/read"
-                               and token == "id-token" and body == {"schema": 1} and timeout == doctor.ADMIN_READ_WAIT else (500, {})), \
+                               and token() == "id-token" and body == {"schema": 1} and timeout == doctor.ADMIN_READ_WAIT else (500, {})), \
              mock.patch.dict(os.environ, {"ADMIN_READS": ""}), \
              mock.patch.object(doctor, "__name__", "doctor"), \
-             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)):
+             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
             doctor.admin_numbers("http://broker:8080", lambda broker: "id-token")
         data = json.loads(base64.b64decode(outputs["admin"]))
         self.assertEqual(data["results"]["comment_trends"]["data"]["total"], 41)
@@ -63,7 +64,8 @@ class AdminRead(unittest.TestCase):
             bodies.append(body)
             return answers.pop(0)
         with mock.patch.object(brokerclient, "post", post), mock.patch.dict(os.environ, {"ADMIN_READS": reads}), \
-             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)):
+             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
             doctor.admin_numbers("http://broker:8080", lambda broker: "id-token")
         return bodies, outputs
 
@@ -113,6 +115,20 @@ class Unanswered(unittest.TestCase):
         _bodies, outputs = AdminRead.observe(self, '["funnel_health"]', [(500, {"error": "internal"})])
         self.assertEqual(outputs, {"admin_why": "the broker answered 500"})
 
+    def test_a_restart_is_told_apart_from_no_numbers(self):
+        """ticket 401: a read that got nothing because the broker was
+        restarting says so on the card, apart from a business with none."""
+        def post(*_args, **_kwargs):
+            raise brokerclient.NoToken("the account broker at x is not usable: it is restarting", restarting=True)
+        outputs = {}
+        with mock.patch.object(brokerclient, "post", post), mock.patch.dict(os.environ, {"ADMIN_READS": '["funnel_health"]'}), \
+             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
+            doctor.admin_numbers("http://broker:8080", lambda broker: "id-token")
+        self.assertEqual(outputs, {"admin_why": "the account broker was restarting (a lab update) and did not answer in time"})
+        line = schedule.admin_unanswered(self.job(), "", outputs["admin_why"])
+        self.assertIn("(the account broker was restarting (a lab update) and did not answer in time)", line)
+
     def test_the_digest_names_each_read_that_did_not_answer(self):
         job = self.job()
         self.assertEqual(schedule.admin_unanswered(job, self.numbers({"funnel_health": {"status": "ok", "data": {}}, "dm_rules": {"status": "ok", "data": {}}}), ""), "")
@@ -131,7 +147,9 @@ class Unanswered(unittest.TestCase):
         self.assertIn("admin_why: ${{ steps.observe.outputs.admin_why }}", text)
         tickets = text[text.index("- name: Decide which tickets to file"):]
         tickets = tickets[:tickets.index("run: python3 scripts/schedule.py tickets")]
-        self.assertIn("ADMIN_NUMBERS: ${{ needs.observe.outputs.admin }}", tickets)
+        # The numbers themselves come in the observe job's sealed file, never in a step's env (the log).
+        self.assertNotIn("ADMIN_NUMBERS:", tickets)
+        self.assertIn("ADMIN_NUMBERS", schedule.OBSERVED)
         self.assertIn("ADMIN_WHY: ${{ needs.observe.outputs.admin_why }}", tickets)
 
 

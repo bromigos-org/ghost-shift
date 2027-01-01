@@ -32,9 +32,9 @@ class LinksOf(unittest.TestCase):
                   {"type": "pr.opened"}, "junk", event("pr.opened", repo="app", issue=1, pr=True)]
         self.assertEqual(ticklinks.links_of(events), [])
 
-    def test_at_most_the_stores_limit(self):
+    def test_every_link_and_not_the_stores_first_hundred(self):
         events = [event("pr.opened", repo="app", issue=1, pr=n) for n in range(1, 150)]
-        self.assertEqual(len(ticklinks.links_of(events)), ticklinks.MAX_LINKS)
+        self.assertEqual(len(ticklinks.links_of(events)), 149)
 
 
 if __name__ == "__main__":

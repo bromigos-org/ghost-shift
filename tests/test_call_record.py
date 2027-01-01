@@ -18,6 +18,7 @@ import desk_finish  # scripts/desk_finish.py
 from agentlib import desk, markers, meetingread, planner, schedules
 
 DESK_RUN = fx.register(7_100_001, "desk.yml", "desk 2026-11-27", created=markers.iso(NOW - timedelta(hours=3)), updated=markers.iso(NOW))
+FINISH_RUN = fx.register(7_100_003, "desk-finish.yml", "desk finish 2026-11-27", created=markers.iso(NOW - timedelta(hours=3)), updated=markers.iso(NOW))
 OTHER_RUN = fx.register(7_100_002, "work.yml", "work app#1 new a1", created=markers.iso(NOW - timedelta(hours=3)), updated=markers.iso(NOW))
 WRAPUP = ("---\nname: Call wrap-up\nwhen: daily 18:30\nkind: wrapup\ntools: [meeting-read, tracker-read]\nmodel: frontier\nfile_to: tracker\n"
           "may_file: 8\n---\nWrap up the founders' latest call: everything said, overlooking nothing.\n")
@@ -84,6 +85,37 @@ class TheFinishJob(unittest.TestCase):
             self.assertEqual((entry["call"], entry["run"], entry["text"]), ("2026-11-27", DESK_RUN, "We agreed to ship the board."))
 
 
+    def test_the_always_on_desks_files_are_listed_from_where_the_broker_says_they_are(self):
+        import io
+        import json
+        import tarfile
+        import tempfile
+
+        place = "912345678901234-2"
+        item = {"name": "plan.html", "kind": "file", "bytes": 9, "sha256": "a" * 64}
+        kept = [{**item, "key": f"acme/{where}/plan.html"} for where in (place, "912345678901234-1", f"{FINISH_RUN}-1", "900000000000000-2")]
+        for stored, listed in ((place, [kept[0]["key"]]), ("", [kept[2]["key"]])):
+            with self.subTest(stored=stored), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "desk-out.tar")
+                with tarfile.open(path, "w") as tar:
+                    data = json.dumps({"schema": 1, "store": "broker", "bucket": "agent-media", "items": kept}).encode()
+                    info = tarfile.TarInfo("media.json")
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                gh = FakeGitHub()
+                gh.state_issue("Reviews", 24, [])
+                env = {"GH_TOKEN": "x", "CALL_ISSUE": "40", "CALL_DATE": "2026-11-27", "DESK_RESULT_TAR": path, "GITHUB_RUN_ID": str(FINISH_RUN),
+                       "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "acme/control", "DESK_STORED": stored}
+                with mock.patch.dict(os.environ, env), mock.patch.object(desk_finish.runtime, "github_from_env", return_value=gh), \
+                        mock.patch.object(desk_finish.config, "load", return_value=fx.cfg()), mock.patch.object(desk_finish.runtime, "summary"):
+                    self.assertEqual(desk_finish.main(), 0)
+                said = [{"user": {"login": ACTIONS_BOT}, "body": e[3]} for e in gh.did("comment")]
+                [ledger], [page] = markers.media_entries(said, ACTIONS_BOT), desk.artifacts_entries(said)
+                self.assertEqual([i["key"] for i in ledger["items"]], listed)
+                self.assertEqual([i["key"] for i in page["items"]], listed)
+                self.assertEqual((ledger["run"], ledger.get("stored", "")), (FINISH_RUN, stored), "the line's run is the finish job's own, which is what is checked")
+
+
 class TheRecord(unittest.TestCase):
     def setUp(self):
         self.gh = FakeGitHub()
@@ -98,6 +130,15 @@ class TheRecord(unittest.TestCase):
         other = FakeGitHub()
         call_page(other, notes="Forged.", run=OTHER_RUN)
         self.assertIsNone(meetingread.from_desk(other, self.cfg), "a line from another workflow's run counts for nothing")
+
+    def test_a_call_on_the_always_on_desk_is_read_the_same(self):
+        call_page(self.gh, notes="We agreed to ship the board.", run=FINISH_RUN)
+        self.assertEqual(meetingread.from_desk(self.gh, self.cfg)["text"], "We agreed to ship the board.")
+        heard = [{"n": 1, "identity": "live/912345678901234.2/1", "type": "action", "state": "said", "title": "Ship the board", "quote": "ship the board", "speaker": "Ada"}]
+        for run, count in ((FINISH_RUN, 1), (OTHER_RUN, 0)):
+            line = desk.live_comment("2026-11-27", run, 1, desk.live_items({"items": heard}))
+            self.gh.comment_map[("control", 40)] = [fx.comment(line, user=ACTIONS_BOT, at=iso(NOW - timedelta(minutes=5)))]
+            self.assertEqual(len(meetingread.live_from_desk(self.gh, self.cfg, "2026-11-27")), count)
 
     def test_meet_or_the_tracker_first_and_the_desk_after_meets_hour(self):
         ended = NOW - timedelta(minutes=20)
@@ -135,6 +176,11 @@ class TheWrapupRunsWhenTheCallEnds(unittest.TestCase):
         [action], report = self.started()
         self.assertEqual(action["id"], "call-wrapup")
         self.assertIn("the call of 2026-11-27 ended at", report["why"])
+
+    def test_a_call_on_the_always_on_desk_starts_it_too(self):
+        call_page(self.gh, notes="We agreed.", ended=NOW - timedelta(minutes=10), run=FINISH_RUN)
+        [action], _report = self.started()
+        self.assertEqual(action["id"], "call-wrapup")
 
     def test_once_after_it_ended_and_once_after_meets_hour(self):
         ended = NOW - timedelta(minutes=10)

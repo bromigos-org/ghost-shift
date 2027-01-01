@@ -3,8 +3,8 @@ name: CI
 # The unit tests for the planner and the scripts. The only workflow here that
 # runs on pushes and pull requests, and it gets nothing: a read-only token, no
 # environment, no secrets. A public repository runs it on GitHub-hosted runners
-# only, so no pull request reaches a self-hosted runner; a private copy runs it
-# on its own runner (CI_RUNNER), where hosted minutes would be billed.
+# only, so no pull request reaches a self-hosted runner; a private one runs it
+# on its own runner (CI_RUNNER), or GitHub's without it.
 
 on:
   # merge-queue/**: the coordinator's merge queue tests each queued pull request
@@ -14,57 +14,176 @@ on:
   push:
     branches: [main, "merge-queue/**"]
   pull_request:
+    # A draft's push runs the short checks only; marked ready, it runs them all without a new
+    # push (docs/merge-queue.md, "A draft runs its short checks").
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
 
 permissions:
   contents: read
 
-# A pull request's newer push cancels its older run; a push to main never cancels another
-# main run (each commit has its own group), so every main commit ends with a result a copy
-# can take as green (2026-12-02: 15 main commits in a row ended "cancelled").
+# A pull request's newer push cancels its older run, so superseded pull request runs never
+# hold runners the merge queue's commits wait for. Only pull request runs cancel: a push to
+# main or to merge-queue/** (and a merge_group run) has a group of its own commit and is never
+# cancelled, so every main commit ends with a result a copy can take as green (2026-12-02:
+# 15 main commits in a row ended "cancelled"), and the merge queue cancels its own superseded
+# commits' runs itself.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The two unit-test jobs need only python3 and git, so in the lab they ask for its shared
+  # label lab-infra-ci-any (CI_RUNNER_NEUTRAL names another; the lab repository's
+  # docs/ci-runners.md, "The shared label"): whichever of its arm64 and amd64 sets frees
+  # first takes them, as broker.yml's tests. Elsewhere CI_RUNNER.
+  #
+  # Until 2026-12-17 a job before them, "Pick a runner", asked the lab whether its arm64 pool
+  # had room and named that pool while it did. The shared label has done that choice itself
+  # since 2026-12-12. Over the last 70 finished runs the pick sent 20 of 140 jobs to the
+  # arm64 pool, and held both suites 14 minutes at the median and 77 at p90 while it waited
+  # for a runner of its own.
+  # Which runner runs both suites: business.yml's `runners.tests` in a private repository
+  # (scripts/tests_runner.py), else none and the workflow's runner below. A business whose
+  # own lane is too small for them names a lab pool there, checked in, never in a variable
+  # set by hand (2026-12-18: the sandbox's lane took 2,300 to 2,900 s and ran past its
+  # limits). Seconds, on the gate jobs' lane, where a job waited 3 s at the median and
+  # 64 s at p90 over 25 runs (2026-12-18); the suites waited 6 and 23 minutes for theirs.
+  pool:
+    name: Which runner runs the tests
+    # A public repository's suites run on GitHub's runners: nothing to read.
+    if: github.event.repository.private
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out business.yml and the reader
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tests_runner.py
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Read it
+        id: pick
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+          EVENT: ${{ github.event_name }}
+        run: python3 scripts/tests_runner.py >> "$GITHUB_OUTPUT"
+
+      # A push to main lands what the merge queue tested on a commit of its own: then nothing
+      # below runs again (docs/merge-queue.md, "Main tests nothing twice"). A re-run does.
+      - name: Did the merge queue test exactly this
+        id: ask
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py ci.yml
+
   test:
     name: Unit tests
-    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
-    timeout-minutes: 25
+    # The lab's shared label (above), CI_RUNNER elsewhere; in a public repository, GitHub's.
+    needs: pool
+    # Not skipped if `pool` failed (a skipped required check counts as passed): then the workflow's runner.
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && needs.pool.outputs.same != 'yes' }}
+    runs-on: ${{ github.event.repository.private && needs.pool.result == 'success' && needs.pool.outputs.runner || github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_NEUTRAL || 'lab-infra-ci-any') || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    # The unit tests' limits are the business's (docs/new-business.md, "CI's limits"): unset, tests/run_suite.py
+    # gives a module 600 s and the suite 1200 s, more on a runner of under four CPUs or workers; the job 100 minutes.
+    timeout-minutes: ${{ fromJSON(vars.AGENTS_TEST_JOB_MINUTES || '100') }}
+    env:
+      AGENTS_TEST_MODULE_TIMEOUT: ${{ vars.AGENTS_TEST_MODULE_TIMEOUT }}
+      AGENTS_TEST_SUITE_TIMEOUT: ${{ vars.AGENTS_TEST_SUITE_TIMEOUT }}
     steps:
+      # 500 commits of history, for the check below: a pull request's merge base with main
+      # and what main merged in the days before it (about 200 commits in 72 hours, 2026-12).
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 500
 
+      # Python 3.13 where a public repository's hosted runner has an older
+      # one; a private repository's own runner brings its own.
       - name: Set up Python
+        if: github.event.repository.private == false
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
-      # The privacy check (scripts/public_tree.py scan --public): its fixed
-      # rules (private addresses and hosts, secret-store paths, local paths,
-      # personal e-mail addresses, credential shapes) plus the patterns in
-      # .github/public-words.txt. The public repository only: a private copy
-      # holds its own business. harness/ is left out; it is moving to its own
+      # A pull request must not quietly undo work merged on main just before it
+      # (scripts/kept_work.py, docs/kept-work.md): #2525 came from an older copy of the
+      # files and removed four merged pull requests with every check green (2026-12-10).
+      # It names each one whose work would be lost. A pull request whose point is to
+      # remove one says `Undoes: #1234 (why)` in its description, one line each, and
+      # passes with them listed. Seconds; a push or the merge queue has nothing to
+      # compare and passes.
+      - name: Keep the work merged before it
+        run: python3 scripts/kept_work.py --github
+
+      # The privacy check (scripts/public_tree.py scan --public), in the
+      # public repository only (docs/public-tree.md): its fixed rules plus the
+      # patterns in .github/public-words.txt, and the binary files someone
+      # looked at in .github/public-binaries.txt (the public build makes it).
+      # A private repository holds its own business. harness/ is left out; it is moving to its own
       # repository, which runs the same check. No bytecode: a .pyc the check
       # wrote would be a finding.
       - name: Check that nothing private is here
         if: github.event.repository.private == false
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 scripts/public_tree.py scan . --public --words .github/public-words.txt --exclude 'harness/**'
+        run: python3 scripts/public_tree.py scan . --public --words .github/public-words.txt --binaries .github/public-binaries.txt --exclude 'harness/**'
 
+      # The MCP SDK our stdio servers run on (scripts/mcp-requirements.txt; the
+      # protocol tests talk to them as the hosts do), on every runner; the
+      # broker's dependencies where a public repository's hosted runner has
+      # none. Hashes checked, wheels only. A private repository's runner keeps
+      # its own python3 (no setup-python there), which may have no ensurepip
+      # (a stock actions-runner image: Ubuntu without python3-venv): then the
+      # venv is made without pip, and pip's own wheel at scripts/mcp-pip.txt's
+      # pin and hash installs pip into it (agentlib/mcpkit.py `pip_venv`, the
+      # way the MCP kit's venv is made). No apt, no sudo.
       - name: Install pinned test dependencies
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/test-venv"
-          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
+          if python3 -c 'import ensurepip' >/dev/null 2>&1; then
+            python3 -m venv "$RUNNER_TEMP/test-venv"
+          else
+            (cd scripts && python3 -m agentlib.mcpkit venv "$RUNNER_TEMP/test-venv")
+          fi
+          if [ "$PRIVATE_REPOSITORY" != "true" ]; then
+            "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
+          fi
+          # PyYAML, for the rules the merge queue runs. From scripts/, which every copy has. No step here asks whether
+          # a folder is there: what a copy lacks, the copy job below would lack too and nobody would see it
+          # (2026-12-22: PyYAML came with mergequeue/, and 324 tests failed in another company's copy and none here).
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r scripts/test-requirements.txt
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r scripts/mcp-requirements.txt
           echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
 
       # tests/run_suite.sh: faulthandler on, and once more after a crash
-      # (exit 139) only, said in the summary (the related change).
+      # (exit 139) only, said in the summary. It spreads the
+      # suite's modules over up to four worker processes on this one runner
+      # (tests/run_suite.py), not over more jobs: a business's lane has six
+      # pods, and the required check is this job's name.
+      # Past its limit (inside the job's) the suite fails and names what never ran.
       - name: Run the tests
         run: bash tests/run_suite.sh tests
+
+      # This business's own hand-over package (control#4382). Not in the copy job: tests/make_copy.py carries the
+      # engine's files only, and agents/ is this business's own, so a copy has no agents/handover to run.
+      - name: Run the scoped hand-over tests
+        run: bash tests/run_suite.sh agents/handover
 
   # The same suite in a copy made for another business (tests/make_copy.py):
   # another name, organisation and owner, `include_public: false`, no
@@ -73,30 +192,125 @@ jobs:
   # and tests/ never need per-business edits; this holds every change to it.
   copy:
     name: Unit tests (as a copy)
-    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
-    timeout-minutes: 25
+    # The lab's shared label (above), CI_RUNNER elsewhere; in a public repository, GitHub's.
+    needs: pool
+    # Not skipped if `pool` failed (a skipped required check counts as passed): then the workflow's runner.
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && needs.pool.outputs.same != 'yes' }}
+    runs-on: ${{ github.event.repository.private && needs.pool.result == 'success' && needs.pool.outputs.runner || github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_NEUTRAL || 'lab-infra-ci-any') || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    # The unit tests' limits are the business's (docs/new-business.md, "CI's limits"): unset, tests/run_suite.py
+    # gives a module 600 s and the suite 1200 s, more on a runner of under four CPUs or workers; the job 100 minutes.
+    timeout-minutes: ${{ fromJSON(vars.AGENTS_TEST_JOB_MINUTES || '100') }}
+    env:
+      AGENTS_TEST_MODULE_TIMEOUT: ${{ vars.AGENTS_TEST_MODULE_TIMEOUT }}
+      AGENTS_TEST_SUITE_TIMEOUT: ${{ vars.AGENTS_TEST_SUITE_TIMEOUT }}
+    steps:
+      # Two commits deep: GitHub's merge of the pull request and its base, for the short copy's choice below.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # Python 3.13 where a public repository's hosted runner has an older
+      # one; a private repository's own runner brings its own.
+      - name: Set up Python
+        if: github.event.repository.private == false
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # As the `test` job's, with or without ensurepip.
+      - name: Install pinned test dependencies
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: |
+          if python3 -c 'import ensurepip' >/dev/null 2>&1; then
+            python3 -m venv "$RUNNER_TEMP/test-venv"
+          else
+            (cd scripts && python3 -m agentlib.mcpkit venv "$RUNNER_TEMP/test-venv")
+          fi
+          if [ "$PRIVATE_REPOSITORY" != "true" ]; then
+            "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
+          fi
+          # PyYAML, for the rules the merge queue runs. From scripts/, which every copy has. No step here asks whether
+          # a folder is there: what a copy lacks, the copy job below would lack too and nobody would see it
+          # (2026-12-22: PyYAML came with mergequeue/, and 324 tests failed in another company's copy and none here).
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r scripts/test-requirements.txt
+          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r scripts/mcp-requirements.txt
+          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Make a copy for another business
+        run: python3 tests/make_copy.py "$RUNNER_TEMP/copy"
+
+      # A ghost's pull request (its author an app) runs a short copy: the modules near the change, the guards over all
+      # files, and those in tests/copy_only_failures.txt (tests/copy_select.py; 2026-12-23: 36 jobs waited for the
+      # shared runners, most of them ghosts' finished changes). The merge line runs the whole copy on every group
+      # before anything lands; a builder's pull request runs it whole too. One line in the log says which and why.
+      # Only on a pull request: the merge line, main and a merge group never ask the selection, so a change to
+      # tests/copy_select.py can't shorten their copy, whatever it does (2026-12-24).
+      - name: Choose what the copy runs
+        if: github.event_name == 'pull_request'
+        env:
+          SHORT: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot' }}
+        run: python3 tests/copy_select.py --short "$SHORT" --out "$RUNNER_TEMP/copy-only.txt"
+
+      # Both suites, each over the workers of tests/run_suite.py. One process ran them in
+      # 13-14 minutes on the lab and passed this job's then 25 on another business's runners (2026-12-10,
+      # cancelled with no test failed). Each suite has its own share of the suite limit (0.7 and 0.4:
+      # 14 and 8 minutes by default on four CPUs), so a suite that cannot finish fails with the
+      # modules it never ran named, never a cancel with nothing said (2026-12-11).
+      - name: Run the tests in the copy
+        working-directory: ${{ runner.temp }}/copy
+        run: |
+          only=""
+          if [ -s "$RUNNER_TEMP/copy-only.txt" ]; then only="$RUNNER_TEMP/copy-only.txt"; fi
+          SUITE_ONLY="$only" SUITE_SHARE=0.7 bash tests/run_suite.sh tests
+          SUITE_SHARE=0.4 bash tests/run_suite.sh lead/tests
+
+  # The public build (scripts/public_tree.py build, docs/public-tree.md): the
+  # engine's public tree, made over a fresh clone of the public repository
+  # (its own files: README, business.yml, its release), must load and hold
+  # nothing private, so a leak fails the pull request that brings it, not the
+  # regenerate. --check writes nothing. Exit 3, "differs from the public
+  # repository", passes: every engine change differs until the public
+  # repository is regenerated. 1 (a privacy finding: a credential is named
+  # by where it is, never shown) and 4 (the built tree does not load) fail.
+  # A private repository whose business publishes a public template only (its
+  # own data/public-words.txt, the build's words): the public repository is the
+  # result, and a business without one has nothing to build. Like the rest of
+  # this workflow it reads no variable and holds nothing.
+  public-build:
+    name: Public build holds nothing private
+    needs: pool
+    if: ${{ !cancelled() && github.event.repository.private && needs.pool.outputs.same != 'yes' }}
+    # Every merge waits for this job, and it takes a minute: in the lab it has the gate jobs'
+    # own small lane, lab-infra-amd64-gates (CI_RUNNER_GATES names another), which no long job
+    # may ask for. On the light pool before it (lab-infra-amd64-w1, until 2026-12-17) it waited
+    # up to 54 minutes behind another repository's ten-minute checks: GitHub hands a full
+    # set's queued jobs out in no order of age. Elsewhere CI_RUNNER.
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install pinned test dependencies
+      - name: Build the public tree and check it
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PUBLIC: https://github.com/${{ github.repository_owner }}/ghost-shift
         run: |
-          python3 -m venv "$RUNNER_TEMP/test-venv"
-          "$RUNNER_TEMP/test-venv/bin/python" -m pip install --require-hashes -r broker/requirements.txt
-          echo "$RUNNER_TEMP/test-venv/bin" >> "$GITHUB_PATH"
-
-      - name: Make a copy for another business
-        run: python3 tests/make_copy.py "$RUNNER_TEMP/copy"
-
-      - name: Run the tests in the copy
-        working-directory: ${{ runner.temp }}/copy
-        run: |
-          bash tests/run_suite.sh tests
-          bash tests/run_suite.sh lead/tests
+          if [ ! -f data/public-words.txt ]; then echo "This business publishes no public template: nothing to build."; exit 0; fi
+          git clone --quiet --depth 1 "$PUBLIC" "$RUNNER_TEMP/public"
+          status=0
+          python3 scripts/public_tree.py build --public "$RUNNER_TEMP/public" --ref HEAD --check > "$RUNNER_TEMP/public-build.txt" 2>&1 || status=$?
+          # The paths that would change are many and not the point; the rest is.
+          grep -vE '^(add|change|remove) ' "$RUNNER_TEMP/public-build.txt" || true
+          echo "$(grep -cE '^(add|change|remove) ' "$RUNNER_TEMP/public-build.txt") path(s) differ from the public repository (exit $status)"
+          case "$status" in
+            0|3) ;;
+            1) echo "::error::The public build finds something private (above). Fix it at the source, or add a replacement to data/public-replace.txt (docs/public-tree.md)."; exit 1 ;;
+            4) echo "::error::The public build does not load (above)."; exit 4 ;;
+            *) exit "$status" ;;
+          esac

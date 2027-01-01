@@ -1,5 +1,5 @@
 -- A scheduled job's output for owners only (docs/schedules.md, "Owners
--- only"; the related change). Two parts, both additive; same rules as 001. Rewrites
+-- only"). Two parts, both additive; same rules as 001. Rewrites
 -- no shared list.
 --
 -- 1. Who may see a session: `members` (every session until now, and the

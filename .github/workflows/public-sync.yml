@@ -1,0 +1,94 @@
+name: Public release sync
+run-name: Public release sync
+
+# Keeps a business's public template released (docs/public-tree.md,
+# "Releasing it"). Once a week, and when started by hand: the public tree is
+# built from this commit and, when it differs from the public repository,
+# pushed to that repository's one sync branch with its pull request; and the
+# public repository's newest release, when the release catalog does not list
+# it yet, gets one pull request in the catalog's repository. Nothing merges
+# or releases here: the public repository's own release workflow cuts the
+# release once the sync lands there, after its merge gate.
+#
+# Only a business that names its public repository in its own
+# data/public-release.json (never published) does any of it: a copy of the
+# engine has none, and every step says so and stops.
+
+on:
+  schedule:
+    - cron: "23 15 * * 1"
+  workflow_dispatch: {}
+
+permissions: {}
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+concurrency:
+  group: public-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync the public repository and offer its newest release
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_APP != 'none' && github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # The business's lab lane, as the tick: it holds the App's key.
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which repositories this business publishes to
+        id: resolve
+        run: python3 scripts/public_sync.py resolve
+
+      # Scoped by name to the public repository alone: it pushes the one sync
+      # branch and opens its pull request.
+      - name: Mint the public repository's identity
+        id: public-token
+        if: steps.resolve.outputs.public_repo != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.resolve.outputs.public_repo }}
+          permission-metadata: read
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Build the public tree and open or update its sync pull request
+        if: steps.resolve.outputs.public_repo != ''
+        env:
+          GH_TOKEN: ${{ steps.public-token.outputs.token }}
+        run: python3 scripts/public_sync.py sync
+
+      # Scoped by name to the catalog's repository alone: one branch, one file,
+      # one pull request. The public repository's releases are public reads.
+      - name: Mint the catalog repository's identity
+        id: catalog-token
+        if: steps.resolve.outputs.catalog_repo != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.resolve.outputs.catalog_repo }}
+          permission-metadata: read
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Offer the newest public release to the release catalog
+        if: steps.resolve.outputs.catalog_repo != ''
+        env:
+          GH_TOKEN: ${{ steps.catalog-token.outputs.token }}
+        run: python3 scripts/public_sync.py catalog

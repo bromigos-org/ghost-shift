@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "about": "The owned harness's tool traits. A spec, not enforced anywhere yet: docs/harness-tool-traits.md. The reference checker is scripts/agentlib/tooltraits.py.",
+  "traits": {
+    "read_only": "It changes nothing anywhere: no file, no store, no outside system. A read-only job is offered only these tools.",
+    "destructive": "It may change or remove what is already there, not only add. A call runs only after a person confirms it (policy confirm) or after its log line is written (policy log).",
+    "parallel_safe": "Two calls of it, or of it and another parallel-safe tool, may run at the same time without either seeing the other's effects. Only these are dispatched together."
+  },
+  "examples": {
+    "registry": [
+      {"name": "read_file", "traits": {"read_only": true, "destructive": false, "parallel_safe": true}},
+      {"name": "grep", "traits": {"read_only": true, "destructive": false, "parallel_safe": true}},
+      {"name": "write_file", "traits": {"read_only": false, "destructive": true, "parallel_safe": false}},
+      {"name": "add_comment", "traits": {"read_only": false, "destructive": false, "parallel_safe": false}},
+      {"name": "shell", "traits": {"read_only": false, "destructive": true, "parallel_safe": false}}
+    ],
+    "read_only_job": {"job": "scout", "read_only": true, "offered": ["grep", "read_file"]},
+    "destructive_call": {"tool": "write_file", "confirm": "runs only with a person's yes for this call", "log": "runs only once its log line is written; a failed write refuses it"},
+    "dispatch": {
+      "calls": ["read_file", "grep", "write_file", "read_file", "read_file", "shell"],
+      "batches": [["read_file", "grep"], ["write_file"], ["read_file", "read_file"], ["shell"]]
+    }
+  }
+}

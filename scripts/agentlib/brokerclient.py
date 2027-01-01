@@ -17,15 +17,17 @@ Standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-__all__ = ["NoToken", "BROKER_URL_RE", "JWT_RE", "TICKET_RE", "TOKEN_RE", "SESSION_ANCHOR_RE", "RETRY_WAITS", "PATIENCE_SECONDS", "SHORT_PATIENCE", "patience", "waits", "answer", "held_words", "mask", "identity_token", "post"]
+__all__ = ["NoToken", "BROKER_URL_RE", "JWT_RE", "TICKET_RE", "TOKEN_RE", "SESSION_ANCHOR_RE", "RETRY_WAITS", "PATIENCE_SECONDS", "SHORT_PATIENCE", "patience", "waits", "answer", "whole", "NotWhole", "held_words", "mask", "identity_token", "post"]
 
 BROKER_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?")
 JWT_RE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -49,7 +51,7 @@ TIMEOUT_SECONDS = 15
 # image, a lab update, a crash) for PATIENCE_SECONDS, within the shortest job
 # that makes one (the ticket job's 10 minutes): until 2 Dec 2026 it gave up
 # after about two minutes, and a restart that took longer voided 13.5% of
-# the starts at the businesses that run the engine (the related change).
+# the starts at the businesses that run the engine.
 # AGENT_BROKER_PATIENCE (seconds) sets it for a job; SHORT_PATIENCE, the old
 # two minutes, is every other caller's (the shift doctor, the heartbeat).
 RETRY_WAITS = (5, 10, 20, 30, 60)
@@ -61,7 +63,22 @@ PASSING_STATUSES = (502, 503, 504)
 
 
 class NoToken(Exception):
-    """Why this job gets nothing. The message is for the job's log."""
+    """Why this job gets nothing. The message is for the job's log.
+    `restarting`: the broker's last word was that it is restarting (a lab
+    update), so a caller can say that instead of "no numbers". `reason`: the
+    broker's own word for the 503 it wrote, "" when it said none."""
+
+    def __init__(self, message: str = "", restarting: bool = False, reason: str = ""):
+        super().__init__(message)
+        self.restarting = restarting
+        self.reason = reason
+
+
+def _restarting(status: int, data: dict) -> bool:
+    """The broker's own answer while it stops (broker.py REFUSE_SECONDS):
+    503 `{"error": "restarting"}`, given before it reads anything else of
+    the request, so the same bearer may be sent again."""
+    return status == 503 and isinstance(data, dict) and data.get("error") == "restarting"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,17 +91,45 @@ def _open(request: urllib.request.Request, timeout: float = TIMEOUT_SECONDS):
     return opener.open(request, timeout=timeout)
 
 
+class NotWhole(Exception):
+    """An answer with 200 that is over the reader's limit or was cut short: a
+    list nobody has read, never one with nothing in it."""
+
+
+def _answered(request: urllib.request.Request, max_bytes: int, timeout: float) -> tuple[int, bytes]:
+    left = _left()
+    if left <= 0:
+        raise TimeoutError("no time left for it")
+    try:
+        with _open(request, min(timeout, left)) as response:
+            return response.status, response.read(max_bytes + 1)
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.read(max_bytes + 1)
+
+
+def whole(request: urllib.request.Request, max_bytes: int, timeout: float = TIMEOUT_SECONDS) -> tuple[int, dict, int]:
+    """(status, JSON object or {}, its bytes), as `answer`, for a list whose
+    absence is acted on: with 200, one over `max_bytes` or not whole is
+    NotWhole, in words for the tick's warning."""
+    status, raw = _answered(request, max_bytes, timeout)
+    if status == 200 and len(raw) > max_bytes:
+        raise NotWhole(f"the answer is over the {max_bytes // 1024} kB this reader takes")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        data = None
+    if status == 200 and not isinstance(data, dict):
+        raise NotWhole(f"the answer was cut short or is not JSON ({len(raw)} bytes came)")
+    return status, data if isinstance(data, dict) else {}, len(raw)
+
+
 def answer(request: urllib.request.Request, max_bytes: int = MAX_ANSWER_BYTES, timeout: float = TIMEOUT_SECONDS) -> tuple[int, dict]:
     """(status, JSON object or {}) of a request. Raises OSError when there
     was no HTTP answer at all. An answer over `max_bytes` counts as {}.
     `timeout` is for each wait on the connection (the Plane routes, where
     the broker asks Plane before it answers, take longer)."""
-    try:
-        with _open(request, timeout) as response:
-            status, raw = response.status, response.read(max_bytes + 1)
-    except urllib.error.HTTPError as error:
-        with error:
-            status, raw = error.code, error.read(max_bytes + 1)
+    status, raw = _answered(request, max_bytes, timeout)
     if len(raw) > max_bytes:
         return status, {}
     try:
@@ -94,21 +139,120 @@ def answer(request: urllib.request.Request, max_bytes: int = MAX_ANSWER_BYTES, t
     return status, data if isinstance(data, dict) else {}
 
 
+# When the asks of this process must have ended (`within`, time.monotonic); None: whenever their own limits say.
+_BY: list = [None]
+
+
+def _left() -> float:
+    return float("inf") if _BY[0] is None else _BY[0] - time.monotonic()
+
+
+@contextlib.contextmanager
+def within(seconds: float):
+    """The asks made inside take `seconds` in all, whatever they do: identity tokens, tries and the waits between them.
+    (A connection's timeout is for each wait on it: an answer that keeps trickling in can take longer.)"""
+    before, _BY[0] = _BY[0], time.monotonic() + seconds
+    try:
+        yield
+    finally:
+        _BY[0] = before
+
+
 def mask(value: str) -> None:
     """Tell the runner to hide this value in every log line from here on."""
     print(f"::add-mask::{value}", flush=True)
 
 
+def step_grant() -> str:
+    """What the second job of a step on the lab's forge proves itself with: the grant it took (broker/runchain.py `take`), from the
+    file AGENT_STEP_GRANT_FILE names; "" in every other job. The broker holds it to the routes its workflow file may use."""
+    path = os.environ.get("AGENT_STEP_GRANT_FILE", "")
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            found = json.load(handle).get("grant")
+    except (OSError, ValueError, AttributeError):
+        found = None
+    if not isinstance(found, str) or not TICKET_RE.fullmatch(found):
+        raise NoToken("this step's grant (AGENT_STEP_GRANT_FILE) could not be read.")
+    mask(found)
+    return found
+
+
+# The forge builds the address of its token endpoint from its public one, which
+# no job in the lab can reach. Its runners name the way inside the cluster in
+# FORGE_INTERNAL_URL (lab-infra docs/forgejo.md, "What jobs reach").
+_FORGE_INSIDE_RE = re.compile(r"http://forgejo-http\.forgejo-[a-z0-9][a-z0-9-]{0,40}\.svc\.cluster\.local:3000")
+_FORGE_TOKEN_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]{0,200}(?::[0-9]{1,5})?(/api/actions/_apis/pipelines/workflows/[0-9]{1,20}/idtoken\?placeholder=true)")
+
+
+def _token_address(url: str) -> str:
+    """Where this job asks for its identity token: the runner's own address,
+    https. On the lab's forge (AGENT_RUN_PLACE) with FORGE_INTERNAL_URL set,
+    the same path at the forge's Service in the cluster, and nowhere else."""
+    inside = os.environ.get("FORGE_INTERNAL_URL", "").strip()
+    if on_forge() and inside:
+        path = _FORGE_TOKEN_RE.fullmatch(url)
+        if path is None or not _FORGE_INSIDE_RE.fullmatch(inside):
+            raise NoToken("ACTIONS_ID_TOKEN_REQUEST_URL is not the forge's token address, or FORGE_INTERNAL_URL is not the forge's Service in the cluster.")
+        return inside + path.group(1)
+    if not url.startswith("https://"):
+        raise NoToken("ACTIONS_ID_TOKEN_REQUEST_URL is not an https address.")
+    return url
+
+
+def may_ask() -> bool:
+    """Whether this process could get an identity token at all: a pod with its own, or a job with the right to ask GitHub."""
+    return bool(os.environ.get("AGENT_IDENTITY_FILE") or os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+
+
+PASS_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def run_pass(variable: str = "LEDGER_PASS_FILE") -> str:
+    """This run's pass (scripts/ledger_pass.py), from the file this environment variable names; "" when this job has none."""
+    try:
+        with open(os.environ.get(variable) or os.devnull, encoding="ascii") as handle:
+            value = handle.read(200)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return value if PASS_RE.fullmatch(value) else ""
+
+
 def identity_token(audience: str) -> str:
-    """This job's identity token from GitHub, made out to `audience`.
-    Masked in the log before it is returned."""
+    """This job's identity token from GitHub (on the lab's forge, from the
+    forge: `_token_address`), made out to `audience`. Masked in the log
+    before it is returned.
+
+    In the lab's shift controller (docs/shift-controller.md) there is no
+    GitHub job: AGENT_IDENTITY_FILE names the pod's projected ServiceAccount
+    token, made out to the broker by Kubernetes, which the broker checks
+    with TokenReview. It is read fresh each time (the kubelet renews it)
+    and never printed, not even as a mask."""
+    lab = os.environ.get("AGENT_IDENTITY_FILE", "")
+    if lab:
+        try:
+            with open(lab, encoding="ascii") as handle:
+                value = handle.read(8192).strip()
+        except (OSError, UnicodeDecodeError):
+            raise NoToken("the pod's projected token (AGENT_IDENTITY_FILE) could not be read.") from None
+        if not JWT_RE.fullmatch(value):
+            raise NoToken("the pod's projected token (AGENT_IDENTITY_FILE) is not a token.")
+        return value
+    grant = step_grant()
+    if grant:
+        return grant
+    if asks_a_forge():
+        # A forge's token has no number of its own: two asked for in one second are the same bytes, and the broker
+        # takes each once. A random word behind the audience makes each its own (broker/forgeid.py `one_of_a_kind`).
+        audience = f"{audience}#{secrets.token_hex(16)}"
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     if not url or not bearer:
         raise NoToken("this job cannot ask GitHub for an identity token: the job needs `permissions: id-token: write` "
                       "(ACTIONS_ID_TOKEN_REQUEST_URL is not set).")
-    if not url.startswith("https://"):
-        raise NoToken("ACTIONS_ID_TOKEN_REQUEST_URL is not an https address.")
+    url = _token_address(url)
     separator = "&" if "?" in url else "?"
     request = urllib.request.Request(
         f"{url}{separator}audience={urllib.parse.quote(audience, safe='')}",
@@ -121,6 +265,56 @@ def identity_token(audience: str) -> str:
     value = data.get("value")
     if status != 200 or not isinstance(value, str) or not JWT_RE.fullmatch(value):
         raise NoToken(f"GitHub's identity token endpoint answered {status} without a token.")
+    mask(value)
+    return value
+
+
+# Where a run on the lab forge says it is one (docs/security.md, "A model's
+# run on the forge"), and where its model pod's own token is mounted.
+RUN_PLACE = "AGENT_RUN_PLACE"
+POD_TOKEN_FILE = "/var/run/agent-broker/token"
+
+
+_STEP_GRANT = re.compile(r"[A-Za-z0-9_-]{32,128}")
+
+
+def bearer(broker: str) -> str:
+    """What this job shows the broker for a route a step of a run's chain may use: a home step on the lab's forge the grant it
+    took (RUN_CHAIN_FILE; docs/security.md, "A home run's file"), which the broker holds to that step's own ticket; any other job an identity token."""
+    path = os.environ.get("RUN_CHAIN_FILE", "")
+    if not path:
+        return identity_token(broker)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            grant = json.load(handle)["grant"]
+    except (OSError, ValueError, KeyError, TypeError):
+        grant = None
+    if not isinstance(grant, str) or not _STEP_GRANT.fullmatch(grant):
+        raise NoToken("RUN_CHAIN_FILE has no grant: the first step of this job takes the chain.")
+    mask(grant)
+    return grant
+
+
+def on_forge() -> bool:
+    return os.environ.get(RUN_PLACE, "").strip() == "forge"
+
+
+def asks_a_forge() -> bool:
+    """This job's identity comes from the lab's forge, not from GitHub: its runner says so itself."""
+    return on_forge() or "true" in (os.environ.get("FORGEJO_ACTIONS", ""), os.environ.get("GITEA_ACTIONS", ""))
+
+
+def pod_token() -> str:
+    """The model pod's own token, made out to the broker by Kubernetes: read
+    fresh each time (the kubelet renews it)."""
+    try:
+        with open(os.environ.get("AGENT_POD_TOKEN_FILE", "").strip() or POD_TOKEN_FILE, encoding="ascii") as handle:
+            value = handle.read(8192).strip()
+    except (OSError, UnicodeDecodeError):
+        raise NoToken("this pod's own token could not be read: the runner mounts it at /var/run/agent-broker (docs/security.md, "
+                      "\"A model's run on the forge\").") from None
+    if not JWT_RE.fullmatch(value):
+        raise NoToken("this pod's own token is not a token.")
     mask(value)
     return value
 
@@ -163,7 +357,20 @@ def held_words(data: dict) -> str:
               "(docs/accounts.md, \"When an account hits its limit\"). No model run.")
 
 
-def post(broker: str, path: str, bearer: str, body: dict | None = None, sleep=time.sleep, timeout: float = TIMEOUT_SECONDS,
+_REASON_RE = re.compile(r"[a-z0-9_:]{1,60}")
+
+
+def _reason(data: dict) -> str:
+    """The broker's word for a 503 it wrote (`reason`, else `error`), only
+    when it is a plain word; never its other text."""
+    for key in ("reason", "error"):
+        value = data.get(key)
+        if isinstance(value, str) and _REASON_RE.fullmatch(value):
+            return value
+    return "unavailable"
+
+
+def post(broker: str, path: str, bearer, body: dict | None = None, sleep=time.sleep, timeout: float = TIMEOUT_SECONDS,
          max_bytes: int = MAX_ANSWER_BYTES, wait_for: float | None = None) -> tuple[int, dict]:
     """POST to the broker with a bearer value. (status, JSON object) of its
     answer. A broker that does not answer, or answers that it cannot serve
@@ -173,32 +380,48 @@ def post(broker: str, path: str, bearer: str, body: dict | None = None, sleep=ti
     exchange passes its `patience()`); then
     NoToken. `timeout` is each wait on the connection (longer for an answer
     that waits on purpose); `max_bytes` the largest answer read (larger
-    counts as {})."""
+    counts as {}).
+
+    `bearer` is the value itself, or a callable that mints one (an identity
+    token minted for the broker), called again for each try.
+    An identity token or a ticket is good for one ask: a broker that read it
+    and answered 503 itself (a JSON answer: a store behind it failed) may
+    have taken it already, and the same value sent again is refused as
+    `replayed_token`. So a value that cannot be minted again is
+    sent again only when the broker never saw it (no answer, or the lab's
+    front answering without JSON); the broker's own 503 for it is NoToken at
+    once."""
     data = b"" if body is None else json.dumps(body).encode("utf-8")
-    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json", "User-Agent": "agent-account"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(f"{broker}{path}", data=data, method="POST", headers=headers)
+    mint = bearer if callable(bearer) else None
     left = waits(SHORT_PATIENCE if wait_for is None else wait_for)
     waited = 0.0
     while True:
+        headers = {"Authorization": f"Bearer {mint() if mint is not None else bearer}", "Accept": "application/json", "User-Agent": "agent-account"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(f"{broker}{path}", data=data, method="POST", headers=headers)
         try:
-            status, data = (answer(request) if timeout == TIMEOUT_SECONDS and max_bytes == MAX_ANSWER_BYTES
-                            else answer(request, max_bytes=max_bytes, timeout=timeout))
+            status, answered = (answer(request) if timeout == TIMEOUT_SECONDS and max_bytes == MAX_ANSWER_BYTES
+                                else answer(request, max_bytes=max_bytes, timeout=timeout))
             # A 502 or 504 the broker wrote itself (a JSON answer: a service
             # behind it failed) is its answer; the lab's front says it with no JSON.
-            problem = ("" if status not in PASSING_STATUSES or (status != 503 and data) else
+            problem = ("" if status not in PASSING_STATUSES or (status != 503 and answered) else
+                       "it is restarting (it answered 503 restarting: a lab update or a new image)" if _restarting(status, answered) else
                        "it cannot verify identity tokens right now (it answered 503: GitHub's signing keys were out of its reach)" if status == 503 else
                        f"the lab answered {status} for it (no broker behind its address: restarting?)")
         except OSError as error:
-            status, data, problem = 0, {}, f"it did not answer ({type(error).__name__})"
+            status, answered, problem = 0, {}, f"it did not answer ({type(error).__name__})"
         if not problem:
             if waited:
                 print(f"The account broker answered after {int(waited)} s of waiting.", flush=True)
-            return status, data
-        if not left:
+            return status, answered
+        if status == 503 and answered and mint is None and not _restarting(status, answered):
+            raise NoToken(f"the account broker at {broker} answered 503 ({_reason(answered)}) after reading this job's one-time bearer, "
+                          "which it may have taken already: sent again, it would be refused as replayed. Not tried again. "
+                          "No token, so no model run.", reason=_reason(answered))
+        if not left or left[0] >= _left():
             raise NoToken(f"the account broker at {broker} is not usable: {problem}, still after {int(waited)} s. Is it running, and may this "
-                          "lane reach it? No token, so no model run.")
+                          "lane reach it? No token, so no model run.", restarting=_restarting(status, answered))
         wait = left.pop(0)
         print(f"The account broker is not usable yet: {problem}. Trying again in {int(wait)} s ({int(waited)} s waited so far).", flush=True)
         sleep(wait)

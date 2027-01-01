@@ -1,0 +1,41 @@
+{
+ "recorded": "sessions/tests/test_reaction_signals.py, the store's GET /v1/ghost/inbox?after=0 on a real Postgres",
+ "at": "2026-12-24",
+ "answer": {
+  "schema": 1,
+  "resolutions": [],
+  "next": 0,
+  "notes": [],
+  "signals": [
+   {
+    "item": {
+     "kind": "post",
+     "id": "pst_nbxtfha1dcd8fjvvd61bqx35xp"
+    },
+    "emoji": "1f44d",
+    "signal": "agreed",
+    "by": {
+     "kind": "person",
+     "name": "a member"
+    },
+    "at": "2026-12-24T19:46:40Z"
+   },
+   {
+    "item": {
+     "kind": "post",
+     "id": "pst_nbxtfha1dcd8fjvvd61bqx35xp"
+    },
+    "emoji": "2705",
+    "signal": "done",
+    "by": {
+     "kind": "person",
+     "name": "an owner"
+    },
+    "at": "2026-12-24T19:46:40Z"
+   }
+  ],
+  "emoji": [
+   "wave-ok"
+  ]
+ }
+}

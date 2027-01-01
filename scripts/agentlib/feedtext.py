@@ -1,9 +1,14 @@
-"""The status feed as text: the body of the `Status` issue (Markdown for a
-phone, then the feed itself as one fenced JSON block), reading that body
-back, and the plain-text picture `scripts/status.py` prints.
+"""The status feed as text: the short summary the `Status` issue shows on a
+phone (`render_summary`), the whole picture in Markdown (`render_markdown`),
+and the plain-text picture `scripts/status.py` prints.
 
-Standard library only. It reads no business.yml and talks to nobody: a
-reader needs this file, what it imports, and the text of the issue.
+Standard library only. It reads no business.yml and talks to nobody.
+
+The issue holds no data since 2026-12-17: until then its body also carried
+the whole feed as a JSON block, the feed grew past what fits there (70,079
+characters against a limit of 60,000), every list was cut to one card, and
+the shift doctor, which read the block, saw only those. The whole feed is the
+tick's own file (docs/status-feed.md, "Reading it").
 
 Both pictures lead with the feed's `headline` and show the work in the feed's
 lanes, each item under the `lane` and with the `phrase` the feed gives it
@@ -11,23 +16,16 @@ lanes, each item under the `lane` and with the `phrase` the feed gives it
 written before the lanes existed has neither: its items then stand under the
 lane of the list they are in, with the feed's own word for their state.
 
-Two rules about text other people wrote (issue titles, check names, error
-messages), which is everything `md` and `plain` are given:
-
-  * In the Markdown part it stands in a code span, on one line, with its
-    backticks replaced (`md`). There GitHub reads nothing: no Markdown, no
-    HTML, no mention, no link, no reference to an issue or a commit, no
-    closing keyword. And it is never a line of its own, so never a fence or
-    a tag.
-  * The JSON block is made by `json.dumps`, in ASCII, and the characters
-    that mean something to Markdown or HTML (a backtick, `<`, `>`, `&`, `@`)
-    are written as `\\uXXXX` escapes inside its strings. So the block holds
-    no backtick at all and nothing in it can end the fence around it.
+Text other people wrote (issue titles, check names, error messages) is
+everything `md` and `plain` are given. In Markdown it stands in a code span,
+on one line, with its backticks replaced (`md`). There GitHub reads nothing:
+no Markdown, no HTML, no mention, no link, no reference to an issue or a
+commit, no closing keyword. And it is never a line of its own, so never a
+fence or a tag.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import textwrap
 from datetime import datetime, timezone
@@ -35,20 +33,15 @@ from zoneinfo import ZoneInfo
 
 from . import prompts, sanitizer
 
-__all__ = ["FeedError", "md", "own", "plain", "encode", "render_markdown", "render_body", "parse_body", "render_text", "outline", "LISTS", "HOMES",
+__all__ = ["md", "own", "plain", "render_markdown", "render_summary", "summary_fit", "summary_times", "render_text", "outline", "LISTS", "HOMES",
            "OTHERS", "display_lane"]
 
-# The lists of the feed that are cut when the body would be too long for an
-# issue; `omitted` in the feed says how many entries each lost.
-LISTS = ("working", "waiting", "needs_person", "proposed", "recent", "decisions", "warnings")
+# The lists of the feed that are cut when the tick's file would be too long
+# (agentlib/feed.py `fit_file`); `omitted` says how many entries each lost.
+LISTS = ("working", "waiting", "needs_person", "proposed", "recent", "decisions", "warnings", "person_finished")
 
-_OPEN, _CLOSE = "```json", "```"
 _URL = re.compile(r"^https?://[A-Za-z0-9.-]{1,200}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._/-]{0,400})?$")
 _TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-# Characters of the JSON text that Markdown or HTML could read as something.
-# They can only stand inside JSON strings, where a \uXXXX escape is the same
-# character to every JSON parser.
-_UNSAFE = re.compile(r"[`<>&@]")
 # What the system's own words are made of (`own`), and a link's text. No
 # dot and no slash, so no address; then nothing GitHub links by itself: no
 # `GH-12`, no run of hex digits long enough to be a commit.
@@ -58,6 +51,10 @@ _LINK_TEXT = re.compile(r"^[A-Za-z0-9 .#-]{1,150}$")
 # What stands between the fixed words of a phrase and its reason, and
 # between the parts of the headline (agentlib/feed.py `SEP`).
 _SEP = " \u00b7 "
+# A merged card whose change is confirmed live (the feed's `recent[]`
+# `state`, feed.DONE_STATES): the word it is shown with instead
+# of "Merged". feed.DONE_WORDS says the same (feed imports this module).
+_SHIPPED = "Shipped"
 # The lanes in the order they are shown: (id, the title when the feed gives
 # none, the list whose entries stand there when they name no lane, what to
 # say when the lane is empty).
@@ -87,8 +84,8 @@ def display_lane(entry: dict, home: str):
     """Where an entry of the list `home` is shown: the lane it names (or its
     list's lane when it names none, or a lane this reader does not know),
     `OTHERS` for one in the `lead` lane or a Needs-you entry that is not the
-    owner's, or None for one the system leaves alone (`lane` null). The issue's cut counts what it
-    leaves out by this too (agentlib/feed.py `fit`), so a section's "and N
+    owner's, or None for one the system leaves alone (`lane` null). The file's cut counts what it
+    leaves out by this too (agentlib/feed.py `fit_file`), so a section's "and N
     more" is that section's own."""
     if "lane" in entry and entry["lane"] is None:
         return None
@@ -96,10 +93,6 @@ def display_lane(entry: dict, home: str):
         return OTHERS
     lane = entry["lane"] if isinstance(entry.get("lane"), str) and entry["lane"] in HOMES.values() else HOMES.get(home, home)
     return OTHERS if lane == "needs_you" and entry.get("owner_level") is False else lane
-
-
-class FeedError(ValueError):
-    """The issue's body does not hold a feed in the expected shape."""
 
 
 # ------------------------------------------------------------- escaping
@@ -139,29 +132,6 @@ def plain(text, limit: int = 400) -> str:
     text = sanitizer.redact_secrets(sanitizer.strip_invisible_characters(str(text if text is not None else "")))
     return " ".join(text.split())[:limit]
 
-
-def encode(feed: dict) -> str:
-    """The feed as the text inside the fence: JSON in ASCII, one top-level
-    key per line and one list entry per line, with a backtick, `<`, `>`, `&`
-    and `@` written as `\\uXXXX`. `json.loads` gives the feed back."""
-    def dump(value) -> str:
-        return _UNSAFE.sub(lambda match: f"\\u{ord(match.group(0)):04x}", json.dumps(value, ensure_ascii=True, separators=(",", ":")))
-
-    lines = ["{"]
-    keys = list(feed)
-    for index, key in enumerate(keys):
-        value, comma = feed[key], "," if index < len(keys) - 1 else ""
-        if isinstance(value, list) and value:
-            lines.append(f"{dump(key)}:[")
-            lines += [dump(entry) + ("," if at < len(value) - 1 else "") for at, entry in enumerate(value)]
-            lines.append("]" + comma)
-        else:
-            lines.append(f"{dump(key)}:{dump(value)}{comma}")
-    lines.append("}")
-    return "\n".join(lines)
-
-
-# -------------------------------------------------------------- the picture
 
 def _zone(feed: dict):
     try:
@@ -217,7 +187,16 @@ def outline(feed: dict) -> dict:
     def counts(key: str) -> str:
         window = feed.get("counts").get(key) if isinstance(feed.get("counts"), dict) else None
         window = window if isinstance(window, dict) else {}
-        return ", ".join(f"{window[name] if _number(window.get(name)) is not None else '?'} {name}" for name in ("started", "merged", "stuck", "blocked", "rejected"))
+        parts = {name: f"{window[name] if _number(window.get(name)) is not None else '?'} {name}"
+                 for name in ("started", "merged", "stuck", "blocked", "rejected")}
+        merge_counts = feed.get("merge_counts")
+        merges = merge_counts.get(key) if isinstance(merge_counts, dict) else None
+        if isinstance(merges, dict) and all(_number(merges.get(name)) is not None for name in ("ghost_merged", "person_finished")):
+            ghost = "" if merges.get("ghost_merged_complete") else "at least "
+            person = "" if merges.get("person_finished_complete") else "at least "
+            noun = "merge" if merges["ghost_merged"] == 1 else "merges"
+            parts["merged"] = f"{ghost}{merges['ghost_merged']} ghost {noun}, {person}{merges['person_finished']} person-finished"
+        return ", ".join(parts.values())
 
     def row(tag, entry=None, title="", bits=(), why="", links=()) -> dict:
         entry = entry or {}
@@ -270,6 +249,8 @@ def outline(feed: dict) -> dict:
 
     def recent(entry: dict) -> dict:
         tag, why = words(entry, entry.get("outcome"))
+        if entry.get("outcome") == "merged" and entry.get("state") == "shipped" and tag.endswith("Merged"):
+            tag = tag[:-len("Merged")] + _SHIPPED    # a trial card keeps its mark
         minutes, reviewers = entry.get("minutes"), entry.get("reviewers")
         bits = [
             when(entry.get("at")), {"gpt": "written by GPT", "lab": "written by the lab's model"}.get(entry.get("family"), "") or (f"account {entry['account']}" if _number(entry.get("account")) else ""),
@@ -286,7 +267,10 @@ def outline(feed: dict) -> dict:
     lanes: dict[str, list] = {lane: [] for lane in [*HOMES.values(), OTHERS]}
     left_alone = 0
     for _lane, _title, home, _empty in _LANES:
-        for entry in _rows(feed, home):
+        entries = _rows(feed, home)
+        if home == "recent":
+            entries = sorted([*entries, *_rows(feed, "person_finished")], key=lambda e: str(e.get("at") or ""), reverse=True)
+        for entry in entries:
             lane = display_lane(entry, home)
             if lane is None:
                 left_alone += 1
@@ -324,24 +308,29 @@ def outline(feed: dict) -> dict:
         decided.append(row("decided", entry, title=str(entry.get("what") or ""), bits=[when(entry.get("at"))], why=why))
 
     omitted = feed.get("omitted") if isinstance(feed.get("omitted"), dict) else {}
-    # What the cut left out of each section (agentlib/feed.py `fit`); a feed
+    # What the cut left out of each section (agentlib/feed.py `fit_file`); a feed
     # from before `omitted_lanes` says it by list only.
     by_lane = feed.get("omitted_lanes") if isinstance(feed.get("omitted_lanes"), dict) else None
 
     def more(lane: str, home) -> int:
         return (_number(by_lane.get(lane)) or 0) if by_lane is not None else (_number(omitted.get(home)) or 0) if home else 0
 
-    sections = []
+    sections, ids = [], []
     for lane, title, home, empty in _LANES:
         after = [f"{left_alone} more that the system leaves alone, not shown"] if lane == "waiting" and left_alone else []
         sections.append((str(titles.get(lane) or title), lanes[lane], empty, more(lane, home), after))
+        ids.append(lane)
         if lane == "needs_you" and (lanes[OTHERS] or more(OTHERS, None)):
             sections.append((str(titles.get(_LEAD) or _OTHERS_TITLE), lanes[OTHERS], _OTHERS_EMPTY, more(OTHERS, None), []))
+            ids.append(OTHERS)
     if decided or _number(omitted.get("decisions")):
         sections.append(("Decisions made", decided, "", _number(omitted.get("decisions")) or 0, []))
+        ids.append("decisions")
+    ids += ["schedules", "accounts"]
     sections += [("Schedules", schedules, "No schedules.", 0, []), ("Accounts", accounts, "No Claude account is configured.", 0, [])]
     if warnings:
         sections.append(("Warnings", warnings, "", _number(omitted.get("warnings")) or 0, []))
+        ids.append("warnings")
     return {
         "business": str(feed.get("business") or "?"),
         "enabled": feed.get("enabled") is True,
@@ -352,7 +341,7 @@ def outline(feed: dict) -> dict:
         # The tick's line on the ready tickets that did not start (`ready_held`), or "".
         "ready": str(feed["ready_held"].get("line") or "") if isinstance(feed.get("ready_held"), dict) else "",
         "tick_url": feed.get("tick_url") or "",
-        "sections": sections,
+        "sections": sections, "section_ids": ids,
     }
 
 
@@ -368,10 +357,12 @@ def _link(text: str, url) -> str:
     return f"[{text if _LINK_TEXT.match(text) else md(text)}]({url})"
 
 
-def render_markdown(feed: dict) -> str:
-    """The part of the issue a person reads, on a phone: one short line per
-    item, every item a link. Text other people wrote stands in code spans
-    (`md`); the system's own words are plain (`own`)."""
+def render_markdown(feed: dict, most: dict | None = None) -> str:
+    """The picture in Markdown: one short line per item, every item a link.
+    Text other people wrote stands in code spans (`md`); the system's own
+    words are plain (`own`). With `most` (section id -> how many rows) only
+    those sections, each with that many rows and how many more there are:
+    what the Status issue shows (`render_summary`)."""
     view = outline(feed)
     lines = []
     if view["headline"]:
@@ -384,9 +375,15 @@ def render_markdown(feed: dict) -> str:
     ]
     if view["ready"]:
         lines.append(f"- **Ready tickets:** {md(view['ready'], 2000)}")
-    for heading, rows, empty, more, after in view["sections"]:
+    for section, (heading, rows, empty, more, after) in zip(view["section_ids"], view["sections"]):
+        if most is not None:
+            if section not in most:
+                continue
+            kept = max(0, most[section])
+            rows, more, after = rows[:kept], more + max(0, len(rows) - kept), []
+            empty = "" if more else empty
         lines += ["", f"### {own(heading)}", ""]
-        if not rows:
+        if not rows and empty:
             lines.append(empty)
         for row in rows:
             # The fixed words of the phrase, the first of them in bold.
@@ -412,44 +409,71 @@ def render_markdown(feed: dict) -> str:
     return "\n".join(lines)
 
 
-def render_body(feed: dict) -> str:
-    """The whole body of the `Status` issue: the Markdown part, then the
-    feed in a `<details>` block as ONE fenced `json` block. That fence is the
-    only line of the body that reads ```json."""
-    schema = feed.get("schema")
-    return "\n".join([
-        render_markdown(feed),
-        "",
-        "<details>",
-        f"<summary>The feed (JSON, schema {int(schema) if _number(schema) is not None else 0}): what the screens read</summary>",
-        "",
-        _OPEN,
-        encode(feed),
-        _CLOSE,
-        "",
-        "</details>",
-    ])
+# What the Status issue shows: the headline and the counts (in the head), what
+# needs the owner, what is being worked on and what went wrong. Never the
+# schedules, the accounts or the lists of what waits or happened: the headline
+# counts those, and the whole picture is on the Command Center.
+SUMMARY_SECTIONS = {"needs_you": 10, "working": 10, "warnings": 5}
+# The last line of the issue: the times of the feed it was made from, which
+# the next tick (agentlib/feed.py `unchanged`) and the shift doctor (is the
+# issue still written?) read. Nothing else in the body is read by anything.
+_TIMES = re.compile(r"^<!-- agent-status generated_at=(\S*) stale_after=(\S*) tick_url=(\S*) -->$")
 
 
-def parse_body(body: str) -> dict:
-    """The feed out of an issue body. The body must hold exactly one line
-    that reads ```json; the feed is the text from there to the next line that
-    reads ```. Anything else is refused: a reader never searches for JSON."""
-    lines = [line.rstrip() for line in str(body or "").replace("\r\n", "\n").split("\n")]
-    starts = [index for index, line in enumerate(lines) if line == _OPEN]
-    if len(starts) != 1:
-        raise FeedError("the body must hold exactly one ```json block, and this one holds " + ("none" if not starts else str(len(starts))))
-    try:
-        end = lines.index(_CLOSE, starts[0] + 1)
-    except ValueError:
-        raise FeedError("the ```json block is not closed") from None
-    try:
-        feed = json.loads("\n".join(lines[starts[0] + 1:end]))
-    except ValueError:
-        raise FeedError("the ```json block is not JSON") from None
-    if not isinstance(feed, dict) or _number(feed.get("schema")) is None:
-        raise FeedError("the feed is not an object with a `schema` number")
-    return feed
+def render_summary(feed: dict, limit: int) -> str:
+    """The whole body of the `Status` issue, at most `limit` characters
+    however large the feed is: fewer rows until it fits, then the text cut at
+    a line's end. The line with the feed's times is always whole and last."""
+    return summary_fit(feed, limit)["body"]
+
+
+def summary_fit(feed: dict, limit: int) -> dict:
+    """How the `Status` issue's summary fits `limit`: {body, limit, chars,
+    share, cut, dropped, lost}. `body` is what `render_summary` gives. `share` is
+    what each section's rows were divided by (1 when every section keeps its
+    SUMMARY_SECTIONS rows). `cut` is True when even the fewest rows passed the
+    limit and the text was cut at a line's end: `chars` is then how long the
+    body with the fewest rows would have been, and `dropped` the headings of
+    the sections that cut left out whole, `lost` how many of its lines
+    ("- ...": cards, counts, "and N more") it left out. The shift doctor says so
+    (`github_documents`): a cut body is taken by GitHub, but its owner's
+    cards may be gone without anything saying it."""
+    def stamp(key: str) -> str:
+        value = str(feed.get(key) or "")
+        return value if _TIME.match(value) or (key == "tick_url" and _URL.match(value)) else ""
+
+    home = stamp("tick_url").partition("/actions/")[0]
+    tail = ["", "The whole picture (every card, the schedules, the accounts) is on the Command Center, or in a terminal with "
+            "`python3 scripts/status.py`" + (f" ({_link('how to read it', home + '/blob/HEAD/docs/status-feed.md')})" if home else "") + ".",
+            "", f"<!-- agent-status generated_at={stamp('generated_at')} stale_after={stamp('stale_after')} tick_url={stamp('tick_url')} -->"]
+    end = "\n".join(tail)
+    head, share = "", 1
+    for share in _SHARES:
+        head = render_markdown(feed, {section: max(1, rows // share) for section, rows in SUMMARY_SECTIONS.items()})
+        chars = len(head) + 1 + len(end)
+        if chars <= limit:
+            return {"body": head + "\n" + end, "limit": limit, "chars": chars, "share": share, "cut": False, "dropped": [], "lost": 0}
+    room = max(0, limit - len(end) - 1)
+    body = head[:room].rpartition("\n")[0] + "\n" + end
+    headings = re.findall(r"(?m)^### (.*)$", head)
+    kept = set(re.findall(r"(?m)^### (.*)$", body))
+    return {"body": body, "limit": limit, "chars": len(head) + 1 + len(end), "share": share, "cut": True,
+            "dropped": [heading for heading in headings if heading not in kept],
+            "lost": len(re.findall(r"(?m)^- ", head)) - len(re.findall(r"(?m)^- ", body[:len(body) - len(end)]))}
+
+
+# What the summary's rows are divided by, in turn, until it fits.
+_SHARES = (1, 2, 3, 5, 10)
+
+
+def summary_times(body: str) -> dict | None:
+    """The times on the last line of a body `render_summary` made
+    ({generated_at, stale_after, tick_url}), or None for any other body."""
+    lines = str(body or "").replace("\r\n", "\n").rstrip().split("\n")
+    found = _TIMES.match(lines[-1].strip())
+    if not found or not _TIME.match(found.group(1)):
+        return None
+    return dict(zip(("generated_at", "stale_after", "tick_url"), found.groups()))
 
 
 # --------------------------------------------------------------- a terminal

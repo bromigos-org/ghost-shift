@@ -1,0 +1,75 @@
+# The engine's routing rules (ticket 1886, control#2224; docs/how-it-works.md,
+# "The routing rules"): which model writes a ticket, which models and efforts
+# a ticket may ask for, and where the lab's model may write. The code reads
+# these values from this file and nowhere else. A change of policy, or a
+# rollback, is a reviewed change to this file, with no code change.
+#
+# agentlib/routingrules.py reads it strictly when the engine starts: an
+# unknown key, a missing one, a value of the wrong type or a `version` this
+# engine does not know stops every job that routes work, with the line that
+# is wrong. Each decision names the rule that fired, by its id below, and the
+# file's version (`rule lab_merges, routing v1`).
+#
+# A change here merges on two approvals (agentlib/controlpaths.py
+# CONTROL_CLOSED, as writerpick.py is).
+# Standard library YAML subset only (agentlib/miniyaml.py).
+
+version: 1
+
+# The rules that choose the family that writes a ticket, in the order the
+# planner applies them (planner.py `writer_for`). Each id is the code the
+# start line carries as `why=`; `lane` is written `why=lane:<name>`.
+writer_rules:
+  label: "a person's model:claude or model:gpt label on the ticket chose its family"
+  lore: "lore, canon or art: Claude writes it unless a person labels it model:gpt"
+  keep: "a fix round, or kept work carried on, stays on the family its attempt began on"
+  second_try: "a second try goes to the other family than the first"
+  plan_room: "the wanted family had no room, so one that had room took it (or the lab's model when the plans are out)"
+  project: "the repository's own model (projects.yml), or the engine's own work that opens a stricter path"
+  lane: "the first writers lane (business.yml writers.lanes) the ticket matches, by label, word or path"
+  weights: "the company's share between Claude and GPT (business.yml writers.weights), fixed per ticket"
+  only_ready: "only one family was ready to write"
+
+# Which model and effort a ticket's own labels (`model:<name>`,
+# `effort:<level>`) may give its writer (agentlib/writerpick.py). GPT's
+# models are the business's own (business.yml work_gpt); the lab's model
+# takes neither.
+writer_choice:
+  claude_models: [opus, sonnet, haiku]
+  claude_efforts: [low, medium, high, xhigh, max]
+  codex_efforts: [low, medium, high, xhigh]
+  rules:
+    ticket_model: "the ticket's model: label names a model on the family's allowed list"
+    ticket_effort: "the ticket's effort: label names a level on the family's allowed list"
+    specialist: "the ticket names none, and the ghost it was given to has its own model and effort for this family (business.yml writers.specialists)"
+    default: "the ticket names none, more than one, or one not allowed for this family: the business's default"
+
+# Where the lab's model may write (agentlib/labroute.py). A ticket's route is
+# `<kind>.<size>`: the kind below whose paths match every path it names (in
+# this order), else whose words its title says, else its lane, else `code`.
+lab_routes:
+  default: [docs.s, config.s, tests.s]
+  min_starts: 5
+  starts_per_merge: 8
+  days: 30
+  kinds:
+    tests:
+      paths: ["tests/*", "tests/**", "*/tests/*", "test/*", "*/test/*", "test_*", "*/test_*", "*_test.*", "*.test.*", "*.spec.*", "spec/*"]
+      words: [test, tests, unit test, unit tests, test case, test cases]
+    docs:
+      paths: ["docs/*", "docs/**", "*/docs/*", "*.md", "*.mdx", "*.rst", "*.txt"]
+      words: [docs, doc, documentation, readme, manual, guide, changelog]
+    config:
+      paths: ["*.yml", "*.yaml", "*.toml", "*.json", "*.ini", "*.cfg", "*.conf", "*.env.example", values.yaml, Chart.yaml]
+      words: [config, configuration, setting, settings, values]
+  rules:
+    lab_default: "too few lab starts on the route to judge, and it is one of the default routes: the lab may write it"
+    lab_trial: "too few lab starts on the route to judge, and the business has it on trial (business.yml work_local.when_plans_out.trial_routes): the lab may write it while the plans are out, up to min_starts times"
+    lab_unproven: "too few lab starts on the route to judge, and it is neither a default route nor one with a trial start left: Claude or GPT writes it"
+    lab_merges: "the lab's starts per merge on the route are within the line: the lab may write it"
+    lab_shut: "the lab's starts per merge on the route are over the line: Claude or GPT writes it"
+
+# A GPT writer's fallback models when the first is at capacity before any work
+# (agentlib/writerfallback.py; business.yml work_gpt.fallback_models).
+gpt_fallback:
+  max_fallbacks: 2

@@ -5,11 +5,22 @@ from .github import GitHubError
 
 class Reads:
     def __init__(self, gh, cfg):
-        self._gh = gh
+        self._gh, self._cfg = gh, cfg
         self._control = (cfg.org, cfg.control_repo)
         self._label = cfg.label("state")
         self._answers = {}
         self._ledgers = set()
+        # ledgerread.matching's whole reads of a ledger, once for this Plan (it hands out copies of the lines asked for).
+        self.matching_memo = {}
+        # The session store's copy of each ledger, as Plan was given it: {ledger: its part}, or None. A ledger the store
+        # has lines of that GitHub has not is read from it (ledgerread.matching), or the scope can't be told.
+        self.store_parts = None
+
+    def again(self) -> "Reads":
+        """One that has read nothing yet, with the same copy: for a decision that looks at GitHub as it is now."""
+        fresh = Reads(self._gh, self._cfg)
+        fresh.store_parts = self.store_parts
+        return fresh
 
     def __getattr__(self, name):
         method = getattr(self._gh, name)

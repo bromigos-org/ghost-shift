@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import effectivescope, keptverdict, markers, runtime, starts, task, trackers
+from . import effectivescope, keptverdict, ledgerread, markers, runtime, starts, task, trackers
 from .config import Config
 from .github import ACTIONS_BOT, GitHub
 
@@ -73,7 +73,9 @@ def current(gh: GitHub, control: GitHub, cfg: Config, target: Target) -> None:
     since = markers.parse_epoch(target.epoch)
     if since is None:
         raise effectivescope.ScopeError("the existing head has no original epoch")
-    item = gh.issue(cfg.org, target.repo, target.issue)
+    # The ticket as GitHub has it now, never memory (the incremental Plan's or the tick's own).
+    fresh = getattr(gh, "fresh_issue", None)
+    item = fresh(cfg.org, target.repo, target.issue) if callable(fresh) else gh.issue(cfg.org, target.repo, target.issue)
     vouched = trackers.trusted_vouch(control, cfg, target.repo, target.issue, runtime.now()) if (item.get("user") or {}).get("login") == cfg.bot_login else ""
     for cutoff in (since, runtime.now()):
         if task.read(gh, cfg, target.repo, item, cutoff, vouched).fingerprint != target.task_hash:
@@ -102,23 +104,28 @@ def current(gh: GitHub, control: GitHub, cfg: Config, target: Target) -> None:
 
 def verify(gh: GitHub, cfg: Config, target: Target, anchor: Anchor, *, before: datetime | None = None) -> None:
     """Read the exact immutable publication or digest-checked kept artifact."""
+    if anchor.kind == "kept-verdict" and keptverdict.none_here(cfg.control_repo):
+        raise effectivescope.ScopeError("no kept verdicts on the forge: a kept-verdict anchor is never trusted there")
     before = before or runtime.now()
-    branch = gh.repo(cfg.org, cfg.control_repo).get("default_branch") or "main"
+    branch = starts.own_branch(gh, cfg.org, cfg.control_repo)
     run = gh.workflow_run(cfg.org, cfg.control_repo, anchor.run)
     if anchor.kind == "publication":
         text = effectivescope.publication_marker(target.inputs(), effectivescope.Scope(anchor.scope), target.head, anchor.run)
         if hashlib.sha256(text.encode()).hexdigest() != anchor.digest:
             raise effectivescope.ScopeError("the publication anchor identity changed")
         belongs = lambda value: value["kind"] == "work" and value["repo"] == target.repo and value["issue"] == target.issue
-        for comment in runtime.ledger_comments(gh, cfg, "Reviews", direct=True, strict=True):
+        # The store's copy only as an index (ledgerread.matching): each line with this exact text is GitHub's own,
+        # read by its id, or the tail's (2026-12-21: this read the Reviews ledger whole, about 25 pages, in every
+        # work run's publish, a third of the App's hour with the work runs' other reads).
+        for comment in ledgerread.matching(gh, cfg, "Reviews", text):
             if ((comment.get("user") or {}).get("login") != ACTIONS_BOT or comment.get("body") != text
-                    or (comment.get("updated_at") and comment["updated_at"] != comment.get("created_at"))):
+                    or not effectivescope.unedited(comment)):
                 continue
             try:
                 at = markers.parse_time(comment.get("created_at"))
             except (TypeError, ValueError):
                 continue
-            if at <= before and starts.checked_run(gh, cfg.org, cfg.control_repo, anchor.run, run, ("work.yml",), branch, at=at, match=belongs):
+            if at <= before and starts.checked_run(gh, cfg.org, cfg.control_repo, anchor.run, run, ("work.yml",), branch, at=at, match=belongs, forge_files=starts.FORGE_FINISH):
                 return
         raise effectivescope.ScopeError("the exact authenticated publication anchor is unavailable")
     belongs = lambda value: value["kind"] == "review" and value["repo"] == target.repo and value["pr"] == target.pr and value["sha"] == target.head
@@ -143,14 +150,17 @@ def verify(gh: GitHub, cfg: Config, target: Target, anchor: Anchor, *, before: d
 
 def discover(gh: GitHub, cfg: Config, target: Target, runs: tuple[int, ...] = ()) -> Anchor:
     """Select one strong anchor; Starts alone never attest to saved bytes."""
-    for comment in reversed(runtime.ledger_comments(gh, cfg, "Reviews", direct=True, strict=True)):
+    # Only this target's publication lines, each GitHub's own (ledgerread.matching, as `verify`).
+    token = (f"<!-- agent-effective-scope repo={target.repo} issue={target.issue} head={target.head} "
+             f"task={target.task_hash} epoch={target.epoch} ")
+    for comment in reversed(ledgerread.matching(gh, cfg, "Reviews", token)):
         text = comment.get("body") or ""
         match = effectivescope._PUBLISHED.fullmatch(text)
         if match and match.group(1, 2, 3, 4, 5) == (target.repo, str(target.issue), target.head, target.task_hash, target.epoch):
             anchor = Anchor("publication", int(match.group(7)), hashlib.sha256(text.encode()).hexdigest(), match.group(6))
             verify(gh, cfg, target, anchor)
             return anchor
-    for run in runs[:keptverdict.MOST_RUNS]:
+    for run in ([] if keptverdict.none_here(cfg.control_repo) else runs[:keptverdict.MOST_RUNS]):
         artifact = keptverdict.pick(gh.run_artifacts(cfg.org, cfg.control_repo, run))
         if artifact is None:
             continue

@@ -1,4 +1,4 @@
-"""A deck (docs/pages.md, "A deck"; EXAMPLE-615, part): a page whose layout is
+"""A deck (docs/pages.md, "A deck"): a page whose layout is
 `deck`, each widget a slide; the store keeps the layout with the version and
 a job's page file may use it. No database for the shape; the live read needs
 a Postgres (SESSIONS_TEST_DSN)."""

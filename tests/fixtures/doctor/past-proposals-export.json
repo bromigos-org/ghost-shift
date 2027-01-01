@@ -1,0 +1,291 @@
+{
+ "format": "shift-doctor-proposals/1",
+ "about": "Hand-made fixture: scripts/doctor_overlaps.py collect and label run over tests/fixtures/doctor/past-digests.json (invented findings). A fixture for CI, never historical evidence (CR-65).",
+ "collected_by": "fixture-maker",
+ "collected_at": "2026-12-25T12:00:00Z",
+ "digests_read": 4,
+ "cases": [
+  {
+   "id": "control#9001",
+   "source": {
+    "url": "https://github.com/acme/agents/issues/9001",
+    "created_at": "2026-12-21T10:00:00Z",
+    "findings_said": 6,
+    "findings_read": 6
+   },
+   "mode": "act",
+   "findings": [
+    {
+     "key": "flakes:9001:1",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "[app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: CI hit a known flake; rerun once.",
+     "evidence": [
+      "[app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: CI hit a known flake; rerun once.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 100
+     }
+    },
+    {
+     "key": "preempted:9001:2",
+     "check": "preempted",
+     "severity": "slow",
+     "title": "app: a lab runner was stopped for ghost work; re-run once",
+     "summary": "[app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: a lab runner was stopped for ghost work; re-run once.",
+     "evidence": [
+      "[app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: a lab runner was stopped for ghost work; re-run once.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 100
+     }
+    },
+    {
+     "key": "flakes:9001:3",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "[app: CI on `main`](https://github.com/acme/app/actions/runs/101), attempt 1: CI hit a known flake; rerun once.",
+     "evidence": [
+      "[app: CI on `main`](https://github.com/acme/app/actions/runs/101), attempt 1: CI hit a known flake; rerun once.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 101
+     }
+    },
+    {
+     "key": "no_checks:9001:5",
+     "check": "no_checks",
+     "severity": "slow",
+     "title": "app#20: no checks ran on its last push",
+     "summary": "[app#20](https://github.com/acme/app/pull/20): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.",
+     "evidence": [
+      "[app#20](https://github.com/acme/app/pull/20): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": ""
+    },
+    {
+     "key": "no_checks:9001:6",
+     "check": "no_checks",
+     "severity": "slow",
+     "title": "app#21: no checks ran on its last push",
+     "summary": "[app#21](https://github.com/acme/app/pull/21): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.",
+     "evidence": [
+      "[app#21](https://github.com/acme/app/pull/21): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": ""
+    }
+   ],
+   "sources": {
+    "flakes:9001:1": {
+     "url": "https://github.com/acme/agents/issues/9001",
+     "line": 10,
+     "exact": true
+    },
+    "preempted:9001:2": {
+     "url": "https://github.com/acme/agents/issues/9001",
+     "line": 13,
+     "exact": true
+    },
+    "flakes:9001:3": {
+     "url": "https://github.com/acme/agents/issues/9001",
+     "line": 16,
+     "exact": true
+    },
+    "no_checks:9001:5": {
+     "url": "https://github.com/acme/agents/issues/9001",
+     "line": 22,
+     "exact": false,
+     "why_not_exact": "it names 0 runs, not one"
+    },
+    "no_checks:9001:6": {
+     "url": "https://github.com/acme/agents/issues/9001",
+     "line": 25,
+     "exact": false,
+     "why_not_exact": "it names 0 runs, not one"
+    }
+   },
+   "known_overlaps": [
+    [
+     "flakes:9001:1",
+     "preempted:9001:2"
+    ],
+    [
+     "no_checks:9001:5",
+     "no_checks:9001:6"
+    ]
+   ],
+   "labelled": true,
+   "labelled_by": "fixture-maker",
+   "labelled_at": "2026-12-25T12:05:00Z"
+  },
+  {
+   "id": "control#9002",
+   "source": {
+    "url": "https://github.com/acme/agents/issues/9002",
+    "created_at": "2026-12-22T10:00:00Z",
+    "findings_said": 3,
+    "findings_read": 3
+   },
+   "mode": "observe",
+   "findings": [
+    {
+     "key": "stranded_runs:9002:1",
+     "check": "stranded_runs",
+     "severity": "slow",
+     "title": "site: a run is stranded in the queue; cancel it",
+     "summary": "[site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: a run is stranded in the queue; cancel it.",
+     "evidence": [
+      "[site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: a run is stranded in the queue; cancel it.",
+      "would: cancel"
+     ],
+     "action": "cancel",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 200,
+      "cancel": true
+     }
+    },
+    {
+     "key": "flakes:9002:2",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "site: CI hit a known flake; rerun once",
+     "summary": "[site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: CI hit a known flake; rerun once.",
+     "evidence": [
+      "[site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: CI hit a known flake; rerun once.",
+      "would: rerun"
+     ],
+     "action": "rerun",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 200
+     }
+    },
+    {
+     "key": "flakes:9002:3",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "site: CI hit a known flake; rerun once",
+     "summary": "[site: CI on `main`](https://github.com/acme/site/actions/runs/201), attempt 1: CI hit a known flake; rerun once.",
+     "evidence": [
+      "[site: CI on `main`](https://github.com/acme/site/actions/runs/201), attempt 1: CI hit a known flake; rerun once.",
+      "would: rerun"
+     ],
+     "action": "rerun",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 201
+     }
+    }
+   ],
+   "sources": {
+    "stranded_runs:9002:1": {
+     "url": "https://github.com/acme/agents/issues/9002",
+     "line": 10,
+     "exact": true
+    },
+    "flakes:9002:2": {
+     "url": "https://github.com/acme/agents/issues/9002",
+     "line": 13,
+     "exact": true
+    },
+    "flakes:9002:3": {
+     "url": "https://github.com/acme/agents/issues/9002",
+     "line": 16,
+     "exact": true
+    }
+   },
+   "known_overlaps": [
+    [
+     "flakes:9002:2",
+     "stranded_runs:9002:1"
+    ]
+   ],
+   "labelled": true,
+   "labelled_by": "fixture-maker",
+   "labelled_at": "2026-12-25T12:05:00Z"
+  },
+  {
+   "id": "control#9004",
+   "source": {
+    "url": "https://github.com/acme/agents/issues/9004",
+    "created_at": "2026-12-24T10:00:00Z",
+    "findings_said": 2,
+    "findings_read": 2
+   },
+   "mode": "act",
+   "findings": [
+    {
+     "key": "flakes:9004:1",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "web: CI hit a known flake; rerun once",
+     "summary": "[web: CI on `main`](https://github.com/acme/web/actions/runs/300), attempt 1: CI hit a known flake; rerun once.",
+     "evidence": [
+      "[web: CI on `main`](https://github.com/acme/web/actions/runs/300), attempt 1: CI hit a known flake; rerun once.",
+      "Done: rerun."
+     ],
+     "action": "rerun",
+     "repo": "web",
+     "rerun": {
+      "repo": "web",
+      "run_id": 300
+     }
+    },
+    {
+     "key": "silent_schedules:9004:2",
+     "check": "silent_schedules",
+     "severity": "block",
+     "title": "`.github/workflows/heartbeat.yml` was switched off by GitHub",
+     "summary": "GitHub switched [`.github/workflows/heartbeat.yml`](https://github.com/acme/agents/actions/workflows/heartbeat.yml) off for inactivity: its cron no longer runs.",
+     "evidence": [
+      "GitHub switched [`.github/workflows/heartbeat.yml`](https://github.com/acme/agents/actions/workflows/heartbeat.yml) off for inactivity: its cron no longer runs.",
+      "Done: rearm."
+     ],
+     "action": "rearm",
+     "repo": "agents",
+     "rearm": {
+      "path": ".github/workflows/heartbeat.yml"
+     }
+    }
+   ],
+   "sources": {
+    "flakes:9004:1": {
+     "url": "https://github.com/acme/agents/issues/9004",
+     "line": 10,
+     "exact": true
+    },
+    "silent_schedules:9004:2": {
+     "url": "https://github.com/acme/agents/issues/9004",
+     "line": 13,
+     "exact": true
+    }
+   },
+   "known_overlaps": [],
+   "labelled": true,
+   "labelled_by": "fixture-maker",
+   "labelled_at": "2026-12-25T12:05:00Z"
+  }
+ ]
+}

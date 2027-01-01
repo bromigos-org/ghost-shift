@@ -75,6 +75,8 @@ class FleetShapeTest(unittest.TestCase):
                    "slots": {"in_use": 1, "capacity": 2}, "runners": [{"set": "lane", "label": "lab", "running": 1, "queued": 0, "max": 3,
                                                                        "max_as_of": "2026-12-02T19:20:00Z"}]}
         self.assertEqual(S._payload("fleet.tick", payload), payload)
+        slowed = dict(payload, self_starts="The system starts fewer tickets of its own for now.")
+        self.assertEqual(S._payload("fleet.tick", slowed), slowed)
         self.assertIsNone(S.sources.check_fleet(payload, "wakes:engine", "wakes/tick/7/fleet"))
         self.assertEqual(S.sources.check_fleet(payload, "wakes:engine", "wakes/tick/8/fleet"), "fleet_key_names_another_tick")
         self.assertEqual(S.sources.check_fleet(payload, "accounts:claude", "wakes/tick/7/fleet"), "fleet_key_names_another_tick")
@@ -285,7 +287,7 @@ class Scene:
 
 def catalog(job_id, when, tz, occurred, last=None, **more):
     payload = {"id": job_id, "title": more.pop("title", job_id.replace("-", " ").title()), "when": when, "timezone": tz, "kind": more.pop("kind", "digest"),
-               "ghost": "tsarina", "tools": ["github-read"], "may_file": 0, "auto_start": False, "visibility": "any", "model_tier": "local", "enabled": True,
+               "ghost": "gatekeeper", "tools": ["github-read"], "may_file": 0, "auto_start": False, "visibility": "any", "model_tier": "local", "enabled": True,
                "last_run": last, **more}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     return {"type": "schedule.changed", "session": {"anchor": f"schedule:{job_id}", "kind": "schedule", "title": payload["title"]},
@@ -425,7 +427,7 @@ class StatsTest(StatsCase):
         events = [
             # A: reviewed twice (changes asked, then approved), two hours with the review model, merged.
             a.start(11, t0 - HOUR, mode="review"),
-            a.ghost(11, t0, "fandroid"),
+            a.ghost(11, t0, "builder"),
             a.start(11, t0),
             a.state(11, t0, "working", "Writing", "ghost", origin="owner"),
             a.state(11, t0 + HOUR, "working", "Reviewing", "reviewer", origin="owner"),
@@ -483,7 +485,7 @@ class StatsTest(StatsCase):
                             {"id": "none", "label": "Neither", "effect": "drop both", "kind": "decline"}],
                 "recommendation": None, "expires_at": iso(now + timedelta(days=2)), "continue": True}
         ask = {"type": "request.opened", "session": {"anchor": a.anchor(13), "kind": "fleet_task"}, "occurred_at": iso(now),
-               "actor": {"kind": "ghost", "id": "fandroid"}, "source": {"adapter": "ghost", "key": "run/555.1/q1"}, "class": "work", "payload": body}
+               "actor": {"kind": "ghost", "id": "builder"}, "source": {"adapter": "ghost", "key": "run/555.1/q1"}, "class": "work", "payload": body}
         status, answer, *_ = cls.writer.handle("POST", "/v1/append", headers, "192.0.2.3", json.dumps({"schema": 1, "events": [ask]}).encode())
         assert status == 200 and answer["receipts"][0]["status"] == "appended", answer
 
@@ -564,7 +566,7 @@ class StatsTest(StatsCase):
         self.assertEqual(sum(b["count"] for b in landed["series"]), 3)
         self.assertEqual(len(landed["series"]), 29)
         by_ghost = {g["ghost"]: g["count"] for g in landed["by_ghost"]}
-        self.assertEqual(by_ghost, {"fandroid": 1, None: 2})
+        self.assertEqual(by_ghost, {"builder": 1, None: 2})
         self.assertEqual([(p["project"], p["count"]) for p in landed["by_project"]], [("example-org/app", 3)])
         item = next(i for i in landed["merged"]["items"] if i["session_id"] == self.short(11))
         self.assertEqual((item["company"], item["kind"], item["pr"], item["open"]), ("example-co", "session", "example-org/app#101",
@@ -974,7 +976,9 @@ class SourcesTest(StatsCase):
         self.assertTrue(status != 200 or answer["receipts"][0]["status"] == "refused", (status, answer))
 
     def test_the_fleet_row_from_the_ticks_readings(self):
-        plan = {"ready_held": {"ready": 5, "started": 2},
+        # What the tick dispatched and the slots in use come from its
+        # execution step (agentlib/dispatchstatus.py, #1454), not the plan's guess.
+        plan = {"ready_held": {"ready": 5, "started": 2}, "execution": {"ready_started": 2, "slots_in_use": 2},
                 "fleet": {"slots": {"in_use": 2, "capacity": 3}, "runners": [{"set": "lane", "label": "example-lab", "running": 2, "queued": 1}]}}
         sizes = {"runner_sizes": {"as_of": iso(self.now - timedelta(minutes=40)), "sets": {"example-lab": 4}}}
         earlier, later = self.now - timedelta(minutes=50), self.now - timedelta(minutes=10)
@@ -986,7 +990,8 @@ class SourcesTest(StatsCase):
         # The same tick again with a size the doctor read later: the key's next form, and the read takes the newest.
         again = self.S.fleet_events(self.example.slug, 9102, later, plan, "success", {"runner_sizes": dict(sizes["runner_sizes"], sets={"example-lab": 5})})
         self.assertEqual(self.statuses(again), ["appended"])
-        night = self.S.fleet_events(self.night.slug, 9201, later, dict(plan, fleet={"slots": {"in_use": 1, "capacity": 2}, "runners": [
+        night = self.S.fleet_events(self.night.slug, 9201, later, dict(plan, execution={"ready_started": 2, "slots_in_use": 1},
+                                                                       fleet={"slots": {"in_use": 1, "capacity": 2}, "runners": [
             {"set": "lane", "label": "example-lab", "running": 0, "queued": 2}]}), "skipped", None)
         self.assertEqual(self.statuses(night, tenant="night-block"), ["appended"])
         fleet = self.stats()["fleet"]
@@ -1113,7 +1118,7 @@ class ScheduleCadenceTest(StatsCase):
 
 
 def stepped(scene: Scene, issue, at, lane, phrase, step):
-    """A state that says where the card stands between worked on and fully done (EXAMPLE-1235)."""
+    """A state that says where the card stands between worked on and fully done."""
     event = scene.state(issue, at, lane, phrase)
     event["payload"]["flow_step"] = step       # the key stays the feed's shape (state/<session>/<digest>): each state here has its own time
     return event
@@ -1130,7 +1135,7 @@ class FlowDefinitionTest(unittest.TestCase):
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
 class FlowTest(StatsCase):
-    """Worked on -> fully done, and the stuck middle by step (EXAMPLE-1235)."""
+    """Worked on -> fully done, and the stuck middle by step."""
 
     @classmethod
     def setUpClass(cls):
@@ -1151,6 +1156,11 @@ class FlowTest(StatsCase):
             a.start(35, t0, mode="review"),
             # 36: was live, then a later state says the check failed.
             a.start(36, t0), stepped(a, 36, t0 + HOUR, "done", "Merged", "live"), stepped(a, 36, t0 + 2 * HOUR, "done", "Merged", "check"),
+            # 37: in review, sent to the merge line, back in review: it waits in review since it came back.
+            a.start(37, t0), stepped(a, 37, t0 + HOUR, "working", "Reviewing", "review"), stepped(a, 37, t0 + 2 * HOUR, "working", "Merging", "merge"),
+            stepped(a, 37, t0 + 3 * HOUR, "working", "Reviewing again", "review"),
+            # 38: waits for the publish since half an hour in; a later state at the same step changes nothing.
+            a.start(38, t0), stepped(a, 38, t0 + HOUR / 2, "done", "Merged", "publish"), stepped(a, 38, t0 + 4 * HOUR, "done", "Still to publish", "publish"),
         ]
         for receipt in StatsTest._post(cls, events, "example-co"):
             assert receipt["status"] == "appended", receipt
@@ -1162,15 +1172,24 @@ class FlowTest(StatsCase):
         flow = answer["flow"]
         self.assertEqual(flow["state"], "ok")
         sid = self.a.sid
-        self.assertEqual({i["session_id"] for i in flow["worked_on"]["items"]}, {sid(n) for n in (31, 32, 33, 34, 36)})
+        self.assertEqual({i["session_id"] for i in flow["worked_on"]["items"]}, {sid(n) for n in (31, 32, 33, 34, 36, 37, 38)})
         self.assertEqual({i["session_id"] for i in flow["fully_done"]["items"]}, {sid(31)}, "36's latest state is the check")
-        self.assertEqual((flow["rate"]["fully_done"], flow["rate"]["worked_on"]), (1, 5))
-        self.assertEqual({i["session_id"] for i in flow["middle"]["publish"]["items"]}, {sid(32)})
-        self.assertEqual({i["session_id"] for i in flow["middle"]["review"]["items"]}, {sid(33)})
+        self.assertEqual((flow["rate"]["fully_done"], flow["rate"]["worked_on"]), (1, 7))
+        self.assertEqual({i["session_id"] for i in flow["middle"]["publish"]["items"]}, {sid(32), sid(38)})
+        self.assertEqual({i["session_id"] for i in flow["middle"]["review"]["items"]}, {sid(33), sid(37)})
         self.assertEqual({i["session_id"] for i in flow["middle"]["check"]["items"]}, {sid(36)})
         self.assertEqual(flow["middle"]["pin"]["count"], 0)
+        # since when each waits at its step: 38 at the publish since its first state there (its later
+        # one at the same step changes nothing), before 32; 36 at the check since its second state (it
+        # was live before); 37 in review since it came back from the merge line, before 33
+        t0 = self.now - timedelta(days=2)
+        self.assertEqual((flow["oldest"]["publish"]["item"]["session_id"], flow["oldest"]["publish"]["since"]), (sid(38), iso(t0 + HOUR / 2)))
+        self.assertEqual((flow["oldest"]["check"]["item"]["session_id"], flow["oldest"]["check"]["since"]), (sid(36), iso(t0 + 2 * HOUR)))
+        self.assertEqual((flow["oldest"]["review"]["item"]["session_id"], flow["oldest"]["review"]["since"]), (sid(37), iso(t0 + 3 * HOUR)))
+        self.assertNotIn("_at", flow["oldest"]["review"])
+        self.assertNotIn("pin", flow["oldest"], "nothing waits there: no oldest, never a zero")
         days = [b for b in flow["series"] if b["company"] == "example-co" and b["worked_on"]["count"]]
-        self.assertEqual(sum(b["worked_on"]["count"] for b in days), 5)
+        self.assertEqual(sum(b["worked_on"]["count"] for b in days), 7)
         self.assertEqual(sum(b["fully_done"]["count"] for b in days), 1)
 
     def test_a_company_that_sent_no_step_says_so(self):

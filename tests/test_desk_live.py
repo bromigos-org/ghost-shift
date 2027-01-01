@@ -21,6 +21,7 @@ import lead_tick
 import plan as plan_script
 import test_ghost_tickets as tg
 from agentlib import ghosttickets, planner
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 ANCHOR = "github:1475073738#40"
 
@@ -52,6 +53,15 @@ class TheTick(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in p["desk_results"]], ["recorded", "recorded"])
         self.assertTrue(all(m.startswith("ghost/") and "/call/" in m for m in made))
 
+    def test_one_calls_tickets_a_tick(self):
+        """A ticket's key is the tick's run and its number, so a second call's first ticket would be the first call's."""
+        other = dict(waiting("7100001.2/1", tg.proposal("A second call's own ticket")), anchor=ANCHOR.replace("#40", "#41"))
+        p = self.plan(desk(other, waiting()))
+        self.assertEqual([a["issue"] for a in p["actions"] if a["type"] == "desk_tickets_line"], [40])
+        self.assertEqual([r["key"] for r in p["desk_results"]], ["7100001.1/1"], "the other is not answered, so the next tick has it again")
+        p = self.plan(desk(other))
+        self.assertEqual([a["issue"] for a in p["actions"] if a["type"] == "desk_tickets_line"], [41])
+
     def test_a_ticket_of_another_shape_is_never_filed(self):
         p = self.plan(desk(waiting(ticket={"title": "x"})))
         self.assertEqual([a for a in p["actions"] if a["type"] == "desk_tickets_line"], [])
@@ -77,6 +87,19 @@ class TheTick(unittest.TestCase):
                                                     at=fx.ago(minutes=5))])
         self.assertEqual([a for a in planner.build_plan(fx.cfg(), other, NOW, 2, ())["actions"] if a["type"] == "file_ghost_ticket"], [],
                          "only for a call page in this repository")
+
+    def test_a_calls_own_tickets_count_from_either_desks_run(self):
+        entries = tg.items(tg.proposal(paths=["src/parser.py"]))
+        runs = ((fx.register(7_300_001, "desk.yml", "desk 2026-11-27"), 1), (fx.register(7_300_002, "desk-finish.yml", "desk finish 2026-11-27"), 1),
+                (fx.register(7_300_003, "work.yml", "work app#7 new a1"), 0), (fx.register(7_300_004, "desk-prepare.yml", "desk prepare 2026-11-27"), 0))
+        for run, count in runs:
+            with self.subTest(run=run):
+                gh = FakeGitHub()
+                gh.add_repo("app")
+                gh.state_issue("Reviews", 4, [fx.comment(ghosttickets.request_comment("control", 40, 0, run, "desk", entries), user=ACTIONS_BOT,
+                                                         at=fx.ago(minutes=5))])
+                filed = [a for a in planner.build_plan(fx.cfg(), gh, NOW, 2, ())["actions"] if a["type"] == "file_ghost_ticket"]
+                self.assertEqual(len(filed), count)
 
     def test_act_writes_the_line(self):
         gh = FakeGitHub()
@@ -177,7 +200,7 @@ class TheDesk(unittest.TestCase):
         self.deskd = deskd
         # No desk's dash thread outlives its test.
         self.addCleanup(deskd.close_all)
-        self.home = tempfile.mkdtemp()
+        self.home = mkdtemp()
         os.makedirs(os.path.join(self.home, "calls"))
         with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
             json.dump({"date": "2026-12-04", "repo": "org/agents", "issue": 12, "business": "Example", "records": [], "earlier": []}, handle)

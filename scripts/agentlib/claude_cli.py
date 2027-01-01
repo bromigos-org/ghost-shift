@@ -40,10 +40,13 @@ from datetime import datetime, timezone
 
 from . import cachelife
 from . import egress as egress_mod
+from . import labread
 from . import machine as machine_mod
+from . import progresswatch
 from . import usage as usage_mod
 
-__all__ = ["ensure_cli", "run_print", "summarise", "usage_limited", "parse_output", "LIMIT_PATTERNS"]
+__all__ = ["ensure_cli", "run_print", "toolchain_env", "summarise", "usage_limited", "signed_out", "parse_output", "LIMIT_PATTERNS", "SIGNED_OUT_PATTERNS",
+           "SIGNED_OUT_BENCH_SECONDS"]
 
 NPM_URL = "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-{arch}/-/claude-code-linux-{arch}-{version}.tgz"
 _VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -60,6 +63,26 @@ LIMIT_PATTERNS = (
     r"usage limit .{0,40}reset",
 )
 _LIMIT = re.compile("|".join(LIMIT_PATTERNS), re.I)
+
+# Text the CLI prints when the API refused the account's sign-in: its OAuth
+# token is invalid, expired or revoked, or there is none. Checked only against
+# the final result of a run that ended in an error. 2026-12-11 16:00-20:00Z:
+# 43 starts on account 1 ended on the first turn with "Failed to authenticate.
+# API Error: 401 OAuth access token is invalid.", each counted as a stuck
+# attempt, and the planner kept choosing account 1 (nothing benched it).
+SIGNED_OUT_PATTERNS = (
+    r"failed to authenticate",
+    r"\b401\b.{0,60}(?:oauth|token|unauthori[sz]ed|authenticat)",
+    r"oauth (?:access )?token (?:is invalid|has expired|expired|was revoked|has been revoked)",
+    r"authentication_error",
+    r"not logged in",
+    r"invalid (?:bearer|x-api-key|api key)",
+)
+_SIGNED_OUT = re.compile("|".join(SIGNED_OUT_PATTERNS), re.I)
+# How long a refused sign-in keeps its account off new work when nothing says
+# more: the next start after it is the check (a rotated token, or a broker that
+# refreshed it, takes work again within the hour).
+SIGNED_OUT_BENCH_SECONDS = 3600
 
 
 def ensure_cli(version: str, sha512: dict, dest: str, machine: str | None = None) -> str:
@@ -107,6 +130,28 @@ def ensure_cli(version: str, sha512: dict, dest: str, machine: str | None = None
     return binary
 
 
+def toolchain_env(environ=None) -> dict:
+    """What the runner's own HOME says of its toolchains, by name, so that it
+    holds for a model's tools too, under the run's fresh HOME.
+
+    rustup keeps its toolchains in `$HOME/.rustup` unless RUSTUP_HOME says
+    otherwise. The shell image (lab-infra images/actions-runner) installs Rust
+    there for the runner user, and every engine gives the model a HOME of its
+    own, so `cargo` in the model's terminal found no toolchain and said to run
+    `rustup default stable`, and the model did: a whole toolchain from
+    static.rust-lang.org on every Rust run (about 8 connections a run, all
+    from writers' grants, in December 2026).
+    Named only when that folder is there.
+
+    Flutter keeps "no usage telemetry" in the HOME too: the image says no
+    there, a fresh HOME doesn't, and each `flutter` command then posted to
+    Google Analytics (refused by the lane's proxy: 614 times in 40 runs, in
+    one day of December 2026). The variable says no wherever HOME is."""
+    environ = os.environ if environ is None else environ
+    rustup = environ.get("RUSTUP_HOME") or (os.path.join(environ["HOME"], ".rustup") if environ.get("HOME") else "")
+    return {"FLUTTER_SUPPRESS_ANALYTICS": "true", **({"RUSTUP_HOME": rustup} if rustup and os.path.isdir(rustup) else {})}
+
+
 def tools_env(home: str, extra_env: dict | None = None, egress_temp: str = "") -> dict:
     """The environment the CLI gives the model's tools: PATH, HOME, the
     lane egress proxy's settings with this run's grant, and the run's own
@@ -120,7 +165,10 @@ def tools_env(home: str, extra_env: dict | None = None, egress_temp: str = "") -
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     }
+    env.update(toolchain_env(os.environ))
     env.update(egress_mod.proxy_env(os.environ, egress_temp))
+    # A lab ticket's run on the lab-read shell (agentlib/labread.py, P2-7): kubectl and Vault reads, past the proxy.
+    env.update(labread.tools_env(os.environ))
     env.update(extra_env or {})
     env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return env
@@ -140,6 +188,7 @@ def run_print(
     setting_sources: str = "",
     system_prompt: str = "",
     model: str = "",
+    effort: str = "",
     extra_env: dict | None = None,
     timeout: int = 600,
     subprocess_scrub: str | None = None,
@@ -150,6 +199,11 @@ def run_print(
     on_start=None,
     persist_session: bool = False,
     resume: str = "",
+    token_limit: int = 0,
+    cached_input_weight: float = 1.0,
+    progress=None,
+    no_progress: dict | None = None,
+    add_dirs: list | None = None,
 ) -> dict:
     """One headless run. Returns {ok, text, turns, subtype, limited, error,
     usage, resets_at}, plus `stop_reason` (why the model's last message
@@ -173,6 +227,10 @@ def run_print(
     go through the proxy; `egress_temp` is where the token step left this
     run's egress grant ("" = none: the proxy's anonymous lane port).
 
+    `add_dirs`: folders the CLI is given with `--add-dir`; the writer's run
+    gives the lab library's skills this way (their `.claude/skills`,
+    agentlib/skilllibrary.py) while `setting_sources` stays "project".
+
     `settings` is the path of a settings file the run adds (`--settings`):
     the agent's run uses it for its notes hook (docs/sessions.md,
     "Messages"). "" = none.
@@ -191,6 +249,22 @@ def run_print(
     comes (the agent's live transcript, agentlib/transcript.py), from a
     reader thread; whatever it does or raises changes nothing of the run.
 
+    `token_limit`: the most tokens the run may process, counted by the
+    engine from the CLI's own usage report of each model call (TokenMeter),
+    never told to the model (ticket 1571; research: a cap the scheduler
+    enforces cut tokens per solved task about 12x; a budget in the prompt
+    never helped). Past it the CLI's process group is ended and the answer
+    is `subtype: token_limit`. 0: no limit. `progress()`: whether the run
+    has changed anything in its checkout yet; with it, a run that has not by
+    PROGRESS_CHECK_SHARE of the limit ends there, the same subtype, with
+    `stalled: True`.
+
+    `no_progress`: {minutes, turns, repeats} (business.yml
+    `limits.no_progress_*`): the run is ended only when it has stopped
+    making progress, `progress()` answering whether its checkout changed
+    since last asked (agentlib/progresswatch.py); the answer's subtype is
+    then `no_progress` or `looping`. None: no such check.
+
     `subprocess_scrub` is CLAUDE_CODE_SUBPROCESS_ENV_SCRUB for the CLI, "1"
     or "0"; None takes the workflow step's own value of that variable when
     it is one of those two, and sets nothing otherwise. With "1" the CLI
@@ -202,7 +276,9 @@ def run_print(
     os.makedirs(workdir, exist_ok=True)
     os.makedirs(home, exist_ok=True)
     args = [
-        binary, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(int(max_turns)),
+        binary, "-p", "--output-format", "stream-json", "--verbose",
+        # No turn limit at 0: a writer's run with the no-progress check (`no_progress`).
+        *(["--max-turns", str(int(max_turns))] if max_turns and int(max_turns) > 0 else []),
         "--tools", tools, "--setting-sources", setting_sources, "--strict-mcp-config",
     ]
     if not persist_session:
@@ -217,8 +293,14 @@ def run_print(
         args += ["--system-prompt", system_prompt]
     if model:
         args += ["--model", model]
+    if effort:
+        # The writer's effort level, when its ticket named one (agentlib/writerpick.py).
+        args += ["--effort", effort]
     if settings:
         args += ["--settings", settings]
+    for folder in add_dirs or ():
+        # `--add-dir` takes several folders: the `=` form keeps each to its one.
+        args.append(f"--add-dir={folder}")
     if mcp_config:
         args += ["--mcp-config", mcp_config]
         # A ghost's question waits up to 4 minutes for its answer (scripts/ghosts_mcp.py `ask`);
@@ -232,6 +314,18 @@ def run_print(
     if subprocess_scrub in ("0", "1"):
         env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = subprocess_scrub
     nothing = {"usage": None, "usage_windows": [], "resets_at": None, "usage_before": [], "tokens": None, "session_id": ""}
+    # A cache read counts for `cached_input_weight` of a token, as in a Codex or
+    # OpenCode run (limits.cached_input_weight): on 2026-12-09 thirteen Claude
+    # writer runs were stopped at 11 to 24 minutes with 98% of their count
+    # cache reads (brodec#739: 5,998,710 of 6,137,032) and a few hundred output
+    # tokens, before they had changed a file.
+    weights = {"cache_read_input_tokens": cached_input_weight} if cached_input_weight != 1 else None
+    meter = TokenMeter(token_limit, progress=progress, weights=weights) if token_limit and token_limit > 0 else None
+    if meter is not None:
+        on_message, on_start = meter.wrap(on_message, on_start)
+    watch = progresswatch.make(no_progress, moved=progress)
+    if watch is not None:
+        on_message, on_start = watch.wrap(on_message, on_start)
     try:
         returncode, stdout = _execute(args, prompt.encode(), workdir, env, timeout, **({"on_message": on_message} if on_message else {}),
                                       **({"on_start": on_start} if on_start else {}))
@@ -241,6 +335,24 @@ def run_print(
         return {"ok": False, "text": "", "turns": None, "subtype": "", "limited": False, "error": f"could not start the CLI: {type(error).__name__}", **nothing}
     messages = parse_output(stdout)
     nothing["session_id"] = session_of(messages)
+    ended = progresswatch.stopped(watch, turns=watch.turns_seen if watch is not None else None)
+    if ended is not None:
+        # Ended by the engine because the run had stopped making progress:
+        # its own end, never a limit, a memory kill or a usage limit.
+        now = datetime.now(timezone.utc)
+        info = usage_mod.latest_info(messages or [])
+        return {**ended, **nothing, "usage": usage_mod.summary(info, now), "usage_windows": usage_mod.every_window(info, now),
+                "usage_before": usage_mod.every_window(usage_mod.first_info(messages or []), now),
+                "tokens": meter.tokens() if meter is not None else None}
+    if meter is not None and meter.hit:
+        # Ended by the engine at the run's token limit: a clear end of its
+        # own, never a memory kill or a usage limit.
+        now = datetime.now(timezone.utc)
+        info = usage_mod.latest_info(messages or [])
+        return {"ok": False, "text": "", "turns": meter.calls, "subtype": "token_limit", "limited": False, "error": meter.ended(), "stalled": meter.stalled,
+                **nothing, "usage": usage_mod.summary(info, now), "usage_windows": usage_mod.every_window(info, now),
+                "usage_before": usage_mod.every_window(usage_mod.first_info(messages or []), now), "tokens": meter.tokens(),
+                **({"counted": meter.total} if meter.weights else {})}
     # Killed by SIGKILL: inside a sandbox's VM, the kernel's out-of-memory
     # killer (a timeout ends the group with TimeoutExpired above).
     killed = {"killed": True} if returncode in (-9, 137) else {}
@@ -254,7 +366,9 @@ def run_print(
              # What the run consumed: the windows as it began, and
              # the tokens of the CLI's own usage report.
              "usage_before": usage_mod.every_window(usage_mod.first_info(messages), now), "tokens": _last_result(messages).get("usage"),
-             "session_id": nothing["session_id"]}
+             "session_id": nothing["session_id"],
+             # What the run counted against its limit, cache reads weighed, for the spent line.
+             **({"counted": meter.total} if meter is not None and meter.weights else {})}
     if summary["is_error"] or summary["subtype"] != "success" or not isinstance(summary["result"], str):
         why = f"subtype {summary['subtype'] or 'none'}, terminal reason {summary['terminal_reason'] or 'none'}"
         if summary["terminal_reason"] == "api_error" and isinstance(summary["result"], str) and summary["result"].strip():
@@ -262,6 +376,15 @@ def run_print(
             # too long"): one line, cut, credential shapes out.
             said = re.sub(r"(sk-ant-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+", "***", " ".join(summary["result"].split()))[:200]
             why += f" ({said})"
+        if not limited and signed_out(messages):
+            # The account's sign-in was refused (a 401): not the change's
+            # doing, and the next start on this account would fail the same
+            # way. It goes as a limit does (the account is reported, and the
+            # work is handed to another account from the same commits), for
+            # SIGNED_OUT_BENCH_SECONDS, flagged `signed_out` so it is said so.
+            found["resets_at"] = int(now.timestamp()) + SIGNED_OUT_BENCH_SECONDS
+            return {"ok": False, "text": "", "turns": summary["turns"], "subtype": summary["subtype"], "limited": True, "signed_out": True,
+                    "error": f"the CLI exited {returncode}: the account's sign-in was refused; {why}", **found, **killed}
         if limited:
             why = "the account hit its usage limit"
             # When the limit lifts: from the event that refused the run,
@@ -271,7 +394,7 @@ def run_print(
         return {"ok": False, "text": "", "turns": summary["turns"], "subtype": summary["subtype"], "limited": limited, "error": f"the CLI exited {returncode}: {why}", **found,
                 **killed}
     return {"ok": True, "text": summary["result"], "turns": summary["turns"], "subtype": "success", "limited": False, "error": "", "stop_reason": summary["stop_reason"],
-            "sources": sources_of(messages), **found}
+            "sources": sources_of(messages), "not_fetched": sources_of(messages, "not_fetched"), **found}
 
 
 def parse_output(stdout: bytes) -> list | None:
@@ -291,6 +414,7 @@ def parse_output(stdout: bytes) -> list | None:
         return whole if isinstance(whole, list) else [whole]
     kept = []
     seen = False
+    asked: dict = {}            # a WebFetch call's id -> its address
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -307,31 +431,174 @@ def parse_output(stdout: bytes) -> list | None:
         elif message.get("type") == "assistant":
             # The pages the model fetched (its WebFetch calls' addresses only):
             # what a scheduled job's citations are checked against.
-            urls = fetched_urls(message)
+            urls = fetched_urls(message, asked)
             if urls:
                 kept.append({"type": "fetched", "urls": urls})
+        elif message.get("type") == "user" and asked:
+            # And those that didn't open: the tool's error, by its call. Nothing of what it says is kept.
+            urls = [asked[part["tool_use_id"]] for part in _parts(message) if part.get("type") == "tool_result" and part.get("is_error") is True
+                    and isinstance(part.get("tool_use_id"), str) and part["tool_use_id"] in asked]
+            if urls:
+                kept.append({"type": "not_fetched", "urls": urls})
     return kept if seen else None
 
 
-def fetched_urls(message: dict) -> list:
-    """The addresses of the WebFetch calls in one assistant message."""
+def _parts(message: dict) -> list:
+    """A message's parts, those that are objects."""
     content = ((message.get("message") or {}).get("content")) if isinstance(message.get("message"), dict) else None
+    return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+
+
+def fetched_urls(message: dict, asked: dict | None = None) -> list:
+    """The addresses of the WebFetch calls in one assistant message; in `asked`, each by its call's id."""
     out = []
-    for part in content if isinstance(content, list) else []:
-        if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("name") == "WebFetch":
+    for part in _parts(message):
+        if part.get("type") == "tool_use" and part.get("name") == "WebFetch":
             url = (part.get("input") or {}).get("url") if isinstance(part.get("input"), dict) else None
             if isinstance(url, str) and url.startswith(("https://", "http://")) and len(url) <= 2000:
                 out.append(url)
+                if asked is not None and isinstance(part.get("id"), str):
+                    asked[part["id"]] = url
     return out
 
 
-def sources_of(messages) -> list:
-    """Every page the run fetched, in order, each once."""
+def sources_of(messages, kind: str = "fetched") -> list:
+    """Every page the run fetched, in order, each once; or those that didn't open (`not_fetched`)."""
     out = []
     for message in messages if isinstance(messages, list) else []:
-        if isinstance(message, dict) and message.get("type") == "fetched":
+        if isinstance(message, dict) and message.get("type") == kind:
             out.extend(u for u in message.get("urls") or [] if u not in out)
     return out[:20000]
+
+
+CLAUDE_TOKEN_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+
+
+def _count(value) -> int | None:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 9 else None
+
+
+def claude_usage(message) -> tuple[str, dict] | None:
+    """(call id, its tokens) from a Claude Code stream message: an `assistant`
+    message's usage. One call may come as several messages of the same id."""
+    if not isinstance(message, dict) or message.get("type") != "assistant":
+        return None
+    inner = message.get("message") if isinstance(message.get("message"), dict) else {}
+    usage = inner.get("usage") if isinstance(inner.get("usage"), dict) else None
+    if usage is None:
+        return None
+    key = inner.get("id") if isinstance(inner.get("id"), str) else ""
+    return key, {name: n for name in CLAUDE_TOKEN_FIELDS if (n := _count(usage.get(name))) is not None}
+
+
+# The progress check: a writer whose count passes this share of
+# its token limit with nothing changed in its checkout (no commit, no edit)
+# is ended there, not at the limit. On 2026-12-08 every Claude run that
+# passed 1.8 million tokens went on to the 6 million limit with no pull
+# request (six runs), while every run that made one stayed under 1.8 million.
+PROGRESS_CHECK_SHARE = 0.5
+
+
+class TokenMeter:
+    """The tokens a run has processed, from the usage of each model call its
+    CLI reports (`read(message)` -> (call id, {field: tokens}) or None;
+    Claude Code's by default; a call reported again counts with its latest
+    numbers): input, cache writes, cache reads and output. Past `limit` it
+    ends the CLI's process group. The model is never told.
+    Thread-safe: a writer's stream and a reader of its session file may both
+    feed it."""
+
+    def __init__(self, limit: int, read=claude_usage, fields: tuple = CLAUDE_TOKEN_FIELDS, weights: dict | None = None, progress=None):
+        self.limit = int(limit)
+        # The progress check (PROGRESS_CHECK_SHARE): `progress()` says whether
+        # the run has changed anything yet; asked once, when the count first
+        # passes that share of the limit. No answer, or an error, is progress.
+        self.progress = progress
+        self.checked = False
+        # Ended at the progress check, not at the limit (`hit` is set too).
+        self.stalled = False
+        # What a token of each field counts for against the limit (1 when not
+        # named): cached input (a Claude run's cache reads, a Codex run's
+        # cached input, an OpenCode run's cache reads) at
+        # `limits.cached_input_weight`; every other token whole.
+        self.weights = dict(weights or {})
+        self.calls = 0
+        self.hit = False
+        self._read = read
+        self._fields = fields
+        self._seen: dict = {}
+        self._process = None
+        self._lock = threading.Lock()
+
+    @property
+    def total(self) -> int:
+        return int(round(sum(value * self.weights.get(name, 1) for row in list(self._seen.values()) for name, value in row.items())))
+
+    def tokens(self) -> dict:
+        out = {name: 0 for name in self._fields}
+        for row in list(self._seen.values()):
+            for key in out:
+                out[key] += row.get(key, 0)
+        return out
+
+    def see(self, message) -> None:
+        found = self._read(message)
+        if found is not None:
+            self.count(*found)
+
+    def count(self, key: str, row: dict) -> None:
+        with self._lock:
+            key = key or f"call-{len(self._seen)}"
+            if key not in self._seen:
+                self.calls += 1
+            self._seen[key] = row
+            if self.hit:
+                return
+            total = self.total
+            check = (total <= self.limit and self.progress is not None and not self.checked
+                     and total > self.limit * PROGRESS_CHECK_SHARE)
+            if check:
+                self.checked = True
+            elif total <= self.limit:
+                return
+        if check:
+            try:
+                moved = bool(self.progress())
+            except Exception:  # noqa: BLE001 - a checkout that cannot be read is never taken for no progress
+                moved = True
+            if moved:
+                return
+            with self._lock:
+                if self.hit:
+                    return
+                self.stalled = True
+        with self._lock:
+            self.hit = True
+        if self._process is not None:
+            _kill(self._process)
+
+    def ended(self) -> str:
+        """Why the engine ended the run, for its answer's `error`."""
+        # A weighed count is what the run counted, not what it processed.
+        noun = "counted" if self.weights else "processed"
+        if self.stalled:
+            return (f"stopped at the run's progress check: {self.total:,} tokens {noun}, past {PROGRESS_CHECK_SHARE:.0%} of the limit "
+                    f"of {self.limit:,}, with nothing changed in its checkout")
+        return f"stopped at the run's token limit: {self.total:,} tokens {noun}, the limit is {self.limit:,}"
+
+    def wrap(self, on_message, on_start):
+        def message(item):
+            self.see(item)
+            if on_message is not None:
+                on_message(item)
+
+        def start(process):
+            self._process = process
+            if self.hit:
+                _kill(process)
+            if on_start is not None:
+                on_start(process)
+        return message, start
 
 
 def _execute(args: list, stdin: bytes, cwd: str, env: dict, timeout: int, on_message=None, on_start=None) -> tuple[int, bytes]:
@@ -447,6 +714,25 @@ def summarise(messages) -> dict:
         "stop_reason": result.get("stop_reason") or "",
         "result": result.get("result"),
     }
+
+
+def signed_out(messages) -> bool:
+    """Did this run end because the API refused the account's sign-in (an
+    invalid, expired or revoked OAuth token, or none)? True only when the
+    run's final result is an error AND its `api_error_status` is 401 or its
+    text matches SIGNED_OUT_PATTERNS. A run that finished normally is never
+    signed out, whatever its text says."""
+    if isinstance(messages, dict):
+        messages = [messages]
+    result = _last_result(messages)
+    if not result:
+        return False
+    if not (bool(result.get("is_error")) or (result.get("subtype") or "success") != "success"):
+        return False
+    if result.get("api_error_status") == 401:
+        return True
+    text = result.get("result")
+    return isinstance(text, str) and bool(_SIGNED_OUT.search(text))
 
 
 def usage_limited(messages) -> bool:

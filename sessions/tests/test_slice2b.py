@@ -88,6 +88,24 @@ class ShapesTest(unittest.TestCase):
         self.assertEqual(ids.message_id(TENANT, "person:a", "k"), ids.message_id(TENANT, "person:a", "k"))
         self.assertNotEqual(ids.message_id(TENANT, "person:a", "k"), ids.message_id(TENANT, "person:b", "k"))
 
+    def test_a_ghost_session_is_a_device_anchor(self):
+        """ghost, the coding harness, writes its own sessions as a device
+        (GS-650): `ghost:<machine>/<uuid>`, the engine and endpoint `ghost`."""
+        anchor = f"ghost:{MACHINE}/{uuid_of(5)}"
+        self.assertTrue(ids.valid_anchor(anchor))
+        self.assertFalse(ids.valid_anchor(f"ghost:{MACHINE}/ses_0123"), "the uuid, never ghost's own session id")
+        device = S.Writer(name="device", profile="device", token_file="", tenants=("bromigos",))
+        tenant = S.Tenant(slug="bromigos", id=TENANT, members=(), retention={})
+        event = S.check_event(register_event(5, "ses_abc", engine="ghost"), tenant, device)
+        self.assertEqual((event.anchor, event.payload["engine"], event.payload["endpoint"]["adapter"]), (anchor, "ghost", "herdr"))
+        ghost = register_event(5, "ses_abc", engine="ghost")
+        ghost["payload"]["endpoint"]["adapter"] = "ghost"
+        self.assertEqual(S.check_event(ghost, tenant, device).payload["endpoint"]["adapter"], "ghost")
+        wrong = device_event("state.changed", 5, "s1", {"lane": "working"}, engine="ghost")
+        wrong["source"]["key"] = f"claude/{MACHINE}/{uuid_of(5)}/s1"
+        with self.assertRaises(S.Invalid):
+            S.check_event(wrong, tenant, device)
+
     def test_messages_and_editions_are_checked(self):
         hexkey = re.compile(r"[0-9a-f]{32}")
         good = {"key": "a" * 32, "kind": "note", "text": "the build is green\x07"}
@@ -228,7 +246,7 @@ class PublisherTest(unittest.TestCase):
         page = public.objects["a" * 32 + "/index.html"].decode()
         self.assertNotIn("<script>", page)
         self.assertNotRegex(page, r"(?i)(src|href)=\"(https?:)?//", "the page loads nothing from anywhere else")
-        self.assertNotRegex(page, r"(?i)<form|<script|fetch\(|infrastructure|\.local|session-store")
+        self.assertNotRegex(page, r"(?i)<form|<script|fetch\(|lab-infra|\.local|session-store")
         self.assertIn("default-src 'none'", page)
         self.assertIn('src="1-demo.mp4#t=2,9"', page)
         self.assertEqual(calls[-1], ("POST", "/v1/publish/done", {"tenant": "bromigos", "edition_id": "edn_" + "0" * 26, "path": "a" * 32}))
@@ -246,6 +264,17 @@ class PublisherTest(unittest.TestCase):
         public.objects["b" * 32 + "/index.html"] = b"another edition"
         self.assertEqual(publisher.run_once(remove, media, public)["removed"], 1)
         self.assertEqual(list(public.objects), ["b" * 32 + "/index.html"], "that path's objects, and only those")
+
+        # 2026-12-17: a store that is away (restarting, or the lab without power) is no failed run; nothing is touched.
+        import urllib.error
+
+        def away(method, path, body=None):
+            calls.append((method, path, body))
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        calls.clear()
+        before = dict(public.objects)
+        done = publisher.run_once(away, media, public)
+        self.assertEqual((done["failed"], done.get("store_away"), calls, public.objects), (0, 1, [("GET", "/v1/publish/queue", None)], before))
 
 
 class SharedPages(unittest.TestCase):
@@ -405,6 +434,27 @@ class TemporaryKeysTest(unittest.TestCase):
             self.assertEqual(said, [("/v1/publish/queue", None), ("/v1/publish/opened", {"counting": True})])
             self.assertIn('"via": "r2_token"', out)
             self.assert_nothing_secret(out)
+
+    def test_a_store_that_is_away_never_fails_the_keys(self):
+        """2026-12-17: the store went away mid-run, and the optional openings step's traceback failed the Job."""
+        import cfkeys
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as keys:
+            f = self.files(folder, r2_token=self.TOKEN, account_id=self.ACCOUNT, zone_id=self.ZONE, writer="w" * 40)
+            env = {"CF_TOKEN_FILE": f["r2_token"], "CF_ACCOUNT_ID_FILE": f["account_id"], "CF_ZONE_ID_FILE": f["zone_id"], "PUBLIC_BUCKET": "proof-editions",
+                   "KEYS_DIR": keys, "PUBLIC_HOST": "proof.example.org", "CF_ANALYTICS_TOKEN_FILES": f["r2_token"], "PUBLISHER_TOKEN_FILE": f["writer"]}
+            for allowed in (False, True):
+                with self.subTest(counting=allowed):
+                    def store(url, token_file):
+                        def call(method, path, body=None):
+                            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+                        return call
+                    code, out = self.run_quietly(cfkeys.mint, env, api=self.api([]), graphql=self.graphql(allowed), store_call=store)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(sorted(os.listdir(keys)), ["access_key", "secret_key", "session_token"], "the keys are there for the publisher")
+                    self.assertIn('"reason": "store_unreachable"', out)
+                    self.assert_nothing_secret(out)
 
     def test_mint_refuses_a_wider_key_unless_the_lab_chose_it(self):
         import cfkeys
@@ -694,6 +744,171 @@ class DeviceWriterTest(Slice2bCase):
         self.assertEqual(self.own([bad])[1]["receipts"][0]["reason"], "generation_is_the_stores")
 
 
+class GhostSessionTest(Slice2bCase):
+    """GS-650 (brodec#711): a session of ghost, the coding harness, written by
+    the person's own ghost, is in the store under that person's account."""
+
+    def test_a_ghost_session_lands_under_the_account(self):
+        anchor = f"ghost:{MACHINE}/{uuid_of(60)}"
+        registered = register_event(60, "ses_01hzghost", engine="ghost")
+        registered["payload"]["endpoint"]["adapter"] = "ghost"
+        working = device_event("state.changed", 60, "s1", {"lane": "working"}, engine="ghost")
+        status, answer = self.own([registered, working], sub=MEMBER)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual([r["status"] for r in answer["receipts"]], ["appended", "appended"], answer)
+        session_id = answer["receipts"][0]["session_id"]
+        self.assertEqual(session_id, ids.session_id(TENANT, anchor))
+        session = self.store.session(tenant_of(self.config), session_id)
+        self.assertEqual((session["kind"], session["anchor"]), ("interactive", anchor))
+        self.assertEqual(session["endpoint"], {"adapter": "ghost", "machine_id": MACHINE, "pane_id": "ses_01hzghost", "generation": 1})
+        conn = self.connect()
+        try:
+            with conn.transaction():
+                S.as_tenant(conn, TENANT)
+                opened_by = conn.execute("SELECT opened_by FROM session WHERE tenant_id = %s AND id = %s", (TENANT, session_id)).fetchone()[0]
+                registered_by, engine = conn.execute("SELECT registered_by, engine FROM registration WHERE tenant_id = %s AND session_id = %s",
+                                                     (TENANT, session_id)).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual((opened_by, registered_by, engine), (MEMBER, MEMBER, "ghost"), "the account the token names")
+        sent = [e for e in self.events_of(session_id) if e["source"]["adapter"] == "interactive"]
+        self.assertEqual([e["type"] for e in sent], ["session.registered", "state.changed"])
+        self.assertTrue(all(e["actor"] == {"kind": "person", "id": MEMBER} for e in sent), sent)
+        # It is on its own account's session list, not on the company owner's (control#5855: ghost
+        # sessions are visible only to their owner), and another account cannot write to it.
+        status, listed = self.call("GET", "/v1/t/bromigos/sessions?kind=interactive", sub=MEMBER)
+        self.assertEqual(status, 200, listed)
+        (row,) = [row for row in listed["sessions"] if row["session_id"] == session_id]
+        self.assertEqual(row["engine"], "ghost", "a screen tells a ghost session from a Claude Code one by the list alone")
+        status, owners = self.call("GET", "/v1/t/bromigos/sessions?kind=interactive", sub=OWNER)
+        self.assertEqual(status, 200, owners)
+        self.assertEqual([row for row in owners["sessions"] if row["session_id"] == session_id], [], "the company's owner does not see a member's ghost session")
+        theirs = self.own([device_event("state.changed", 60, "s2", {"lane": "done"}, engine="ghost")], sub=OWNER)[1]["receipts"][0]
+        self.assertEqual((theirs["status"], theirs["reason"]), ("refused", "anchor_not_yours"))
+
+    def test_the_session_list_shows_a_ghost_session_only_to_its_account(self):
+        """control#5855: a ghost session is on the session list of the account that opened it,
+        and on nobody else's in the company: another owner, a cofounder, a viewer, by any way of asking."""
+        registered = register_event(63, "ses_01hzghost63", engine="ghost")
+        registered["payload"]["endpoint"]["adapter"] = "ghost"
+        status, answer = self.own([registered], sub=MEMBER)
+        self.assertEqual((status, answer["receipts"][0]["status"]), (200, "appended"), answer)
+        ghost_id = answer["receipts"][0]["session_id"]
+        claude_id = self.own([register_event(64, "%64")], sub=MEMBER)[1]["receipts"][0]["session_id"]
+        short = self.store.session(tenant_of(self.config), ghost_id)["short_id"]
+
+        def listed(sub, query=""):
+            status, answer = self.call("GET", f"/v1/t/bromigos/sessions{query}", sub=sub)
+            self.assertEqual(status, 200, answer)
+            return [row["session_id"] for row in answer["sessions"]]
+
+        queries = ("", "?kind=interactive", f"?ids={ghost_id}", f"?q={short}", "?limit=200")
+        for query in queries:
+            self.assertIn(ghost_id, listed(MEMBER, query), f"its own account sees it ({query or 'whole list'})")
+        mine = [row for row in self.call("GET", "/v1/t/bromigos/sessions?kind=interactive", sub=MEMBER)[1]["sessions"] if row["session_id"] == ghost_id]
+        self.assertEqual([(row["kind"], row["engine"]) for row in mine], [("interactive", "ghost")])
+        for sub in (OWNER, COFOUNDER, VIEWER):
+            for query in queries:
+                self.assertNotIn(ghost_id, listed(sub, query), f"{sub} does not see another account's ghost session ({query or 'whole list'})")
+        # Only ghost's own sessions are kept to their account here: the Claude Code session beside it is listed as before.
+        self.assertIn(claude_id, listed(OWNER, "?kind=interactive"))
+
+    def test_its_transcript_goes_up_and_only_its_account_reads_it(self):
+        """A person's own ghost session's lines, so it can be continued on another of their computers:
+        written and read back by the account that opened it, nobody else."""
+        anchor = f"ghost:{MACHINE}/{uuid_of(61)}"
+        registered = register_event(61, "ses_01hzghost61", engine="ghost")
+        registered["payload"]["endpoint"]["adapter"] = "ghost"
+        status, answer = self.own([registered], sub=MEMBER)
+        self.assertEqual(status, 200, answer)
+        session_id = answer["receipts"][0]["session_id"]
+        github = "ghp_" + "Q" * 36
+
+        def lines_up(lines, sub=MEMBER, anchor=anchor, run="1.1", scopes=EVERYTHING):
+            return self.call("POST", "/v1/t/bromigos/own/transcript", {"anchor": anchor, "run": run, "lines": lines}, sub=sub, scopes=scopes)
+
+        at = "2026-12-16T20:00:00.000Z"
+        status, kept = lines_up([{"k": 1, "at": at, "kind": "note", "text": f"Fix the footer, token {github}"},
+                                 {"k": 2, "at": at, "kind": "say", "text": "Fixed: the footer links work."}])
+        self.assertEqual((status, kept["status"], kept["kept"]), (200, "kept", 2), kept)
+        self.assertEqual(lines_up([{"k": 1, "at": at, "kind": "note", "text": "again"}])[1]["duplicate"], 1, "each line once by its key")
+        status, page = self.call("GET", f"/v1/t/bromigos/sessions/{session_id}/transcript", sub=MEMBER)
+        self.assertEqual(status, 200, page)
+        self.assertEqual([(line["kind"], line["text"]) for line in page["lines"]][1], ("say", "Fixed: the footer links work."))
+        self.assertNotIn(github, json.dumps(page), "scrubbed")
+        # Nobody else: not another account of the company, not even an owner; and nobody else writes to it.
+        self.assertEqual(self.call("GET", f"/v1/t/bromigos/sessions/{session_id}/transcript", sub=OWNER)[0], 404)
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "say", "text": "x"}], sub=OWNER)[0], 404)
+        # Only ghost's own anchors, only the kinds a session sends, only with ghosts:send.
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "say", "text": "x"}], anchor=f"claude:{MACHINE}/{uuid_of(61)}")[0], 400)
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "order", "text": "x"}])[0], 400)
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "say", "text": "x"}], anchor=f"ghost:{MACHINE}/{uuid_of(62)}")[0], 404, "not opened yet")
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "say", "text": "x"}], sub=VIEWER)[0], 403)
+        self.assertEqual(lines_up([{"k": 3, "at": at, "kind": "say", "text": "x"}], scopes=ANSWER)[1]["error"]["code"], "scope_missing")
+
+
+class OwnComputerTest(Slice2bCase):
+    """A person's own new computer (owndevices.py): the gateway's key for the accounts the configuration names, and
+    the machine's public hand-off key, registered by an owner in person and read by the company's lead."""
+
+    KEY = "ed25519:" + "M" * 42 + "Q="
+
+    def with_gateway(self, subs, text="the-gateways-own-words-for-this-test"):
+        held = tempfile.NamedTemporaryFile("w", delete=False)
+        held.write(text)
+        held.close()
+        self.addCleanup(os.unlink, held.name)
+        before = self.reader.config
+        self.reader.config = dataclasses.replace(before, own_gateway=S.owndevices.OwnGateway("https://lab.example/gateway/v1", held.name, frozenset(subs)))
+        self.addCleanup(setattr, self.reader, "config", before)
+
+    def test_the_gateways_key_goes_only_to_a_named_account_in_person(self):
+        self.assertEqual(self.call("POST", "/v1/me/gateway", {}, sub=OWNER)[0], 404, "none configured")
+        self.with_gateway([OWNER])
+        status, answer = self.call("POST", "/v1/me/gateway", {}, sub=OWNER)
+        self.assertEqual((status, answer["gateway"]), (200, {"url": "https://lab.example/gateway/v1", "key": "the-gateways-own-words-for-this-test"}))
+        self.assertEqual(self.call("POST", "/v1/me/gateway", {}, sub=MEMBER)[0], 404, "a member the configuration does not name")
+        self.assertEqual(self.call("GET", "/v1/me/gateway", sub=OWNER)[0], 405)
+        self.assertEqual(self.call("POST", "/v1/me/gateway", {"x": 1}, sub=OWNER)[0], 400)
+        self.assertEqual(self.call("POST", "/v1/me/gateway", {}, sub=OWNER, scopes=[S.READ_SCOPE])[0], 404, "a sign-in that may not send")
+        # A personal access token and a delegation are not the person, whatever scopes they carry.
+        claims = {"sub": OWNER, "scp": [S.READ_SCOPE, S.SEND_SCOPE]}
+        self.assertEqual(self.reader._route("POST", ["me", "gateway"], "", {}, OWNER, {**claims, "token_type": "pat"}, "", "/v1/me/gateway", b"{}")[0], 404)
+        via = S._VIA.set("vector")
+        try:
+            self.assertEqual(self.reader._route("POST", ["me", "gateway"], "", {}, OWNER, claims, "", "/v1/me/gateway", b"{}")[0], 404)
+        finally:
+            S._VIA.reset(via)
+
+    def test_an_owner_registers_a_machines_hand_off_key_and_the_lead_reads_it(self):
+        path = "/v1/t/bromigos/own/handoff-keys"
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "name": "laptop"}, sub=MEMBER)[0], 403, "an owner's")
+        self.assertEqual(self.call("GET", path, sub=MEMBER)[0], 403)
+        for bad in ({"key": "ed25519:short", "name": "laptop"}, {"key": self.KEY}, {"key": self.KEY, "name": "a\nb"}, {"key": self.KEY, "remove": False}):
+            self.assertEqual(self.call("POST", path, bad, sub=OWNER)[0], 400, bad)
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "name": "laptop"}, sub=OWNER), (200, {"schema": S.SCHEMA, "status": "registered"}))
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "name": "laptop"}, sub=OWNER)[1]["status"], "kept")
+        status, mine = self.call("GET", path, sub=OWNER)
+        self.assertEqual((status, [(k["key"], k["name"]) for k in mine["keys"]]), (200, [(self.KEY, "laptop")]))
+        claims = {"sub": OWNER, "scp": [S.READ_SCOPE, S.SEND_SCOPE], "token_type": "pat"}
+        self.assertEqual(self.reader._route("POST", ["t", "bromigos", "own", "handoff-keys"], "", {}, OWNER, claims, "", path,
+                                          json.dumps({"key": self.KEY, "remove": True}).encode())[0], 403, "a script's token")
+        # The company's lead reads the live ones; no other writer does, and no other company's lead sees them.
+        def lead(token, method="GET"):
+            return self.writer.handle(method, "/v1/handoff-keys", {"authorization": f"Bearer {self.tokens[token]}"}, "x", b"")[:2]
+        self.assertEqual(lead("writer_lead_bromigos"), (200, {"schema": S.SCHEMA, "keys": [self.KEY]}))
+        self.assertEqual(self.store.handoff_keys(self.config.tenants["example-co"]), [], "another company's list is its own")
+        self.assertEqual(lead("writer_broker_ghosts")[0], 403)
+        self.assertEqual(lead("writer_lead_bromigos", "POST")[0], 405)
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "remove": True}, sub=OWNER)[1]["status"], "removed")
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "remove": True}, sub=OWNER)[1]["status"], "absent")
+        self.assertEqual(self.call("GET", path, sub=OWNER)[1]["keys"], [])
+        self.assertEqual(self.call("POST", path, {"key": self.KEY, "name": "laptop again"}, sub=OWNER)[1]["status"], "registered", "a person's new act")
+        for n in range(15):
+            self.call("POST", path, {"key": "ed25519:" + chr(65 + n) * 42 + "g=", "name": f"m{n}"}, sub=OWNER)
+        self.assertEqual(self.call("POST", path, {"key": "ed25519:" + "z" * 42 + "g=", "name": "one too many"}, sub=OWNER)[0], 409)
+
+
 class MessageTest(Slice2bCase):
     """Checks 11 and 12."""
 
@@ -800,6 +1015,53 @@ class MessageTest(Slice2bCase):
         self.assertEqual(self.message_row(first["message_id"])[0], "answered")
         status, fourth = self.ghost_send(d_anchor, c, "h4", reply_to=third["message_id"])
         self.assertEqual((status, fourth["error"]["code"]), (409, "round_cap"))
+
+    def test_ghost_to_ghost_by_the_other_works_ticket_both_named_and_answered(self):
+        """Ghosts talk to each other (docs/sessions.md, "Ghost-to-ghost messages"): a ghost names the
+        work it waits on by its issue; the store finds the session a ghost is on, names both ghosts,
+        keeps the note on both sessions, waits for the other's next run, and the answer comes back
+        to the asker's own work. The crew says who talks with whom."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        a_anchor, a = self.fleet_session(9901)
+        b_anchor, b = self.fleet_session(9902)
+        given = [fleet_event(type_="ghost.assigned", key="9901/2", anchor=a_anchor, occurred_at=now.isoformat().replace("+00:00", "Z"),
+                             payload={"repo": "app", "issue": 9901, "id": "builder", "roster": "public", "assigned_by": "role"}),
+                 fleet_event(type_="ghost.assigned", key="9902/2", anchor=b_anchor, occurred_at=now.isoformat().replace("+00:00", "Z"),
+                             payload={"repo": "app", "issue": 9902, "id": "gatekeeper", "roster": "public", "assigned_by": "role"}),
+                 fleet_event(type_="ref.added", key="9902/3", anchor=b_anchor,
+                             payload={"provider": "github", "native_kind": "issue", "native_id": "42#9902", "display": "bromigos-org/app#9902",
+                                      "confidence": "exact"})]
+        self.assertEqual({r["status"] for r in self.post(given)[1]["receipts"]}, {"appended"})
+        status, asked = self.ghost_send(a_anchor, "bromigos-org/app#9902", "blocked-on", text="Is the store route merged?", kind="ask")
+        self.assertEqual((status, asked["state"]), (200, "queued"), asked)
+        self.assertEqual(asked["delivery"]["when"], "next_run", "no run on it now: it waits for the next one")
+        self.assertGreater(S.parse_time(asked["expires_at"]) - now, timedelta(days=6), "a week, like a person's note to a ghost's work")
+        (received,) = self.events_of(b, "message.sent")
+        self.assertEqual(received["actor"], {"kind": "ghost", "id": "builder"}, "the sender by its ghost, never a run number")
+        self.assertEqual((received["payload"]["from_ghost"], received["payload"]["to_ghost"], received["payload"]["to_short"]),
+                         ("builder", "gatekeeper", received["payload"]["to_short"]))
+        self.assertNotIn("text", received["payload"])
+        (kept,) = self.events_of(a, "message.sent")
+        self.assertEqual((kept["payload"]["out"], kept["payload"]["message_id"], kept["payload"]["to_ghost"]), (True, asked["message_id"], "gatekeeper"))
+        # The same by its tracker reference; an issue no ghost has had is the same 404 as nothing.
+        self.assertEqual(self.ghost_send(a_anchor, "bromigos-org/app#4242", "nobody")[0], 404)
+        self.assertEqual(self.ghost_send(a_anchor, "ZZZ-404", "nobody2")[0], 404)
+        # B answers with `send` and `reply_to`: it goes to A's work, and the question is answered.
+        status, answer = self.ghost_send(b_anchor, f"GS-{received['payload']['from_short'][3:]}", "answer", text="Merged an hour ago.",
+                                         reply_to=asked["message_id"])
+        self.assertEqual((status, answer["state"]), (200, "queued"), answer)
+        self.assertEqual(self.message_row(asked["message_id"])[0], "answered")
+        headers = {"authorization": f"Bearer {self.tokens['writer_broker_ghosts']}", "session-tenant": "bromigos", "session-anchor": a_anchor}
+        notes = self.writer.handle("GET", f"/v1/ghost/inbox?after={2 ** 62}&wait=0", headers, "x")[1]["notes"]
+        self.assertEqual([(n["text"], n["from"]["ghost"], n["reply_to"]) for n in notes], [("Merged an hour ago.", "gatekeeper", asked["message_id"])])
+        # Who talks with whom, metadata only.
+        status, crew = self.call("GET", "/v1/crew?companies=bromigos")
+        self.assertEqual(status, 200, crew)
+        builder = next(c for c in crew["crew"] if c["ghost"] == "builder")
+        gate = next(c for c in crew["crew"] if c["ghost"] == "gatekeeper")
+        self.assertEqual([(t["ghost"], t["sent"], t["received"]) for t in builder["talks_with"]], [("gatekeeper", 1, 1)])
+        self.assertEqual([(t["ghost"], t["sent"], t["received"]) for t in gate["talks_with"]], [("builder", 1, 1)])
+        self.assertNotIn("text", json.dumps(builder["talks_with"]))
 
     def test_the_fleet_ghost_reads_notes_through_its_grant(self):
         anchor, session = self.fleet_session(9601)

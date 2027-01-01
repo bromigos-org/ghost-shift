@@ -156,6 +156,16 @@ class Rechecking(unittest.TestCase):
                       tracked=[tracker_line(key)], pending=[key], reviews=[entry])
         self.assertEqual([e["key"] for e in p["lead_queue"]], [key])
 
+    def test_a_ticket_recovered_late_still_reaches_the_lead(self):
+        """Refused for a count weeks ago and filed today: its request is older than any other's that is read, and the lead reads it all the same."""
+        key = f"ghost/{self.run}/author/1"
+        days = planner.LEDGER_WINDOW_DAYS + 3
+        entry = gt.request_line(gt.items(gt.proposal("Tidy the parser's helpers", kind="refactor", paths=["src/parser.py"])), at=fx.ago(days=days))
+        line = old_line(key, kind="refactor", lane="lead", rule="recovered.ghost.per_day", title="Tidy the parser's helpers")
+        self.assertEqual([e["key"] for e in self.plan([line], tracked=[tracker_line(key)], reviews=[entry])["lead_queue"]], [key])
+        old = old_line(key, kind="refactor", lane="lead", rule="kind-unknown", title="Tidy the parser's helpers", at=fx.ago(days=days))
+        self.assertEqual(self.plan([old], tracked=[tracker_line(key)], reviews=[entry])["lead_queue"], [], "decided long ago: as before")
+
 
 class Acting(unittest.TestCase):
     def test_the_line_and_nothing_else(self):

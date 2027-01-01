@@ -1,0 +1,98 @@
+name: Planner watch
+
+# Whether the planner still runs, on a clock of its own (docs/shift-doctor.md,
+# "When the planner stops"). The shift doctor is started by the
+# planner, so when the planner stops its doctor stops too, and a company whose
+# planner stopped looks exactly like one with no work (2026-12-01: the sandbox
+# company's planner had not run for hours, its wake-up job had failed three
+# times in a row, and nothing said so). This runs the doctor's
+# `planner_stopped` check without the planner (scripts/planner_watch.py):
+# when the planner (tick.yml) last finished a cycle and when its wake-up job
+# (heartbeat.yml) last succeeded, against the company's own limit
+# (business.yml `limits.planner_stopped_cycles` missed cycles of
+# `limits.tick_minutes`). A stop is one ticket here, which it closes itself
+# when the planner runs again, or when the company is paused on purpose.
+#
+# Not part of schedule.yml: every run of that workflow is one the planner
+# decided (its first job proves it, scripts/start_check.py) on the lane and
+# account the planner picked, and this one must run exactly when the planner
+# does not. Its own file also keeps its own cron in sight of the doctor's
+# `silent_schedules` (switched back on if GitHub switches it off).
+#
+# GitHub's `schedule` trigger may start it late; it is the backstop, and the
+# tick keeper in the lab (docs/events.md) the faster restarter.
+#
+# Where it reads: with the account broker (`accounts.source: broker`), the
+# control repository's runs the session store keeps (an identity token made
+# out to the broker, which answers that one read and nothing else), so its
+# half-hourly read costs no GitHub allowance. GitHub is asked only when it
+# matters: the workflows' states when the store's runs say stopped (a person
+# may have switched tick.yml off), its one ticket while stopped or paused and
+# when that changes, and a failed job's error line when the ticket is written.
+# With github-secrets there is no broker, and it reads GitHub's run lists.
+#
+# What the job holds: this workflow's own token, `actions: read` (the runs and
+# the workflows' states), `checks: read` (a failed job's error line) and
+# `issues: write` (its one ticket here); with the broker an identity token for
+# that one read. No environment, no secret, no App key, no model, nothing of
+# any other repository. It runs where the tick runs (AGENT_LANE); a lane that
+# is down for good holds its runs queued, which the lab's own queue alarms see.
+
+run-name: planner watch
+
+on:
+  schedule:
+    # Every half hour, on minutes little else here is due.
+    - cron: "26,56 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: agents-planner-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    name: Watch the planner
+    # The kill switch: anything other than exactly `true`, and nothing runs.
+    if: vars.AGENTS_ENABLED == 'true'
+    runs-on: ${{ vars.AGENT_LANE || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # tick.yml's and heartbeat.yml's runs of the last day, and the
+      # workflows' states (one a person switched off is a pause).
+      actions: read
+      # The failed job's annotations: its error line.
+      checks: read
+      # Its one ticket in this repository: filed, commented on, closed.
+      issues: write
+      # accounts.source: broker. Reading the control repository's kept runs
+      # from the session store (when the planner last finished a cycle, when
+      # its wake-up job last succeeded): one identity token (OIDC) made out
+      # to the broker, which checks that it is this job's (planner-watch.yml,
+      # the default branch, no environment) and answers that one read. Nothing
+      # else comes of it: no write, no ticket, no feed, no account's token.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+    steps:
+      # scripts/ and the files at the top (business.yml): all the watch reads.
+      - name: Check out this repository's scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Check whether the planner still runs
+        env:
+          # This workflow's own token: the workflows' states, the one ticket.
+          CONTROL_TOKEN: ${{ github.token }}
+          # The account broker, for the kept runs (with the broker only).
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/planner_watch.py

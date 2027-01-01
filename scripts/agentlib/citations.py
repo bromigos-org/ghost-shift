@@ -39,7 +39,7 @@ import json
 import os
 import re
 
-__all__ = ["collect_sources", "check", "normal_url", "EXEMPT_PREFIXES", "MARK"]
+__all__ = ["collect_sources", "check", "extract_sources", "normal_url", "EXEMPT_PREFIXES", "MARK"]
 
 MARK = "Unverified: "
 EXEMPT_PREFIXES = ("could not reach", "odd:", "unverified:", "suggestion:")
@@ -68,6 +68,22 @@ def _normal_url(url: str) -> str:
 
 
 normal_url = _normal_url
+
+
+def extract_sources(text) -> list:
+    """Every `https://` link in `text` (a model's answer, a page), in the form
+    `normal_url` gives, each once, in the order it first appears: the same
+    form `collect_sources` gathers and `check` matches. Not text: none."""
+    out: list = []
+    if not isinstance(text, str):
+        return out
+    seen: set = set()
+    for match in _URL.finditer(text):
+        url = _normal_url(match.group(0))
+        if url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
 
 
 def _walk(value, out: set, depth: int = 0) -> None:

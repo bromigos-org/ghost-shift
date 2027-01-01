@@ -1,0 +1,5 @@
+# The public repository's own files inside the engine's directories (its release):
+# a copy taken from it never takes them (scripts/engine.py).
+.github/workflows/public-release.yml
+scripts/public_release.py
+tests/test_public_release.py

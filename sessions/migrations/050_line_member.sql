@@ -1,4 +1,4 @@
--- A line of work has members (the related change; docs/sessions.md, "Lines of
+-- A line of work has members (ticket 406; docs/sessions.md, "Lines of
 -- work"): its lead (set by an owner), its members (people, and the
 -- company's ghosts as `ghost:<id>`; added and removed by the lead, an owner,
 -- or the lead agent as the line's steward), and its audience (an

@@ -259,7 +259,7 @@ class GoalsOnLinesTest(_Lines):
 
     def test_with_every_tick_the_store_keeps_the_newest_goals_without_a_conflict(self):
         """The tick sends goals.md every tick, keyed by its words and the day,
-        each at its own time (2026-12-03, exampleco: the second tick's same words
+        each at its own time (2026-12-03, northwind: the second tick's same words
         were refused as `same_key_other_content`)."""
         first = [{"id": "O3", "north_star": "G1", "text": "Every tick sends the goals.", "check": "Daily."}]
         second = [{"id": "O3", "north_star": "G1", "text": "Every tick sends the goals, changed.", "check": "Daily."}]

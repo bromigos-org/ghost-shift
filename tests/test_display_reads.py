@@ -162,8 +162,9 @@ class SamePlan(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("AGENTS_BATCHED_READS") == "1", "counts the REST reads themselves; the batched run changes them")
     def test_the_planner_reads_the_same_with_the_memory_as_without(self):
-        """While the planner decides nothing is replayed: the same reads, in
-        the same order, reach GitHub."""
+        """While the planner decides nothing is replayed but the once-reads:
+        the same reads, in the same order, reach GitHub, less the repeats of
+        a once-read (readonce.ONCE_READS)."""
         def reads_of(remembered):
             gh = with_closed(fleet())
             seen = []
@@ -174,18 +175,76 @@ class SamePlan(unittest.TestCase):
             wrapped = readonce.Remembered(gh) if remembered else gh
             planner.build_plan(fx.cfg(), wrapped, NOW, 2, SCHEDULES)
             return seen
-        self.assertEqual(reads_of(True), reads_of(False))
+        once, first = set(), []
+        for read in reads_of(False):
+            if read[0] in readonce.ONCE_READS:
+                if read in once:
+                    continue
+                once.add(read)
+            first.append(read)
+        self.assertEqual(reads_of(True), first)
+        self.assertLess(len(first), len(reads_of(False)), "the fixture asks some once-read twice")
+
+    def test_who_wrote_an_issue_is_read_once_a_plan_and_a_failure_is_not_kept(self):
+        """2026-12-12: 94 issue_trust queries a Plan, the same tickets asked by
+        several checks. Read once, while deciding too; an error asks again."""
+        asked = []
+
+        class GH:
+            fail = True
+
+            def issue_trust(self, owner, repo, number):
+                asked.append(number)
+                if self.fail:
+                    self.fail = False
+                    raise GitHubError(502, "POST", "graphql", "bad gateway")
+                return {"author": "alice", "editors": [], "comments": []}
+
+        wrapped = readonce.Remembered(GH())
+        with self.assertRaises(GitHubError):
+            wrapped.issue_trust("acme", "app", 7)
+        first = wrapped.issue_trust("acme", "app", 7)
+        first["editors"].append("mallory")
+        self.assertEqual(wrapped.issue_trust("acme", "app", 7), {"author": "alice", "editors": [], "comments": []}, "a copy each time")
+        wrapped.issue_trust("acme", "app", 8)
+        self.assertEqual(asked, [7, 7, 8])
+        self.assertIn("issue_trust", readonce.ONCE_READS)
+
+    def test_the_state_issue_list_is_read_once_a_plan(self):
+        """2026-12-13: 66 of a Plan's 600 calls were the control repository's
+        state issue list, read again by each ledger and check."""
+        from agentlib import runtime
+
+        class GH(github.GitHub):
+            def __init__(self):
+                super().__init__("no-token")
+                self.listed = 0
+
+            def issues(self, owner, repo, labels=None, state="open", since=None):
+                self.listed += 1
+                return [{"number": 3, "title": "Runs 2026-12", "state": "open", "comments": 1, "labels": [{"name": labels}],
+                         "user": {"login": github.ACTIONS_BOT}}]
+        gh = GH()
+        reads = readonce.Remembered(gh)
+        for _ in range(5):
+            self.assertEqual([i["number"] for i in runtime.state_issues(reads, fx.cfg())], [3])
+        self.assertEqual(gh.listed, 1)
+        self.assertIn("state_list", readonce.ONCE_READS)
+        # Outside a Plan (Act, a work run), each call lists again.
+        for _ in range(2):
+            runtime.state_issues(gh, fx.cfg())
+        self.assertEqual(gh.listed, 3)
 
     def test_a_display_read_the_planner_made_comes_from_memory(self):
         gh = FakeGitHub()
         reads = readonce.Remembered(gh)
         first = reads.closed_pulls("acme", "app")
-        again = reads.closed_pulls("acme", "app")      # the planner asking twice: both go to GitHub
-        self.assertEqual((first, again, gh.calls), ([], [], 2))
+        again = reads.closed_pulls("acme", "app")      # the planner asking twice: a once-read, asked once
+        self.assertEqual((first, again, gh.calls), ([], [], 1))
         reads.replay = True
         reads.closed_pulls("acme", "app")
         reads.closed_pulls("acme", "lib")             # never read before: asked
-        self.assertEqual((gh.calls, reads.replayed), (3, 1))
+        self.assertEqual((gh.calls, reads.replayed), (2, 2))
         # A copy: whatever the reader changes is not the next one's answer.
         gh.closed_pull_map["web"] = [{"number": 1}]
         reads.replay = False
@@ -232,14 +291,33 @@ class BatchedReads(unittest.TestCase):
         gh.fail["closed_issues:gone"] = GitHubError(0, "POST", "graphql", "x")
         names = ["app", "web", "gone"] + [f"r{n}" for n in range(12)]
         found = gh.closed_issues_many("acme", names, fx.ago(days=30))
-        self.assertEqual(len(gh.client.queries), 2)            # ten to a query
-        self.assertIsInstance(found["gone"], GitHubError)
+        self.assertEqual(len(gh.client.queries), 5)            # three to a query
+        self.assertNotIn("gone", found, "refused there: the caller asks it by itself")
         self.assertEqual(found["web"], [])
         single = Speaking(gh)
         with mock.patch.object(single, "request", lambda method, path, params=None, body=None: {
                 "data": {"repository": {"issues": {"nodes": [graphql_closed(i) for i in gh.closed_issue_map["app"]]}}}}):
             self.assertEqual(found["app"], single.closed_issues("acme", "app", fx.ago(days=30)))
         self.assertEqual(found["app"][1]["closer"]["author"], "acme-agent")   # as GitHub's GraphQL says it, as before
+
+    def test_repositories_that_are_too_much_together_are_asked_one_by_one(self):
+        """2026-12-23: RESOURCE_LIMITS_EXCEEDED for each of ten repositories asked together, while each
+        by itself was answered, so their closed tickets were read on no tick."""
+        rest, batched = with_closed(fleet()), batched_fleet()
+        plain, batches = batched.client._graphql, []
+
+        def together(name, body):
+            if name != "closed_issues_many":
+                return plain(name, body)
+            batches.append(name)
+            aliases = [key for key in body["variables"] if key not in ("owner", "since")]
+            return {"data": {f"r{n[1:]}": None for n in aliases},
+                    "errors": [{"type": "RESOURCE_LIMITS_EXCEEDED", "path": [f"r{n[1:]}", "issues", "nodes", 0]} for n in aliases]}
+        with mock.patch.object(batched.client, "_graphql", together):
+            said = plan_text(batched, remembered=True)
+        self.assertTrue(batches)
+        self.assertEqual(said, plan_text(rest))
+        self.assertNotIn("closed issues could not be read", said)
 
     def test_a_failed_repository_warns_as_before(self):
         rest, batched = with_closed(fleet()), batched_fleet()

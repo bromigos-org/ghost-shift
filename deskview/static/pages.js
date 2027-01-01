@@ -4,6 +4,13 @@
 // set as text, never as HTML; charts are ECharts (Apache-2.0); a free-form
 // part runs in a sandboxed frame that loads nothing.
 (function () {
+  // A ghost by name ("Builder · Max", the store's `name` on a ghost author: docs/ghosts.md), never a nameless one:
+  // with no name the work's own job stands in, and the console says so.
+  function ghostName(by) {
+    if (by && typeof by.name === "string" && by.name) return by.name;
+    if (by && by.kind === "ghost") console.warn("ghost_unnamed", by.id || "");
+    return "Builder";
+  }
   "use strict";
   const css = getComputedStyle(document.documentElement);
   const tok = (name, fallback) => (css.getPropertyValue(name) || fallback).trim();
@@ -104,14 +111,18 @@
     if (!window.echarts) { box.appendChild(el("div", "empty", "Charts are not loaded on this screen.")); return; }
     const node = el("div", "chart");
     box.appendChild(node);
-    const made = window.echarts.init(node, null, { renderer: "svg" });
-    made.setOption(Object.assign({
-      animation: false, backgroundColor: "transparent", color: C.series,
-      textStyle: { color: C.ink2, fontFamily: C.sans },
-      grid: { left: 8, right: 26, top: 22, bottom: 4, containLabel: true },
-      tooltip: { trigger: "axis", backgroundColor: "#e8ffe0", borderWidth: 0, textStyle: { color: "#000500", fontFamily: C.sans } },
-    }, option));
-    charts.push(made);
+    // Cards are built off-DOM. ECharts needs the mounted chart's dimensions.
+    requestAnimationFrame(() => {
+      if (!node.isConnected) return;
+      const made = window.echarts.init(node, null, { renderer: "svg" });
+      made.setOption(Object.assign({
+        animation: false, backgroundColor: "transparent", color: C.series,
+        textStyle: { color: C.ink2, fontFamily: C.sans },
+        grid: { left: 8, right: 26, top: 22, bottom: 4, containLabel: true },
+        tooltip: { trigger: "axis", backgroundColor: "#e8ffe0", borderWidth: 0, textStyle: { color: "#000500", fontFamily: C.sans } },
+      }, option));
+      charts.push(made);
+    });
   }
   const axis = { axisLine: { lineStyle: { color: C.ring } }, axisTick: { show: false }, axisLabel: { color: C.ink3, fontFamily: C.mono, fontSize: 11 },
     splitLine: { lineStyle: { color: C.ring } } };
@@ -136,8 +147,9 @@
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const t = m[0];
       if (t.startsWith("{{")) liveNumber(parent, t.slice(2, -2));
-      else if (t.startsWith("**")) parent.appendChild(el("strong", "", t.slice(2, -2)));
-      else if (t.startsWith("*")) parent.appendChild(el("em", "", t.slice(1, -1)));
+      // Bold and italic words are read again for the links and live numbers inside them (they hold no `*`).
+      else if (t.startsWith("**")) inline(parent.appendChild(el("strong")), t.slice(2, -2));
+      else if (t.startsWith("*")) inline(parent.appendChild(el("em")), t.slice(1, -1));
       else if (versionBy !== "person") {
         // A link a model wrote stays inert: its words and address as text, never something to click or load.
         parent.appendChild(el("span", "inert-link", t.slice(1, t.indexOf("]")) + " (" + t.slice(t.indexOf("(") + 1, -1) + ")"));
@@ -168,7 +180,7 @@
     box.appendChild(root);
   }
 
-  // Interactive parts (docs/pages.md, "Interactive parts"; the related change): a part runs in a sandboxed frame with no network
+  // Interactive parts (docs/pages.md, "Interactive parts"): a part runs in a sandboxed frame with no network
   // and no origin, and reads only the page's own bound data. The frame lives across redraws while its HTML stays the
   // same: new readings reach it as a message (`PAGE.on`), so what someone typed into it is kept. It may ask the page to
   // open another page or to suggest a ticket to VECTOR (`PAGE.ask`); a person confirms, and the part never acts itself.
@@ -324,7 +336,7 @@
     const target = d.target, fraction = typeof d.fraction === "number" ? Math.max(0, d.fraction) : null;
     const head = el("div", "goal-head");
     const big = el("div", "big", number(d.value, o));
-    if (o.unit) big.appendChild(el("span", "unit", o.unit));
+    if (o.unit && typeof d.value === "number") big.appendChild(el("span", "unit", o.unit));
     head.appendChild(big);
     if (target !== null && target !== undefined) {
       const of = el("span", "goal-of", "of " + number(target, o) + (o.unit || ""));
@@ -341,11 +353,26 @@
     box.appendChild(head);
     if (o.goal) box.appendChild(el("div", "goal-line", o.goal));
     const moving = !still();
+    if (fraction === null) box.appendChild(el("div", "goal-foot", "Progress unavailable"));
+    else goalTrack(box, d, o, fraction, moving);
+    // One celebration per crossing, per viewer: remembered here, never sent anywhere.
+    const crossed = (d.crossed || []).slice(-1)[0];
+    if (crossed !== undefined) {
+      const key = "goal-crossed:" + location.pathname + ":" + w.id + ":" + crossed;
+      let seen = false;
+      try { seen = localStorage.getItem(key) === "1"; localStorage.setItem(key, "1"); } catch (e) { /* storage may be off */ }
+      const badge = el("div", "goal-crossed", "Crossed " + number(crossed, o));
+      if (moving && !seen) { badge.classList.add("spark"); box.classList.add("goal-spark"); }
+      box.appendChild(badge);
+    }
+  }
+  function goalTrack(box, d, o, fraction, moving) {
+    const target = d.target;
     const before = typeof d.previous === "number" && target ? Math.max(0, Math.min(1, d.previous / target)) : 0;
-    const now = fraction === null ? 0 : Math.min(1, fraction);
+    const now = Math.min(1, fraction);
     const shown = el("div", "goal-track " + (o.look === "coins" ? "coins" : "meter"));
     shown.setAttribute("role", "img");
-    shown.setAttribute("aria-label", fraction === null ? "No target" : Math.round(fraction * 100) + "% of the target");
+    shown.setAttribute("aria-label", Math.round(fraction * 100) + "% of the target");
     if (o.look === "coins") {
       const slots = 10, full = Math.round(now * slots);
       for (let i = 0; i < slots; i++) {
@@ -367,18 +394,8 @@
       shown.appendChild(tick);
     });
     box.appendChild(shown);
-    const pct = el("div", "goal-foot", fraction === null ? "" : Math.round(fraction * 100) + "% of the way" + (d.next !== null && d.next !== undefined && d.next !== target ? " · next milestone " + number(d.next, o) : ""));
+    const pct = el("div", "goal-foot", Math.round(fraction * 100) + "% of the way" + (d.next !== null && d.next !== undefined && d.next !== target ? " · next milestone " + number(d.next, o) : ""));
     box.appendChild(pct);
-    // One celebration per crossing, per viewer: remembered here, never sent anywhere.
-    const crossed = (d.crossed || []).slice(-1)[0];
-    if (crossed !== undefined) {
-      const key = "goal-crossed:" + location.pathname + ":" + w.id + ":" + crossed;
-      let seen = false;
-      try { seen = localStorage.getItem(key) === "1"; localStorage.setItem(key, "1"); } catch (e) { /* storage may be off */ }
-      const badge = el("div", "goal-crossed", "Crossed " + number(crossed, o));
-      if (moving && !seen) { badge.classList.add("spark"); box.classList.add("goal-spark"); }
-      box.appendChild(badge);
-    }
   }
 
   // Clips (docs/pages.md, "Clips"): each a poster first; the video loads and plays only when someone clicks it, never by
@@ -421,6 +438,29 @@
       });
       row.appendChild(side);
       all.appendChild(row);
+    });
+    box.appendChild(all);
+  }
+
+  // Pictures (docs/pages.md, "Pictures"): each a picture the page's own run made, from company storage, its caption and
+  // detail under it.
+  function pictures(box, d) {
+    const list = d.pictures || [];
+    if (!list.length) return box.appendChild(el("div", "empty", "No pictures to show."));
+    const all = el("div", "pictures");
+    list.forEach(p => {
+      const one = el("figure", "picture");
+      const img = el("img");
+      const page = lastLive.page;
+      img.src = "/api/pages/" + encodeURIComponent(page.page_id) + "/pictures/" + encodeURIComponent(p.picture_id)
+        + "?version=" + encodeURIComponent(page.version);
+      img.alt = p.caption; img.loading = "lazy";
+      one.appendChild(img);
+      const cap = el("figcaption", "picture-cap");
+      cap.appendChild(el("span", "picture-caption", p.caption));
+      if (p.detail) cap.appendChild(el("span", "picture-detail", p.detail));
+      one.appendChild(cap);
+      all.appendChild(one);
     });
     box.appendChild(all);
   }
@@ -604,6 +644,10 @@
     if (w.kind === "progress") return progress(box, d, o, w);
     if (w.kind === "board") return board(box, w, d, o);
     if (w.kind === "video") return clips(box, d);
+    if (w.kind === "picture") {
+      if (o.ticket && r.state === "waiting") return box.appendChild(el("div", "empty", "Waiting for a matching design render."));
+      return pictures(box, d);
+    }
     if (w.kind === "flow") {
       // A Sankey of work (docs/pages.md, "Flows, heatmaps and timelines"): every node a stage, every band a count.
       if (!d.links.length) return box.appendChild(el("div", "empty", "Nothing flowed yet."));
@@ -692,6 +736,7 @@
       const title = el("span", "t", item.title || item.text || "–");
       if (item.link) { const a = el("a"); a.href = item.link; a.target = "_blank"; a.rel = "noopener noreferrer"; a.appendChild(title); li.appendChild(a); }
       else li.appendChild(title);
+      if (item.project) li.appendChild(el("span", "d", item.project));
       if (item.state) li.appendChild(el("span", "st st-" + String(item.state).replace(/[^a-z_]/g, ""), String(item.state).replace(/_/g, " ")));
       if (item.detail || item.who) li.appendChild(el("span", "d", [item.who, item.detail].filter(Boolean).join(" · ")));
       ul.appendChild(li);
@@ -718,8 +763,8 @@
     nodes.forEach(node => {
       const text = node.nodeValue, parts = [];
       let last = 0, m;
-      // Figures, not the who-and-when line under an item.
-      const re = new RegExp(MARKER_RE.source + (typed && !node.parentNode.closest(".d") ? "|" + FIGURE_RE.source : ""), "g");
+      // Mark figures in authored prose, excluding live readings and item metadata.
+      const re = new RegExp(MARKER_RE.source + (typed && !node.parentNode.closest(".d, .live-number") ? "|" + FIGURE_RE.source : ""), "g");
       while ((m = re.exec(text))) {
         if (!m[0]) { re.lastIndex++; continue; }
         if (/^\d{4}-\d{2}-\d{2}$/.test(m[0])) continue;
@@ -743,38 +788,64 @@
     return found;
   }
 
+  const openThreads = new Set();
+  const openWork = new Set();
+
+  function panelWork(w, reading) {
+    const panel = el("dl", "work-panel");
+    const source = w.source;
+    const revision = w.revision;
+    const rows = source ? [
+      ["Source", source.name],
+      ["Parameters", Object.entries(source.params || {}).map(([k, v]) => k + " " + JSON.stringify(v)).join(", ") || "None"],
+      ["Read", every(w.every) || "When the page is read"],
+      ["Last reading", reading.as_of ? when(reading.as_of) : "No recorded reading"],
+      ["Last tried", reading.tried_at || reading.as_of ? when(reading.tried_at || reading.as_of) : "No recorded attempt"],
+      ["State", reading.state + (reading.why ? ": " + reading.why : "")]
+    ] : [
+      ["Source", w.kind === "embed" ? "Embedded dossier" : "Page declaration"],
+      ["Parameters", "None"],
+      ["Last reading", "No source reading"]
+    ];
+    if (revision) {
+      rows.push(["Panel version", String(revision.number)]);
+      rows.push(["Last edited", when(revision.at)]);
+      rows.push(["Edited by", revision.by === "person" ? "A person" : revision.by === "vector" ? "VECTOR" : revision.by === "ghost" ? ghostName({ kind: "ghost" }) : "Unknown"]);
+    }
+    rows.forEach(([k, v]) => { panel.appendChild(el("dt", "", k)); panel.appendChild(el("dd", "", v)); });
+    return panel;
+  }
+
   function widget(w) {
     const r = w.reading || { state: "ok" };
     const card = el("section", ["w", "k-" + w.kind, w.size || "standard", "state-" + r.state, r.stale ? "stale" : ""].join(" "));
     if (w.hint) card.title = w.hint;
     const head = el("div", "w-head");
     head.appendChild(el("div", "callsign", w.title));
-    if (w.source) {
-      const s = STATES[r.state] || STATES.failed;
-      const ico = icon(s[0], s[1], s[2] + " · show the work");
-      ico.classList.add("work-toggle");
-      ico.setAttribute("role", "button");
-      ico.addEventListener("click", () => {
-        // Show the work: where this widget reads, with what, how often, and when.
-        const open = card.querySelector(".work-panel");
-        if (open) { open.remove(); return; }
-        const panel = el("dl", "work-panel");
-        const params = Object.entries(w.source.params || {}).map(([k, v]) => k + " " + v).join(", ") || "none";
-        [["Source", w.source.name], ["Parameters", params], ["Read", every(w.every) || "when the page is read"],
-         ["Last reading", when(r.as_of)], ["Last tried", when(r.tried_at || r.as_of)], ["State", r.state + (r.why ? ": " + r.why : "")]]
-          .forEach(([k, v]) => { panel.appendChild(el("dt", "", k)); panel.appendChild(el("dd", "", v)); });
-        card.insertBefore(panel, card.querySelector(".w-body"));
-      });
-      head.appendChild(ico);
-    }
+    const state = STATES[r.state] || STATES.failed;
+    const work = button(w.source ? state[0] : "eye", "Show the work" + (w.source ? " · " + state[2] : ""), () => {
+      const open = card.querySelector(".work-panel");
+      if (open) { open.remove(); openWork.delete(w.id); }
+      else { card.insertBefore(panelWork(w, r), card.querySelector(".w-body")); openWork.add(w.id); }
+      work.setAttribute("aria-expanded", String(openWork.has(w.id)));
+    }, "work-toggle " + (w.source ? state[1] : ""));
+    work.setAttribute("aria-expanded", String(openWork.has(w.id)));
+    head.appendChild(work);
     if (editable) {
       const open = threads.filter(t => t.widget === w.id && t.anchor === "here" && t.state === "open").length;
       const toggle = button("comment", open ? open + " open comment" + (open > 1 ? "s" : "") + " on this widget" : "Comment on this widget, or ask VECTOR to change it",
-        () => { const panel = card.querySelector(".comments"); if (panel) panel.remove(); else card.appendChild(commentPanel(w.id)); }, open ? "has" : "");
+        () => {
+          const panel = card.querySelector(".comments");
+          if (panel) { panel.remove(); openThreads.delete(w.id); }
+          else { card.appendChild(commentPanel(w.id)); openThreads.add(w.id); }
+          toggle.setAttribute("aria-expanded", String(openThreads.has(w.id)));
+        }, open ? "has" : "");
+      toggle.setAttribute("aria-expanded", String(openThreads.has(w.id)));
       if (open) toggle.appendChild(el("span", "count", String(open)));
       head.appendChild(toggle);
     }
     card.appendChild(head);
+    if (openWork.has(w.id)) card.appendChild(panelWork(w, r));
     const box = el("div", "w-body");
     card.appendChild(box);
     body(box, w);
@@ -787,7 +858,7 @@
       card.appendChild(el("div", "screen-note", said[0].toUpperCase() + said.slice(1) + (taken.size > 1 ? " were" : " was") + " taken out: " + WHY_TAKEN + "."));
     }
     if (marked.typed || inBody.typed) {
-      const n = el("div", "typed-note", "Figures in a dotted box were typed by " + (w.wrote === "ghost" ? "a ghost" : "VECTOR") + ", not read from a system.");
+      const n = el("div", "typed-note", "Figures in a dotted box were typed by " + (w.wrote === "ghost" ? ghostName(lastLive && lastLive.page && lastLive.page.made_by) : "VECTOR") + ", not read from a system.");
       card.appendChild(n);
     }
     if (w.lease) {
@@ -797,16 +868,16 @@
       card.appendChild(held);
     }
     if (w.set_aside && editable) {
-      // A person's change stood over VECTOR's on this widget: VECTOR's is set aside, never lost.
-      const aside = el("button", "aside-chip", "VECTOR also changed this · See");
+      const author = w.set_aside.by && w.set_aside.by.kind === "ghost" ? ghostName(w.set_aside.by) : "VECTOR";
+      const aside = el("button", "aside-chip", author + " proposed a change · See");
       aside.type = "button";
-      aside.setAttribute("data-hint", "VECTOR changed this widget too, after you did; yours stands. See what VECTOR wrote.");
+      aside.setAttribute("data-hint", "Your edit is still on this panel. See the proposed change.");
       aside.addEventListener("click", async () => {
         const answer = await fetch("api/pages/" + id, { cache: "no-store", credentials: "same-origin" });
         const page = answer.ok ? await answer.json() : null;
         const theirs = page && page.set_aside && page.set_aside[w.id] && page.set_aside[w.id].widget;
         const panel = el("div", "aside-panel");
-        if (!theirs) panel.appendChild(el("div", "empty", "VECTOR would take this widget out."));
+        if (!theirs) panel.appendChild(el("div", "empty", author + " proposed removing this panel."));
         else {
           panel.appendChild(el("div", "callsign", theirs.title || w.title));
           const o = theirs.options || {};
@@ -852,12 +923,13 @@
       foot.setAttribute("data-hint", "How old this reading is, and how often the lab reads it for this page");
       card.appendChild(foot);
     }
+    if (editable && openThreads.has(w.id)) card.appendChild(commentPanel(w.id));
     return card;
   }
 
   // A deck (docs/pages.md, "A deck"): one widget a slide, full size, for a call. The arrows (and the keyboard's) move
   // between them; the slide stays where it was when the page's numbers refresh. Every slide's numbers are live.
-  // Present mode (docs/pages.md, "Present mode"; the related change) draws any page this way for a shared screen: big type, a
+  // Present mode (docs/pages.md, "Present mode") draws any page this way for a shared screen: big type, a
   // few numbers side by side or one other widget a slide, one page at a time, and none of the editing around it.
   let slide = 0;
   const MAX_NUMBERS_A_SLIDE = 3;
@@ -928,10 +1000,51 @@
     if (lastLive) draw(lastLive);
   }
 
+  let meetingRow = null;
+  let meetingLinks = [];
+  let meetingsUnavailable = false;
+  function drawMeetings() {
+    meetingRow.textContent = "";
+    meetingRow.hidden = !meetingsUnavailable && !meetingLinks.length;
+    if (meetingRow.hidden) return;
+    meetingRow.appendChild(el("h2", "", "Meetings"));
+    if (meetingsUnavailable) {
+      meetingRow.appendChild(el("span", "empty", "Meeting links could not be read. Trying again."));
+      return;
+    }
+    for (const meeting of meetingLinks) {
+      const day = new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short" }).format(new Date(meeting.start));
+      const role = meeting.role === "agenda" ? "Agenda for " : "Outcome of ";
+      const link = el("a", "chip", role + when(meeting.start));
+      link.href = "https://calendar.google.com/calendar/r/day/" + day.replace(/-/g, "/");
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("data-hint", "Open this date in Google Calendar");
+      link.setAttribute("aria-label", link.textContent + " (open date in Google Calendar)");
+      meetingRow.appendChild(link);
+    }
+  }
+
+  async function loadMeetings() {
+    let links = [], unavailable = false;
+    try {
+      const answer = await fetch("api/pages/" + id + "/meetings", { cache: "no-store", credentials: "same-origin" });
+      if (answer.ok) links = (await answer.json()).meetings;
+      else unavailable = ![401, 403, 404, 410].includes(answer.status);
+    } catch (e) {
+      unavailable = true;
+    }
+    if (unavailable === meetingsUnavailable && JSON.stringify(links) === JSON.stringify(meetingLinks)) return;
+    meetingLinks = links;
+    meetingsUnavailable = unavailable;
+    if (meetingRow) drawMeetings();
+  }
+
   function draw(live) {
     charts.splice(0).forEach(c => c.dispose());
     const root = document.getElementById("page");
     root.textContent = "";
+    meetingRow = null;
     const p = live.page;
     lastLive = live;
     versionBy = p.version_by || "vector";
@@ -940,7 +1053,7 @@
     const head = el("header", "page-head");
     if (p.made_by && p.made_by.kind === "vector") {
       const e = el("div", "emitter" + (p.state === "making" ? " working" : " ready"));
-      const img = el("img"); img.src = (document.querySelector('meta[name="page-vector"]') || {}).content || "vector.svg"; img.alt = ""; e.appendChild(img); e.appendChild(el("span", "dot"));
+      const img = el("img"); img.src = (document.querySelector('meta[name="page-vector"]') || {}).content || "vector.webp"; img.alt = ""; e.appendChild(img); e.appendChild(el("span", "dot"));
       e.setAttribute("data-hint", p.state === "making" ? "VECTOR is making this page" : "Made by VECTOR");
       head.appendChild(e);
     }
@@ -987,6 +1100,11 @@
     }
     head.appendChild(meta);
     root.appendChild(head);
+    if (editable) {
+      meetingRow = el("section", "page-meetings");
+      root.appendChild(meetingRow);
+      drawMeetings();
+    }
     if (live.shown) root.appendChild(shownBanner(live));
     if (editable && copies.length) root.appendChild(copiesRow());
     if (notice) root.appendChild(screenNotice());
@@ -1003,9 +1121,12 @@
   let threads = [];
   async function loadComments() {
     const got = await getJson("api/pages/" + id + "/comments").catch(() => null);
-    threads = (got && got.comments) || [];
+    if (!got) return false;
+    const changed = JSON.stringify(got.comments) !== JSON.stringify(threads);
+    threads = got.comments;
+    return changed;
   }
-  function who(by) { return by && by.kind === "person" ? (by.name || "a person") : by && by.kind === "vector" ? "VECTOR" : "a ghost"; }
+  function who(by) { return by && by.kind === "person" ? (by.name || "a person") : by && by.kind === "vector" ? "VECTOR" : ghostName(by); }
   function thread(t) {
     const box = el("div", "thread" + (t.state === "resolved" ? " resolved" : ""));
     if (t.anchor === "gone") {
@@ -1051,7 +1172,16 @@
         body: JSON.stringify(body) });
       const said = await answer.json().catch(() => ({}));
       notice = said.screened || (!answer.ok ? { said: "Not posted: " + (said.error || answer.status), taken: [] } : null);
-      await loadComments(); last = ""; load();
+      if (answer.ok) {
+        text.value = "";
+        text.blur();
+        last = "";
+        load();
+      } else {
+        const error = form.querySelector(".comment-error") || form.appendChild(el("div", "comment-error"));
+        error.setAttribute("role", "alert");
+        error.textContent = notice.said;
+      }
     }, "ok"));
     if (!parent) form.appendChild(el("div", "screen-rule", "Names are taken out where we can recognise them; a surname alone or a name in lower case is not caught."));
     return form;
@@ -1365,7 +1495,7 @@
     size.title = "How much room it takes";
     card.appendChild(size);
     w.options = w.options || {};
-    if (w.kind === "diagram") {
+    if (w.kind === "diagram" && !w.source) {
       const t = el("textarea", "edit-input note-input dg-edit"); t.value = w.options.source || ""; t.spellcheck = false;
       t.title = "The diagram's source (" + (w.options.lang === "mermaid" ? "Mermaid" : "D2") + "): the store draws it when you save";
       t.addEventListener("input", () => { w.options.source = t.value; });
@@ -1519,15 +1649,26 @@
       const live = JSON.parse(text);
       if (live.hidden) {
         // The shared screen hides the page (an owners' page, or someone outside the company on the call).
+        // Its title goes too (the tab strip is on the shared screen), and the desk's own shell says it is hidden, for this
+        // concealment round, in its address (#hidden-<round>), which the desk reads from the browser's tabs before it
+        // presents again (desk/deskd.py `concealed`): a mark left from an earlier round is never taken as this one.
+        charts.splice(0).forEach(c => c.dispose());
         const root = document.getElementById("page"); root.textContent = ""; root.appendChild(el("div", "page-error", live.hidden));
+        document.title = "Hidden";
+        const mark = Number.isInteger(live.round) ? "#hidden-" + live.round : "#hidden";
+        if (meta && location.hash !== mark) history.replaceState(null, "", location.pathname + location.search + mark);
         last = text; setTimeout(load, 2000); return;
       }
+      if (meta && /^#hidden(-[0-9]+)?$/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
+      const commentsChanged = editable && await loadComments();
       // Never redraw under someone writing a comment.
       const typing = [...document.querySelectorAll(".comment-input")].some(t => t.value.trim() || t === document.activeElement);
+      if (commentsChanged) last = "";
       if (text !== last && !editing && !typing) {
         last = text; shownCopy = live.shown || null; cappedIds = new Set((live.capped || []).map(c => c.widget)); draw(live);
       }
       if (shownNumber || shownCopy) return;  // a copy as shown (or an exported file) never changes
+      if (editable && !present) await loadMeetings();
       wait = meta ? 2 : Math.max(5, Math.min(live.refresh_s || 60, 300));
     } catch (e) {
       if (!last) { const root = document.getElementById("page"); root.textContent = ""; root.appendChild(el("div", "page-error", "This page could not be read now. Trying again.")); }
@@ -1595,7 +1736,7 @@
     const withMe = await getJson("api/pages/shared-with-me").catch(() => null);
     if (withMe && withMe.pages && withMe.pages.length) {
       const shared = el("div", "grid shelf");
-      withMe.pages.forEach(x => shared.appendChild(pageCard({ ...x, about: x.with === "company" ? "Shared with everyone" : x.with === "line" ? "Shared with " + x.line : "Shared with you" })));
+      withMe.pages.forEach(x => shared.appendChild(pageCard({ ...x, about: x.with === "call" ? "From the call of " + x.call : x.with === "company" ? "Shared with everyone" : x.with === "line" ? "Shared with " + x.line : "Shared with you" })));
       root.insertBefore(shared, root.children[1] || null);
       root.insertBefore(el("div", "caption shelf-caption", "Shared with you"), shared);
     }
@@ -1658,5 +1799,5 @@
   const groupId = (location.pathname.match(/\/groups\/(pgg_[0-9a-hjkmnp-tv-z]{26})/) || [])[1];
   if (groupId) loadGroup(groupId);
   else if (!meta && /\/pages\/?$/.test(location.pathname)) loadShelf();
-  else if (src) { if (editable) Promise.all([loadCopies(), loadComments()]).then(load); else load(); }
+  else if (src) { if (editable) loadCopies().then(load); else load(); }
 })();

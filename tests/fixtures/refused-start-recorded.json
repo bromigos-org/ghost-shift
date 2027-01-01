@@ -1,0 +1,358 @@
+{
+ "recorded": "2026-12-28T02:50Z: control#4095, whose run ended at its start check on 2026-12-27 at 17:18 Pacific",
+ "lines_from": "the Runs ledger's lines of that ticket's count, the first line of each",
+ "run_from": "GET /repos/{owner}/{repo}/actions/runs/52201240838, and /jobs; what no test reads was left out",
+ "listed_from": "GET /repos/{owner}/{repo}/actions/runs?per_page=100 as the round of 18:25 Pacific got it: how far back its 100 runs went",
+ "listed_back_to": "2026-12-28T01:36:32Z",
+ "lines": [
+  {
+   "created_at": "2026-12-25T21:21:03Z",
+   "body": "<!-- agent-run kind=start repo=agents issue=4095 epoch=20261225T203749Z mode=new account=4 task=df2f5888977d0131c990874682e28757 run=51848024959 family=lab ghost=verifier ghostby=registry labelled=20261225T203749Z plan=lab-model model=qwen3.8-flash-next shell=example-agents-shell-spark route=code.u pick=default -->"
+  },
+  {
+   "created_at": "2026-12-25T21:21:05Z",
+   "body": "<!-- agent-run kind=dispatched repo=agents issue=4095 epoch=20261225T203749Z run=51848024959 work=51849745976 -->"
+  },
+  {
+   "created_at": "2026-12-27T14:33:24Z",
+   "body": "<!-- agent-run kind=start repo=agents issue=4095 epoch=20261225T203749Z mode=new account=2 task=df2f5888977d0131c990874682e28757 run=52119703637 family=lab ghost=verifier ghostby=registry labelled=20261225T203749Z plan=lab-model model=qwen3.8-flash-next shell=example-agents-shell-spark route=code.u pick=default -->"
+  },
+  {
+   "created_at": "2026-12-27T14:33:27Z",
+   "body": "<!-- agent-run kind=dispatched repo=agents issue=4095 epoch=20261225T203749Z run=52119703637 work=52123459859 -->"
+  },
+  {
+   "created_at": "2026-12-27T16:32:25Z",
+   "body": "<!-- agent-run kind=start repo=agents issue=4095 epoch=20261225T203749Z mode=new account=1 task=df2f5888977d0131c990874682e28757 run=52136090473 family=lab ghost=verifier ghostby=registry labelled=20261225T203749Z plan=lab-model model=qwen3.8-flash-next shell=example-agents-shell-spark route=code.u pick=default -->"
+  },
+  {
+   "created_at": "2026-12-27T16:32:28Z",
+   "body": "<!-- agent-run kind=dispatched repo=agents issue=4095 epoch=20261225T203749Z run=52136090473 work=52138207880 -->"
+  },
+  {
+   "created_at": "2026-12-27T23:07:26Z",
+   "body": "<!-- agent-run kind=start repo=agents issue=4095 epoch=20261225T203749Z mode=new account=1 task=df2f5888977d0131c990874682e28757 run=52182137824 family=lab ghost=verifier ghostby=registry labelled=20261225T203749Z plan=lab-model model=qwen3.8-flash-next shell=example-agents-shell-spark route=code.u pick=default -->"
+  },
+  {
+   "created_at": "2026-12-27T23:07:29Z",
+   "body": "<!-- agent-run kind=dispatched repo=agents issue=4095 epoch=20261225T203749Z run=52182137824 work=52185770432 -->"
+  },
+  {
+   "created_at": "2026-12-28T00:07:53Z",
+   "body": "<!-- agent-run kind=refund repo=agents issue=4095 epoch=20261225T203749Z run=52185770432 -->"
+  },
+  {
+   "created_at": "2026-12-28T01:18:17Z",
+   "body": "<!-- agent-run kind=start repo=agents issue=4095 epoch=20261225T203749Z mode=new account=4 task=df2f5888977d0131c990874682e28757 run=52197564071 family=lab ghost=verifier ghostby=registry labelled=20261225T203749Z plan=lab-model model=qwen3.8-flash-next shell=example-agents-shell-small route=code.u pick=default -->"
+  },
+  {
+   "created_at": "2026-12-28T01:18:20Z",
+   "body": "<!-- agent-run kind=dispatched repo=agents issue=4095 epoch=20261225T203749Z run=52197564071 work=52201240838 -->"
+  }
+ ],
+ "run": {
+  "id": 52201240838,
+  "name": "work control#4095 new a4",
+  "display_title": "work control#4095 new a4",
+  "path": ".github/workflows/work.yml",
+  "event": "workflow_dispatch",
+  "status": "completed",
+  "conclusion": "failure",
+  "head_branch": "main",
+  "created_at": "2026-12-28T01:18:19Z",
+  "updated_at": "2026-12-28T01:25:21Z",
+  "run_attempt": 1
+ },
+ "jobs": [
+  {
+   "name": "Fetch the ledgers from the lab",
+   "status": "completed",
+   "conclusion": "success",
+   "steps": [
+    {
+     "name": "Set up job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 1
+    },
+    {
+     "name": "Check out this repository",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 2
+    },
+    {
+     "name": "Check the runner",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 3
+    },
+    {
+     "name": "Fetch the ledgers",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 4
+    },
+    {
+     "name": "Look up the MCP kit",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 5
+    },
+    {
+     "name": "Look up the sandbox snapshot",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 6
+    },
+    {
+     "name": "Hand them to this run's next job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 7
+    },
+    {
+     "name": "Post Check out this repository",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 14
+    },
+    {
+     "name": "Complete job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 15
+    }
+   ]
+  },
+  {
+   "name": "Prepare",
+   "status": "completed",
+   "conclusion": "failure",
+   "steps": [
+    {
+     "name": "Set up job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 1
+    },
+    {
+     "name": "Check out this repository",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 2
+    },
+    {
+     "name": "Take the ledgers from this run's ledgers job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 3
+    },
+    {
+     "name": "Check them against the ledgers job's hash",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 4
+    },
+    {
+     "name": "Check that the planner started this run",
+     "status": "completed",
+     "conclusion": "failure",
+     "number": 5
+    },
+    {
+     "name": "Check the runner",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 6
+    },
+    {
+     "name": "Preflight",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 7
+    },
+    {
+     "name": "Fetch the earlier round's commits",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 8
+    },
+    {
+     "name": "Fetch the writer's session",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 9
+    },
+    {
+     "name": "Read ghost's pin",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 10
+    },
+    {
+     "name": "Check out ghost's OpenCode layer at its pin",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 11
+    },
+    {
+     "name": "Mint a read-only App token for the target repository",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 12
+    },
+    {
+     "name": "Find the repositories the ticket reads",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 13
+    },
+    {
+     "name": "Mint a read-only App token for the repositories the ticket reads",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 14
+    },
+    {
+     "name": "Mint a read-only App token for this repository",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 15
+    },
+    {
+     "name": "Verify the target, fetch it, build the prompt",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 16
+    },
+    {
+     "name": "Hand the clone and the prompt to the agent job",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 17
+    },
+    {
+     "name": "Hand the writer's session to the agent job",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 18
+    },
+    {
+     "name": "Count this job's GitHub calls",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 19
+    },
+    {
+     "name": "Remove the clone and the prompt",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 20
+    },
+    {
+     "name": "Post Check out this repository",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 40
+    },
+    {
+     "name": "Complete job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 41
+    }
+   ]
+  },
+  {
+   "name": "Ticket (author)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Look up the repository's caches",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Agent",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Check the commits",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Tests (sandbox, no credentials)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Wait for the lab's checks",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Ticket (review-gate)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Fetch the ledgers for publish",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Gate (pre-filter and gate reviewer)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Review (record the gate's verdict)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Ticket (second-review)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Second review (Claude, no tools)",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Publish and record",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Ledger lines were lost",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  },
+  {
+   "name": "Open the lab pull request",
+   "status": "completed",
+   "conclusion": "skipped",
+   "steps": []
+  }
+ ]
+}

@@ -1,0 +1,170 @@
+name: Shift controller
+
+# The shift controller's image (scripts/controller.py; docs/shift-controller.md).
+#   test     its tests, an image build, and the image started as the lab runs it
+#            (read-only, not root, no capabilities): no settings, no start; with
+#            settings (controller/start-check.env) it runs and its health port answers; no shell.
+#   publish  pushes to main only, after `test`: shift-controller:sha-<commit> in this
+#            organisation's registry; the summary has the digest the lab pins.
+# As broker.yml: nothing of the agents' (no environment, no secret), and `publish`
+# holds this run's own token with `packages: write` alone.
+
+on:
+  push:
+    branches: [main, "merge-queue/**"]
+    paths:
+      - "scripts/controller.py"
+      - "controller/**"
+      - "tests/test_controller.py"
+      - ".github/workflows/controller.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "scripts/controller.py"
+      - "controller/**"
+      - "tests/test_controller.py"
+      - ".github/workflows/controller.yml"
+  merge_group:
+  # All of main, four times a day, whatever changed: a push here runs this only for its own
+  # files, so two changes that break each other across suites would pass unseen
+  # (docs/merge-queue.md, "The safety net"). Tested, never published.
+  schedule:
+    - cron: "8 1,13,17,21 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # the scheduled run in a group of its own: it never takes the place of a waiting push, which publishes
+  group: controller-${{ github.event_name == 'schedule' && 'whole-main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tested:
+    name: Did the merge queue test exactly this
+    # A push to main lands what the merge queue tested on a commit of its own: then only
+    # `publish` has work here (scripts/tested_tree.py; docs/merge-queue.md, "Main tests nothing twice").
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Ask
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py controller.yml
+
+  test:
+    name: Tests and image build
+    needs: tested
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event.pull_request.draft != true && needs.tested.outputs.same != 'yes')
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the tests
+        run: python3 -m unittest tests.test_controller -v
+
+      - name: Build the image
+        run: docker build --pull -t shift-controller:test -f controller/Dockerfile scripts
+
+      - name: Start it the way the lab does
+        run: |
+          set -euo pipefail
+          # No settings: it says what is missing and stops, writing nothing.
+          set +e
+          out=$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges shift-controller:test 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          test "$code" -ne 0
+          echo "$out" | grep -q "shift controller: SHIFT_COMPANY"
+          # With settings (controller/start-check.env): main() for real, as the lab's pod.
+          # Its health port answers while its first pass finds no broker, and it keeps
+          # running (2026-12-13: the lab's first pod crash-looped at serve_health).
+          docker run -d --name controller-check --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /state:uid=65532,gid=65532,mode=0700 --env-file controller/start-check.env shift-controller:test
+          trap 'docker logs controller-check 2>&1 | tail -20 || true; docker rm -f controller-check >/dev/null 2>&1 || true' EXIT
+          probe='import json, urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:8081/healthz", timeout=2))["status"])'
+          answer=""
+          for _ in $(seq 1 30); do
+            answer=$(docker exec controller-check /usr/bin/python3 -c "$probe" 2>/dev/null) && break
+            sleep 1
+          done
+          test "$answer" = ok
+          sleep 5
+          test "$(docker inspect --format '{{.State.Running}}' controller-check)" = true
+          docker logs controller-check 2>&1 | grep -q '"event": "shift_pass"'
+          # No shell to offer.
+          if docker run --rm --entrypoint /bin/sh shift-controller:test -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+
+  publish:
+    name: Publish the image
+    needs: [tested, test]
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.tested.outputs.same == 'yes' || needs.test.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and report the digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/shift-controller"
+          docker build --pull \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$image:sha-$COMMIT" -f controller/Dockerfile scripts
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image:sha-$COMMIT"
+          pinned=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$COMMIT")
+          digest="${pinned##*@}"
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest after the push"; exit 1 ;; esac
+          {
+            echo "## shift-controller"
+            echo
+            echo "Image: \`$image:sha-$COMMIT\`"
+            echo
+            echo "Digest (what the lab pins): \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The lab's pin bot reads this notice (the job's annotation) for the digest to pin with the commit.
+          echo "::notice title=lab-pin::$image:sha-$COMMIT@$digest"

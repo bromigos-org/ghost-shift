@@ -1,0 +1,26 @@
+# Recorded 2026-12-18 with cargo 1.100.1 (3acc79c0c 2026-11-05), rustc 1.100.1, on a crate that
+# depends on itoa = "=1.0.11" (a Cargo.lock pinning it), CARGO_HOME empty at first.
+# tests/test_testtools_cargo.py holds its stand-in to these words and exit codes.
+$ cargo test --offline   (nothing fetched yet)
+error: no matching package named `itoa` found
+location searched: crates.io index
+required by package `demo v0.1.0 (<crate>)`
+note: offline mode (via `--offline`) can sometimes cause surprising resolution failures
+help: if this error is too confusing you may wish to retry without `--offline`
+exit 101
+$ cargo fetch --locked
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded itoa v1.0.11
+exit 0
+$ cargo test --offline   (after the fetch)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit 0
+$ cargo fetch --locked   (Cargo.toml names ryu, the lock does not)
+    Updating crates.io index
+error: cannot update the lock file <crate>/Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
+exit 101
+$ cargo fetch --locked --manifest-path <a folder that does not exist>/Cargo.toml
+error: manifest path `<missing>/Cargo.toml` does not exist
+exit 101

@@ -156,7 +156,7 @@ class OwnersJobPageFromTheCatalog(T.DatabaseCase):
         self.assertEqual([f for f in self.logs[start:] if f.get("event") == "schedule_page_session"], [], "a members' job says nothing")
 
     def test_the_record_first_sent_before_its_session_exists_marks_it_on_a_later_tick(self):
-        """EXAMPLECO's money-check (2026-12-03): the record naming the page session arrives before the session is
+        """NORTHWIND's money-check (2026-12-03): the record naming the page session arrives before the session is
         there; every later tick sends it again, identical, and the store answers `unchanged`. The marking runs
         on that unchanged record too, so the session ends the owners' with no change to the record."""
         self.readings([], registry=TP.REGISTRY)
@@ -183,7 +183,7 @@ class OwnersJobPageFromTheCatalog(T.DatabaseCase):
         self.assertEqual([f["result"] for f in self.logs[start:] if f.get("event") == "schedule_page_session"], ["already"])
 
     def test_a_page_session_no_event_opened_is_opened_by_the_store_as_the_owners(self):
-        """EXAMPLECO's money-check (2026-12-03, `not_open`): nothing ever opened a session on the job's issue, so
+        """NORTHWIND's money-check (2026-12-03, `not_open`): nothing ever opened a session on the job's issue, so
         there was no row to mark and every page save was refused. The store opens it itself, the owners'."""
         self.readings([], registry=TP.REGISTRY)
         anchor = "github:42#9251"

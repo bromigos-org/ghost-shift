@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from datetime import timedelta
 from unittest import mock
@@ -35,6 +36,15 @@ print(json.dumps({"type": "thread.started", "thread_id": "t1"}))
 print(json.dumps({"type": "turn.started"}))
 if mode == "limit":
     print(json.dumps({"type": "turn.failed", "error": {"message": "unexpected status 429 Too Many Requests: usage limit reached"}}))
+    sys.exit(1)
+if mode == "limit_named":
+    print(json.dumps({"type": "error", "message": "You've hit your usage limit. Try again in 2 hours 5 minutes."}))
+    sys.exit(1)
+if mode == "limit_unnamed":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "exceeded retry limit, last status: 429 Too Many Requests"}}))
+    sys.exit(1)
+if mode == "auth":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "unexpected status 401 Unauthorized: invalid api key"}}))
     sys.exit(1)
 if mode == "capacity":
     print(json.dumps({"type": "turn.failed", "error": {"message": "Selected model is at capacity. Please try a different model.", "codex_error_info": "server_overloaded"}}))
@@ -81,7 +91,7 @@ class Harness(unittest.TestCase):
                        'wire_api = "responses"', "[mcp_servers.ghosts]"):
             self.assertIn(needed, seen["config"])
         self.assertNotIn("gateway-key-1234", seen["config"], "the key is in the environment, never in a file")
-        # The checkout is an untrusted project: its own .codex/config.toml, agents and hooks are never loaded (EXAMPLE-893).
+        # The checkout is an untrusted project: its own .codex/config.toml, agents and hooks are never loaded.
         self.assertIn(f'[projects.{json.dumps(os.path.realpath(self.work))}]\ntrust_level = "untrusted"', seen["config"])
         self.assertNotIn("[[skills.config]]", seen["config"], "a checkout with no skills folder switches nothing off")
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", seen["args"], "the job's machine is the sandbox")
@@ -89,7 +99,7 @@ class Harness(unittest.TestCase):
 
     def test_the_repositorys_own_skills_are_switched_off(self):
         # Codex 0.173 loads <checkout>/.agents/skills/**/SKILL.md even for an untrusted project, through symbolic
-        # links too; each is switched off by path, so a writer's skills come from the control repository alone (EXAMPLE-893).
+        # links too; each is switched off by path, so a writer's skills come from the control repository alone.
         skills = os.path.join(self.work, ".agents", "skills")
         for rel in ("deploy/SKILL.md", "deep/sub/SKILL.md", "deploy/scripts/run.sh"):
             os.makedirs(os.path.dirname(os.path.join(skills, rel)), exist_ok=True)
@@ -125,6 +135,21 @@ class Harness(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["limited"])
         self.assertIn("plan's limit", result["error"])
+
+    def test_a_refusal_that_names_its_reset_rests_until_then(self):
+        before = time.time()
+        result = self.run_it(mode="limit_named")
+        self.assertTrue(result["limited"])
+        self.assertTrue(before + 2 * 3600 + 300 <= result["resets_at"] <= time.time() + 2 * 3600 + 301, result["resets_at"])
+
+    def test_a_refusal_that_names_nothing_leaves_the_rest_to_the_planners_short_guess(self):
+        """2026-12-10, run 48672689750: "exceeded retry limit, last status: 429 Too Many Requests"."""
+        result = self.run_it(mode="limit_unnamed")
+        self.assertEqual((result["limited"], result["resets_at"]), (True, None))
+
+    def test_an_error_that_is_no_limit_never_benches(self):
+        result = self.run_it(mode="auth")
+        self.assertEqual((result["ok"], result["limited"], result["resets_at"]), (False, False, None))
 
     def test_captured_model_capacity_retains_identity_without_benching_the_account(self):
         result = self.run_it(mode="capacity")
@@ -298,10 +323,10 @@ class NeverItsOwnFamily(unittest.TestCase):
         import work
         with open(work.__file__, encoding="utf-8") as handle:
             source = handle.read()
-        self.assertIn("reviewing.gate_review(cfg, prompt_text, key, family, addressed=named)", source, "work.yml's in-run review")
+        self.assertIn("reviewing.gate_review(cfg, prompt_text, key, family, addressed=named, ", source, "work.yml's in-run review")
         with open(review.__file__, encoding="utf-8") as handle:
             source = handle.read()
-        self.assertIn('gate_review(cfg, prompt_text, key, writer if gpt_author else "claude", addressed=named)', source, "review.yml's gate")
+        self.assertIn('gate_review(cfg, prompt_text, key, writer if gpt_author else "claude", addressed=named, ', source, "review.yml's gate")
 
 
 class OlderStore(unittest.TestCase):
@@ -365,7 +390,7 @@ class ReviewByAnotherFamily(T.Base):
     def gate(self, answer, **env):
         self.asked = []
 
-        def gate_review(cfg, text, key, family="claude", addressed=()):
+        def gate_review(cfg, text, key, family="claude", addressed=(), high_risk=False):
             self.asked.append(family)
             return answer
         with mock.patch.dict(os.environ, env), mock.patch.object(review, "gate_review", gate_review):
@@ -378,7 +403,7 @@ class ReviewByAnotherFamily(T.Base):
         self.put("agent-review", "prompt.md", "the prompt")
 
     def test_an_in_run_approval_stands_and_only_claude_is_asked(self):
-        """EXAMPLE-536, sandbox-work#11: the gate approved the lab's change in
+        """ticket 536, sandbox-work#11: the gate approved the lab's change in
         its run, then turned the same commit down an hour later when it was
         published. Now the published review asks only the second reviewer."""
         self.carried_meta()
@@ -432,7 +457,7 @@ class FreshGatewayReview(T.Base):
         self.assertEqual((entry.sha, entry.base), (T.SHA, fx.TIP))
         self.assertEqual(self.gateway.asked, ["hive", "gpt-6.2-sol"])
         second = self.gateway.seen[-1]["body"]
-        self.assertEqual((len(second["input"]), second["store"]), (1, False))
+        self.assertEqual(([m["role"] for m in second["input"]], second["store"]), (["developer", "user"], False), "the rules, then the one question")
         self.assertFalse(set(second) & {"tools", "previous_response_id", "conversation"})
         engine = json.loads(self.get("agent-review", "engine.json"))
         self.assertEqual((engine["gate_model"], engine["review_context"]), ("hive", "fresh"))
@@ -528,18 +553,35 @@ class FreshGatewayReview(T.Base):
                     self.assertIn("different", self.get("agent-review", "engine.json"))
 
     def test_local_writer_can_finish_with_fresh_gateway_review_without_claude(self):
+        # The second seat passes over the gate's own family (GPT) to the next configured model (2026-12-16).
         self.cfg = dataclasses.replace(self.cfg, work_local_model="hive", work_local_merge="after_review", review_gate_model="gpt-6.2-sol",
-                                       review_gate_fallback_models=())
+                                       review_gate_fallback_models=(), review_second_models=("gpt-6.2-sol", "gpt-5.6-sol", "gemini-review"),
+                                       review_model_families={**self.cfg.review_model_families, "gemini-review": "gemini"})
+        self.gateway.replies["gemini-review"] = [T.stream(T.finished(fx.answer(), model="gemini-review"))]
         os.environ["IN_AUTHOR_FAMILY"] = "lab"
         self.prompt_ready()
         review.gate()
         review.report()
         (entry,) = self.ledger_entries()
         self.assertEqual((entry.verdict, entry.engine, entry.model, entry.gate_model, entry.review_context),
-                         ("approve", "second", "gpt-6.2-sol", "gpt-6.2-sol", "fresh"))
-        requests = [r["body"] for r in self.gateway.seen if r["body"]["model"] == "gpt-6.2-sol"]
+                         ("approve", "second", "gemini-review", "gpt-6.2-sol", "fresh"))
+        self.assertEqual(self.gateway.asked, ["hive", "gpt-6.2-sol", "gemini-review"], "neither GPT route seconds a GPT gate")
+        requests = [r["body"] for r in self.gateway.seen if r["body"]["model"] in ("gpt-6.2-sol", "gemini-review")]
         self.assertEqual(len(requests), 2)
-        self.assertTrue(all(len(r["input"]) == 1 and r["store"] is False and not set(r) & {"tools", "previous_response_id", "conversation"} for r in requests))
+        self.assertEqual([[m["role"] for m in r["input"]] for r in requests], [["developer", "user"], ["user"]], "a plan's GPT route, then Gemini's")
+        self.assertTrue(all(r["store"] is False and not set(r) & {"tools", "previous_response_id", "conversation"} for r in requests))
+
+    def test_a_route_that_drops_system_prompts_gets_the_instructions_in_its_user_turn(self):
+        body = review.gate_body(self.cfg, "copilot-claude-sonnet-5.5", "the change")
+        self.assertNotIn("instructions", body)
+        (message,) = body["input"]
+        self.assertEqual(message["role"], "user")
+        self.assertIn(review.SYSTEM_PROMPT, message["content"][0]["text"])
+        self.assertEqual(message["content"][1]["text"], "the change")
+        self.assertEqual((body["stream"], body["store"], body["disable_fallbacks"]), (True, False, True))
+        other = review.gate_body(self.cfg, "copilot-gemini-4-neon", "the change")
+        self.assertEqual(other["instructions"], review.SYSTEM_PROMPT)
+        self.assertEqual(other["input"][0]["content"], [{"type": "input_text", "text": "the change"}])
 
     def test_local_writer_gated_review_requires_an_available_different_family_pair(self):
         self.cfg = dataclasses.replace(self.cfg, work_local_model="hive", work_local_merge="after_review", review_gate_model="gpt-6.2-sol",

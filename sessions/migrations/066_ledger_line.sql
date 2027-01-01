@@ -1,5 +1,5 @@
 -- The engine's ledgers in the store (agents docs/sessions.md, "The ledgers in
--- the store"; the related change). Slice 1: the `Runs` ledger. Each line is kept as the
+-- the store"). Slice 1: the `Runs` ledger. Each line is kept as the
 -- control repository's issue comment has it, which stays as a readable mirror
 -- for a transition: the comment's text whole (`body`, the hidden marker and its
 -- note row, so every reader of today's lines reads these the same way), its

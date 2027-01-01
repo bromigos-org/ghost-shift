@@ -1,5 +1,5 @@
 """Each company's own Google Cloud identity through the broker (gcp.py;
-docs/gcp.md; EXAMPLE-483): the lab's projected token exchanged at Google's STS
+docs/gcp.md): the lab's projected token exchanged at Google's STS
 and IAM Credentials for a short-lived token of the company's service
 account, with no key and no sign-in; gcloud read commands with a 15-minute
 read-only token; acts checked field by field, capped per day, written to the
@@ -136,7 +136,7 @@ class Config(unittest.TestCase):
 
     def test_bad_configurations_are_refused(self):
         bad = [
-            dict(surprise=1), dict(project="Not A Project"), dict(service_account="someone@personal.example"), dict(managed="ours"),
+            dict(surprise=1), dict(project="Not A Project"), dict(service_account="someone@example.com"), dict(managed="ours"),
             dict(gcloud={"tokens": True, "groups": ["iam"]}), dict(gcloud={"tokens": True, "groups": ["logging"]}),
             # Logs may hold customer data: a token that leaves the broker never reads them.
             dict(logs=True, log_view=VIEW),
@@ -381,8 +381,7 @@ class Reads(Case):
 
     def test_run_errors_hold_no_personal_data(self):
         desk = self.make(logs=True, log_view=VIEW, gcloud={"tokens": False}, reads=["run_errors"])
-        token = "sk_live_" + "".join("abcdef1234567890")
-        message = f"payment failed for jane.doe@example.com from 203.0.113.9 with token={token} call +1 (661) 555-0100"
+        message = "payment failed for jane.doe@example.com from 203.0.113.9 with token=sk_" "live_abcdef1234567890 call +1 (661) 555-0100"
         self.fake.answers["https://logging.googleapis.com/"] = {"entries": [
             {"timestamp": "2026-12-01T10:00:00Z", "severity": "ERROR", "textPayload": message,
              "resource": {"labels": {"service_name": "api", "revision_name": "api-00041-abc", "location": "us-central1"}},
@@ -403,9 +402,8 @@ class Reads(Case):
         """Error Reporting's groups through the broker's own identity, the representative message
         scrubbed of emails, tokens, keys, ids and numbers before a run sees it."""
         desk = self.make(reads=["error_groups"])
-        token = ".".join(("eyJhbGciOiJSUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "c2lnbmF0dXJlc2lnbmF0dXJl"))
         message = ("KeyError: user 5f0c2b1e-7d1a-4c2e-9b1f-2a3b4c5d6e7f (uid Xk3pQ9rT2mN8vB4cZ7yL1wF5sD6a, customer cus_N8x2kLmQp9RtYz) "
-                   f"jane.doe@example.com Authorization: Bearer {token} "
+                   "jane.doe@example.com Authorization: Bearer eyJhbGciOiJSUzI1NiJ9." "eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlc2lnbmF0dXJl "
                    "at https://api.example.com/v1/orders?id=991 from 203.0.113.9")
         self.fake.answers["https://clouderrorreporting.googleapis.com/"] = {"errorGroupStats": [
             {"group": {"groupId": "CPvZ7cT", "resolutionStatus": "OPEN"}, "count": "42", "firstSeenTime": "2026-12-01T10:00:00Z",
@@ -423,6 +421,68 @@ class Reads(Case):
         for bad in ({"hours": 5}, {"hours": True}, {"limit": 0}, {"since": "x"}):
             with self.assertRaises(gcp.GcpRefused, msg=bad):
                 desk.act("example", "error_groups", "", bad)
+
+    def test_outside_users_are_numbers_from_the_one_metric(self):
+        """The platform's daily count of outside users (goal O16): each day's end and its number, from
+        the one metric, read with the broker's own monitoring.viewer; nothing else of the answer."""
+        desk = self.make(reads=["outside_users"])
+        self.fake.answers["https://monitoring.googleapis.com/"] = {"timeSeries": [{
+            "metric": {"type": gcp.OUTSIDE_USERS_METRIC, "labels": {"someone": "jane.doe@example.com"}},
+            "points": [{"interval": {"endTime": "2026-12-19T08:00:00Z"}, "value": {"int64Value": "12"}},
+                       {"interval": {"endTime": "2026-12-18T08:00:00Z"}, "value": {"int64Value": "9"}},
+                       {"interval": {"endTime": "2026-12-17T08:00:00Z"}, "value": {"doubleValue": 3.5}}]}]}
+        answer = desk.act("example", "outside_users", "", {"days": 7})
+        self.assertEqual(answer["points"], [{"day_end": "2026-12-19T08:00:00Z", "count": 12}, {"day_end": "2026-12-18T08:00:00Z", "count": 9}])
+        self.assertFalse(answer["complete"], "a point that is not a whole number is said")
+        self.assertNotIn("jane.doe", json.dumps(answer))
+        url = self.fake.api()[0]["url"]
+        self.assertTrue(url.startswith("https://monitoring.googleapis.com/v3/projects/example-prod/timeSeries?"), url)
+        self.assertIn(urllib.parse.quote_plus(f'metric.type = "{gcp.OUTSIDE_USERS_METRIC}"'), url)
+        for target, bad in (("", {"days": 0}), ("", {"days": 61}), ("", {"days": True}), ("", {"metric": "x"}), ("other", {})):
+            with self.assertRaises(gcp.GcpRefused, msg=bad):
+                desk.act("example", "outside_users", target, bad)
+        with self.assertRaises(gcp.GcpRefused):
+            self.make(reads=["error_groups"]).act("example", "outside_users", "", {})
+        # Two series of the one metric: none is chosen.
+        series = self.fake.answers["https://monitoring.googleapis.com/"]["timeSeries"][0]
+        self.fake.answers["https://monitoring.googleapis.com/"] = {"timeSeries": [series, series]}
+        answer = desk.act("example", "outside_users", "", {})
+        self.assertEqual((answer["points"], answer["complete"]), ([], False))
+
+    def test_paying_customers_are_numbers_from_their_own_metric(self):
+        """The platform's daily count of paying customers (goal O18): each day's end and its number, from its
+        own metric only, read the same way; no Stripe key is asked for and nothing else of the answer is kept."""
+        desk = self.make(reads=["paying_customers"])
+        self.fake.answers["https://monitoring.googleapis.com/"] = {"timeSeries": [{
+            "metric": {"type": gcp.PAYING_CUSTOMERS_METRIC, "labels": {"customer": "cus_SENTINEL jane.doe@example.com"}},
+            "points": [{"interval": {"endTime": "2026-12-19T08:00:00Z"}, "value": {"int64Value": "2"}},
+                       {"interval": {"endTime": "2026-12-18T08:00:00Z"}, "value": {"int64Value": "0"}}]}]}
+        answer = desk.act("example", "paying_customers", "", {})
+        self.assertEqual(answer["points"], [{"day_end": "2026-12-19T08:00:00Z", "count": 2}, {"day_end": "2026-12-18T08:00:00Z", "count": 0}])
+        self.assertTrue(answer["complete"])
+        self.assertEqual(answer["metric"], gcp.PAYING_CUSTOMERS_METRIC)
+        self.assertNotIn("SENTINEL", json.dumps(answer))
+        url = self.fake.api()[0]["url"]
+        self.assertIn(urllib.parse.quote_plus(f'metric.type = "{gcp.PAYING_CUSTOMERS_METRIC}"'), url)
+        self.assertNotIn("stripe", url.lower())
+        # The outside-users read is its own: turning one on is not the other.
+        with self.assertRaises(gcp.GcpRefused):
+            self.make(reads=["outside_users"]).act("example", "paying_customers", "", {})
+        with self.assertRaises(gcp.GcpRefused):
+            desk.act("example", "paying_customers", "", {"days": 0})
+        # Two numbers for one time: that time is left out, and the read is not whole.
+        self.fake.answers["https://monitoring.googleapis.com/"] = {"timeSeries": [{"metric": {"type": gcp.PAYING_CUSTOMERS_METRIC}, "points": [
+            {"interval": {"endTime": "2026-12-19T08:00:00Z"}, "value": {"int64Value": "2"}},
+            {"interval": {"endTime": "2026-12-19T08:00:00Z"}, "value": {"int64Value": "0"}},
+            {"interval": {"endTime": "2026-12-18T08:00:00Z"}, "value": {"int64Value": "1"}}]}]}
+        answer = desk.act("example", "paying_customers", "", {})
+        self.assertEqual((answer["points"], answer["complete"]), ([{"day_end": "2026-12-18T08:00:00Z", "count": 1}], False))
+        # Google's execution errors beside a 200: not whole.
+        self.fake.answers["https://monitoring.googleapis.com/"] = {"executionErrors": [{"code": 13}], "timeSeries": []}
+        self.assertFalse(desk.act("example", "paying_customers", "", {})["complete"])
+        # No point (billing not live) is no point, never a 0.
+        self.fake.answers["https://monitoring.googleapis.com/"] = {}
+        self.assertEqual(desk.act("example", "paying_customers", "", {})["points"], [])
 
     def test_ids_are_scrubbed_and_a_dashed_slug_stays(self):
         self.assertEqual(gcp.scrub("uid Xk3pQ9rT2mN8vB4cZ7yL1wF5sD6a and pi_3OabcDEF12345678 gone"), "uid [id] and [id] gone")

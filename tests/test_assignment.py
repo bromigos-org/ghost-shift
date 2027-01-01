@@ -27,11 +27,11 @@ INDEX = ghosts.load(ROOT).ghosts
 FANDROID, SHARED, VECTOR, CHIMERA = ("99999999-9999-4999-8999-99999999999" + c for c in "abcd")
 GHOSTS = """    ghosts:
       ghosts: bot_ghosts_acme@bots.invalid
-      fandroid: bot_ghost_fandroid_acme@bots.invalid
+      builder: bot_ghost_fandroid_acme@bots.invalid
       vector: bot_ghost_vector_acme@bots.invalid
-      chimera: bot_ghost_chimera_acme@bots.invalid
+      triage: bot_ghost_chimera_acme@bots.invalid
 """
-ACCOUNTS = {"ghosts": SHARED, "fandroid": FANDROID, "vector": VECTOR, "chimera": CHIMERA}
+ACCOUNTS = {"ghosts": SHARED, "builder": FANDROID, "vector": VECTOR, "triage": CHIMERA}
 
 
 def registry(text: str = "") -> ghosts.Registry:
@@ -44,9 +44,9 @@ def cfg(extra: str = ""):
     return tp.cfg(tp.PLANE.replace("    per_tick: 2\n", "    per_tick: 2\n" + GHOSTS + extra))
 
 
-def assigned(ghost="fandroid", by=tp.MEMBER, role=20, bot=False, at=None, **changes) -> dict:
+def assigned(ghost="builder", by=tp.MEMBER, role=20, bot=False, at=None, **changes) -> dict:
     """An item assigned to a ghost's account, without the ready label."""
-    member = {"fandroid": FANDROID, "ghosts": SHARED, "vector": VECTOR, "chimera": CHIMERA}[ghost]
+    member = {"builder": FANDROID, "ghosts": SHARED, "vector": VECTOR, "triage": CHIMERA}[ghost]
     base = tp.item(labels=["repo:app"], ready_by=None, assignees=[{"id": member, "ghost": ghost, "bot": True}],
                    assigned_by={"id": by, "name": "nick" if by == tp.MEMBER else "someone", "role": role, "bot": bot, "at": at or fx.ago(minutes=5),
                                 "ghost": ghost})
@@ -62,7 +62,7 @@ def document(*items) -> dict:
 class Config(unittest.TestCase):
     def test_the_accounts_by_roster_id(self):
         plane = cfg().plane
-        self.assertEqual(plane.ghosts["fandroid"], "bot_ghost_fandroid_acme@bots.invalid")
+        self.assertEqual(plane.ghosts["builder"], "bot_ghost_fandroid_acme@bots.invalid")
         self.assertEqual((plane.proposals, tp.cfg().plane.ghosts), ("items", {}), "the defaults")
         self.assertEqual(cfg("    proposals: intake\n").plane.proposals, "intake")
 
@@ -70,10 +70,10 @@ class Config(unittest.TestCase):
         roster = set(INDEX)
         config.parse(fx.BUSINESS + cfg_text(), roster=roster)
         for name, text in {
-            "a ghost that is not on the roster": cfg_text().replace("fandroid:", "nobody_here:"),
+            "a ghost that is not on the roster": cfg_text().replace("builder:", "nobody_here:"),
             "one account for two ghosts": cfg_text().replace("bot_ghost_vector_acme", "bot_ghost_fandroid_acme"),
             "an address out of shape": cfg_text().replace("bot_ghost_vector_acme@bots.invalid", "vector"),
-            "a callsign with capitals": cfg_text().replace("fandroid:", "FANDROID:"),
+            "a callsign with capitals": cfg_text().replace("builder:", "Builder · Max:"),
             "another place for proposals": cfg_text() + "    proposals: inbox\n",
         }.items():
             with self.assertRaises(config.ConfigError, msg=name):
@@ -87,14 +87,16 @@ class Config(unittest.TestCase):
 
     def test_work_roles(self):
         reg = registry()
-        self.assertEqual(reg.settings.work_roles, ("coder", "tester", "ci_doctor"))
-        self.assertTrue(reg.works("fandroid"))
+        self.assertEqual(reg.settings.work_roles, tuple(dict.fromkeys([*config.GHOST_WORK_ROLES, *config.GHOST_KIND_ROLES.values()])),
+                         "a role a ticket's need maps to writes code too")
+        self.assertTrue(reg.works("writer"), "Writer · Paige writes the docs' pull requests")
+        self.assertTrue(reg.works("builder"))
         self.assertFalse(reg.works("vector"), "VECTOR runs the shift")
-        self.assertFalse(reg.works("chimera"), "a triage ghost writes no code")
+        self.assertFalse(reg.works("triage"), "a triage ghost writes no code")
         self.assertFalse(reg.works("nobody"))
         widened = registry("work_roles: [coder, triage]\nkind_roles:\n  docs: scribe\n")
-        self.assertEqual(widened.settings.work_roles, ("coder", "triage", "scribe"), "a role the lead's kinds map to writes code too")
-        self.assertTrue(widened.works("chimera"))
+        self.assertEqual(widened.settings.work_roles[:3], ("coder", "triage", "scribe"), "a role the lead's kinds map to writes code too")
+        self.assertTrue(widened.works("triage"))
         for bad in ("work_roles: []\n", "work_roles: [lead]\n", "work_roles: coder\n"):
             with self.assertRaises(config.ConfigError, msg=bad):
                 config.parse_ghosts(bad, INDEX)
@@ -106,9 +108,9 @@ def cfg_text() -> str:
 
 class Ledger(unittest.TestCase):
     def test_the_line_keeps_who_handed_it_over_and_the_ghost(self):
-        ghost = {"id": "fandroid", "assigned_by": "pin"}
+        ghost = {"id": "builder", "assigned_by": "pin"}
         body = planetickets.comment("app", 12, tp.uid(7), tp.PROJECT, "ACME-7", 1001, tp.MEMBER, ghost)
-        self.assertIn(f"run=1001 by={tp.MEMBER} ghost=fandroid ghostby=pin -->", body.split("\n")[0])
+        self.assertIn(f"run=1001 by={tp.MEMBER} ghost=builder ghostby=pin -->", body.split("\n")[0])
         (line,) = planetickets.lines([fx.comment(body, user=ACTIONS_BOT)], ACTIONS_BOT)
         self.assertEqual((line["by"], line["ghost"]), (tp.MEMBER, ghost))
         (old,) = planetickets.lines([fx.comment(planetickets.comment("app", 12, tp.uid(7), tp.PROJECT, "ACME-7", 1001), user=ACTIONS_BOT)], ACTIONS_BOT)
@@ -116,16 +118,22 @@ class Ledger(unittest.TestCase):
         with self.assertRaises(ValueError):
             planetickets.marker("app", 12, tp.uid(7), tp.PROJECT, "ACME-7", 1, "nick")
         with self.assertRaises(ValueError):
-            planetickets.marker("app", 12, tp.uid(7), tp.PROJECT, "ACME-7", 1, "", {"id": "fandroid", "assigned_by": "luck"})
+            planetickets.marker("app", 12, tp.uid(7), tp.PROJECT, "ACME-7", 1, "", {"id": "builder", "assigned_by": "luck"})
 
     def test_what_the_broker_sent_is_checked(self):
         (one,), _ = planetickets.parse_items(document(assigned()), cfg().plane)
-        self.assertEqual(one["assignees"], [{"id": FANDROID, "ghost": "fandroid", "bot": True}])
-        self.assertEqual((one["assigned_by"]["ghost"], one["assigned_by"]["bot"]), ("fandroid", False))
+        self.assertEqual(one["assignees"], [{"id": FANDROID, "ghost": "builder", "bot": True}])
+        self.assertEqual((one["assigned_by"]["ghost"], one["assigned_by"]["bot"]), ("builder", False))
         (bad,), _ = planetickets.parse_items(document(assigned(assigned_by={"id": tp.MEMBER, "role": 20, "ghost": "<b>"})), cfg().plane)
         self.assertIsNone(bad["assigned_by"])
         (older,), _ = planetickets.parse_items(document(tp.item()), cfg().plane)
         self.assertEqual((older["assignees"], older["assigned_by"], older["ready_by"]["bot"]), ([], None, False), "a broker from before")
+        self.assertIsNone(older["state_by"], "a broker from before says nothing of who moved its state")
+        moved = dict(tp.item(), state_by={"id": tp.MEMBER, "name": "Alice", "role": 20, "bot": False, "at": "2026-11-27T19:00:00Z"})
+        (one,), _ = planetickets.parse_items(document(moved), cfg().plane)
+        self.assertEqual(one["state_by"], {"id": tp.MEMBER, "name": "Alice", "role": 20, "bot": False, "at": "2026-11-27T19:00:00Z"})
+        (bad,), _ = planetickets.parse_items(document(dict(tp.item(), state_by={"id": "not-an-id", "role": 20})), cfg().plane)
+        self.assertIsNone(bad["state_by"], "out of shape: nothing")
 
 
 class Base(tp.Base):
@@ -144,14 +152,14 @@ class Takes(Base):
         p = self.plan(assigned())
         (action,) = self.filed(p)
         self.assertEqual((action["ghost"], action["callsign"], action["assignee"], action["how"], action["by_id"]),
-                         ({"id": "fandroid", "roster": "public", "assigned_by": "pin", "identity_version": "a" * 40}, "FANDROID", FANDROID, "assignment",
+                         ({"id": "builder", "roster": "public", "assigned_by": "pin", "identity_version": "a" * 40}, "Builder · Max", FANDROID, "assignment",
                           tp.MEMBER))
 
     def test_assigned_to_the_shared_account_the_wheel_picks(self):
         (action,) = self.filed(self.plan(assigned("ghosts")))
         self.assertIn(action["ghost"]["assigned_by"], ("role", "registry", "rotation"))
         self.assertTrue(self.reg.works(action["ghost"]["id"]), "a ghost that writes code")
-        self.assertEqual(action["assignee"], FANDROID if action["ghost"]["id"] == "fandroid" else SHARED,
+        self.assertEqual(action["assignee"], FANDROID if action["ghost"]["id"] == "builder" else SHARED,
                          "its own account, else the shared one")
         (none,) = self.filed(self.plan(doc=dict(document(assigned("ghosts")), accounts={})))
         self.assertEqual(none["assignee"], "", "no account resolved: no change")
@@ -173,7 +181,7 @@ class Takes(Base):
         self.assertIn("cannot be told yet", p["plane_notes"][0]["why"])
 
     def test_vector_or_a_ghost_that_writes_no_code_never_starts(self):
-        for ghost in ("vector", "chimera"):
+        for ghost in ("vector", "triage"):
             p = self.plan(assigned(ghost))
             self.assertEqual((self.filed(p), p["plane_updates"]), ([], []), ghost)
             self.assertIn("never starts a work run", p["plane_notes"][0]["why"])
@@ -182,10 +190,10 @@ class Takes(Base):
         (plain,) = self.filed(self.plan(tp.item()))
         self.assertEqual((plain["how"], plain["by_id"]), ("label", tp.MEMBER))
         self.assertNotEqual(plain["ghost"]["assigned_by"], "pin")
-        both = tp.item(assignees=[{"id": FANDROID, "ghost": "fandroid", "bot": True}],
-                       assigned_by={"id": tp.MEMBER, "name": "nick", "role": 20, "bot": False, "at": fx.ago(minutes=5), "ghost": "fandroid"})
+        both = tp.item(assignees=[{"id": FANDROID, "ghost": "builder", "bot": True}],
+                       assigned_by={"id": tp.MEMBER, "name": "nick", "role": 20, "bot": False, "at": fx.ago(minutes=5), "ghost": "builder"})
         (named,) = self.filed(self.plan(both))
-        self.assertEqual((named["how"], named["ghost"]["id"], named["ghost"]["assigned_by"]), ("label", "fandroid", "pin"))
+        self.assertEqual((named["how"], named["ghost"]["id"], named["ghost"]["assigned_by"]), ("label", "builder", "pin"))
         # The engine's own reassignment (a bot's) names nothing.
         engine = dict(both, assigned_by=dict(both["assigned_by"], id=SHARED, bot=True))
         (wheel,) = self.filed(self.plan(engine))
@@ -206,24 +214,24 @@ class Takes(Base):
     def test_the_ghost_on_the_line_wears_the_work(self):
         """The next tick's dispatch: the ghost the item was told is the one
         on the start line, whatever the wheel would say now."""
-        ghost = {"id": "fandroid", "assigned_by": "pin"}
+        ghost = {"id": "builder", "assigned_by": "pin"}
         self.ledger(fx.comment(planetickets.comment("app", 501, tp.uid(7), tp.PROJECT, "ACME-7", fx.TICK_RUN, tp.MEMBER, ghost), user=ACTIONS_BOT,
                                at=fx.ago(hours=2)))
         self.mirror()
         (work,) = [a for a in self.plan()["actions"] if a["type"] == "work"]
-        self.assertEqual((work["ghost"]["id"], work["ghost"]["assigned_by"]), ("fandroid", "pin"))
+        self.assertEqual((work["ghost"]["id"], work["ghost"]["assigned_by"]), ("builder", "pin"))
 
 
 class FollowsBack(Base):
     def line(self):
-        return fx.comment(planetickets.comment("app", 501, tp.uid(7), tp.PROJECT, "ACME-7", fx.TICK_RUN, tp.MEMBER, {"id": "fandroid", "assigned_by": "pin"}),
+        return fx.comment(planetickets.comment("app", 501, tp.uid(7), tp.PROJECT, "ACME-7", fx.TICK_RUN, tp.MEMBER, {"id": "builder", "assigned_by": "pin"}),
                           user=ACTIONS_BOT, at=fx.ago(hours=2))
 
     def test_picked_names_the_ghost_and_sets_its_account(self):
         self.ledger(self.line())
         self.mirror()
         (update,) = self.plan(doc=document())["plane_updates"]
-        self.assertTrue(update["text"].startswith("FANDROID picked this up"))
+        self.assertTrue(update["text"].startswith("Builder · Max picked this up"))
         self.assertEqual(update["assignee"], FANDROID)
 
     def test_stuck_or_blocked_goes_back_to_whoever_handed_it_over(self):
@@ -239,7 +247,7 @@ class FollowsBack(Base):
         self.ledger(self.line())
         self.gh.closed_pull_map["app"] = [dict(fx.pull(13, 501), state="closed", merged_at=fx.ago(minutes=5))]
         (merged,) = self.plan(doc=document())["plane_updates"]
-        self.assertEqual((merged["key"], merged["state"]), ("merged/app/13", ""))  # shipping, not done (EXAMPLE-1233)
+        self.assertEqual((merged["key"], merged["state"]), ("merged/app/13", ""))  # shipping, not done
         self.assertNotIn("assignee", merged)
         self.gh.closed_pull_map["app"] = [dict(fx.pull(13, 501), state="closed", merged_at=None)]
         (closed,) = self.plan(doc=document())["plane_updates"]
@@ -270,25 +278,25 @@ class Identity(Base):
                           at=fx.ago(hours=2))
 
     def test_the_items_ghost_writes_its_updates(self):
-        self.ledger(self.line({"id": "fandroid", "assigned_by": "pin"}))
+        self.ledger(self.line({"id": "builder", "assigned_by": "pin"}))
         self.mirror()
         (update,) = self.plan(doc=document())["plane_updates"]
-        self.assertEqual(update["as"], "fandroid")
+        self.assertEqual(update["as"], "builder")
         self.gh.closed_pull_map["app"] = [dict(fx.pull(13, 501), state="closed", merged_at=fx.ago(minutes=5))]
         self.gh.items["app"] = []
         (merged,) = self.plan(doc=document())["plane_updates"]
-        self.assertEqual((merged["key"], merged["as"]), ("merged/app/13", "fandroid"))
+        self.assertEqual((merged["key"], merged["as"]), ("merged/app/13", "builder"))
 
     def test_a_line_from_before_the_field_uses_the_sessions_ghost(self):
         self.ledger(self.line())
         self.mirror()
         self.gh.run_ledger(fx.comment(markers.run_marker("start", "app", 501, fx.EPOCH, "new", 1, "d" * 32, run=fx.TICK_RUN,
-                                                         ghost={"id": "redline", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
+                                                         ghost={"id": "tester", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
         (update,) = self.plan(doc=document())["plane_updates"]
-        self.assertEqual(update["as"], "redline")
+        self.assertEqual(update["as"], "tester")
 
     def test_nothing_says_who_to_a_broker_from_before_or_for_a_refusal(self):
-        self.ledger(self.line({"id": "fandroid", "assigned_by": "pin"}))
+        self.ledger(self.line({"id": "builder", "assigned_by": "pin"}))
         self.mirror()
         (update,) = self.plan(doc=tp.document())["plane_updates"]
         self.assertNotIn("as", update)
@@ -298,27 +306,27 @@ class Identity(Base):
 
     def test_the_pickup_is_written_by_the_ghost_doing_it(self):
         (action,) = self.filed(self.plan(assigned()))
-        self.assertEqual(action["writer"], "fandroid")
+        self.assertEqual(action["writer"], "builder")
         (older,) = self.filed(self.plan(doc=tp.document(tp.item())))
         self.assertEqual(older["writer"], "")
 
 
 class Files(tp.Files):
     def test_the_line_and_the_pickup_carry_the_ghost_and_who_handed_it_over(self):
-        ghost = {"id": "fandroid", "roster": "public", "assigned_by": "pin", "identity_version": "a" * 40}
-        self.actor.run({"actions": [self.action(by_id=tp.MEMBER, ghost=ghost, callsign="FANDROID", how="assignment", assignee=FANDROID)]})
+        ghost = {"id": "builder", "roster": "public", "assigned_by": "pin", "identity_version": "a" * 40}
+        self.actor.run({"actions": [self.action(by_id=tp.MEMBER, ghost=ghost, callsign="Builder · Max", how="assignment", assignee=FANDROID)]})
         comments = [{"body": e[3], "user": {"login": ACTIONS_BOT}, "created_at": markers.iso(NOW)} for e in self.gh.did("comment")]
         (line,) = planetickets.lines(comments, ACTIONS_BOT)
-        self.assertEqual((line["by"], line["ghost"]), (tp.MEMBER, {"id": "fandroid", "assigned_by": "pin"}))
+        self.assertEqual((line["by"], line["ghost"]), (tp.MEMBER, {"id": "builder", "assigned_by": "pin"}))
         (update,) = self.actor.plane_updates
         self.assertEqual(update["assignee"], FANDROID)
-        self.assertTrue(update["text"].startswith("FANDROID picked this up"))
-        self.assertIn("Assigned to FANDROID by nick.", update["text"])
+        self.assertTrue(update["text"].startswith("Builder · Max picked this up"))
+        self.assertIn("Assigned to Builder · Max by nick.", update["text"])
         self.assertNotIn("as", update, "no writer in the action: none in the update")
         self.actor.plane_updates.clear()
         self.gh.log.clear()
-        self.actor.run({"actions": [self.action(issue=31, by_id=tp.MEMBER, ghost=ghost, callsign="FANDROID", how="assignment", writer="fandroid")]})
-        self.assertEqual(self.actor.plane_updates[0]["as"], "fandroid")
+        self.actor.run({"actions": [self.action(issue=31, by_id=tp.MEMBER, ghost=ghost, callsign="Builder · Max", how="assignment", writer="builder")]})
+        self.assertEqual(self.actor.plane_updates[0]["as"], "builder")
 
 
 class Fetch(unittest.TestCase):
@@ -327,7 +335,7 @@ class Fetch(unittest.TestCase):
         with mock.patch.object(tickets_tick.ghosts_mod, "load", lambda root=None: registry()):
             body = tickets_tick.items_request(cfg(), trackers.PLANE, settings)
         self.assertEqual(body["accounts"], settings.ghosts)
-        self.assertEqual(body["start"], ["fandroid", "ghosts"], "never VECTOR, never a ghost that writes no code")
+        self.assertEqual(body["start"], ["builder", "ghosts"], "never VECTOR, never a ghost that writes no code")
         self.assertNotIn("intake", body)
         with mock.patch.object(tickets_tick.ghosts_mod, "load", lambda root=None: registry()):
             self.assertTrue(tickets_tick.items_request(cfg("    proposals: intake\n"), trackers.PLANE, cfg("    proposals: intake\n").plane)["intake"])
@@ -384,7 +392,7 @@ class Proposals(unittest.TestCase):
         gt = self.gt
         self.gh.state_issue("Reviews", 4, [gt.request_line(gt.items(gt.proposal()))])
         self.gh.run_ledger(fx.comment(markers.run_marker("start", "app", 7, fx.EPOCH, "new", 1, "d" * 32, run=fx.TICK_RUN,
-                                                         ghost={"id": "fandroid", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
+                                                         ghost={"id": "builder", "assigned_by": "rotation"}), user=ACTIONS_BOT, at=fx.ago(hours=1)))
         business = gt.TRACKER_BUSINESS + "    proposals: intake\n"
         new = {"schema": 1, "workspace": "acme", "assignment": True, "projects": []}
         (found,) = [a for a in self.plan(business, new)["actions"] if a["type"] == "file_ghost_ticket"]
@@ -393,8 +401,8 @@ class Proposals(unittest.TestCase):
         self.assertNotIn("intake", older["tracked"], "a broker from before it: an item, as before")
         self.assertNotIn("ghost", older["tracked"])
         (item,) = [a for a in self.plan(gt.TRACKER_BUSINESS, new)["actions"] if a["type"] == "file_ghost_ticket"]
-        self.assertEqual((item["tracked"].get("intake"), item["tracked"]["ghost"]), (None, "fandroid"), "an item, made as the ghost")
-        self.assertEqual((found["tracked"]["ghost"], found["who"]["ghost"]), ("fandroid", "fandroid"), "the ghost on the session it came from")
+        self.assertEqual((item["tracked"].get("intake"), item["tracked"]["ghost"]), (None, "builder"), "an item, made as the ghost")
+        self.assertEqual((found["tracked"]["ghost"], found["who"]["ghost"]), ("builder", "builder"), "the ghost on the session it came from")
         (plain,) = [a for a in self.plan(gt.TRACKER_BUSINESS)["actions"] if a["type"] == "file_ghost_ticket"]
         self.assertNotIn("intake", plain["tracked"], "items, the default")
 
@@ -408,16 +416,16 @@ class Proposals(unittest.TestCase):
         self.assertEqual((found["outcome"], found["rule"]), ("never", "duplicate"))
 
     def test_an_intake_item_keeps_the_ghost_in_the_ledger(self):
-        made = trackeritems.item("ghost/9100/author/1", "ACME", "Add a test", "Why.", intake=True, ghost="fandroid")
-        self.assertEqual((made["intake"], made["ghost"]), (True, "fandroid"))
+        made = trackeritems.item("ghost/9100/author/1", "ACME", "Add a test", "Why.", intake=True, ghost="builder")
+        self.assertEqual((made["intake"], made["ghost"]), (True, "builder"))
         (line,) = trackeritems.lines([fx.comment(trackeritems.comment("plane", "ghost", 1001, made, "x"), user=ACTIONS_BOT)], ACTIONS_BOT)
         self.assertEqual(line["item"], made)
-        rich = trackeritems.item("ghost/9100/author/2", "ACME", "Add a test", "Why.", fields={"estimate": "S"}, intake=True, ghost="fandroid")
+        rich = trackeritems.item("ghost/9100/author/2", "ACME", "Add a test", "Why.", fields={"estimate": "S"}, intake=True, ghost="builder")
         (line,) = trackeritems.lines([fx.comment(trackeritems.comment("plane", "ghost", 1001, rich, "x"), user=ACTIONS_BOT)], ACTIONS_BOT)
         self.assertEqual(line["item"], rich, "a line with fields reads back too")
         plain = trackeritems.item("ghost/9100/author/1", "ACME", "Add a test", "Why.")
         self.assertNotIn("intake", plain)
-        self.assertIsNone(trackeritems.item("ghost/9100/author/1", "ACME", "Add a test", "Why.", ghost="FANDROID"))
+        self.assertIsNone(trackeritems.item("ghost/9100/author/1", "ACME", "Add a test", "Why.", ghost="Builder · Max"))
 
 
 if __name__ == "__main__":

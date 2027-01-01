@@ -98,7 +98,10 @@ class FakeStore:
                 return 409, json.dumps({"error": {"code": "conflict", "message": "x"}}).encode()
             status = "duplicate" if key in self.keys else "sent"
             self.keys.setdefault(key, (body, {}))
-            return 200, json.dumps({"schema": 1, "status": status, "message_id": "msg_" + "m" * 26, "number": 1, "state": "queued", "reason": None}).encode()
+            waits = {"delivery": {"when": "next_run", "say": "No ghost is working on GS-9 right now. Your note waits and is handed to its next run "
+                                                             "when it starts (kept for a week)."}} if not message["to"].startswith(("GS-", "ses_")) else {}
+            return 200, json.dumps({"schema": 1, "status": status, "message_id": "msg_" + "m" * 26, "number": 1, "state": "queued", "reason": None,
+                                    **waits}).encode()
         if url.startswith(NOTES):
             return 200, json.dumps({"schema": 1, "message_id": url[len(NOTES):].split("/")[0], "state": "delivered", "status": "applied"}).encode()
         assert url == APPEND, url
@@ -250,7 +253,7 @@ class Grants(SessionCase):
         self.assertEqual(status, 200)
         self.assertEqual(sorted(answer), ["session", "token"])
         session = answer["session"]
-        self.assertEqual(sorted(session), ["anchor", "expires_at", "grant", "url"])
+        self.assertEqual(sorted(session), ["anchor", "expires_at", "grant", "index", "links", "url"])
         self.assertRegex(session["grant"], r"^[A-Za-z0-9_-]{43}$")
         self.assertEqual((session["url"], session["anchor"], session["expires_at"]), (SESSIONS["url"], ANCHOR, NOW + 3600))
         self.assertTrue(self.last()["session"])
@@ -423,6 +426,36 @@ class Asking(SessionCase):
         grant = answer["session"]["grant"]
         self.assertEqual(self.call("POST", "/v1/session/report", grant, {"key": "doctor-1", "text": "New: a lane queues jobs."})[0], 200)
         self.assertEqual(self.store.appended()[-1]["session"], {"anchor": ANCHOR, "kind": "schedule"})
+
+    def test_a_local_scheduled_jobs_grant_is_a_schedules_too(self):
+        """A job on the lab's or the gateway's model (purpose `schedule-local`,
+        the highlights job's) is a scheduled job as much as one on Claude: its
+        schedule's session, and the highlights' route, which only a job's
+        grant may use. Until 2026-12-10 its grant was a task's, and every
+        progress-highlights run was refused with 403 (GS-522)."""
+        settings = config_with()
+        example = settings["businesses"]["example"]
+        example["workflows"] = dict(example["workflows"], **{".github/workflows/schedule.yml": ["schedule", "schedule-local"]})
+        self.settings = broker.parse_config(json.dumps(settings))
+        self.broker.settings = self.settings
+        with open(os.path.join(self.dir.name, "example", "gateway_key"), "w", encoding="ascii") as handle:
+            handle.write("sk-gateway-" + "d" * 32 + "\n")
+        self.broker.ghost_sessions.config = broker.SessionsConfig(SESSIONS["url"], self.ghost_file, SESSIONS["grant_seconds"],
+                                                                  {"example": ("author", "schedule", "schedule-local")})
+        schedule = test_broker.SCHEDULE
+        ticket = self.session_ticket(purpose="schedule-local", workflow_ref=schedule, job_workflow_ref=schedule)
+        status, answer = self.redeem(ticket)
+        self.assertEqual(status, 200, answer)
+        self.assertIn("gateway_key", answer)
+        grant = answer["session"]["grant"]
+        self.assertEqual(self.call("POST", "/v1/session/report", grant, {"key": "local-1", "text": "Highlights written."})[0], 200)
+        self.assertEqual(self.store.appended()[-1]["session"], {"anchor": ANCHOR, "kind": "schedule"})
+        # The highlights' route takes it to the store (a lab without Progress: 404, not the broker's 403).
+        self.store.status = 404
+        status, _said = self.call("POST", "/v1/session/progress", grant, {})
+        self.assertEqual(status, 404)
+        self.assertTrue(self.store.calls[-1]["url"].endswith("/v1/ghost/progress"))
+        self.assertNotIn("for_a_scheduled_job_only", [line.get("reason") for line in self.lines])
 
     def test_bodies_are_held_to_their_keys_and_shapes(self):
         grant = self.grant()
@@ -657,11 +690,26 @@ class Sending(SessionCase):
         self.assertEqual((call["headers"]["Session-Tenant"], call["headers"]["Session-Anchor"], call["headers"]["Authorization"]),
                          ("example", ANCHOR, f"Bearer {GHOST_TOKEN}"))
         sent = json.loads(call["body"])
-        self.assertEqual((sent["key"], sent["to"], sent["expires_in"]), ("run/555.1/ping-1", "GS-214", 3600))
+        self.assertEqual((sent["key"], sent["to"]), ("run/555.1/ping-1", "GS-214"))
+        self.assertNotIn("expires_in", sent, "without one the store decides: a note to a ghost's work waits for its next run")
         self.assertNotIn("anchor", sent, "the session it comes from is the grant's, never the shell's")
         # A retry is the same request; another body on the key is a conflict.
         self.assertEqual(self.call("POST", "/v1/session/send", grant, self.NOTE)[1]["status"], "duplicate")
         self.assertEqual(self.call("POST", "/v1/session/send", grant, {**self.NOTE, "text": "other"})[0], 409)
+
+    def test_the_other_work_by_its_ticket_and_when_its_ghost_reads_it(self):
+        """A ghost names the work it waits on by its ticket or pull request; the store finds the
+        ghost on it, and the answer says when that ghost reads it."""
+        grant = self.grant(run_id="556", run_attempt="1")
+        for n, to in enumerate(("bromigos-org/app#14", "ticket 360", "plane:ticket 360")):
+            status, answer = self.call("POST", "/v1/session/send", grant, {**self.NOTE, "key": f"t{n}", "to": to, "kind": "ask", "expires_in": 7200})
+            self.assertEqual((status, answer["state"], answer["delivery"]["when"]), (200, "queued", "next_run"), answer)
+            self.assertIn("next run", answer["delivery"]["say"])
+        sent = [json.loads(c["body"]) for c in self.store.calls if c["url"] == SEND]
+        self.assertEqual([(s["to"], s["kind"], s["expires_in"]) for s in sent],
+                         [("bromigos-org/app#14", "ask", 7200), ("ticket 360", "ask", 7200), ("plane:ticket 360", "ask", 7200)])
+        for bad in ("app#14", "bromi-360", "ticket 0", "@builder"):
+            self.assertEqual(self.call("POST", "/v1/session/send", grant, {**self.NOTE, "key": "bad", "to": bad})[0], 400, bad)
 
     def test_shapes_limits_and_the_stores_refusals(self):
         grant = self.grant()

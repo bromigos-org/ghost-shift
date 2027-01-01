@@ -17,6 +17,7 @@ import re
 from datetime import timedelta
 
 import overview  # beside this file
+import schedact  # beside this file
 import schedboard  # beside this file
 from agentlib import whenwords  # carried in the image
 
@@ -49,7 +50,7 @@ def front_matter(text: str) -> dict:
         if key == "tools":
             value = [t.strip() for t in value.strip("[]").split(",") if t.strip()]
         elif key == "may_file":
-            value = int(value) if value.isdigit() else 0
+            value = overview.MAY_FILE_ALL if value == "all" else int(value) if value.isdigit() else 0
         elif key == "auto_start":
             value = value == "true"
         out[key] = value
@@ -112,6 +113,8 @@ def listing(pool, tenants: list, now, viewer_tz: str | None, templates: dict | N
             "when": {"file": meta["when"], "words": whenwords.words(parsed, viewer_tz, viewer_tz, now), "structured": whenwords.structured(parsed)},
             "model": {"path": model["path"], "label": model["label"], "cost_words": model["cost_words"], "paid": model["paid"]},
             "reads": schedboard.reads_of(meta), "may_file": meta.get("may_file") or 0,
-            "may_file_words": schedboard.may_file_words(meta), "track": _track(pool, tenants, template_id, now),
+            "may_file_words": schedboard.may_file_words(meta),
+            # What the owner confirms (`confirm: true` when it is added), where a job from it acts by itself.
+            "confirm": schedact.template_acts(meta), "track": _track(pool, tenants, template_id, now),
         })
     return {"schema": 1, "companies": overview.company_rows(tenants), "templates": out}

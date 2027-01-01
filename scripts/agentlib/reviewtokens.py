@@ -26,7 +26,11 @@ def _row(entries: list) -> dict:
     inputs = [e.tokens["input"] for e in measured]
     outputs = [e.tokens.get("output", 0) for e in measured]
     cached = sum(e.tokens.get("cached", 0) for e in measured)
-    return {"reviews": len(entries), "measured": len(measured),
+    sized = [e for e in entries if isinstance(getattr(e, "tokens", None), dict) and e.tokens.get("chars")]
+    chars = [e.tokens["chars"] for e in sized]
+    return {"reviews": len(entries), "measured": len(measured), "sized": len(sized),
+            "chars_median": round(median(chars)) if chars else 0,
+            "prefix_share": round(sum(e.tokens.get("prefix", 0) for e in sized) / sum(chars), 2) if chars else 0.0,
             "input_mean": round(sum(inputs) / len(inputs)) if inputs else 0,
             "input_median": round(median(inputs)) if inputs else 0,
             "output_mean": round(sum(outputs) / len(outputs)) if outputs else 0,
@@ -55,14 +59,16 @@ def report(review_entries: list, now: datetime) -> dict:
 def render(numbers: dict) -> list[str]:
     """The retro's lines for `report`'s numbers; [] when no review of the two
     weeks names its tokens."""
-    if not numbers or not (numbers["this_week"]["measured"] or numbers["last_week"]["measured"]):
+    if not numbers or not any(numbers[week]["measured"] or numbers[week].get("sized") for week in ("this_week", "last_week")):
         return []
 
     def say(label: str, row: dict) -> str:
+        size = (f"; prompts of {row['chars_median']:,} characters at the median, {int(row['prefix_share'] * 100)}% of them a stable prefix "
+                "the cache can hold") if row.get("sized") else ""
         if not row["measured"]:
-            return f"- {label}: {row['reviews']} review(s), none with its tokens on record"
+            return f"- {label}: {row['reviews']} review(s), none with its tokens on record{size}"
         return (f"- {label}: {row['measured']} of {row['reviews']} review(s) measured, {row['input_mean']:,} input tokens on average "
-                f"(median {row['input_median']:,}, {int(row['cached_share'] * 100)}% from the cache), {row['output_mean']:,} output")
+                f"(median {row['input_median']:,}, {int(row['cached_share'] * 100)}% from the cache), {row['output_mean']:,} output{size}")
     lines = [f"Tokens per gate review (the gateway's own counts; the {numbers['days']} days to now against the {numbers['days']} before):",
              say("This week", numbers["this_week"]), say("The week before", numbers["last_week"])]
     if numbers["routed"]["measured"]:

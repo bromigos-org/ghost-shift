@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,7 +15,8 @@ import broker  # noqa: E402
 import linear  # noqa: E402
 import test_broker  # noqa: E402
 from test_broker import LEAD_TOKEN, MEMBER, PLANE_TOKEN, PLANE_URL, PROJECT, FakePlane, claims, sign, stamp, tick_claims  # noqa: E402
-from test_linear import LINEAR_TOKEN, LINEAR_URL, TEAM, FakeLinear  # noqa: E402
+from test_linear import DONE as LINEAR_DONE, GONE as LINEAR_GONE, LINEAR_TOKEN, LINEAR_URL, READY as LINEAR_READY, STATES as LINEAR_STATES, TEAM, TODO as LINEAR_TODO, FakeLinear  # noqa: E402,E501
+from test_linear import stamp as linear_stamp  # noqa: E402
 from test_observe import observe_claims  # noqa: E402
 
 DOING, DONE = test_broker.DOING, test_broker.DONE
@@ -117,7 +119,7 @@ class PlaneSnapshot(Case):
 
     def test_an_unknown_project_is_empty(self):
         document = json.loads(self.ask("/v1/plane/snapshot", {"projects": ["NOPE"], "documents": "Meetings"})[1])
-        self.assertEqual(document["projects"], [{"identifier": "NOPE", "id": None, "items": [], "more": 0}])
+        self.assertEqual(document["projects"], [{"identifier": "NOPE", "id": None, "items": [], "more": 0, "listed_all": True, "closed": [], "closed_more": 0}])
         self.assertEqual(document["documents_note"], "Plane's pages are not read")
 
     def test_the_owners_requests_of_any_state_only_when_asked(self):
@@ -145,6 +147,50 @@ class PlaneSnapshot(Case):
         for body in ({"projects": ["ACME"], "documents": "", "asks": "yes"}, {"projects": ["ACME"], "documents": "", "asks": 1}):
             self.now += 1
             self.assertEqual(self.ask("/v1/plane/snapshot", body)[0], 400, body)
+
+    def test_a_jobs_own_items_of_any_state_only_when_asked(self):
+        """`own`: every item the system made for that schedule's requests (its
+        key `schedule/<id>/...`), done ones too, with its key and when it was
+        made; another job's items and items a person made are not; none when
+        not asked for (GS-301: the UI review follows up its own tickets)."""
+        ours = {"external_source": broker.PLANE_SOURCE}
+        self.fake.items[2].update(external_id="schedule/ui-review/4701/1", created_at=stamp(self.now - 20 * 86400), updated_at=stamp(self.now - 5), **ours)
+        self.fake.items[1].update(external_id="schedule/ui-review/4688/2", created_at=stamp(self.now - 16 * 86400), **ours)
+        self.fake.items[0].update(external_id="schedule/ui-scout/4700/1", **ours)
+        self.fake.items[3].update(external_id="schedule/ui-review/4702/1", external_source="someone-else")
+        self.assertNotIn("own", json.loads(self.snapshot()[1]), "not asked, not read")
+        self.now += 1
+        status, payload = self.ask("/v1/plane/snapshot", {"projects": ["ACME"], "documents": "", "own": "ui-review"})
+        self.assertEqual(status, 200, self.lines[-1])
+        document = json.loads(payload)
+        self.assertEqual([(i["ref"], i["group"], i["key"]) for i in document["own"]],
+                         [("ACME-9", "completed", "schedule/ui-review/4701/1"), ("ACME-8", "unstarted", "schedule/ui-review/4688/2")])
+        self.assertEqual(document["own_more"], 0)
+        self.assertEqual((document["own"][0]["title"], document["own"][0]["url"], document["own"][0]["created_at"]),
+                         ("Done already", "https://plane.example/acme/browse/ACME-9/", stamp(self.now - 1 - 20 * 86400)))
+        self.assertNotIn("ACME-9", [i["ref"] for i in document["projects"][0]["items"]], "the open items are as before")
+        line = [entry for entry in self.lines if entry.get("event") == "plane_snapshot"][-1]
+        self.assertEqual(line["own"], 2)
+        self.assertNotIn("Done already", json.dumps(self.lines), "the log has counts, never the words")
+        self.assertEqual({method for method, *_ in self.fake.calls}, {"GET"})
+        for own in ("UI review", "../x", 1, True, "a" * 60):
+            self.now += 1
+            self.assertEqual(self.ask("/v1/plane/snapshot", {"projects": ["ACME"], "documents": "", "own": own})[0], 400, own)
+
+    def test_the_items_closed_in_the_window(self):
+        done = self.fake.items[2]
+        done.update(completed_at=stamp(self.now - 2 * 86400), updated_at=stamp(self.now - 3600))
+        document = json.loads(self.snapshot()[1])
+        [project] = document["projects"]
+        [item] = project["closed"]
+        self.assertEqual((item["ref"], item["state"], item["group"], item["closed_at"]), ("ACME-9", "Done", "completed", stamp(self.now - 2 * 86400)))
+        self.assertEqual(item["labels"], ["ghost-ready"])
+        self.assertNotIn("text", item)
+        self.assertEqual((project["closed_more"], project["listed_all"]), (0, True))
+        self.assertEqual(document["bounds"]["closed_days"], broker.SNAPSHOT_CLOSED_DAYS)
+        done.update(completed_at=stamp(self.now - 40 * 86400))
+        self.broker.plane._cache.clear()
+        self.assertEqual(json.loads(self.snapshot()[1])["projects"][0]["closed"], [], "closed before the window")
 
     def test_owner_quote(self):
         self.assertEqual(broker.owner_quote('Why:  the owner, 2026-12-02, looking at the board: "what can we do to not get stuck" and more'),
@@ -176,6 +222,8 @@ class OpenLinear(FakeLinear):
                              assignee={"name": "Nick", "displayName": "nick"} if issue["number"] == 7 else None)
                 nodes.append(shown)
             return {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+        if operation == "GhostClosed":
+            return {"issues": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
         if operation == "GhostDocuments":
             assert variables["project"] == "Founders meetings"
             return {"documents": {"nodes": [{"id": "77777777-7777-4777-8777-777777777777", "title": "Founders call 2026-11-29",
@@ -222,6 +270,111 @@ class LinearSnapshot(Case):
         self.fake.url_key = "someone-else"
         self.assertEqual(self.ask("/v1/linear/snapshot", {"projects": ["ENG"], "documents": ""})[0], 502)
         self.assertNotIn("GhostOpen", {c[0] for c in self.fake.calls})
+
+
+class ManyLinear(FakeLinear):
+    """A team with many issues, served page by page as Linear does: `first`
+    at a time, `after` a cursor, closed ones (archived too) only by their
+    completedAt or canceledAt after `since`."""
+
+    def __init__(self, now, open_count, closed_days):
+        super().__init__(now)
+        self.now = now
+        self.issues = []
+        for number in range(1, open_count + 1):
+            self.issues.append(self.issue(f"55555555-5555-4555-8555-{number:012d}", number, f"Open {number}", "Something to do.", LINEAR_TODO,
+                                          [LINEAR_READY], created=now - 90 * 86400, updated=now - number * 60))
+        for offset, days in enumerate(closed_days):
+            number = 5000 + offset
+            issue = self.issue(f"66666666-6666-4666-8666-{number:012d}", number, f"Closed {number}",
+                               f"Done.\n\nFor the system\\: key meeting/2026\\-11\\-29/L{offset:04d}", LINEAR_DONE if offset % 2 == 0 else LINEAR_GONE,
+                               [LINEAR_READY], created=now - 90 * 86400, updated=now - days * 86400)
+            issue["closed_at"] = now - days * 86400
+            self.issues.append(issue)
+        self.pages = []
+
+    def answer(self, operation, variables):
+        if operation not in ("GhostOpen", "GhostClosed"):
+            return super().answer(operation, variables)
+        size = 50 if operation == "GhostOpen" else 100
+        if operation == "GhostOpen":
+            wanted = [i for i in self.issues if LINEAR_STATES[i["state"]][1] not in ("completed", "canceled")]
+        else:
+            since = datetime.fromisoformat(variables["since"].replace("Z", "+00:00")).timestamp()
+            wanted = [i for i in self.issues if i.get("closed_at") is not None and i["closed_at"] > since]
+        wanted.sort(key=lambda i: i["updatedAt"], reverse=True)
+        start = int(variables["after"] or 0)
+        self.pages.append((operation, start))
+        nodes = []
+        for issue in wanted[start:start + size]:
+            shown = self.shown(issue)
+            kind = LINEAR_STATES[issue["state"]][1]
+            shown.update(identifier=f"ENG-{issue['number']}", url=f"https://linear.app/acme/issue/ENG-{issue['number']}/x", assignee=None,
+                         completedAt=linear_stamp(issue["closed_at"]) if kind == "completed" else None,
+                         canceledAt=linear_stamp(issue["closed_at"]) if kind == "canceled" else None)
+            nodes.append(shown)
+        more = start + size < len(wanted)
+        return {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": str(start + size) if more else None}}}
+
+
+class LinearSnapshotWhole(Case):
+    """2026-12-11: NORTHWIND's snapshot left out 99 open issues (it stopped at
+    150) and held no closed one, so a wrap-up re-proposed what was done."""
+
+    def desk(self, open_count, closed_days=()):
+        linear_dir = os.path.join(self.dir.name, "linear")
+        os.makedirs(os.path.join(linear_dir, "example"), exist_ok=True)
+        with open(os.path.join(linear_dir, "example", linear.LINEAR_TOKEN_FILE), "w", encoding="ascii") as handle:
+            handle.write(LINEAR_TOKEN + "\n")
+        self.fake = ManyLinear(self.now, open_count, closed_days)
+        sites = linear.parse_linear_config(json.dumps({"businesses": {"example": {"url": LINEAR_URL, "workspace": "acme"}}}), {"example", "empty"})
+        self.broker.linear = linear.LinearDesk(sites, linear_dir, send=self.fake, clock=lambda: self.now, monotonic=lambda: self.mono)
+
+    def snapshot(self):
+        status, payload = self.ask("/v1/linear/snapshot", {"projects": ["ENG"], "documents": ""})
+        self.assertEqual(status, 200, self.lines[-1])
+        return json.loads(payload)
+
+    def test_every_open_issue_past_five_pages(self):
+        self.desk(349)
+        [team] = self.snapshot()["projects"]
+        self.assertEqual(len(team["items"]), 349, "every open issue, past 150 and past five pages of 50")
+        self.assertEqual((team["more"], team["listed_all"]), (0, True))
+        self.assertEqual([i["ref"] for i in team["items"][:2]], ["ENG-1", "ENG-2"], "the most recently changed first")
+        self.assertGreaterEqual(len([p for p in self.fake.pages if p[0] == "GhostOpen"]), 7)
+
+    def test_past_the_bound_it_is_counted_and_stated(self):
+        self.desk(460)
+        document = self.snapshot()
+        [team] = document["projects"]
+        self.assertEqual((len(team["items"]), team["more"], team["listed_all"]), (linear.SNAPSHOT_ITEMS, 460 - linear.SNAPSHOT_ITEMS, True))
+        self.assertEqual(linear.SNAPSHOT_ITEMS, broker.MAX_SNAPSHOT_ITEMS)
+        self.assertEqual(document["bounds"], {"open_items": 400, "closed_items": 300, "closed_days": 30,
+                                              "closed_since": broker._utc(self.now - 30 * 86400), "text_chars": 1500})
+
+    def test_a_team_past_the_pages_read_says_so(self):
+        self.desk(linear.SNAPSHOT_PAGES * 50 + 1)
+        [team] = self.snapshot()["projects"]
+        self.assertFalse(team["listed_all"])
+
+    def test_the_issues_closed_in_the_window_with_state_closed_at_labels_and_key(self):
+        self.desk(3, closed_days=[1, 2, 29, 31, 45])
+        [team] = self.snapshot()["projects"]
+        self.assertEqual([i["ref"] for i in team["items"]], ["ENG-1", "ENG-2", "ENG-3"], "the open ones stay apart")
+        self.assertEqual([i["ref"] for i in team["closed"]], ["ENG-5000", "ENG-5001", "ENG-5002"], "the newest closed first; none before the window")
+        done, gone = team["closed"][0], team["closed"][1]
+        self.assertEqual((done["state"], done["group"], gone["state"], gone["group"]), ("Done", "completed", "Canceled", "cancelled"))
+        self.assertEqual(done["closed_at"], linear_stamp(self.now - 86400))
+        self.assertEqual(done["labels"], ["ghost-ready"])
+        self.assertEqual(done["key"], "meeting/2026-11-29/L0000", "the system's key, Linear's escapes undone")
+        self.assertNotIn("text", done, "no description for a closed one")
+        self.assertIsNone(team["items"][0]["closed_at"])
+        self.assertEqual(team["closed_more"], 0)
+
+    def test_closed_ones_past_their_bound_are_counted(self):
+        self.desk(1, closed_days=[1] * (linear.SNAPSHOT_CLOSED_ITEMS + 7))
+        [team] = self.snapshot()["projects"]
+        self.assertEqual((len(team["closed"]), team["closed_more"]), (linear.SNAPSHOT_CLOSED_ITEMS, 7))
 
 
 if __name__ == "__main__":

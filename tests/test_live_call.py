@@ -15,7 +15,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 import unittest
 import urllib.error
@@ -29,6 +28,7 @@ import deskd  # noqa: E402
 import livecall  # noqa: E402
 import test_desk  # noqa: E402,F401  (the desk's path, as its tests set it)
 import test_ghost_tickets as tg  # noqa: E402
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 # A founders' call, as heard: (seconds into the call, who, what).
 CALL = [
@@ -130,7 +130,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         # No desk's dash thread outlives its test.
         self.addCleanup(deskd.close_all)
-        self.home = tempfile.mkdtemp()
+        self.home = mkdtemp()
         os.makedirs(os.path.join(self.home, "calls"))
         with open(os.path.join(self.home, "calls", "call.json"), "w") as handle:
             json.dump({"date": "2026-11-30", "repo": "org/agents", "issue": 12, "business": "Example", "records": [], "earlier": []}, handle)
@@ -241,7 +241,7 @@ class TheCall(Case):
         # Every prompt counted and fenced; no line older than two minutes before the new ones.
         for body in self.model.bodies:
             self.assertEqual(body["model"], "hive")
-            self.assertTrue(body["no-log"])
+            self.assertEqual((body["user"], "no-log" in body), ("desk-call", False))
             self.assertIn("~~~~", body["messages"][1]["content"])
         # Measured.
         summary = self.live.summary()
@@ -444,6 +444,37 @@ class InTheMeet(Case):
             self.assertTrue(self.desk.handle("ticket", {"ticket": tg.proposal()})["ok"], "an ordinary ask by a matched speaker still goes")
 
 
+    def test_what_the_voice_hears_while_held_never_reaches_the_brain(self):
+        import types
+        captured = {}
+
+        class Voice:
+            def __init__(self, media, voice, env, heard, mute):
+                captured["heard"] = heard
+
+            def start(self):
+                pass
+
+        with mock.patch.dict(sys.modules, {"voice": types.SimpleNamespace(Voice=Voice)}), \
+                mock.patch.object(deskd, "show_url", return_value={"ok": True}):
+            meet, _sent = self.meet()
+            meet.settings.eagerness = "eager"
+            meet.start_voice()
+            meet.participants(["You", "Nick", "Pat Visitor"])
+            said = time.time()
+            captured["heard"]("the offer is two million", False, said)
+            captured["heard"]("vector write down the two million", True, said)
+            self.assertEqual((meet.heard, meet.since_said, meet.take()), ([], 0, []), "held: not kept as the call's recent words either")
+            # They leave. Speech to text answers late for words said while they were there: still not kept.
+            meet.participants(["You", "Nick"])
+            captured["heard"]("so two million it is", True, said)
+            self.assertEqual((meet.heard, meet.take()), ([], []))
+            captured["heard"]("vector what is next", True, time.time())
+        [turn] = meet.take()
+        self.assertIn("what is next", turn["text"])
+        self.assertNotIn("two million", turn["text"] + meet.recent())
+        self.assertNotIn("two million", json.dumps(self.transcript.snapshot()))
+
     def test_what_the_voice_hears_goes_in_only_while_captions_are_off(self):
         import types
         from agentlib import desk as desklib
@@ -542,7 +573,7 @@ class WhatCanGoWrong(Case):
 class TheGatewayKey(unittest.TestCase):
     def test_kept_in_a_file_for_the_desk_only(self):
         import account_token
-        temp = tempfile.mkdtemp()
+        temp = mkdtemp()
         key = "sk-gateway-" + "e" * 32
         with mock.patch.object(account_token.brokerclient, "mask") as masked:
             path = account_token.keep_desk_gateway_key({"token": "t" * 40, "gateway_key": key}, temp)

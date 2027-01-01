@@ -19,6 +19,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -336,6 +337,13 @@ class Issues(Case):
             handle.write(key + "\n")
         self.assertEqual(self.redeem(self.ticket("author-gpt", run_id="666001")), (200, {"gateway_key": key}))
         self.assertEqual(self.redeem(self.ticket("author", run_id="666002")), (200, {"token": ACCOUNT_ONE}), "Claude's purpose is unchanged")
+        # ticket 1542: with a scout key on file, a Claude run gets that key beside its token, never the gateway key above.
+        scout = "sk-scout-" + "f" * 32
+        with open(os.path.join(self.dir.name, "example", "scout_key"), "w", encoding="ascii") as handle:
+            handle.write(scout + "\n")
+        self.assertEqual(self.redeem(self.ticket("author", run_id="666003")), (200, {"token": ACCOUNT_ONE, "scout_key": scout}))
+        self.assertTrue(self.last()["scout"])
+        self.assertEqual(self.redeem(self.ticket("author-gpt", run_id="666004")), (200, {"gateway_key": key}), "only a Claude run gets it")
         self.assertNotIn(key, json.dumps(self.lines))
 
     def test_a_ghost_run_on_the_lab_model_redeems_to_the_gateway_key(self):
@@ -376,6 +384,33 @@ class Issues(Case):
         self.refused(sign(claims(run_id="666005")), "wrong_purpose", purpose="review-gate")
         self.assertNotIn(reviews, json.dumps(self.lines))
         self.assertNotIn(schedules, json.dumps(self.lines))
+
+    def test_the_bench_redeems_to_the_lab_only_scout_key_never_a_plan_s_key(self):
+        """agents docs/bench.md: bench.yml's `bench` ticket redeems to the
+        business's scout key (the lab's own models, no subscription), never
+        its gateway_key (which can reach a plan) or a Claude token; an entry
+        without one is refused with the reason said."""
+        bench = f"{REPO}/.github/workflows/bench.yml@refs/heads/main"
+        where = {"job_workflow_ref": bench, "workflow_ref": bench}
+        settings = dict(CONFIG, businesses=dict(CONFIG["businesses"], example=dict(
+            CONFIG["businesses"]["example"], workflows=dict(CONFIG["businesses"]["example"]["workflows"],
+                                                            **{".github/workflows/bench.yml": ["bench"]}))))
+        self.settings = broker.parse_config(json.dumps(settings))
+        self.broker = broker.Broker(settings=self.settings, accounts_dir=self.dir.name, jwks=self.broker.jwks, clock=lambda: self.now,
+                                    log=lambda **f: self.lines.append(f))
+        plans, scout = "sk-gateway-" + "e" * 32, "sk-scout-" + "f" * 32
+        with open(os.path.join(self.dir.name, "example", "gateway_key"), "w", encoding="ascii") as handle:
+            handle.write(plans + "\n")
+        # No scout_key yet: no ticket, and the answer says why.
+        self.assertEqual(self.ask(sign(claims(run_id="666011", **where)), "bench"), (404, {"error": "no_scout_key"}))
+        with open(os.path.join(self.dir.name, "example", "scout_key"), "w", encoding="ascii") as handle:
+            handle.write(scout + "\n")
+        self.assertEqual(self.redeem(self.ticket("bench", run_id="666012", **where)), (200, {"gateway_key": scout}))
+        # Only where the configuration lists it: never from another workflow.
+        self.refused(sign(claims(run_id="666013")), "wrong_purpose", purpose="bench")
+        self.refused(sign(claims(run_id="666014", job_workflow_ref=REVIEW, workflow_ref=REVIEW)), "wrong_purpose", purpose="bench")
+        self.assertNotIn(scout, json.dumps(self.lines))
+        self.assertNotIn(plans, json.dumps(self.lines))
 
     def test_a_schedules_ticket_carries_the_businesss_reddit_app_when_it_has_one(self):
         ids = {"reddit_client_id": "abcDEF12345", "reddit_client_secret": "s3cret-value-" + "x" * 16}
@@ -1047,7 +1082,7 @@ class Http(Case):
         self.assertEqual(self.source.calls, 0)
 
     def test_how_the_previous_process_stopped(self):
-        """EXAMPLE-650: the restart's cause, from the mark the process before
+        """ticket 650: the restart's cause, from the mark the process before
         left in the state directory."""
         with tempfile.TemporaryDirectory() as folder:
             self.assertEqual(broker.read_previous_stop(folder), "first", "no mark: a new state directory")
@@ -1115,8 +1150,8 @@ class Http(Case):
         self.assertEqual(self.call("POST", "/v1/redeem", {"Authorization": f"Bearer {ticket}"})[:2], (200, {"token": ACCOUNT_ONE}))
 
     def test_an_oversized_or_chunked_body_is_refused(self):
-        for route in ("/v1/ticket", "/v1/redeem"):
-            self.assertEqual(self.call("POST", route, body=b"x" * (broker.MAX_BODY_BYTES + 1))[0], 413)
+        for route, most in (("/v1/ticket", broker.MAX_TICKET_REQUEST_BYTES), ("/v1/redeem", broker.MAX_BODY_BYTES)):
+            self.assertEqual(self.call("POST", route, body=b"x" * (most + 1))[0], 413)
             self.assertEqual(self.call("POST", route, {"Content-Length": "999999999"})[0], 413)
             self.assertEqual(self.call("POST", route, {"Transfer-Encoding": "chunked"})[0], 400)
             self.assertEqual(self.call("POST", route, {"Content-Length": "-1"})[0], 400)
@@ -1486,8 +1521,8 @@ class LeavesAFeed(Case):
         self.assertEqual(self.feeds()[0]["feed"], json.loads(nested(limit)))
 
     def test_a_feed_that_is_too_large_is_refused(self):
-        # EXAMPLE-1243: 1 MiB, the tick's whole file (feed.FILE_FEED_BYTES) with room; 256 KiB until 3 Dec 2026.
-        self.assertEqual(broker.MAX_FEED_BYTES, 1048576)
+        # 4 MiB, the tick's whole file (feed.FILE_FEED_BYTES) with room; 256 KiB until 3 Dec 2026, 1 MiB until 24 Dec.
+        self.assertEqual(broker.MAX_FEED_BYTES, 4194304)
         self.assertLessEqual(broker.MAX_FEED_BYTES, broker.MAX_LEDGER_BYTES, "no more than the main listener takes on another route")
         self.assertGreater(broker.MAX_FEED_BYTES, 65536, "an issue body's worth fits")
         fits = json.dumps({"schema": 1, "pad": "x" * (broker.MAX_FEED_BYTES - 30)}).encode()
@@ -1497,7 +1532,8 @@ class LeavesAFeed(Case):
         self.assertEqual(self.leave(sign(tick_claims()), fits)[0], 200)
         # The listener lets a body this large through for this route only.
         self.assertEqual(self.broker.body_limit("POST", "/v1/feed"), broker.MAX_FEED_BYTES)
-        for method, target in (("POST", "/v1/ticket"), ("POST", "/v1/redeem"), ("GET", "/v1/feed"), ("PUT", "/v1/feed"), ("POST", "/v1/feed/"), ("POST", "/v1/feed?x=1"),
+        self.assertEqual(self.broker.body_limit("POST", "/v1/ticket"), broker.MAX_TICKET_REQUEST_BYTES)
+        for method, target in (("POST", "/v1/redeem"), ("GET", "/v1/feed"), ("PUT", "/v1/feed"), ("POST", "/v1/feed/"), ("POST", "/v1/feed?x=1"),
                                ("POST", "/healthz")):
             self.assertEqual(self.broker.body_limit(method, target), broker.MAX_BODY_BYTES, f"{method} {target}")
 
@@ -1798,8 +1834,8 @@ class FeedHttp(Case):
         self.assertEqual(self.call(self.port, "POST", "/v1/feed", headers, length=999999999)[0], 413)
         self.assertEqual(self.call(self.port, "POST", "/v1/feed", {**headers, "Transfer-Encoding": "chunked"})[0], 400)
         # The other routes keep their small limit.
-        for route in ("/v1/ticket", "/v1/redeem", "/v1/feed/", "/v1/feed?x=1"):
-            self.assertEqual(self.call(self.port, "POST", route, body=b"x" * (broker.MAX_BODY_BYTES + 1))[0], 413, route)
+        for route, most in (("/v1/ticket", broker.MAX_TICKET_REQUEST_BYTES), *((r, broker.MAX_BODY_BYTES) for r in ("/v1/redeem", "/v1/feed/", "/v1/feed?x=1"))):
+            self.assertEqual(self.call(self.port, "POST", route, body=b"x" * (most + 1))[0], 413, route)
         self.assertEqual(self.call(self.port, "PUT", "/v1/feed", body=b"x" * (broker.MAX_BODY_BYTES + 1))[0], 413)
         # A feed far larger than that limit, and under its own, is taken whole.
         large = json.dumps({"schema": 1, "pad": "x" * 200000}).encode()
@@ -1811,7 +1847,7 @@ class FeedHttp(Case):
         self.assertEqual(self.call(self.port, "POST", "/v1/feed", body=large)[0], 403)
 
     def test_a_feed_of_600_kb_goes_through_whole(self):
-        """EXAMPLE-1243: a tick's feed of 248,720 bytes was near the old
+        """ticket 1243: a tick's feed of 248,720 bytes was near the old
         256 KiB, and the lead's queues widen. One of 600 KB, in entries as a
         feed has them, is taken through the socket and served whole on the
         readers' port; /healthz says what is taken."""
@@ -1958,6 +1994,13 @@ class LeadPortRequests(LeadCase):
         self.assertEqual(self.send(lead_request(business="empty"), token=OTHER_LEAD_TOKEN), (200, {"status": "queued"}))
         self.assertEqual(self.waiting(), [], "the example business's tick gets none of the other's")
 
+    def test_a_request_on_one_reading_is_taken_as_it_is(self):
+        """`one-reading` (docs/lead.md, "One reading is not two"): taken and
+        handed to the tick unchanged; the tick never reads it as agreement."""
+        request = lead_request(agreement="one-reading")
+        self.assertEqual(self.send(request), (200, {"status": "queued"}))
+        self.assertEqual(self.waiting(), [request])
+
     def test_a_rotated_token_works_on_the_next_request(self):
         self.lead_token("example", OTHER_LEAD_TOKEN)
         self.refused_lead(self.send(), "unknown_token")
@@ -2002,6 +2045,7 @@ class LeadPortRequests(LeadCase):
             "control character": json.dumps(lead_request(body="a\u0000b")).encode(),
             "quote too long": json.dumps(lead_request(source={"quote": "x" * 501})).encode(),
             "agreement unknown": json.dumps(lead_request(agreement="mostly")).encode(),
+            "agreement near agreed": json.dumps(lead_request(agreement="Agreed")).encode(),
             "time not UTC": json.dumps(lead_request(decided_at="2027-01-15T07:59:00+01:00")).encode(),
         }
         for why, body in bad.items():
@@ -2052,9 +2096,46 @@ class LeadPortRequests(LeadCase):
     def test_the_queue_is_bounded(self):
         for n in range(broker.MAX_LEAD_PENDING):
             self.assertEqual(self.send(lead_request(request_id=f"{n:032x}"))[0], 200)
-        self.assertEqual(self.send(lead_request(request_id="f" * 32)), (429, {"error": "too many requests"}))
-        self.assertEqual(self.last_lead()["reason"], "too_many_pending")
-        self.assertEqual(len(self.waiting()), broker.MAX_LEAD_SERVED, "the tick gets the oldest few at a time")
+        self.assertEqual(self.send(lead_request(request_id="f" * 32)), (429, {"error": "too many requests", "reason": "queue_full"}))
+        self.assertEqual((self.last_lead()["decision"], self.last_lead()["reason"]), ("full", "too_many_pending"))
+        with unittest.mock.patch.object(broker, "MAX_LEAD_SEEN", broker.MAX_LEAD_PENDING):
+            self.assertEqual(self.send(lead_request(request_id="e" * 32))[1]["reason"], "ids_full", "the ids it remembers, not the queue")
+            self.assertEqual(self.last_lead()["reason"], "too_many_remembered")
+        self.assertEqual(len(self.waiting()), broker.MAX_LEAD_PENDING, "the tick gets all of them")
+
+    def withdraw(self, ids, token=LEAD_TOKEN, body=None):
+        return self.lead("POST", "/v1/lead/withdraw", body if body is not None else json.dumps({"schema": 1, "request_ids": ids}).encode(), token)
+
+    def test_a_lead_takes_its_own_waiting_requests_back(self):
+        """One ask filed again at every restart filled the sandbox's queue on
+        2026-12-17: the lead takes the repeats back and the queue has room."""
+        with patch.object(broker, "MAX_LEAD_PENDING", 150):
+            for n in range(150):
+                self.send(lead_request(request_id=f"{n:032x}"))
+            self.assertEqual(self.send(lead_request(request_id="f" * 32))[0], 429)
+        self.assertEqual(self.withdraw([f"{n:032x}" for n in range(1, 150)] + ["e" * 32]), (200, {"withdrawn": 149}))
+        self.assertEqual((self.last_lead()["decision"], self.last_lead()["asked"], self.last_lead()["count"]), ("withdrawn", 150, 149))
+        self.assertEqual([r["request_id"] for r in self.waiting()], [f"{0:032x}"])
+        self.assertEqual(self.outcomes()["results"], [], "no outcome: the lead asked for none")
+        self.assertEqual(self.send(lead_request(request_id="f" * 32))[0], 200)
+        self.assertEqual(self.send(lead_request(request_id=f"{1:032x}")), (200, {"status": "known"}), "one taken back does not come back")
+
+    def test_a_lead_takes_back_nothing_of_another_businesss(self):
+        self.broker.lead.add("other", "b" * 32, "{}", self.now)
+        self.assertEqual(self.withdraw(["b" * 32]), (200, {"withdrawn": 0}))
+        self.assertIn("b" * 32, self.broker.lead._pending["other"])
+        self.refused_lead(self.withdraw(["b" * 32], token="wrong-" + "w" * 40), "unknown_token")
+
+    def test_what_is_not_a_withdrawal_is_refused(self):
+        self.send()
+        for body in (b"", b"[]", b"{}", json.dumps({"schema": 1, "request_ids": []}).encode(), json.dumps({"schema": 1, "request_ids": ["a"]}).encode(),
+                     json.dumps({"schema": 2, "request_ids": ["a" * 32]}).encode(), json.dumps({"schema": 1, "request_ids": "a" * 32}).encode(),
+                     json.dumps({"schema": 1, "request_ids": ["a" * 32], "business": "other"}).encode(),
+                     json.dumps({"schema": 1, "request_ids": ["a" * 32] * (broker.MAX_LEAD_WITHDRAWN + 1)}).encode()):
+            self.refused_lead(self.withdraw([], body=body), "not_a_withdrawal", (400, {"error": "bad request"}))
+        self.assertEqual(self.lead("GET", "/v1/lead/withdraw")[0], 405)
+        self.assertEqual(len(self.waiting()), 1)
+        self.assertEqual(self.port.body_limit("POST", "/v1/lead/withdraw"), broker.MAX_LEAD_REQUEST_BYTES)
 
     def test_a_request_nobody_decides_expires_and_the_lead_is_told(self):
         self.send()
@@ -2062,6 +2143,12 @@ class LeadPortRequests(LeadCase):
         self.assertEqual(json.loads(self.broker.lead.pending("example", self.now))["requests"], [])
         (result,) = self.outcomes()["results"]
         self.assertEqual((result["request_id"], result["outcome"], result["rule"]), ("a" * 32, "expired", "not-decided-in-time"))
+        # The tick is told too (`expired`), for a day, so a request never vanishes unseen (the shift doctor's `unfiled_tickets`).
+        (gone,) = json.loads(self.broker.lead.pending("example", self.now))["expired"]
+        self.assertEqual((gone["request_id"], gone["kind"], gone["title"]), ("a" * 32, "fix", "Fix the parser on empty input"))
+        self.assertRegex(gone["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.now += broker.LEAD_EXPIRED_SECONDS + 1
+        self.assertNotIn("expired", json.loads(self.broker.lead.pending("example", self.now)), "a day on, no longer said")
 
     def test_what_is_kept_carries_no_markup_characters(self):
         self.send()
@@ -2157,6 +2244,73 @@ class LeadPortReads(LeadCase):
         self.assertEqual(self.outcomes(since=2)["results"], [])
         for query in ("?since=", "?since=-1", "?since=x", "?after=1", "?since=1&since=2"):
             self.assertEqual(self.lead("GET", "/v1/lead/results" + query), (400, {"error": "bad request"}), query)
+
+    def test_a_waiting_question_hears_an_outcome_at_once(self):
+        # GS-332: the broker holds the lead's question until the
+        # tick reports an outcome, instead of the lead asking every 5 seconds.
+        self.send()
+        answers = []
+        began = time.monotonic()
+        asking = threading.Thread(target=lambda: answers.append(self.lead("GET", "/v1/lead/results?since=0&wait=240")))
+        asking.start()
+        time.sleep(0.2)
+        self.assertTrue(asking.is_alive(), "with nothing to tell, the question is held")
+        self.report([lead_result()])
+        asking.join(5)
+        self.assertFalse(asking.is_alive())
+        self.assertLess(time.monotonic() - began, 1.5, "the outcome reaches the lead within a second of the tick's report")
+        status, payload = answers[0]
+        self.assertEqual(status, 200)
+        self.assertEqual([(r["seq"], r["outcome"]) for r in json.loads(payload)["results"]], [(1, "start")])
+        held = [line for line in self.lines if line.get("event") == "lead" and line.get("route") == "/v1/lead/results"][-1]
+        self.assertEqual((held["decision"], held["wait"]), ("served", 240))
+
+    def test_a_waiting_question_with_an_outcome_kept_answers_at_once(self):
+        self.send()
+        self.report([lead_result()])
+        began = time.monotonic()
+        self.assertEqual([r["seq"] for r in self.outcomes_waiting(0, 240)["results"]], [1])
+        self.assertLess(time.monotonic() - began, 0.5)
+
+    def test_a_waiting_question_ends_at_its_wait_with_nothing(self):
+        began = time.monotonic()
+        self.assertEqual(self.outcomes_waiting(0, 1), {"schema": 1, "results": [], "next": 0})
+        self.assertGreaterEqual(time.monotonic() - began, 0.9)
+
+    def test_a_stopping_broker_answers_the_held_question_now(self):
+        answers = []
+        asking = threading.Thread(target=lambda: answers.append(self.lead("GET", "/v1/lead/results?since=0&wait=240")))
+        asking.start()
+        time.sleep(0.2)
+        began = time.monotonic()
+        self.broker.lead.close()
+        asking.join(5)
+        self.assertLess(time.monotonic() - began, 1.0, "the drain at shutdown is not held up by a lead's question")
+        self.assertEqual(json.loads(answers[0][1]), {"schema": 1, "results": [], "next": 0})
+        began = time.monotonic()
+        self.outcomes_waiting(0, 240)
+        self.assertLess(time.monotonic() - began, 0.5, "after the close, no question waits")
+
+    def test_a_request_that_waits_too_long_expires_while_the_question_is_held(self):
+        queue = broker.LeadQueue()
+        queue.add("example", "a" * 32, "{}", 1000.0)
+        clock = iter([1000.0 + broker.LEAD_PENDING_SECONDS + 1] * 5)
+        ticks = iter([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        old = broker.LEAD_RESULTS_RECHECK_SECONDS
+        broker.LEAD_RESULTS_RECHECK_SECONDS = 0.01
+        self.addCleanup(setattr, broker, "LEAD_RESULTS_RECHECK_SECONDS", old)
+        answer = json.loads(queue.results("example", 0, 1000.0, wait=240, clock=lambda: next(clock), monotonic=lambda: next(ticks)))
+        self.assertEqual([(r["request_id"], r["outcome"]) for r in answer["results"]], [("a" * 32, "expired")])
+
+    def test_the_wait_is_bounded_and_needs_since(self):
+        for query in ("?wait=5", "?since=0&wait=", "?since=0&wait=241", "?since=0&wait=05", "?since=0&wait=5&wait=6", "?wait=5&since=0"):
+            self.assertEqual(self.lead("GET", "/v1/lead/results" + query), (400, {"error": "bad request"}), query)
+        self.assertEqual(self.outcomes_waiting(0, 0), {"schema": 1, "results": [], "next": 0}, "wait=0 answers at once")
+
+    def outcomes_waiting(self, since, wait):
+        status, payload = self.lead("GET", f"/v1/lead/results?since={since}&wait={wait}")
+        self.assertEqual(status, 200)
+        return json.loads(payload)
 
     def test_the_lead_reads_its_own_businesss_feed_only(self):
         self.leave(sign(tick_claims()))
@@ -2292,7 +2446,7 @@ class LeadTickRoutes(LeadCase):
     def test_the_answer_to_the_tick_stays_under_what_it_reads(self):
         queue = broker.LeadQueue()
         big = json.dumps({"x": "y" * (broker.MAX_LEAD_REQUEST_BYTES - 100)})
-        for n in range(broker.MAX_LEAD_SERVED):
+        for n in range(30):
             self.assertEqual(queue.add("example", f"{n:032x}", big.replace("y", "z", 1) if n else big, self.now + n), "queued")
         with patch.object(broker, "MAX_LEAD_SERVED_BYTES", 100 * 1024):
             payload = queue.pending("example", self.now + 100)
@@ -2425,12 +2579,24 @@ class FakePlane(plane_routes.Plane151):
                 # makeplane/plane 1.5.1: with both, the one item, or 404.
                 found = [i for i in self.items if (i.get("external_id"), i.get("external_source")) == (query["external_id"][0], query["external_source"][0])]
                 return (200, json.dumps(found[0]).encode()) if found else (404, b'{"error": "Issue does not exist"}')
-            # Without both, Plane ignores `external_id`: the list, whatever it says.
-            return page([{"description_html": self.descriptions.get(i["id"], ""), **i} for i in self.items])
+            # Without both, Plane ignores `external_id`: the list, whatever it says
+            # (an item marked `_old` is past the pages a scan reads).
+            return page([{"description_html": self.descriptions.get(i["id"], ""), **{k: v for k, v in i.items() if k != "_old"}}
+                         for i in self.items if not i.get("_old")])
+        if route.startswith("work-items/ACME-") and method == "GET":
+            # Plane's route for an identifier and number: any item of the project, however old.
+            number = route[len("work-items/ACME-"):].strip("/")
+            found = [i for i in self.items if str(i["sequence_id"]) == number]
+            if found:
+                return 200, json.dumps({"project": PROJECT, **{k: v for k, v in found[0].items() if k != "_old"}}).encode()
+            return 404, b'{"error": "Issue does not exist"}'
+        if route == f"projects/{PROJECT}/intake-issues/" and method == "GET":
+            return page([])
         for item in self.items:
             base = f"projects/{PROJECT}/work-items/{item['id']}/"
             if route == base and method == "GET":
-                return 200, json.dumps({"id": item["id"], "description_html": self.descriptions.get(item["id"], ""), "labels": item.get("labels", [])}).encode()
+                return 200, json.dumps({"id": item["id"], "description_html": self.descriptions.get(item["id"], ""), "labels": item.get("labels", []),
+                                        **{k: item[k] for k in ("external_source", "external_id") if k in item}}).encode()
             if route == base and method == "PATCH":
                 sent = json.loads(body)
                 if "state" in sent:
@@ -2447,7 +2613,15 @@ class FakePlane(plane_routes.Plane151):
                 if sent["external_id"] in self.comments:
                     return 409, b'{"error": "exists"}'
                 self.comments[sent["external_id"]] = sent
-                return 201, b"{}"
+                sent["_id"] = f"{len(self.calls):08x}-0000-4000-8000-000000000000"
+                return 201, json.dumps({"id": sent["_id"]}).encode()
+            if route.startswith(base + "comments/") and method == "DELETE":
+                wanted = route[len(base + "comments/"):].strip("/")
+                for external, sent in list(self.comments.items()):
+                    if sent.get("_id") == wanted:
+                        del self.comments[external]
+                        return 204, b""
+                return 404, b'{"error": "not found"}'
             if route == base + "links/":
                 sent = json.loads(body)
                 held = self.links.setdefault(item["id"], [])
@@ -2516,6 +2690,23 @@ class PlaneItems(PlaneCase):
         line = self.last_plane("plane_items")
         self.assertEqual((line["decision"], line["business"], line["items"], line["workflow"]), ("served", "example", 2, TICK))
 
+    def test_a_ready_item_carries_its_creation_key_with_no_other_list_asked_for(self):
+        """What the tick finds the ticket before it by (scripts/agentlib/beforework.py): only fields the list asks Plane for come back."""
+        self.fake.items[0].update(external_id="unstick/app/12", external_source="ghosts")
+
+        def asked(method, url, *rest, **more):
+            answer = self.fake(method, url, *rest, **more)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if "/work-items/?" in url and "fields" in query and answer[0] == 200:
+                keep = set(query["fields"][0].split(","))
+                found = json.loads(answer[1])
+                found["results"] = [{k: v for k, v in row.items() if k in keep} for row in found["results"]]
+                return (200, json.dumps(found).encode(), *answer[2:])
+            return answer
+        self.broker.plane._send = asked
+        first, second = self.document()["projects"][0]["items"]
+        self.assertEqual((first["key"], second["key"]), ("unstick/app/12", None))
+
     def test_who_wrote_the_description(self):
         # The creator, and every member an activity shows editing the
         # description, each once with their workspace role (docs/plane.md).
@@ -2536,6 +2727,22 @@ class PlaneItems(PlaneCase):
         self.fake.items[0]["created_by"] = None
         self.broker.plane._ready_items.clear()  # Plane moves `updated_at` with such an edit
         self.assertIsNone(self.document()["projects"][0]["items"][0]["written_by"])
+
+    def test_a_writer_that_is_no_person_is_said_to_be_one(self):
+        """The tick takes an item for VECTOR's own only when a bot's account alone wrote it (planner.py `systems_words`)."""
+        plain = self.broker.plane._send
+
+        def asked(method, url, *rest, **more):
+            answer = plain(method, url, *rest, **more)
+            if "/members/" in url and answer[0] == 200:
+                return (200, json.dumps([dict(m, email="bot_ghosts_acme@bots.invalid") if m["id"] == GUEST else m for m in json.loads(answer[1])]).encode(), *answer[2:])
+            return answer
+        self.broker.plane._send = asked
+        self.fake.items[0]["created_by"] = GUEST
+        self.assertEqual([(w["id"], w.get("bot")) for w in self.document()["projects"][0]["items"][0]["written_by"]], [(GUEST, True)])
+        self.fake.items[0]["created_by"] = MEMBER
+        self.broker.plane._ready_items.clear()
+        self.assertEqual([(w["id"], "bot" in w) for w in self.document()["projects"][0]["items"][0]["written_by"]], [(MEMBER, False)])
 
     def test_the_answer_escapes_what_could_end_a_block(self):
         status, payload = self.items()
@@ -2768,6 +2975,54 @@ class PlaneUpdates(PlaneCase):
         self.assertNotIn(ITEM_A, self.fake.states, "a state the founder changed by hand stays")
         self.assertNotIn(ITEM_A, self.fake.links)
 
+    def test_a_state_that_failed_after_a_new_comment_lands_on_the_next_send(self):
+        """2026-12-14: an update whose comment Plane took but whose state (or
+        lane) change failed was 409 `present` on every later send, and its
+        state and lane were never tried again: a close that half landed kept
+        its card open, labelled for the owner, for good. Now the new comment
+        is taken back when the rest fails, so the next send is a new one."""
+        self.fake.fail[f"projects/{PROJECT}/work-items/{ITEM_A}/"] = 500
+        # Only the PATCH fails: the comment's own route is longer.
+        real = self.fake.__call__
+
+        def send(method, url, headers, body, timeout):
+            route = url.split("/workspaces/acme/", 1)[-1].split("?", 1)[0]
+            if method == "PATCH" and route == f"projects/{PROJECT}/work-items/{ITEM_A}/" and self.fake.fail.get(route):
+                self.fake.calls.append((method, url, dict(headers), body))
+                return self.fake.fail[route], b'{"error": "nope"}'
+            saved = dict(self.fake.fail)
+            self.fake.fail.clear()
+            try:
+                return real(method, url, headers, body, timeout)
+            finally:
+                self.fake.fail.update(saved)
+        self.broker.plane = broker.PlaneDesk(self.broker.plane.sites, self.plane_dir, send=send, clock=lambda: self.now, monotonic=lambda: self.mono)
+        update = plane_update(state="group:completed", lane="none")
+        first = self.update([update])[1]["results"][0]
+        self.assertEqual((first["result"], first["state"]), ("failed", "failed_500"), first)
+        self.assertNotIn(f"{ITEM_A}/picked/app/12", self.fake.comments, "the comment is taken back: the update did not land")
+        self.assertNotIn(ITEM_A, self.fake.states)
+        del self.fake.fail[f"projects/{PROJECT}/work-items/{ITEM_A}/"]
+        again = self.update([update])[1]["results"][0]
+        self.assertEqual((again["result"], again["state"]), ("posted", "ok"), again)
+        self.assertEqual(self.fake.states[ITEM_A], DONE, "the close lands on the next send")
+        self.assertIn(f"{ITEM_A}/picked/app/12", self.fake.comments)
+        # Landed: the same update again is `present`, and changes nothing.
+        self.assertEqual(self.update([update])[1]["results"][0]["result"], "present")
+
+    def test_an_item_by_a_ref_older_than_the_scanned_pages_is_found(self):
+        """2026-12-14: `ref:ticket 48`, `ref:ticket 331`, `ref:ticket 1364`...
+        each `no_item_for_key`: the broker found a ref only among the newest
+        thousand work items, so a card's close or a done item's update on an
+        older one was reported once and dropped. Plane's own route for an
+        identifier and number finds any."""
+        self.fake.items[0]["_old"] = True
+        status, answer = self.update([plane_update(project="ACME", item="ref:ACME-7", key="choice/cho_" + "c" * 26, state="group:completed", lane="none")])
+        self.assertEqual((status, answer["results"][0]["result"], answer["results"][0]["state"]), (200, "posted", "ok"), answer)
+        self.assertEqual(self.fake.states[ITEM_A], DONE)
+        self.assertEqual(self.update([plane_update(project="ACME", item="ref:ACME-404", key="choice/cho_" + "d" * 26)])[1]["results"][0]["why"],
+                         "no_item_for_key", "a number Plane does not have is still not found")
+
     def test_a_delivered_update_costs_no_call_the_next_time(self):
         self.update([plane_update()])
         before = len(self.fake.calls)
@@ -2876,8 +3131,8 @@ class FakeStore:
         self.status, self.fail, self.calls = status, fail, []
         self.answer = answer if answer is not None else json.dumps({"schema": 1, "receipts": [{"status": "appended", "seq": 2}]}).encode()
 
-    def __call__(self, url, headers, body, timeout):
-        self.calls.append({"url": url, "headers": dict(headers), "body": body, "timeout": timeout})
+    def __call__(self, url, headers, body, timeout, method="POST"):
+        self.calls.append({"url": url, "headers": dict(headers), "body": body, "timeout": timeout, "method": method})
         if self.fail:
             raise broker.SessionsError(self.fail)
         return self.status, self.answer
@@ -2908,6 +3163,50 @@ class SessionsRelay(Case):
     def last_line(self) -> dict:
         return [line for line in self.lines if line.get("event") == "sessions_events"][-1]
 
+    def test_whether_the_ticks_reach_the_store_is_noted(self):
+        """docs/events.md, "A store that takes no tick": the relay notes a
+        batch the store could not take, and the tick's marker once it did."""
+        from unittest import mock
+        seen = broker.TicksStored(clock=lambda: 5000.0)
+        marker = json.dumps({"schema": 1, "events": [session_event(source={"adapter": "wakes", "key": "wakes/tick/123"})]}, separators=(",", ":")).encode()
+        with mock.patch.object(broker, "TICKS_STORED", seen):
+            for store_side in (FakeStore(status=503, answer=b"{}"), FakeStore(fail="timeout")):
+                self.broker.sessions = broker.SessionsRelay(self.URL, self.token_file, store_side)
+                self.assertEqual(self.relay()[0], 503)
+            self.assertEqual(seen.read("example"), {"last": 5000.0, "run": None, "failing": 5000.0, "failed": 5000.0, "batches": 2})
+            self.broker.sessions = broker.SessionsRelay(self.URL, self.token_file, self.store_side)
+            self.assertEqual(self.relay()[0], 200)
+            self.assertEqual(seen.read("example")["batches"], 2, "a batch that got through is not a whole tick")
+            self.assertEqual(self.relay(body=marker)[0], 200)
+            self.assertEqual(seen.read("example"), {"last": 5000.0, "run": "123", "failing": None, "failed": None, "batches": 0})
+            self.assertEqual(self.relay(token="not-a-token")[0], 403)
+            self.assertEqual(seen.read("example")["batches"], 0, "a request that is refused here says nothing about the store")
+
+    def test_whether_the_starts_reach_the_store_is_noted(self):
+        """docs/shift-doctor.md, `session_starts`: the newest start the store took, the newest planned tick it was told of, and what the
+        tick left out. A start the store refused, a review's, and a tick that planned nothing count for nothing."""
+        from unittest import mock
+        seen = broker.StartsSeen(clock=lambda: 1_797_000_000.0)
+        event = lambda kind, at, key, **payload: session_event(type=kind, occurred_at=at, source={"adapter": "wakes", "key": key}, payload=payload)  # noqa: E731
+        batch = [event("attempt.started", "2026-12-25T10:00:00Z", "1/1", workflow="work"), event("attempt.started", "2026-12-25T10:30:00Z", "1/2", workflow="review"),
+                 event("attempt.started", "2026-12-25T10:40:00Z", "1/3", workflow="work"),
+                 event("fleet.tick", "2026-12-25T10:20:00Z", "wakes/tick/7/fleet", ready=4), event("fleet.tick", "2026-12-25T10:50:00Z", "wakes/tick/8/fleet", ok=False)]
+        self.store_side.answer = json.dumps({"receipts": [{"status": s} for s in ("appended", "appended", "refused", "duplicate", "appended")]}).encode()
+        send = lambda said: self.broker.handle("POST", "/v1/sessions/events", {"authorization": f"Bearer {sign(tick_claims())}",  # noqa: E731
+                                               **({"session-left-out": said} if said else {})}, "192.0.2.40", json.dumps({"schema": 1, "events": batch}).encode())
+        with mock.patch.object(broker, "STARTS_SEEN", seen):
+            self.assertIsNone(seen.observed("example")["told_to"])
+            self.assertEqual(send(None)[0], 200)
+            self.assertEqual({k: seen.observed("example")[k] for k in ("told_to", "start_at", "left_out")},
+                             {"told_to": "2026-12-25T10:20:00Z", "start_at": "2026-12-25T10:00:00Z", "left_out": None})
+            self.assertEqual(send("12 no_key=10 no_session=2")[0], 200)
+            self.assertEqual({k: seen.observed("example")["left_out"][k] for k in ("lines", "why")}, {"lines": 12, "why": {"no_key": 10, "no_session": 2}})
+            for said in ("12 <b>", "-1", "12 no_key=x", "0 " + "a=1 " * 9):
+                self.assertEqual(send(said)[0], 200, "words it does not know stop no batch")
+            self.assertEqual(seen.observed("example")["left_out"]["lines"], 12)
+            self.assertIsNone(seen.observed("another")["start_at"], "each business its own")
+        self.assertNotIn("session-left-out", {k.lower() for call in self.store_side.calls for k in call["headers"]}, "it is the broker's to know, not the store's")
+
     def test_which_parked_questions_are_settled(self):
         """docs/how-it-works.md, "A parked run": the tick asks which of its
         ghosts' questions were settled lately, through the relay, for its
@@ -2920,7 +3219,9 @@ class SessionsRelay(Case):
         self.assertEqual((call["url"], json.loads(call["body"]), call["headers"]["Session-Tenant"]),
                          ("http://session-store.session-store:8091/v1/questions/state", {"days": 15}, "example"))
         self.assertEqual([line.get("questions") for line in self.lines if line.get("event") == "sessions_questions"][-1], 1)
-        for bad in ({"days": 0}, {"days": 16}, {"days": "15"}, {"days": True}, {"days": 3, "x": 1}, {"request_ids": ["Q-4"]}):
+        self.broker.handle("POST", "/v1/sessions/questions", {"authorization": f"Bearer {sign(tick_claims())}"}, "x", json.dumps({"days": 15, "open": True}).encode())
+        self.assertEqual(json.loads(self.store_side.calls[-1]["body"]), {"days": 15, "open": True}, "those still open too")
+        for bad in ({"days": 0}, {"days": 16}, {"days": "15"}, {"days": True}, {"days": 3, "x": 1}, {"days": 3, "open": False}, {"open": True}, {"request_ids": ["Q-4"]}):
             self.assertEqual(self.broker.handle("POST", "/v1/sessions/questions", {"authorization": f"Bearer {sign(tick_claims())}"}, "x",
                                                 json.dumps(bad).encode())[0], 400, bad)
         self.assertEqual(self.broker.handle("POST", "/v1/sessions/questions", {}, "x", json.dumps({"days": 15}).encode())[0], 403)
@@ -2957,6 +3258,32 @@ class SessionsRelay(Case):
                                                 json.dumps(bad).encode())[0], 400, bad)
         self.assertIn(self.broker.handle("POST", "/v1/sessions/choices", {}, "x", b"{}")[0], (401, 403), "the tick's identity only")
 
+    def test_what_vector_asked_and_what_came_of_it(self):
+        """docs/sessions.md, "VECTOR's rounds": the tick reads the open asks
+        and answers each through the relay, by its identity, for its business."""
+        ask = "vra_" + "a" * 24
+        post = lambda path, body, token=None: self.broker.handle("POST", path, {"authorization": f"Bearer {token or sign(tick_claims())}"},  # noqa: E731
+                                                                 "192.0.2.40", json.dumps(body).encode())
+        self.store_side.answer = json.dumps({"schema": 1, "asks": [{"id": ask, "move": "start", "ref": "ACME-3"}]}).encode()
+        status, answer = post("/v1/sessions/asks", {})
+        self.assertEqual((status, answer["asks"][0]["ref"]), (200, "ACME-3"))
+        call = self.store_side.calls[-1]
+        self.assertEqual((call["url"], call["body"], call["method"], call["headers"]["Session-Tenant"]),
+                         ("http://session-store.session-store:8091/v1/vector/asks", None, "GET", "example"))
+        self.store_side.answer = json.dumps({"schema": 1, "status": "done"}).encode()
+        said = {"id": ask, "result": "done", "line": "A ghost has started on it."}
+        self.assertEqual(post("/v1/sessions/asks/done", said), (200, {"schema": 1, "status": "done"}))
+        call = self.store_side.calls[-1]
+        self.assertEqual((call["url"].rsplit("8091", 1)[1], json.loads(call["body"])), (f"/v1/vector/asks/{ask}/done", {"schema": 1, "result": "done", "line": said["line"]}))
+        self.assertNotIn("started", json.dumps([line for line in self.lines if str(line.get("event", "")).startswith("sessions_ask")]), "never a line in the log")
+        calls = len(self.store_side.calls)
+        for path, bad in (("/v1/sessions/asks", {"x": 1}), *(("/v1/sessions/asks/done", b) for b in (
+                {}, dict(said, id="../x"), dict(said, result="maybe"), dict(said, line=" "), dict(said, line="x" * 301), dict(said, extra=1)))):
+            self.assertEqual(post(path, bad)[0], 400, bad)
+        self.assertEqual(post("/v1/sessions/asks", {}, sign(sessions_claims()))[0], 403, "the tick's to read, not the session store's run")
+        self.assertEqual(self.broker.handle("GET", "/v1/sessions/asks", {"authorization": f"Bearer {sign(tick_claims())}"}, "x")[0], 405)
+        self.assertEqual(len(self.store_side.calls), calls)
+
     def test_which_ledger_lines_the_store_holds(self):
         """docs/sessions.md, "Held lines": the tick asks which of its ledger
         lines the store holds, through the relay, by its identity, for its
@@ -2972,7 +3299,13 @@ class SessionsRelay(Case):
         line = [x for x in self.lines if x.get("event") == "sessions_held"][-1]
         self.assertEqual((line["decision"], line["asked"], line["held"]), ("relayed", 3, 1))
         self.assertNotIn("7001", json.dumps(line), "never a key in the log")
-        for bad in ({"adapter": "feed", "keys": []}, {"keys": []}, {"adapter": "gh-ledger", "keys": ["../x"]}, {"adapter": "gh-ledger", "keys": [1]},
+        # A day's notice: the tick sends each kind once a day (2026-12-12, `same_key_other_content`).
+        notice = {"adapter": "keeper", "keys": ["keeper/notice/watch_starts/2026-12-12"]}
+        self.assertEqual(self.broker.handle("POST", "/v1/sessions/held", {"authorization": f"Bearer {sign(tick_claims())}"}, "192.0.2.40",
+                                            json.dumps(notice).encode())[0], 200)
+        self.assertEqual(json.loads(self.store_side.calls[-1]["body"]), notice)
+        for bad in ({"adapter": "keeper", "keys": ["keeper/ABC#1/2/" + "a" * 64]}, {"adapter": "keeper", "keys": ["keeper/notice/watch_starts/today"]},
+                    {"adapter": "feed", "keys": []}, {"keys": []}, {"adapter": "gh-ledger", "keys": ["../x"]}, {"adapter": "gh-ledger", "keys": [1]},
                     {"adapter": "gh-ledger", "keys": ["1/2"] * (broker.MAX_HELD_KEYS + 1)}, {"adapter": "gh-ledger", "keys": [], "x": 1}):
             self.assertEqual(self.broker.handle("POST", "/v1/sessions/held", {"authorization": f"Bearer {sign(tick_claims())}"}, "x",
                                                 json.dumps(bad).encode())[0], 400, str(bad)[:60])
@@ -3073,6 +3406,16 @@ class SessionsRelay(Case):
         self.assertEqual(self.relay(body=b"x" * (broker.MAX_SESSIONS_BYTES + 1)), (413, {"error": "body too large"}))
         self.assertEqual(self.broker.body_limit("POST", "/v1/sessions/events"), broker.MAX_SESSIONS_BYTES)
         self.assertEqual(self.store_side.calls, [])
+
+    def test_a_persons_landing_is_never_told_by_the_tick(self):
+        """That line is the merge queue's pod's alone (queuepod.py): refused with all that came beside it, by its key or its kind."""
+        notice = {"type": "keeper.notice", "source": {"adapter": "keeper", "key": "keeper/notice/tick_keeper/2026-12-22"}, "payload": {"kind": "tick_keeper", "line": "x"}}
+        for change in ({"source": {"adapter": "keeper", "key": "keeper/notice/person_landed/2026-12-22/" + "a" * 40}}, {"payload": {"kind": "person_landed"}},
+                       {"payload": {"kind": "tick_keeper", "line": "Landed on a person\u02bcs  App\u0001rove, Dec 22 20:26 PST"}}):
+            self.assertEqual(self.relay(body=json.dumps({"schema": 1, "events": [session_event(), {**notice, **change}]}).encode()), (403, {"error": "forbidden"}))
+            self.assertEqual(self.last_line()["reason"], "the_merge_queues_alone")
+        self.assertEqual(self.store_side.calls, [])
+        self.assertEqual(self.relay(body=json.dumps({"schema": 1, "events": [notice]}).encode())[0], 200, "its own notices go on")
 
     def test_the_stores_answers(self):
         conflict = json.dumps({"schema": 1, "receipts": [{"status": "conflict"}]}).encode()

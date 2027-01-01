@@ -210,6 +210,22 @@ def entry(id_: str, group: str, name: str, provider: str, state: str, **more) ->
     return row
 
 
+def _held_words(admin, business: str, connection: str, words: str) -> str:
+    """A connection's words, led by its held tools (tooldefs.py): a listed
+    tool whose definition changed is never called until a person reviews it."""
+    defs = getattr(admin, "tooldefs", None)
+    if defs is None:
+        return words
+    try:
+        held = defs.summary(business, connection)["held"]
+    except Exception:  # noqa: BLE001 - the catalogue never fails on a record
+        return words
+    if not held:
+        return words
+    shown = ", ".join(held[:4]) + (f" and {len(held) - 4} more" if len(held) > 4 else "")
+    return (f"Held until reviewed, its definition changed: {shown}. " + words)[:300]
+
+
 def _state_of(item: dict | None, now: float) -> str:
     """The state of a credential from the broker's own book (credentials.py
     `describe`): missing, refused since its last good use, expiring soon, or
@@ -236,6 +252,8 @@ def _from_item(item: dict | None, now: float) -> dict:
 
 FLEET_QUIET_SECONDS = 30 * 60      # a tick every ten minutes: three missed and more is quiet
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_REPO_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
+MAX_REVIEW_WAITS = 20
 
 
 def fleet_row(broker, business: str, facts: dict, now: float) -> dict:
@@ -251,6 +269,13 @@ def fleet_row(broker, business: str, facts: dict, now: float) -> dict:
     fleet.update(enabled=feed.get("enabled") is True, heard_at=_iso(at),
                  driver=feed.get("driver") if feed.get("driver") in ("heartbeat", "schedule", "event") else None,
                  engine=engine if isinstance(engine, str) and _SHA_RE.fullmatch(engine) else None)
+    # Reviews waiting for their reviewers' plan to reset (the feed's `review_waits`):
+    # only when there are any, so a store from before the key still takes the row.
+    waits = [{"repo": w["repo"], "issue": w["issue"], "until": w["until"]} for w in feed.get("review_waits") or []
+             if isinstance(w, dict) and isinstance(w.get("repo"), str) and _REPO_RE.fullmatch(w["repo"]) and isinstance(w.get("issue"), int)
+             and not isinstance(w.get("issue"), bool) and w["issue"] > 0 and isinstance(w.get("until"), str) and _MOMENT_RE.fullmatch(w["until"])]
+    if waits:
+        fleet["review_waits"] = waits[:MAX_REVIEW_WAITS]
     quiet = now - at > FLEET_QUIET_SECONDS
     state = "on" if fleet["enabled"] and not quiet else "off"
     if not fleet["enabled"]:
@@ -270,12 +295,24 @@ MAIL_NEEDS = ("A founder signs in again with mail: `bromigos connect google --co
               "further account), allowing every permission, and says whose mail is customers'.")
 
 
-def mail_rows(google, business: str, items: dict, now: float, cred_dir: str) -> list:
+def _sending(mail, business: str, account: str) -> tuple:
+    """(outward, words) for a mailbox's send switch (docs/mail.md, "Sending")."""
+    setting = mail.send_setting(business, account) if mail is not None and hasattr(mail, "send_setting") else {"mode": "drafts"}
+    if setting["mode"] == "ask":
+        return True, "sending: each send waits for a founder's Send"
+    if setting["mode"] == "auto":
+        rules = " and ".join(r.replace("_", " ") for r in setting.get("auto", []))
+        return True, f"sending: by itself for {rules} (at most {setting.get('per_day')} a day), else a founder's Send"
+    return False, "drafts only, never sends (a founder's `bromigos mail switch` sets ask or auto)"
+
+
+def mail_rows(google, business: str, items: dict, now: float, cred_dir: str, mail=None) -> list:
     """The mailbox rows (docs/connections.md, "Mail"): one per Google account
     whose sign-in Google says included mail (`mail` for the default account,
     `mail.<name>` for another), from the scopes of the token the desk last
     minted for it (google_desk.py `mail_connected`), never from a stored
-    field. Sending is off: the code has no act that sends. With no mailbox
+    field. Sending is the founder's switch per mailbox (`mail` desk's
+    `send_setting`): `outward` when it is ask or auto. With no mailbox
     connected, one `mail` row says so, or that it is not known yet. Each row
     has exactly the keys of every other (`entry`): the store's allowlist
     refuses a new one."""
@@ -297,9 +334,10 @@ def mail_rows(google, business: str, items: dict, now: float, cred_dir: str) -> 
         as_whom = _small_file(os.path.join(folder, "account"), _EMAIL_RE) if cred_dir else None
         connected_at = _small_file(os.path.join(folder, "connected_at"), _MOMENT_RE) if cred_dir else None
         marked = hasattr(google, "mail_marking") and google.mail_marking(business, account) is not None
+        outward, sending = _sending(mail, business, account)
         rows.append(entry("mail" if default else f"mail.{account}", "mail", "Email" if default else f"Email ({account})", "google", state,
-                          connect="oauth", may=["read", "act"], outward=False, as_whom=as_whom, customer_data="marked" if marked else "not_marked",
-                          detail=f"Email ({as_whom or account}): connected, read and organise; sending off."
+                          connect="oauth", may=["read", "act"], outward=outward, as_whom=as_whom, customer_data="marked" if marked else "not_marked",
+                          detail=f"Email ({as_whom or account}): connected, read, organise and draft; {sending}."
                                  + ("" if marked else " Not read until a founder says whose mail is customers'."),
                           needs=None if state == "connected" and marked else
                           ("A founder signs in again with mail, saying whose mail is customers'." if state == "connected" else
@@ -317,6 +355,18 @@ def mail_rows(google, business: str, items: dict, now: float, cred_dir: str) -> 
 
 
 # ------------------------------------------------------------------ the catalogue
+
+def _named(words: str, names: list, most: int = 300) -> str:
+    """`words`, then the names themselves (the capability card's, docs/
+    capabilities.md), as many as fit in a row's detail; "and N more" for the rest."""
+    out = words
+    for number, name in enumerate(names):
+        piece = (": " if number == 0 else ", ") + name
+        if len(out) + len(piece) + len(f", and {len(names) - number - 1} more.") > most:
+            return out + (f", and {len(names) - number} more." if number else ".")
+        out += piece
+    return out + "."
+
 
 def catalogue(broker, business: str, config: dict | None = None) -> list:
     """Every connection the business has or can have, with its true state.
@@ -364,7 +414,25 @@ def catalogue(broker, business: str, config: dict | None = None) -> list:
                               needs=None if state == "connected" else ("A founder presses Connect and signs in with the business's Google account."
                                                                        if default else f"A founder signs in again as this account ({account}), or removes it."),
                               **dict(_from_item(item, now), since=connected_at)))
-    rows += mail_rows(google if site is not None else None, business, items, now, cred_dir)
+    rows += mail_rows(google if site is not None else None, business, items, now, cred_dir, getattr(broker, "mail", None))
+    # VECTOR's seat's sign-in with no password (seat_sso.py; docs/agent-seat-sso.md): a row when the
+    # business has a seat. Its certificate's SHA-256 lets `bromigos desk sso` check Google holds the lab's.
+    seat_sso = getattr(broker, "seat_sso", None)
+    seat = seat_sso.seat(business) if seat_sso is not None else (getattr(site, "seat", "") if site is not None else "")
+    if seat:
+        info = seat_sso.info(business) if seat_sso is not None else {"sso": False, "why": "not_set_up"}
+        item = items.get("seat_sso")
+        state = (_state_of(item, now) if item is not None else "connected") if info.get("sso") else "not_connected"
+        rows.append(entry("seat_sso", "workspace", "VECTOR's seat: sign-in with no password", "google", state, connect="lab", may=["act"],
+                          as_whom=seat,
+                          detail=(f"The lab signs {seat} in to Google by itself (single sign-on, {info.get('sign_in_url')}); certificate "
+                                  f"SHA-256 {info['certificate_sha256'][:16]}." if info.get("sso") else
+                                  f"The lab's sign-in key is made; certificate SHA-256 {info['certificate_sha256'][:16]}." if info.get("certificate_sha256")
+                                  else None),
+                          needs=None if info.get("sso") else
+                          ("The lab makes the sign-in key (`bromigos company setup " + business + "`), then a founder sets up Google and records "
+                           "its profile: `bromigos desk sso --company " + business + "`."),
+                          **_from_item(item, now)))
 
     # -- the tracker
     plane = items.get("plane")
@@ -431,19 +499,36 @@ def catalogue(broker, business: str, config: dict | None = None) -> list:
         rows.append(entry("admin", "tools", "Admin system", "mcp", _state_of(item, now), connect="token",
                           may=["read"] + (["write"] if admin_site.propose is not None else []), host=_host(admin_site.mcp_url),
                           queries=len(admin_site.queries),
-                          detail=f"Reads {len(admin_site.queries)} of the business's own numbers" +
-                                 (" and proposes rules for a person to approve." if admin_site.propose is not None else "."),
+                          detail=_held_words(admin, business, "", _named(f"Reads {len(admin_site.queries)} of the business's own numbers"
+                                             + (" and proposes rules for a person to approve" if admin_site.propose is not None else ""),
+                                             [q.name for q in admin_site.queries])),
                           **_from_item(item, now)))
         for connection, spec in sorted(admin_site.connections.items()):
+            if spec.auth == "google":
+                # A Google Analytics property (docs/admin.md, "Google Analytics"): no credential of its own; the
+                # company's Google Cloud identity reads it, once the property lists its service account as a Viewer.
+                reports = [q.name for q in admin_site.queries if q.connection == connection]
+                ready = getattr(admin, "google_token", None) is not None and business in getattr(getattr(broker, "gcp", None), "sites", {})
+                rows.append(entry(f"tool.{connection}", "tools", f"Google Analytics: {connection}", "google", "connected" if ready else "not_connected",
+                                  connect="lab", may=["read"],
+                                  detail=f"Property {spec.property}, read-only, {len(reports)} named report(s), rows of fewer than 3 people dropped.",
+                                  needs=None if ready else (f"The lab connects the company's Google Cloud (`bromigos connect gcloud --company {business}`), "
+                                                            "then a founder adds its service account as a Viewer of the property.")))
+                continue
             names = ("token",) if spec.auth == "token" else ("client_id", "client_secret")
             present = admin.credentials(business, connection, names) is not None
             acts = [a for a in (admin_site.acts.acts.values() if admin_site.acts is not None else []) if a.connection == connection]
+            # Read, write and act (docs/tools.md, "Read, write and act"): what its listed tools are.
+            classes = {"read"} if any(q.connection == connection for q in admin_site.queries) or not acts else set()
+            classes |= {getattr(a, "kind", "write") for a in acts}
             rows.append(entry(f"tool.{connection}", "tools", f"Product tool: {connection}", "mcp" if not spec.api_url else "http",
                               "connected" if present else "not_connected", connect="token",
-                              may=(["read"] if not acts else ["act"]), outward=any(a.outward for a in acts), acts=len(acts),
+                              may=[c for c in ("read", "write", "act") if c in classes], outward=any(a.outward for a in acts), acts=len(acts),
                               host=_host(spec.mcp_url or spec.api_url or admin_site.mcp_url),
-                              detail=(f"{len(acts)} act(s) the agents may make through it; its switch is "
-                                      f"{admin_site.acts.connection_switch(connection)}." if acts else "A second client of the business's own system.")))
+                              detail=_held_words(admin, business, connection,
+                                                 _named(f"{len(acts)} act(s) the agents may make through it; its switch is "
+                                                        f"{admin_site.acts.connection_switch(connection)}", [a.name for a in acts])
+                                                 if acts else "A second client of the business's own system.")))
     else:
         rows.append(entry("tools", "tools", "The business's own tools", "mcp", "not_connected", connect="token", may=["read", "act"],
                           detail="The business's product, over MCP or the API its command-line tool calls.",
@@ -484,6 +569,20 @@ def catalogue(broker, business: str, config: dict | None = None) -> list:
                               "on" if total.get("switch") == "on" else "off", connect="settings", budget=budget,
                               detail=f"{total.get('spent')} of {total.get('budget')} {total['unit']} this {total['period']}; "
                                      f"this connection's switch is {total.get('connection_switch', 'on')}."))
+
+    # -- the lab forge's ticket writes for moved repositories (forgewrites.py): off when the broker's
+    # state file could not be read at its start. A `refused` code row, so the store makes it the
+    # company's must-see alert on its own channel: the shift doctor's ticket about it would itself
+    # be a forge write, which answers `no_state` meanwhile.
+    done = getattr(broker, "forge_done", None)
+    forge = getattr(getattr(broker, "egress", None), "forge", None)
+    if done is not None and forge is not None and forge.on(business) and done.blind():
+        until = datetime.fromtimestamp(done.blind_until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append(entry("forge.tickets", "code", "Lab forge ticket writes", "forgejo", "refused", may=["write"],
+                          refused_reason="state_unreadable",
+                          detail=f"Off until {until}: the broker could not read its state file at its start, so no moved repository's "
+                                 "ticket is written (each write answers no_state). Read the file it set aside, then restart the broker.",
+                          needs="A restart of the broker that reads a readable state file."))
 
     # -- the founders' notices out to Slack or Discord (notify.py)
     rows += notify_rows(getattr(broker, "notify", None), business, entry)

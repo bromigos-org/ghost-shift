@@ -14,8 +14,8 @@ from fake_github import BOT, CONTROL, EPOCH, NOW, OWNER, SHA, FakeGitHub
 
 import act
 import work
-from agentlib import grants, planner
-from agentlib.github import ACTIONS_BOT
+from agentlib import grants, ledgerread, planner
+from agentlib.github import ACTIONS_BOT, GitHubError
 
 REFUSED = ("The system's checks refused the commits: it changes test configuration, a snapshot, or the test scripts, sections or targets of a build file: "
            "{path}. That is read-only unless the issue has a line `agent-may-edit: <that path>`.")
@@ -155,6 +155,40 @@ class WorkRun(unittest.TestCase):
         ])
         found = grants.trusted(control, fx.cfg(), "app", 7, EPOCH, NOW)
         self.assertEqual([g["path"] for g in found], ["jest.config.js"])
+
+    def test_a_line_edited_in_the_second_it_was_written_opens_nothing(self):
+        """`updated_at` is in whole seconds and says nothing of it (control#5011): GitHub's `lastEditedAt` does."""
+        def read(*comments, edited=()):
+            control = with_repos()
+            control.state_issue("Grants", 9, list(comments))
+            control.edited_nodes = edited
+            return [g["path"] for g in grants.trusted(control, fx.cfg(), "app", 7, EPOCH, NOW)]
+        both = (grant_comment("jest.config.js", id=1), grant_comment("pytest.ini", id=2))
+        self.assertEqual(read(*both), ["jest.config.js", "pytest.ini"])
+        self.assertEqual(read(*both, edited=("IC_1",)), ["pytest.ini"])
+        self.assertEqual(read(dict(both[0], node_id=None)), [], "one GitHub gives no id for cannot be asked about")
+        control = with_repos()
+        control.state_issue("Grants", 9, [both[0]])
+        control.fail["edited_comments"] = GitHubError(502, "POST", "graphql", "no")
+        with self.assertRaises(GitHubError):
+            grants.trusted(control, fx.cfg(), "app", 7, EPOCH, NOW)
+
+    def test_the_stores_copy_of_a_line_counts_as_github_has_it_now(self):
+        """A copy has no `updated_at` and no `node_id`: GitHub's own comment is read for it."""
+        on_github = dict(grant_comment("jest.config.js", id=5), node_id="IC_5")
+        copy = {k: v for k, v in on_github.items() if k != "node_id"}
+        other = dict(grant_comment("pytest.ini", id=5), node_id="IC_5")
+        for now, edited, counts in ((on_github, (), True), (on_github, ("IC_5",), False), (dict(on_github, updated_at=fx.ago(minutes=1)), (), False),
+                                    (other, (), False), (dict(copy), (), False), (None, (), False)):
+            gh = FakeGitHub()
+            gh.edited_nodes = edited
+            with self.subTest(now=now, edited=edited), mock.patch.object(ledgerread, "one_comment", return_value=now):
+                found = grants.never_edited(gh, fx.cfg(), grants.lines([copy], ACTIONS_BOT))
+                self.assertEqual([g["path"] for g in found], ["jest.config.js"] if counts else [])
+        # One the engine wrote to the store itself: no comment, so nothing to ask, and nobody can edit it.
+        own = dict(copy, id=ledgerread.DIRECT_ID_BASE + 3)
+        with mock.patch.object(ledgerread, "one_comment", side_effect=AssertionError("no call")):
+            self.assertEqual(len(grants.never_edited(FakeGitHub(), fx.cfg(), grants.lines([own], ACTIONS_BOT))), 1)
 
     def test_the_task_opens_the_granted_path_unless_a_person_took_it_back(self):
         gh = FakeGitHub()

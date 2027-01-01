@@ -14,6 +14,10 @@ Three steps, each its own function so the tests drive them with fixtures:
                                                 `healthy` list names: ok, attention or unknown
     line(record) / table(records) / block(...)  the health line for people, the digest's table, and
                                                 the machine block the tick reads (metadata only)
+    files(gh, org, repo, branch)                the project's file list on its default branch
+                                                (`_projectfiles.json`), said complete or not and why
+    unverified(raw, listings)                   the digest's notes for a keeper proposal's declared
+                                                paths that list does not hold, or could not check
 
 The model never decides a number here: it reads the records (`_projects.json`
 in its snapshot) and writes the judgement and the proposals. A fetch that
@@ -23,14 +27,23 @@ fails leaves its part `unknown`, never a guess.
 from __future__ import annotations
 
 import json
+import os
 import re
+import urllib.parse
 from datetime import datetime, timezone
 
-from . import markers
+from . import globs, markers, policy as policies, prompts
+from .github import GitHubError
 
-__all__ = ["FILE", "fetch", "assess", "line", "table", "block", "blocks", "summary", "MANIFESTS", "THRESHOLDS", "authors", "evidence_source", "OWN", "OUTSIDER", "UNKNOWN"]
+__all__ = ["FILE", "FILES", "MAX_FILES", "files", "write_files", "read_files", "unverified", "fetch", "assess", "line", "table", "block", "blocks", "summary", "MANIFESTS", "THRESHOLDS", "authors", "evidence_source", "OWN", "OUTSIDER", "UNKNOWN"]
 
 FILE = "_projects.json"
+# Each covered project's file list, beside FILE: the keeper names exact paths
+# from it, and the file job checks a proposal's declared paths against it.
+FILES = "_projectfiles.json"
+# At most this many paths of one project are kept (sorted); a longer list is
+# said cut, so a path it lacks is unchecked, never "not there".
+MAX_FILES = 20_000
 BLOCK = "agent-project-health"
 # Dependency files read at a repository's root, by ecosystem.
 MANIFESTS = ("go.mod", "Cargo.toml", "Cargo.lock", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pubspec.yaml",
@@ -411,22 +424,21 @@ def newest(digests: list[dict]) -> list[dict]:
 # ------------------------------------------------------- where evidence comes from
 
 OWN, OUTSIDER, UNKNOWN = "own", "outsider", "unknown"
-MEMBERS = ("OWNER", "MEMBER", "COLLABORATOR")
 _ISSUE_REF = re.compile(r"^(?:[A-Za-z0-9._-]+/)?([A-Za-z0-9._-]+)#([1-9][0-9]{0,9})$")
 _PATH_REF = re.compile(r"^[A-Za-z0-9._/+-]+:[0-9]+(?:-[0-9]+)?$")
 
 
-def authors(items: list[dict], bots: tuple[str, ...]) -> dict:
+def authors(items: list[dict], bots: tuple[str, ...], cfg) -> dict:
     """{"own": [numbers], "outsider": [numbers]}: the issues and pull
     requests of one repository (as the API lists them), by who opened them.
-    Own: a member, an owner, a collaborator, or one of the system's bots."""
+    Own: a member's (config.py `opened_by_ours`), or one of the system's bots."""
     own, other = set(), set()
     for item in items or []:
         number = item.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
             continue
         login = ((item.get("user") or {}).get("login")) or ""
-        (own if item.get("author_association") in MEMBERS or login in bots else other).add(number)
+        (own if cfg.opened_by_ours(item) or login in bots else other).add(number)
     return {"own": sorted(own), "outsider": sorted(other - own)}
 
 
@@ -485,6 +497,124 @@ def _by_author(record: dict, number: int, entry: str) -> tuple[str, str]:
     if number in (record.get("outsider") or []):
         return OUTSIDER, f"{entry}: opened by someone outside the organisation"
     return UNKNOWN, f"{entry}: not in today's snapshot"
+
+
+def files(gh, org: str, name: str, branch: str) -> dict:
+    """One project's file list at `branch`, from GitHub's recursive tree
+    (GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1; a branch
+    name is a valid tree_sha): {project, branch, complete, why, paths}.
+    `paths` holds its files and submodules (folders follow from them),
+    sorted, at most MAX_FILES. `complete` is True only for a tree that came
+    back whole: one GitHub cut short (`truncated` anything but false; it
+    cuts at 100,000 entries or 7 MB), one over MAX_FILES, one that could not
+    be read or came back out of shape says why in `why`, so the file job
+    says such a project's paths are unchecked rather than missing."""
+    record = {"project": name, "branch": branch, "complete": False, "why": "", "paths": []}
+    try:
+        data = gh.get(f"repos/{org}/{name}/git/trees/{urllib.parse.quote(branch)}", recursive="1")
+    except (GitHubError, OSError) as error:
+        status = getattr(error, "status", "") or ""
+        record["why"] = f"could not be read ({type(error).__name__}{f' {status}' if status else ''})"
+        return record
+    rows = data.get("tree") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        record["why"] = "came back out of shape"
+        return record
+    paths = sorted({row["path"] for row in rows
+                    if isinstance(row, dict) and row.get("type") in ("blob", "commit") and isinstance(row.get("path"), str) and row["path"]})
+    record["paths"] = paths[:MAX_FILES]
+    if data.get("truncated") is not False:
+        record["why"] = "was cut short by GitHub"
+    elif len(paths) > MAX_FILES:
+        record["why"] = f"holds {len(paths):,} files, of which the first {MAX_FILES:,} were kept"
+    else:
+        record["complete"] = True
+    return record
+
+
+def write_files(records: list[dict], dest: str) -> None:
+    """`_projectfiles.json` in the snapshot folder `dest`, and its line in
+    the folder's index.md."""
+    with open(os.path.join(dest, FILES), "w", encoding="utf-8") as handle:
+        json.dump({"schema": 1, "max_files": MAX_FILES, "projects": records}, handle, indent=1)
+    with open(os.path.join(dest, "index.md"), "a", encoding="utf-8") as handle:
+        handle.write(
+            f"\n## `{FILES}`\n\nToday's projects' files on their default branches (`paths`, sorted; folders follow from them). "
+            "A proposal's `paths` name files from here, or a new file the change adds beside them. `complete` is false, with `why`, "
+            "for a list GitHub cut short, one over the cap, or one that could not be read.\n"
+        )
+
+
+def read_files(folder: str) -> dict | None:
+    """{project name, lower case: its record} from `_projectfiles.json` in
+    `folder`, or None when there is none or it does not read as one. A
+    record out of shape is left out (its project then reads as unlisted)."""
+    try:
+        with open(os.path.join(folder, FILES), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+        return None
+    out = {}
+    for record in data["projects"]:
+        if (isinstance(record, dict) and isinstance(record.get("project"), str) and isinstance(record.get("complete"), bool)
+                and isinstance(record.get("paths"), list) and all(isinstance(p, str) for p in record["paths"])):
+            out[record["project"].lower()] = {**record, "why": str(record.get("why") or "")}
+    return out
+
+
+def _listed(path: str, held: set, folders: set) -> bool:
+    if "*" in path or "?" in path:
+        return any(globs.match(path, name) for name in held)
+    return path in held or path in folders
+
+
+def _folders(paths) -> set:
+    out = set()
+    for path in paths:
+        parts = path.split("/")[:-1]
+        out.update("/".join(parts[:n]) for n in range(1, len(parts) + 1))
+    return out
+
+
+def unverified(raw: list, listings: dict | None) -> list[str]:
+    """The digest's notes for a project keeper's proposals' declared paths,
+    checked against `listings` (read_files; None: no list reached the file
+    job). A path the list holds (a file, a folder of its files, or a glob
+    that matches one) says nothing. One a complete list lacks is named as
+    not on the project's default branch: a file the change adds, or a
+    wrong path. One whose project has no complete list is named as
+    unchecked, with why. Only declared paths of the shape a ticket carries
+    are read (policy.path_ok, at most policy.MAX_PATHS): a proposal whose
+    paths the ticket shape would drop is a pathless one, held before this.
+    It decides nothing: every proposal goes on as it would have, and no
+    repository is read here."""
+    notes = []
+    for entry in raw or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("title"), str) or not isinstance(entry.get("repo"), str):
+            continue
+        paths = entry.get("paths")
+        if (not isinstance(paths, list) or not paths or len(paths) > policies.MAX_PATHS or len(set(paths)) != len(paths)
+                or not all(policies.path_ok(p) for p in paths)):
+            continue
+        title, repo = prompts.one_line(entry["title"], 80), prompts.one_line(entry["repo"], 100)
+        record = (listings or {}).get(entry["repo"].lower())
+        if record is None:
+            why = "no file list reached the file job" if listings is None else f"{repo} is not among today's projects' file lists"
+            notes.append(f"\"{title}\": paths not checked, as {why}: " + ", ".join(f"`{p}`" for p in paths))
+            continue
+        held = set(record["paths"])
+        folders = _folders(held)
+        left = [p for p in paths if not _listed(p, held, folders)]
+        if not left:
+            continue
+        shown = ", ".join(f"`{p}`" for p in left)
+        if record["complete"]:
+            notes.append(f"\"{title}\": not on {repo}'s default branch: {shown} (a file the change adds, or a wrong path)")
+        else:
+            notes.append(f"\"{title}\": paths not checked, as {repo}'s file list {prompts.one_line(record['why'], 120) or 'is not complete'}: {shown}")
+    return notes
 
 
 def now_utc() -> datetime:

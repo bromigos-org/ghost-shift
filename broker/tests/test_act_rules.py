@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import acts  # noqa: E402
 import admin  # noqa: E402
+import mcp_fake  # noqa: E402
 import broker  # noqa: E402
 import test_acts  # noqa: E402
 from test_acts import STUDIO_MCP, ZONE, FakeStudio  # noqa: E402
@@ -139,10 +140,8 @@ class FakeProduct(FakeStudio):
         sent = json.loads(body)
         if url == CONTENT_MCP:
             assert headers["Authorization"] == f"Bearer {CONTENT_TOKEN}"
-            if sent["method"] == "initialize":
-                return self.reply(sent["id"], {"protocolVersion": admin.PROTOCOL_VERSION, "capabilities": {}}, {"Mcp-Session-Id": "content-1"})
-            if sent["method"] == "notifications/initialized":
-                return 202, {}, b""
+            if sent["method"] in ("server/discover", "initialize", "notifications/initialized"):
+                return mcp_fake.login_answer(sent, "content-1")
             tool, arguments = sent["params"]["name"], sent["params"]["arguments"]
             self.content_calls.append((tool, arguments))
             if tool == "get_article":

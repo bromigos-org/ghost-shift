@@ -125,6 +125,27 @@ class Numbers(unittest.TestCase):
         self.assertEqual((sorted(n["follow_ups"]), n["follow_up_rate"]), (["app#14", "app#15"], 1.0))
         self.assertEqual(n["waiting_for_review"], [{"ref": "app#16", "days": 5}])
 
+    def test_a_request_changes_ledger_line_counts_as_rejected(self):
+        """ticket 619: the Reviews ledger writes `request_changes`, never
+        `reject` (markers.VERDICTS). A line built by markers.review_marker and
+        read back by markers.ledger_entries, as the retro's prepare job reads
+        it, counts as one rejected review, and its reason is listed."""
+        from agentlib import markers
+        sha, base = "a" * 40, "b" * 40
+
+        def line(verdict, n, reason):
+            body = "\n".join([markers.review_marker(verdict, "medium" if verdict == "request_changes" else "low", sha, repo="app", issue=7, base=base,
+                                                     run=1000 + n),
+                               f"app, issue #7, commit {sha[:12]}: {verdict} (engine gate)", f"- {reason}"])
+            return {"id": n, "user": {"login": BOT}, "body": body, "created_at": iso(ago(days=1)), "updated_at": iso(ago(days=1))}
+
+        entries = markers.ledger_entries([line("request_changes", 1, "Tests are missing for the parser"), line("approve", 2, "fine")], BOT)
+        self.assertEqual([e.verdict for e in entries], ["request_changes", "approve"], "both lines are read back from the ledger")
+        n = retro.compute([], entries, {}, BOT, NOW)
+        self.assertEqual(n["reviews"], {"approve": 1, "reject": 1, "error": 0, "total": 2})
+        self.assertEqual(n["rejections_by_reason"], [{"reason": "tests are missing for", "count": 1}])
+        self.assertIn("| Reviews | 1 approved, 1 rejected, 0 failed |", retro.render(n))
+
     def test_changes_to_gated_engine_paths_are_counted_apart(self):
         """The stricter path's pull requests (label agent-gated-path),
         merged by a person, are counted on a line of their own."""

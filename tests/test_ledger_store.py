@@ -20,7 +20,7 @@ What these tests hold:
   * A line the store refuses by its own check (its screen, its limit) is
     noted in the store's own ledger of such lines, and the copy is complete
     for every other line: it moves past it instead of stalling; a line that
-    could not be noted is failed, as before (`Refused`; EXAMPLE-1276).
+    could not be noted is failed, as before (`Refused`).
 
 No network: GitHub and the broker (with a store behind it that keeps each
 key once, as sessions/sessions.py does) are fakes."""
@@ -41,7 +41,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import session_tick  # noqa: E402
-from agentlib import ledgerstore, markers, starts  # noqa: E402
+from agentlib import ledgerstore, markers, starts, trackeritems  # noqa: E402
 from agentlib.github import ACTIONS_BOT, GitHubError  # noqa: E402
 
 from test_session_tick import Fixture, ledger_comment, store as store_module  # noqa: E402
@@ -62,6 +62,7 @@ class LedgerStore:
         self.page = page
         self.down = False
         self.at = "2026-11-27T19:55:00Z"
+        self.sources: dict = {}     # ledger -> its intervals, once it left `github`
 
     def ledger(self, name: str) -> dict:
         return self.by_ledger.setdefault(name, {"lines": {}, "checks": [], "posts": 0})
@@ -88,14 +89,18 @@ class LedgerStore:
             return 200, {"schema": 1, "repo": body.get("repo"), "runs": [], "jobs": {}, "results": [], "next": 0, "more": False, "count": 0}
         held_ledger = self.ledger(body["ledger"])
         if path == "/v1/sessions/ledger/read":
+            # Direct lines (`st-` keys, migration 087) only when asked for, as the store reads them.
+            direct = body.get("direct", "exclude")
             ordered = sorted((line for line in held_ledger["lines"].values() if line["month"] in body["months"]
-                              and (not body.get("since") or line["at"] >= body["since"])), key=lambda line: line["seq"])
+                              and (not body.get("since") or line["at"] >= body["since"])
+                              and (direct == "include" or line["key"].startswith("st-") == (direct == "only"))), key=lambda line: line["seq"])
             after = [line for line in ordered if line["seq"] > body["after"]]
             page = after[: min(self.page, body["limit"])]
             complete = next((dict(c, at=self.at) for c in reversed(held_ledger["checks"]) if not c["failed"]), None)
             return 200, {"schema": 1, "ledger": body["ledger"], "more": len(after) > len(page), "next": page[-1]["seq"] if page else body["after"],
-                         "lines": [{"seq": line["seq"], "key": line["key"], "sha256": hashlib.sha256(line["body"].encode()).hexdigest()} for line in page],
-                         "check": {"complete": complete}}
+                         "lines": [{"seq": line["seq"], "key": line["key"], "sha256": hashlib.sha256(line["body"].encode()).hexdigest()} if body.get("keys_only") else dict(line)
+                                   for line in page],
+                         "check": {"complete": complete}, **({"sources": self.sources[body["ledger"]]} if body["ledger"] in self.sources else {})}
         if path == "/v1/sessions/ledger":
             held_ledger["posts"] += 1
             results = []
@@ -129,6 +134,30 @@ class Base(Fixture):
 
     def bot_lines(self):
         return [c for c in self.gh.comment_map[(fg.CONTROL, 23)] if (c.get("user") or {}).get("login") == ACTIONS_BOT]
+
+
+class DirectLines(Base):
+    def test_the_direct_lines_are_compared_with_the_comments(self):
+        from agentlib import ledgerdirect
+        comments = [c for c in self.bot_lines() if c.get("id")]
+        self.assertTrue(comments)
+        runs = self.store.ledger("runs")["lines"]
+        twin = ledgerdirect.direct_key(comments[0]["id"])
+        runs[twin] = {"key": twin, "body": comments[0]["body"], "month": "2026-11", "at": comments[0]["created_at"], "seq": 9001}
+        said, reader = self.copy()
+        self.assertIn("direct lines: 1 of the mirror's", said)
+        self.assertNotIn("Runs ledger has", " ".join(reader.warnings))
+        orphan = "st-" + "e" * 32
+        runs[orphan] = {"key": orphan, "body": "x", "month": "2026-11", "at": comments[0]["created_at"], "seq": 9002}
+        said, reader = self.copy()
+        self.assertIn("1 without one", said)
+        self.assertIn("direct line(s) in the store with no comment in the mirror", " ".join(reader.warnings))
+        # Kept there alone while GitHub was down and the ledger `dual`: no orphan, and none after it went back to GitHub.
+        self.store.sources["runs"] = [{"source": "github", "from": None, "to": "2026-11-20T00:00:00Z"}, {"source": "dual", "from": "2026-11-20T00:00:00Z", "to": "2026-11-27T00:00:00Z"},
+                                      {"source": "github", "from": "2026-11-27T00:00:00Z", "to": None}]
+        said, reader = self.copy()
+        self.assertNotIn("without one", said)
+        self.assertNotIn("Runs ledger has", " ".join(reader.warnings))
 
 
 class SameFields(Base):
@@ -239,7 +268,7 @@ class Compare(Base):
 
 
 class Refused(Base):
-    """EXAMPLE-1276: one screened line on every run held the Reviews copy back
+    """ticket 1276: one screened line on every run held the Reviews copy back
     from 08:04Z, and every store-first reader fell back to the whole ledger."""
 
     SCREENED = "<!-- agent-contract kind=original repo=app issue=30 run=4700 -->\ncheck: DSN=\"host=127.0.0.1 user=postgres password=not-a-real-one dbname=x\""
@@ -278,6 +307,52 @@ class Refused(Base):
         self.copy(answer=self.screening)
         self.assertEqual((self.store.checks[-1]["failed"], self.store.checks[-1]["watermark"]), (0, 9209))
         self.assertEqual(len(self.store.ledger(ledgerstore.REFUSED_LEDGER)["lines"]), 1, "noted once")
+
+    def test_what_stands_for_it_on_the_forge_is_written_once_without_the_value(self):
+        """The forge has no GitHub to read a refused line from: its text goes into a ledger beside the notes, the value cut out."""
+        def cut(request, max_bytes=None, timeout=None):
+            if json.loads(request.data).get("ledger") == ledgerstore.CUT_LEDGER:
+                self.assertNotIn(b"not-a-real-one", request.data)
+                return self.store.answer(request, max_bytes, timeout)
+            return self.screening(request, max_bytes, timeout)
+
+        _said, reader = self.copy(answer=cut)
+        self.assertEqual(self.store.ledger(ledgerstore.CUT_LEDGER)["lines"], {}, "GitHub's answer was no comment: nothing stands for the line")
+        self.assertTrue([w for w in reader.warnings if "a run on the forge could not read" in w])
+        (refused,) = [c for c in self.bot_lines() if c["id"] == 9150]
+        self.gh.searches = {f"repos/{reader.cfg.org}/{fg.CONTROL}/issues/comments/9150": refused}
+        for _ in range(2):
+            _said, reader = self.copy(answer=cut)
+            (line,) = self.store.ledger(ledgerstore.CUT_LEDGER)["lines"].values()
+            self.assertEqual(line["key"], "gh-9150")
+            self.assertIn("password=[CUT]  dbname=x", line["body"])
+            self.assertEqual([w for w in reader.warnings if "a run on the forge could not read" in w], [])
+
+    def test_one_the_store_refuses_even_so_is_said(self):
+        (refused,) = [c for c in self.bot_lines() if c["id"] == 9150]
+        self.gh.searches = {f"repos/{fg.cfg().org}/{fg.CONTROL}/issues/comments/9150": refused}
+        _said, reader = self.copy(answer=lambda request, max_bytes=None, timeout=None: (200, {"schema": 1, "ledger": "x", "results": [{"key": "gh-9150", "result": "refused", "why": "screened"}]})
+                                  if json.loads(request.data).get("ledger") == ledgerstore.CUT_LEDGER and json.loads(request.data).get("lines") else self.screening(request, max_bytes, timeout))
+        self.assertTrue([w for w in reader.warnings if "comment 9150 of the Runs ledger" in w and "a run on the forge could not read" in w], reader.warnings)
+
+    def test_the_real_store_keeps_what_stands_for_every_kind(self):
+        """Each shape its screen knows, in the texts of 2026-12-24's six lines; a tracker item is still one its reader takes."""
+        writer, entry = {"workflow": "sessions-tick.yml", "run": 1}, {"id": 9150, "issue": 23, "month": "2026-11", "at": "2026-11-03T10:00:00Z", "why": "screened"}
+        made = trackeritems.item("finding/7fadb7f3f8d281c3/20261224", "BROMI", "CI fails", 'It ran `db "password=postgres1" "token": "abcdefgh12345678"`, password=postgres2\n\nnext one')
+        item = trackeritems.comment("plane", "schedule:ci-doctor", 7, made, "a note")
+        for body in ('<!-- agent-contract x=1 -->\ncheck: DSN="host=1 password=postgres1 dbname=postgres" python3 -m unittest', "a sk-" + "a" * 40, "gh" + "p_" + "A1" * 20,
+                     "-----BEGIN " + "PRIVATE KEY-----\nabc", "api_key: 'abcdefghijkl;mnop&qr'", "postgres" + "://user:hunter2hunter2" + "@db.corp.com/x", item):
+            with self.subTest(body=body[:40]):
+                line = {"key": "gh-9150", "comment_id": 9150, "mirror_issue": 23, "month": "2026-11", "body": body, "author": ACTIONS_BOT, "at": entry["at"]}
+                asked = {"schema": 1, "ledger": "tracker", "writer": writer}
+                self.assertEqual(store_module.check_ledger_lines({**asked, "lines": [line]})["lines"][0].get("error"), "screened")
+                stands = ledgerstore.cut_line(entry, {"id": 9150, "body": body, "user": {"login": ACTIONS_BOT}, "created_at": entry["at"], "updated_at": entry["at"]}, "tracker")
+                self.assertNotIn("error", store_module.check_ledger_lines({**asked, "ledger": ledgerstore.CUT_LEDGER, "lines": [stands]})["lines"][0])
+                if body.startswith("<!--"):
+                    self.assertEqual(stands["body"].split("\n")[0], body.split("\n")[0], "its marker as it was")
+                if body is item:
+                    comment = {"id": 9150, "body": stands["body"], "user": {"login": ACTIONS_BOT}, "created_at": entry["at"]}
+                    self.assertEqual([read["key"] for read in trackeritems.lines([comment], ACTIONS_BOT)], [made["key"]])
 
     def test_the_store_keeps_the_note_and_refuses_the_line(self):
         """The real store's check (sessions/sessions.py): the screened line refused, its note a line it keeps."""
@@ -379,7 +454,7 @@ class TheRest(Base):
                 issue["updated_at"] = fg.ago(hours=1)
 
     def test_the_registry_is_the_modules_own(self):
-        from agentlib import (actrequests, adminrequests, choices, experiments, ghostmessages, ghosttickets, grants, keeper, leadtickets, plancost,
+        from agentlib import (actrequests, adminrequests, choices, comparison, defects, quicktrial, schedroute, secaccept, stall, experiments, ghostmessages, ghosttrials, ghspend, ghosttickets, grants, keeper, leadtickets, plancost,
                               schedevents, sizecheck, trackeritems, trackers, triage, unstick)
         own = {"plan_cost": (plancost.PLAN_COST_TITLE, None), "waits": (markers.WAITS_TITLE, None), "schedule_events": (schedevents.TITLE, schedevents.MONTHS),
                "lead": (leadtickets.TITLE, leadtickets.MONTHS), "tracker": (trackeritems.TITLE, trackeritems.MONTHS), "choices": (choices.TITLE, choices.MONTHS),
@@ -387,7 +462,9 @@ class TheRest(Base):
                "keeper": (keeper.TITLE, keeper.MONTHS), "unstick": (unstick.TITLE, unstick.MONTHS), "grants": (grants.TITLE, grants.MONTHS),
                "ghost_tickets": (ghosttickets.TITLE, ghosttickets.MONTHS), "messages": (ghostmessages.TITLE, ghostmessages.MONTHS),
                "admin_proposals": (adminrequests.TITLE, adminrequests.MONTHS), "acts": (actrequests.TITLE, actrequests.MONTHS),
-               "experiments": (experiments.TITLE, experiments.MONTHS),
+               "experiments": (experiments.TITLE, experiments.MONTHS), "quick_trial": (quicktrial.TITLE, quicktrial.MONTHS), "stalls": (stall.TITLE, stall.MONTHS),
+               "security_accepted": (secaccept.TITLE, secaccept.MONTHS), "planted_defects": (defects.TITLE, None), "findings": (schedroute.FINDINGS_TITLE, schedroute.FINDINGS_MONTHS),
+               "model_trials": (comparison.TITLE, comparison.MONTHS), "github_spend": (ghspend.TITLE, ghspend.MONTHS), "trials": (ghosttrials.TITLE, ghosttrials.MONTHS),
                **{source.kind: (source.title, trackers.MONTHS) for source in trackers.SOURCES}}
         for name, (title, months) in own.items():
             self.assertEqual(ledgerstore.REGISTRY[name][0], title, name)
@@ -438,6 +515,151 @@ class RunsIt(Base):
         self.assertLess(run.index("cover(reader"), run.index("copy_ledger_or_warn(reader, broker)\n    for warning"),
                         "the copy reads what cover read; its warnings are printed with the rest")
         self.assertIn("{copied}", run)
+
+    def run_with(self, ticks, said, backfill=False):
+        cfg, gh = fg.cfg(), fg.FakeGitHub()
+        gh.add_repo(fg.CONTROL)
+        with mock.patch.object(session_tick.config, "load", return_value=cfg), \
+                mock.patch.object(session_tick.runtime, "env", return_value="http://broker:8080"), \
+                mock.patch.object(session_tick.runtime, "require_control_repo"), \
+                mock.patch.object(session_tick.runtime, "github_from_env", return_value=gh), \
+                mock.patch.object(session_tick.runtime, "summary"), \
+                mock.patch.object(session_tick, "pending", return_value=(ticks, said)), \
+                mock.patch.object(session_tick.Reader, "use_store", return_value="19 of 19 ledgers store-first") as use, \
+                mock.patch.object(session_tick, "copy_ledger_or_warn", return_value="Runs ledger: 3 new lines.") as copy:
+            words = session_tick.run(backfill)
+        return words, use, copy
+
+    def test_with_no_tick_to_cover_the_ledgers_are_still_copied(self):
+        # 2026-12-19 18:10-20:53 UTC: every tick ran out of time, kept no file and was passed over; the copy was
+        # never taken, so Plan read every ledger whole from GitHub, and ran out of time again.
+        words, use, copy = self.run_with([], ["Tick 50535911528 kept nothing for the session store: passed over."])
+        copy.assert_called_once()
+        use.assert_called_once()
+        self.assertIn("passed over", words)
+        self.assertIn("Runs ledger: 3 new lines.", words)
+
+    def test_a_backfill_with_no_tick_copies_from_github_whole(self):
+        words, use, copy = self.run_with([], [], backfill=True)
+        copy.assert_called_once()
+        use.assert_not_called()
+        self.assertEqual(words, "Runs ledger: 3 new lines.")
+
+
+class ApprovalsAsked(Base):
+    """Each approval asked of GitHub at a whole copy, for the forge's merge check (session_tick.check_approvals)."""
+
+    def setUp(self):
+        super().setUp()
+        self.said = [dict(fg.ledger("app", 7, "a" * 40, verdict, "low", run=4242), id=600 + n) for n, verdict in enumerate(("approve", "request_changes", "approve"))]
+        for comment in self.said:
+            comment.update(node_id=f"IC_{comment['id']}", issue_url="/issues/4")
+        self.mirror = ledgerstore.mirror_lines(self.said, {4: "Reviews 2026-11"})
+        self.revoked = []
+
+    def ask(self, answer=None):
+        def answers(request, max_bytes=None, timeout=None):
+            if request.full_url.endswith("/v1/sessions/ledger/revoke"):
+                self.revoked.append(json.loads(request.data)["key"])
+                return 200, {"schema": 1, "result": "revoked"}
+            return self.store.answer(request)
+        with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+                mock.patch.object(session_tick.brokerclient, "answer", side_effect=answer or answers), mock.patch.object(session_tick.runtime, "run_id", return_value=999101):
+            return session_tick.check_approvals(self.reader(), BROKER, self.mirror, self.said)
+
+    def held(self) -> list:
+        return list(self.store.ledger(ledgerstore.CHECKED_LEDGER)["lines"].values())
+
+    def test_each_approval_gets_its_answer_once(self):
+        self.gh.edited_nodes = ("IC_602",)
+        self.assertIn("2 approval(s) asked of GitHub: 1 ever edited, 2 answer(s) new", self.ask())
+        self.assertEqual(ledgerstore.checked(self.held()), {"600": ledgerstore.digest(self.said[0]["body"])}, "the edited one counts for nothing")
+        self.assertEqual(self.revoked, ["gh-602"], "and has ended in the store too")
+        document = {"schema": 1, "ledger": ledgerstore.CHECKED_LEDGER, "writer": {"workflow": "sessions-tick.yml", "run": 999101},
+                    "lines": [{k: v for k, v in line.items() if k not in ("seq", "writer")} for line in self.held()]}
+        self.assertEqual([line.get("error") for line in store_module.check_ledger_lines(document)["lines"]], [None, None], "the store takes them")
+        # Again, one edited since its answer: asked again, and taken back.
+        self.gh.edited_nodes = ("IC_600",)
+        self.assertIn("1 ever edited, 0 answer(s) new", self.ask())
+        self.assertEqual(self.revoked[-1], "gh-600")
+
+    def test_the_forge_fetches_the_answers_with_the_reviews_ledger_and_github_does_not(self):
+        self.ask()
+        now = fg.NOW
+        for place, wanted in (("forge", {str(n): ledgerstore.digest(self.said[n - 600]["body"]) for n in (600, 602)}), ("", None)):
+            parts = {"reviews": {}}
+            with self.subTest(place=place), mock.patch.object(session_tick.brokerclient, "on_forge", return_value=bool(place)), \
+                    mock.patch.object(session_tick.ledgers_fetch, "fetch_ledger", side_effect=lambda broker, name, *_: {"lines": self.held()} if name == ledgerstore.CHECKED_LEDGER else {}):
+                session_tick.ledgers_fetch.attach_checked(BROKER, parts, now)
+                self.assertEqual(parts["reviews"].get("checked"), wanted)
+        with mock.patch.object(session_tick.brokerclient, "on_forge", return_value=True), mock.patch("builtins.print"), \
+                mock.patch.object(session_tick.ledgers_fetch, "fetch_ledger", side_effect=session_tick.ledgers_fetch.NotDone("503")):
+            self.assertIn("not fetched", session_tick.ledgers_fetch.attach_checked(BROKER, parts := {"reviews": {}}, now))
+            self.assertNotIn("checked", parts["reviews"], "and then none of them counts")
+
+    def test_a_ledger_that_is_githubs_alone_is_never_whole(self):
+        for asked in (True, False):
+            reader = session_tick.Reader(self.gh, fg.cfg(), fg.NOW, False, asked)
+            self.copy(reader)
+            self.assertEqual({title for title, why in reader.unlike.items() if "still GitHub's alone" in why}, set(ledgerstore.LEDGERS.values()) if asked else set())
+
+    def test_without_githubs_answer_or_the_stores_the_copy_is_not_whole(self):
+        self.gh.fail["edited_comments"] = GitHubError(502, "POST", "graphql", "no")
+        self.assertRaisesRegex(session_tick.NotSent, "GitHub did not say", self.ask)
+        self.assertEqual(self.held(), [])
+        self.gh.fail.clear()
+        self.assertRaises(session_tick.NotSent, self.ask, lambda *a, **k: (503, {}))
+        self.said[0]["node_id"] = None
+        self.assertRaisesRegex(session_tick.NotSent, "no id to ask", self.ask)
+
+
+class AWholeCopyAskedFor(unittest.TestCase):
+    """docs/sessions.md, "One whole copy, when asked": the engine moves only after a green one."""
+
+    def reader(self, **unlike):
+        return mock.Mock(forge=False, unlike=unlike)
+
+    def test_it_says_whole_only_when_no_ledger_is_unlike(self):
+        self.assertIn("WHOLE COPY: all ", session_tick.whole_said(self.reader()))
+        with self.assertRaisesRegex(session_tick.NotSent, "NOT WHOLE: Grants: not copied; Reviews: 1 not kept"):
+            session_tick.whole_said(self.reader(Reviews="1 not kept", Grants="not copied"))
+
+    def test_the_run_fails_only_when_a_whole_copy_was_asked_for(self):
+        away = session_tick.NotSent("away")
+        for asked, wrong, words, code in (("true", away, "", 1), ("true", None, "WHOLE COPY: all 30 ledgers match", 0), ("true", None, "no broker, so nothing goes", 1),
+                                          ("true", session_tick.runtime.Stop(), "", 1), ("false", away, "", 0), ("", away, "", 0), ("", None, "copied", 0)):
+            with self.subTest(asked=asked, wrong=wrong, words=words), \
+                    mock.patch.object(session_tick.runtime, "env", side_effect=lambda name, default="", asked=asked: asked if name == "SESSIONS_WHOLE" else default), \
+                    mock.patch.object(session_tick, "run", side_effect=wrong, return_value=words) as run, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(session_tick.main([]), code)
+                self.assertEqual(run.call_args.args, (False, None, asked == "true"))
+
+    def test_it_starts_only_with_enough_calls_left(self):
+        gh = fg.FakeGitHub()
+        gh.add_repo(fg.CONTROL)
+        for left, starts in (({}, False), ({"core": {"remaining": 999}}, False), ({"core": {"remaining": 1000}}, True)):
+            gh.rate = left
+            with self.subTest(left=left), mock.patch.object(session_tick.config, "load", return_value=fg.cfg()), \
+                    mock.patch.object(session_tick.runtime, "env", return_value="http://broker:8080"), \
+                    mock.patch.object(session_tick.runtime, "require_control_repo"), mock.patch.object(session_tick.runtime, "summary"), \
+                    mock.patch.object(session_tick.runtime, "github_from_env", return_value=gh), \
+                    mock.patch.object(session_tick, "pending", return_value=([], [])), \
+                    mock.patch.object(session_tick, "copy_ledger_or_warn", return_value="copied.") as copied:
+                if starts:
+                    self.assertIn("WHOLE COPY: all ", session_tick.run(False, None, True))
+                else:
+                    self.assertRaisesRegex(session_tick.NotSent, "NOT WHOLE: GitHub leaves", session_tick.run, False, None, True)
+                self.assertEqual(copied.called, starts)
+
+    def test_each_way_a_copy_can_fail_is_kept(self):
+        for wrong in (session_tick.NotSent("503"), None):
+            reader = mock.Mock(warnings=[], unlike={}, quiet=[], skipped=0)
+            with mock.patch.object(session_tick.brokerclient, "on_forge", return_value=False), \
+                    mock.patch.object(session_tick, "copy_ledger", side_effect=wrong, return_value="done"), \
+                    mock.patch.object(session_tick, "cut_refused", side_effect=wrong), mock.patch.object(session_tick, "copy_runs", return_value=""):
+                session_tick.copy_ledger_or_warn(reader, "http://broker:8080")
+            self.assertEqual(set(reader.unlike), set(ledgerstore.LEDGERS.values()) | {"Lines the store refuses"} if wrong else set())
 
 
 if __name__ == "__main__":

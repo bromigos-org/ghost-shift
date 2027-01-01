@@ -1,5 +1,5 @@
 -- The engine's ledgers in the store, slice 2 (agents docs/sessions.md, "The
--- ledgers in the store"; the related change): the `Reviews` and `Accounts` ledgers join
+-- ledgers in the store"): the `Reviews` and `Accounts` ledgers join
 -- `Runs` in `ledger_line` and `ledger_check` (migration 066).
 --
 -- An Accounts line is plain text (`account 1 usage window=... run=...`), with

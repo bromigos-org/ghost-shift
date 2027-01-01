@@ -98,22 +98,53 @@ def _count(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 9 else None
 
 
+def _plan_window(entry) -> dict | None:
+    """One window of the ChatGPT plan's reading from the plan's
+    `accounts.gpt_usage` ({utilization, resets_at, as_of}), or None."""
+    if not isinstance(entry, dict):
+        return None
+    used = entry.get("utilization")
+    if not isinstance(used, (int, float)) or isinstance(used, bool) or not 0 <= used <= 10 or not isinstance(entry.get("resets_at"), str):
+        return None
+    return {"used_pct": round(used * 100), "resets_at": entry["resets_at"], "as_of": entry.get("as_of") if isinstance(entry.get("as_of"), str) else None}
+
+
 def plan_events(tenant: str, feed: dict | None, plan: dict, doctor_state: dict | None) -> list:
     """The plans beside the Claude accounts (sessions/plans.py):
-    the ChatGPT plan's reading (engine `codex`: benched until its limit lifts,
-    from account 0's limit lines in the plan's `accounts.gpt_until`; no usage
-    share, which no GPT run reports) and the Copilot plan's month (engine
+    the ChatGPT plan's reading (engine `codex`): its used share of its week
+    (and of its five-hour window), as a Claude account's, from the plan's
+    `accounts.gpt_usage` (the gate's x-codex-* headers, account 0's usage
+    lines); resting until its limit lifts, from account 0's limit lines in
+    the plan's `accounts.gpt_until` (as of its last refusal,
+    `accounts.gpt_refused_at`), or while a window reads 100% or more,
+    until that window resets. And the Copilot plan's month (engine
     `copilot`: credits used of the allowance, the gateway's estimate, from
     the shift doctor's state `plans.copilot`, kept by its last run that read
     the lab). Sent every tick; the store writes a reading only when it changed."""
     if not isinstance(feed, dict) or not isinstance(feed.get("generated_at"), str):
         return []
     at = feed["generated_at"]
-    gpt_until = ((plan or {}).get("accounts") or {}).get("gpt_until")
-    resting = isinstance(gpt_until, str) and gpt_until > at
-    out = [_reading_event(tenant, "codex", "plan", at, {"engine": "codex", "account": "plan", "label": "ChatGPT plan",
-                                                        "state": "resting" if resting else "available", "until": gpt_until if resting else None,
-                                                        "as_of": at})]
+    accounts = (plan or {}).get("accounts") or {}
+    gpt_until = accounts.get("gpt_until")
+    rests = [gpt_until] if isinstance(gpt_until, str) and gpt_until > at else []
+    readings = accounts.get("gpt_usage") if isinstance(accounts.get("gpt_usage"), dict) else {}
+    week, five = _plan_window(readings.get("seven_day")), _plan_window(readings.get("five_hour"))
+    for window in (week, five):
+        if window and window["used_pct"] >= 100 and window["resets_at"] > at:
+            rests.append(window["resets_at"])
+    until = max(rests) if rests else None
+    reading = {"engine": "codex", "account": "plan", "label": "ChatGPT plan", "state": "resting" if until else "available", "until": until, "as_of": at}
+    main = week or five
+    if main:
+        reading.update(used_pct=main["used_pct"], window="seven_day" if week else "five_hour", resets_at=main["resets_at"], as_of=main["as_of"] or at)
+    refused = accounts.get("gpt_refused_at")
+    if rests and isinstance(refused, str) and refused <= at and refused > str(reading["as_of"] or ""):
+        # A refusal is news of the plan too: of two companies' word on it the newer is shown (sessions/plans.py), and on
+        # 2026-12-22 a reading of 16:15Z showed it available for hours between the runs it refused.
+        reading["as_of"] = refused
+    if week and five:
+        reading.update(five_hour_pct=five["used_pct"], five_hour_resets_at=five["resets_at"], five_hour_as_of=five["as_of"])
+    out = [_reading_event(tenant, "codex", "plan", at, reading)]
     copilot = ((doctor_state or {}).get("plans") or {}).get("copilot") if isinstance((doctor_state or {}).get("plans"), dict) else None
     if isinstance(copilot, dict) and _count(copilot.get("used")) is not None and _count(copilot.get("limit")) and \
             isinstance(copilot.get("month"), str) and re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])", copilot["month"]) and isinstance(copilot.get("as_of"), str):
@@ -154,7 +185,9 @@ MAX_RUNNERS = 12
 def fleet_events(tenant: str, run_id: int, at, plan: dict, act: str, doctor_state: dict | None) -> list:
     """One tick's fleet reading (docs/sessions.md, "The fleet"): `ok`
     (its plan was made, and Act succeeded or had nothing to do; null for a
-    tick kept before the tick said), `act`, `started` and `ready` (the
+    tick kept before the tick said), `act`, `self_starts` (one sentence
+    while the merge-share guard slows the system's own tickets, else left
+    out), `lead_may` (the stopped tickets the lead may move now), `started` and `ready` (the
     ready tickets, and how many of them started: the plan's `ready_held`,
     null when it could not read them), `slots` and `runners` (the plan's
     `fleet`), each set with its size from the shift doctor's state when it
@@ -169,6 +202,10 @@ def fleet_events(tenant: str, run_id: int, at, plan: dict, act: str, doctor_stat
     at = at if isinstance(at, str) else markers.iso(at)
     payload = {"run_id": run_id, "at": at, "ok": None if act is None else act in ("success", "skipped"), "act": act,
                "started": dispatchstatus.started(plan), "ready": _count(held.get("ready"))}
+    if isinstance(plan.get("self_starts"), str) and plan["self_starts"]:
+        payload["self_starts"] = plan["self_starts"][:400]
+    if isinstance(plan.get("lead_may"), list):
+        payload["lead_may"] = plan["lead_may"]       # an empty one says there is nothing; absent, that the tick did not look
     slots = dispatchstatus.slots(plan)
     if slots and _count(slots.get("capacity")) is not None and _count(slots.get("in_use")) is not None:
         payload["slots"] = {"in_use": slots["in_use"], "capacity": slots["capacity"]}

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import signal
+import types
 import unittest
 import urllib.error
 from unittest import mock
@@ -28,7 +29,7 @@ from agentlib import localmodel, planner, schedules
 
 import schedule  # scripts/schedule.py
 
-# What LiteLLM answers for hive when the prompt is longer than snap's context (2026-11-30).
+# What LiteLLM answers for hive when the prompt is longer than its model's context (2026-11-30).
 REFUSAL = ("litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: OpenAIException - This model's maximum "
            "context length is 262144 tokens. However, you requested {asked} tokens ({prompt} in the messages, 16000 in the completion). Please "
            "reduce the length of the messages or completion. Received Model Group=hive\nAvailable Model Group Fallbacks=None")
@@ -213,7 +214,7 @@ LAB_ONLY_JOB = JOB.replace("model: local\n", "model: local\nlab_only: true\n")
 
 
 class LabOnly(TheRun):
-    """`lab_only: true` (docs/schedules.md, "Lab only"): the lab's model or nothing (EXAMPLE-1140)."""
+    """`lab_only: true` (docs/schedules.md, "Lab only"): the lab's model or nothing."""
 
     def setUp(self):
         super().setUp()
@@ -284,6 +285,10 @@ class HandStarts(T.Base):
 
     def test_it_waits_when_the_lab_is_busy_with_ours(self):
         self.env(IN_SCHEDULE="brief", TRIAL="local,gateway,frontier")
+        # The engine's own numbers (3 at once), whatever this business's policy.yml has.
+        patcher = mock.patch.object(schedule.policies, "load", lambda: types.SimpleNamespace(schedule_order=schedule.policies.SCHEDULE_ORDER_DEFAULTS))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         busy = [dict(fx.run("schedule ci-doctor (trial)", status="in_progress"), id=11), dict(fx.run("schedule docs-keeper", status="in_progress"), id=12),
                 dict(fx.run("schedule ui-review", status="queued"), id=13)]
 

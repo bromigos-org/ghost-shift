@@ -294,6 +294,28 @@ class Beat(unittest.TestCase):
         self.assertEqual(self.beat(GITHUB_REPOSITORY="")[0], 1)
         self.assertEqual((self.gh.log, self.slept), ([], []))
 
+    def test_the_tick_keepers_restart_by_the_events_app_is_taken(self):
+        """2026-12-10: a beat's own dispatch of the next one met five 500s at
+        17:02Z and the chain broke. The tick keeper restarts it with the
+        business's events App every 15 minutes, and each restart failed here,
+        "bromigos-lab-events[bot] may not start this workflow", so no tick ran
+        for hours (until then its dispatches were only seen cancelled behind a
+        live chain). The App named as `events.app` is taken; no other App is,
+        and without `events.app` none is."""
+        app = "example-lab-events[bot]"
+        named = config.parse(fx.BUSINESS + f'\nevents:\n  app: "{app}"\n')
+        code, said = self.beat(cfg=named, GITHUB_ACTOR=app, GITHUB_TRIGGERING_ACTOR=app)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.dispatched(), [self.TICK, self.NEXT], "the chain is alive again")
+        for cfg, actor, triggering in ((named, "someone-else-app[bot]", "someone-else-app[bot]"), (named, app, "mallory"),
+                                       (fx.cfg(), app, app)):
+            self.gh.log.clear()
+            self.slept.clear()
+            code, said = self.beat(cfg=cfg, GITHUB_ACTOR=actor, GITHUB_TRIGGERING_ACTOR=triggering)
+            self.assertEqual(code, 1, (actor, triggering))
+            self.assertIn("may not start this workflow", said)
+            self.assertEqual((self.gh.log, self.slept), ([], []))
+
     def test_a_business_yml_that_does_not_load_does_not_stop_the_clock(self):
         """The tick itself fails at its first step and says why; when the
         file is mended, ticks are still being started."""

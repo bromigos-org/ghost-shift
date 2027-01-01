@@ -29,10 +29,10 @@ READ = ("openid", "lab:read")
 LINE = "6f1c2a9e-8b7d-4c5f-9e3a-2b1c0d9e8f7a"
 ITEM_LINE = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
 ITEM = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-GHOSTS = {"fandroid", "koschei", "dynamo"}
+GHOSTS = {"builder", "designer", "dynamo"}
 
 
-def work(key, kind="step", text="Pushed a fix.", thread="app#7", by="fandroid", **more):
+def work(key, kind="step", text="Pushed a fix.", thread="app#7", by="builder", **more):
     post = {"key": key, "by": {"kind": "ghost", "ghost": by} if by != "vector" else {"kind": "vector"}, "kind": kind, "thread": thread, "text": text}
     post.update(more)
     return post
@@ -40,12 +40,12 @@ def work(key, kind="step", text="Pushed a fix.", thread="app#7", by="fandroid", 
 
 class Checks(unittest.TestCase):
     def test_the_shape_of_a_work_post(self):
-        good = work("w1", line=LINE, to={"kind": "ghost", "ghost": "koschei"}, links=[{"kind": "pr", "href": "https://github.com/o/app/pull/9"}],
+        good = work("w1", line=LINE, to={"kind": "ghost", "ghost": "designer"}, links=[{"kind": "pr", "href": "https://github.com/o/app/pull/9"}],
                     renders=[{"key": "bromigos/9-1/after.png", "state": "after", "caption": "The page after"}],
                     ticket={"repo": "app", "issue": 7, "title": "Fix the parser"}, pr={"number": 9}, anchor="github:42#7",
                     diff={"files": 6, "added": 120, "removed": 14})
         out = channelwork.check_work_posts({"schema": 1, "posts": [good]}, GHOSTS, S._words)
-        self.assertEqual((out[0]["to"], out[0]["renders"][0]["state"], out[0]["diff"]["added"]), ({"kind": "ghost", "ghost": "koschei"}, "after", 120))
+        self.assertEqual((out[0]["to"], out[0]["renders"][0]["state"], out[0]["diff"]["added"]), ({"kind": "ghost", "ghost": "designer"}, "after", 120))
         for bad in (work("w1", kind="gossip"), work("w1", by="nobody"), work("W1"), work("w1", thread="no thread"),
                     work("w1", links=[{"kind": "pr", "href": "http://x.example/1"}]), work("w1", links=[{"kind": "elsewhere", "href": "https://e.org"}]),
                     work("w1", renders=[{"key": "../etc/passwd"}]), work("w1", to={"kind": "ghost", "ghost": "nobody"}),
@@ -53,6 +53,19 @@ class Checks(unittest.TestCase):
             self.assertIsNone(channelwork.check_work_posts({"schema": 1, "posts": [bad]}, GHOSTS, S._words), bad)
         self.assertIsNone(channelwork.check_work_posts({"schema": 1, "posts": [work(f"k{n}") for n in range(channelwork.MAX_POSTS + 1)]},
                                                        GHOSTS, S._words))
+
+    def test_a_forge_link_is_only_for_its_audience(self):
+        # The lab forge is reached from the lab only (business.yml `sessions.forge.readers`).
+        forge = {"kind": "forge", "href": "https://forge.example.com/o-work/app/src/branch/agent/issue-7", "title": "agent/issue-7", "audience": "owners"}
+        commit = {"kind": "commit", "href": "https://github.com/o/app/commit/" + "e" * 40, "title": "eeeeeee"}
+        out = channelwork.check_work_posts({"schema": 1, "posts": [work("w1", links=[forge, commit])]}, GHOSTS, S._words)
+        self.assertEqual(out[0]["links"][0]["audience"], "owners")
+        self.assertIsNone(channelwork.check_work_posts({"schema": 1, "posts": [work("w1", links=[{**forge, "audience": "everyone"}])]}, GHOSTS, S._words))
+        rows = [forge, commit, {**forge, "href": forge["href"] + "x", "audience": "members"}]
+        shown = lambda role: channelwork.read_extra("acme", rows, {}, "step", "app#7", None, None, None, "p1", role)["links"]  # noqa: E731
+        self.assertEqual(shown("owner"), [forge["href"], commit["href"], forge["href"] + "x"])
+        self.assertEqual(shown("member"), [commit["href"], forge["href"] + "x"], "an owners' link never reaches a member")
+        self.assertEqual(shown(None), [commit["href"]])
 
     def test_the_shape_of_edges(self):
         edges = {"schema": 1, "complete": ["github:42#7"], "edges": [
@@ -67,6 +80,23 @@ class Checks(unittest.TestCase):
                     {"kind": "waits_on", "to": {"kind": "ticket", "ref": "app#8"}},
                     {"kind": "waits_on", "to": {"kind": "ticket", "ref": "app#8", "anchor": "github:42#8"}, "why": "x"}):
             self.assertIsNone(channelwork.check_ghost_edge(bad, S._words), bad)
+
+
+class HeldTest(unittest.TestCase):
+    """What the hourly cap held, in the ticket's next post."""
+
+    def test_each_held_post_is_a_line_with_its_links_and_nothing_is_cut_without_saying_so(self):
+        link = {"kind": "commit", "href": "https://github.com/a/b/commit/1", "title": "1"}
+        self.assertEqual(channelwork.with_held("Merged.", [], []), ("Merged.", [], 0))
+        text, links, said = channelwork.with_held("Merged.", [link], [("Pushed\nabc.", [link, dict(link, href="https://github.com/a/b/commit/2")])])
+        self.assertEqual(text, "Merged.\n\nBefore this:\n- Pushed abc.")
+        self.assertEqual(([found["href"][-1] for found in links], said), (["1", "2"], 1))
+        text, links, said = channelwork.with_held("Merged.", [], [("x" * 500, [dict(link, href=f"https://github.com/a/b/commit/{n}")]) for n in range(40)])
+        self.assertLessEqual(len(text), channelwork.MAX_TEXT)
+        self.assertEqual((text.count("\n- x"), int(text.rsplit("and ", 1)[1].split()[0])), (said, 40 - said), "every one is said, or waits and is counted")
+        self.assertEqual(len(links), channelwork.MAX_LINKS)
+        full = "y" * channelwork.MAX_TEXT
+        self.assertEqual(channelwork.with_held(full, [], [("Pushed.", [])]), (full, [], 0))
 
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
@@ -95,7 +125,7 @@ class WorkPostsTest(T.DatabaseCase):
                                                         session={"anchor": f"github:42#{n}", "kind": "fleet_task", "title": f"Ticket {n}",
                                                                  "display": f"bromigos-org/app#{n}", "url": f"https://github.com/bromigos-org/app/issues/{n}"}),
                                             fleet_event(type_="ghost.assigned", key=f"{n}/2", anchor=f"github:42#{n}",
-                                                        payload={"repo": "app", "issue": n, "id": "fandroid", "roster": "public", "assigned_by": "rotation",
+                                                        payload={"repo": "app", "issue": n, "id": "builder", "roster": "public", "assigned_by": "rotation",
                                                                  "identity_version": "a" * 40})])
             assert status == 200 and all(r["status"] == "appended" for r in answer["receipts"]), answer
         # A render the run stored.
@@ -103,6 +133,14 @@ class WorkPostsTest(T.DatabaseCase):
                                                     payload={"repo": "app", "issue": 7, "bucket": "agent-media", "key": "bromigos/555-1/after.png",
                                                              "name": "after.png", "kind": "render", "bytes": 1200, "sha256": "b" * 64, "state": "after"})])
         cls.render_ok = status == 200 and answer["receipts"][0]["status"] == "appended"
+
+    def titled(self, *numbers):
+        """Each ticket by its own title: every event carries one, and the other tests' events say the default."""
+        for n in numbers:
+            session = {"anchor": f"github:42#{n}", "kind": "fleet_task", "title": f"Ticket {n}", "display": f"bromigos-org/app#{n}",
+                       "url": f"https://github.com/bromigos-org/app/issues/{n}"}
+            answer = self.post([fleet_event(key=f"{n}/{9000 + sum(map(ord, self.id())) % 900}", anchor=f"github:42#{n}", session=session)])[1]
+            self.assertEqual(answer["receipts"][0]["status"], "appended", answer)
 
     def relay(self, path, body):
         answer = self.writer.handle("POST", path, {"authorization": f"Bearer {self.tokens['writer_broker']}", "session-tenant": "bromigos"},
@@ -132,8 +170,8 @@ class WorkPostsTest(T.DatabaseCase):
             work("t7-started", kind="started", text="Starting on app#7: Fix the parser.", line=LINE, anchor="github:42#7",
                  ticket={"repo": "app", "issue": 7, "title": "Fix the parser", "url": "https://github.com/bromigos-org/app/issues/7"},
                  links=[{"kind": "ticket", "href": "https://github.com/bromigos-org/app/issues/7", "title": "app#7"}]),
-            work("t7-review", kind="review", by="koschei", text="@FANDROID two findings: the empty case, the docs.", line=LINE,
-                 to={"kind": "ghost", "ghost": "fandroid"}, anchor="github:42#7"),
+            work("t7-review", kind="review", by="designer", text="@Builder · Max two findings: the empty case, the docs.", line=LINE,
+                 to={"kind": "ghost", "ghost": "builder"}, anchor="github:42#7"),
             work("t7-pr", kind="pr", text="Opened PR #9.", line=LINE, anchor="github:42#7", pr={"number": 9, "url": "https://github.com/bromigos-org/app/pull/9"},
                  diff={"files": 6, "added": 120, "removed": 14}, renders=[{"key": "bromigos/555-1/after.png", "state": "after", "caption": "After"}]))
         self.assertEqual(status, 200, answer)
@@ -148,8 +186,8 @@ class WorkPostsTest(T.DatabaseCase):
         self.assertIsNone(root["reply_to"])
         self.assertEqual(root["thread"], {"key": "app#7", "root": root["id"]})
         self.assertEqual((items["review"]["reply_to"], items["pr"]["reply_to"]), (root["id"], root["id"]), "one thread per ticket")
-        self.assertEqual(items["review"]["author"], {"kind": "ghost", "name": S.ghost_name("koschei")})
-        self.assertEqual(items["review"]["to"], {"kind": "ghost", "name": S.ghost_name("fandroid")})
+        self.assertEqual(items["review"]["author"], {"kind": "ghost", "name": S.ghost_name("designer")})
+        self.assertEqual(items["review"]["to"], {"kind": "ghost", "name": S.ghost_name("builder")})
         self.assertEqual(root["links"], ["https://github.com/bromigos-org/app/issues/7"], "https links as strings, as a message has them")
         self.assertIn({"kind": "session", "href": f"/c/bromigos/s/{ids.session_id(self.bromigos.id, 'github:42#7')}", "title": "The work's thread"},
                       root["work"]["links"])
@@ -184,9 +222,15 @@ class WorkPostsTest(T.DatabaseCase):
         self.assertEqual(results.count("capped"), 2)
         self.assertEqual(self.posts(work("cap-merged", kind="merged", thread="app#10", text="Merged.", line=LINE))[1]["results"][0]["result"], "posted")
         self.assertEqual(self.posts(work("cap-6", thread="app#10", text="Step 6 again.", line=LINE))[1]["results"][0]["result"], "duplicate",
-                         "a capped post never posts later")
+                         "a held post is not posted again by itself")
         read = self.read(f"line={LINE}")[1]
-        self.assertEqual(len([i for i in read["items"] if (i.get("work") or {}).get("thread") == "app#10"]), channelwork.CAP_PER_HOUR + 1)
+        mine = [i for i in read["items"] if (i.get("work") or {}).get("thread") == "app#10"]
+        self.assertEqual(len(mine), channelwork.CAP_PER_HOUR + 1)
+        merged = next(i for i in mine if i["text"].startswith("Merged."))
+        self.assertEqual(merged["text"], "Merged.\n\nBefore this:\n- Step 6.\n- Step 7.", "what was held is said in the next post, in one message")
+        self.posts(work("cap-closed", kind="closed", thread="app#10", text="Closed.", line=LINE))
+        read = self.read(f"line={LINE}")[1]
+        self.assertEqual([i["text"] for i in read["items"] if i["text"].startswith("Closed.")], ["Closed."], "and only once")
 
     def test_a_ghosts_work_note_becomes_a_post_in_its_thread(self):
         self.posts(work("t9-plan", kind="plan", thread="app#9", text="My plan: handle the empty case.", line=LINE, anchor="github:42#9"))
@@ -201,8 +245,71 @@ class WorkPostsTest(T.DatabaseCase):
         notes = [i for i in read["items"] if (i.get("work") or {}).get("kind") == "note"]
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0]["text"], "Work note: The parser test passes now.")
-        self.assertEqual(notes[0]["author"]["name"], S.ghost_name("fandroid"))
+        self.assertEqual(notes[0]["author"]["name"], S.ghost_name("builder"))
         self.assertIsNotNone(notes[0]["reply_to"])
+
+    def test_a_ghosts_message_to_another_ghosts_work_is_posted_in_that_thread(self):
+        # The owner, 2026-12-16: the ghosts posted but never talked to each other where he reads.
+        self.titled(7, 8)
+        self.posts(work("t8-plan", kind="plan", thread="app#8", text="My plan: the copy.", line=LINE, anchor="github:42#8"))
+        sender = {"party": ids.session_id(self.bromigos.id, "github:42#7"), "session_id": ids.session_id(self.bromigos.id, "github:42#7"),
+                  "actor": {"kind": "ghost", "id": "builder"}, "kind": "ghost"}
+        status, sent = self.store.send_message(self.bromigos, sender, "bromigos-org/app#8", {"key": "ask-1", "kind": "note", "text": "Does your copy keep the old link?",
+                                                                               "reply_to": None, "refs": [], "expires_in": None})
+        self.assertEqual(status, 200, sent)
+        read = self.read("line=repo:app")[1]
+        said = [i for i in read["items"] if (i.get("work") or {}).get("kind") == "message"]
+        self.assertEqual(len(said), 1, read)
+        self.assertEqual(said[0]["thread"]["key"], "app#8", "in the receiver's ticket thread")
+        self.assertEqual(said[0]["author"]["name"], S.ghost_name("builder"))
+        self.assertEqual(said[0]["text"], "Max, on Ticket 7, tells Max, on Ticket 8: Does your copy keep the old link?",
+                         "the same ghost on both: each by its work's title, never a number")
+        links = {l["title"]: l["href"] for l in said[0]["work"]["links"] if l["kind"] == "ticket"}
+        self.assertEqual(links, {f"Ticket {n}": f"https://github.com/bromigos-org/app/issues/{n}" for n in (7, 8)}, "a link by the words it stands behind")
+        self.assertIsNotNone(said[0]["reply_to"])
+        again = self.store.send_message(self.bromigos, sender, "bromigos-org/app#8", {"key": "ask-1", "kind": "note", "text": "Does your copy keep the old link?",
+                                                                         "reply_to": None, "refs": [], "expires_in": None})
+        self.assertEqual(again[1]["status"], "duplicate")
+        self.assertEqual(len([i for i in self.read("line=repo:app")[1]["items"] if (i.get("work") or {}).get("kind") == "message"]), 1, "posted once")
+
+    def test_a_ghosts_question_to_work_no_ghost_is_on_is_seen_too(self):
+        # 2026-12-17: two ghosts asked a ticket split into parts, which no ghost works on; the questions showed nowhere.
+        self.titled(7)
+        anchor = "github:42#13"
+        status, answer = self.post([fleet_event(key="13/1", anchor=anchor, session={"anchor": anchor, "kind": "fleet_task", "title": "Ticket 13",
+                                                                                    "display": "bromigos-org/app#13",
+                                                                                    "url": "https://github.com/bromigos-org/app/issues/13"})])
+        self.assertEqual(answer["receipts"][0]["status"], "appended", answer)
+        asker = ids.session_id(self.bromigos.id, "github:42#7")
+        sender = {"party": asker, "session_id": asker, "actor": {"kind": "ghost", "id": "builder"}, "kind": "ghost"}
+        status, sent = self.store.send_message(self.bromigos, sender, "bromigos-org/app#13", {"key": "ask-13", "kind": "ask", "text": "Which part owns the summary?",
+                                                                                "reply_to": None, "refs": [], "expires_in": None})
+        self.assertEqual(status, 200, sent)
+        (said,) = [i for i in self.read("line=repo:app")[1]["items"] if i.get("work") and i["work"]["thread"] == "app#13"]
+        self.assertEqual(said["work"]["kind"], "message")
+        self.assertEqual(said["text"], "Which part owns the summary? (from Ticket 7; no ghost is on Ticket 13 now: VECTOR answers here)")
+        self.assertEqual(said["author"]["name"], S.ghost_name("builder"))
+        self.assertEqual(said["to"]["kind"], "vector", "no ghost is on it, so the lead has it")
+        # A session no ghost is on never writes a post itself.
+        self.assertIsNone(channelwork.session_author(self.store, self.bromigos, ids.session_id(self.bromigos.id, anchor)))
+
+    def test_a_channel_message_that_names_a_ghost_reaches_its_work(self):
+        status, given = self.store.give_direction(self.bromigos, OWNER, "owner",
+                                                  {"key": "a1" * 16, "text": "Max, keep the old link working on app#9 please.",
+                                                   "target": {"kind": "line", "ref": "repo:app"}, "to": "builder",
+                                                   "links": ["https://github.com/bromigos-org/app/issues/9"]}, "desktop")
+        self.assertEqual(status, 202, given)
+        notes = self.store.ghost_inbox(self.bromigos, ids.session_id(self.bromigos.id, "github:42#9"), 0)["notes"]
+        mine = [n for n in notes if given["direction_id"] in json.dumps(n)]
+        self.assertEqual(len(mine), 1, notes)
+        self.assertIn("channel_answer", json.dumps(mine[0]))
+        self.assertIn("keep the old link working", json.dumps(mine[0]))
+        status, named = self.store.give_direction(self.bromigos, OWNER, "owner",
+                                                  {"key": "b2" * 16, "text": "On bromigos-org/app#8: is the copy final?",
+                                                   "target": {"kind": "line", "ref": "repo:app"}, "to": "builder"}, "desktop")
+        self.assertEqual(status, 202, named)
+        notes = self.store.ghost_inbox(self.bromigos, ids.session_id(self.bromigos.id, "github:42#8"), 0)["notes"]
+        self.assertEqual(len([n for n in notes if named["direction_id"] in json.dumps(n)]), 1, "the ticket the words name")
 
     def test_the_desktops_line_keys(self):
         """The desktop names a module's line `module:<id>` and a repository's
@@ -222,7 +329,7 @@ class WorkPostsTest(T.DatabaseCase):
         self.assertEqual(answer["results"][0]["result"], "posted", answer)
         read = self.read("line=repo:app")[1]
         (consult,) = [i for i in read["items"] if (i.get("work") or {}).get("kind") == "consult"]
-        self.assertEqual((consult["author"]["name"], consult["thread"]["key"]), (S.ghost_name("fandroid"), "app#8"))
+        self.assertEqual((consult["author"]["name"], consult["thread"]["key"]), (S.ghost_name("builder"), "app#8"))
         self.assertEqual(self.posts({"key": "consult-2", "by": {"kind": "session"}, "kind": "consult", "anchor": "github:42#404",
                                      "text": "x"})[1]["results"][0]["result"], "no_session")
         self.assertEqual(self.posts({"key": "c3", "by": {"kind": "session"}, "kind": "consult", "text": "x"})[0], 400, "a session's post names it")
@@ -280,19 +387,19 @@ class WorkPostsTest(T.DatabaseCase):
         handed off from; the old ghost's posts stay its own."""
         self.posts(work("t9-before", kind="step", thread="app#9", text="Pushed abc1234.", line=LINE))
         handoff = fleet_event(type_="ghost.assigned", key="9/5", anchor="github:42#9",
-                              payload={"repo": "app", "issue": 9, "id": "koschei", "roster": "public", "assigned_by": "handoff",
-                                       "identity_version": "a" * 40, "from": "fandroid"})
+                              payload={"repo": "app", "issue": 9, "id": "designer", "roster": "public", "assigned_by": "handoff",
+                                       "identity_version": "a" * 40, "from": "builder"})
         self.assertEqual(self.post([handoff])[1]["receipts"][0]["status"], "appended")
         status, nine = self.get(f"/v1/t/bromigos/sessions/{ids.session_id(self.bromigos.id, 'github:42#9')}")
-        self.assertEqual(nine["ghost"]["id"], "koschei")
-        self.assertIn(("handed_off_from", "ghost", "fandroid", S.ghost_name("fandroid")),
+        self.assertEqual(nine["ghost"]["id"], "designer")
+        self.assertIn(("handed_off_from", "ghost", "builder", S.ghost_name("builder")),
                       [(e["kind"], e["to"]["kind"], e["to"]["ref"], e["to"]["title"]) for e in nine["edges"]])
         again = fleet_event(type_="ghost.assigned", key="9/6", anchor="github:42#9",
-                            payload={"repo": "app", "issue": 9, "id": "tsarina", "roster": "public", "assigned_by": "rotation", "identity_version": "a" * 40})
+                            payload={"repo": "app", "issue": 9, "id": "gatekeeper", "roster": "public", "assigned_by": "rotation", "identity_version": "a" * 40})
         self.assertEqual(self.post([again])[1]["receipts"][0]["status"], "kept", "only a hand-off changes the ghost")
         read = self.read(f"line={LINE}")[1]
         before = [i for i in read["items"] if (i.get("work") or {}).get("thread") == "app#9" and i["text"] == "Pushed abc1234."]
-        self.assertEqual(before[0]["author"]["name"], S.ghost_name("fandroid"), "the old ghost's posts stay its own")
+        self.assertEqual(before[0]["author"]["name"], S.ghost_name("builder"), "the old ghost's posts stay its own")
 
     def test_a_card_says_why_it_waits(self):
         held = {"class": "queued-slots", "words": "at the work-slot limit", "who": "system"}
@@ -305,7 +412,7 @@ class WorkPostsTest(T.DatabaseCase):
         self.assertEqual(answer["receipts"][0]["status"], "appended", answer)
         status, seven = self.get(f"/v1/t/bromigos/sessions/{ids.session_id(self.bromigos.id, 'github:42#7')}")
         self.assertEqual(seven["snapshot"]["held"], held)
-        # The question it asks (docs/sessions.md, "The question a card asks"; EXAMPLE-911), and its group in the list.
+        # The question it asks (docs/sessions.md, "The question a card asks"), and its group in the list.
         self.assertEqual({k: seven["held"][k] for k in ("class", "who", "kind", "question", "recommendation", "expires_at", "known")},
                          {"class": "queued-slots", "who": "system", "kind": "report", "question": "When is a work slot free?",
                           "recommendation": "Nothing to do: it starts when a ghost is free", "expires_at": None, "known": True})

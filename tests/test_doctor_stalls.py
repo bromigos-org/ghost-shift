@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from fake_github import NOW  # noqa: F401  (sets up the import path)
@@ -70,33 +70,89 @@ class StalledPulls(unittest.TestCase):
         self.assertIn("silent_waits", schedules.DOCTOR_CHECKS)
 
 
+def idle(number=30, days=9, head_ref="feature/lore", same_repo=True, draft=False, repo="app"):
+    return {"repo": repo, "number": number, "title": "Lore: proposed canon", "url": f"https://github.com/acme/{repo}/pull/{number}", "head_sha": SHA,
+            "head_ref": head_ref, "same_repo": same_repo, "author": "alice", "draft": draft,
+            "updated_at": (TAKEN - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+class IdlePulls(unittest.TestCase):
+    """ticket 153: open pull requests nobody moved for days."""
+
+    def test_one_idle_past_the_set_days_is_flagged_and_a_fresh_one_is_not(self):
+        github = {"taken_at": TAKEN.isoformat(), "idle_pulls": [idle(30, days=doctor.IDLE_PULL_DAYS + 4), idle(31, days=1)]}
+        (f,) = doctor.check_stalled_pulls(github)
+        self.assertEqual((f.key, f.check, f.severity, f.facts["kind"], f.facts["whose"]), ("stalled:app#30", "stalled_pulls", "slow", "idle", "other"))
+        self.assertIn(f"no update for {doctor.IDLE_PULL_DAYS + 4} days", f.title)
+        self.assertIn("close it with a reason", " ".join(f.evidence))
+
+    def test_a_ghosts_idle_pull_request_says_so_and_one_finding_per_pull_request(self):
+        github = {"taken_at": TAKEN.isoformat(), "stalled_pulls": [conflicting(number=30)],
+                  "idle_pulls": [idle(30), idle(32, head_ref="agent/issue-9", draft=True)]}
+        found = {f.key: f for f in doctor.check_stalled_pulls(github)}
+        self.assertEqual(set(found), {"stalled:app#30", "stalled:app#32"})
+        self.assertEqual(found["stalled:app#30"].facts["kind"], "conflict")
+        self.assertEqual((found["stalled:app#32"].facts["kind"], found["stalled:app#32"].facts["whose"]), ("idle", "ghost"))
+        self.assertIn("(a draft)", found["stalled:app#32"].title)
+        self.assertIn("Stalled pull requests: 2 (2 ghosts', 0 others').", doctor.stalled_count(list(found.values())))
+
+    def test_no_time_of_the_run_no_finding(self):
+        self.assertEqual(doctor.check_stalled_pulls({"idle_pulls": [idle()]}), [])
+
+
 class TheCollector(unittest.TestCase):
     def test_conflicting_pull_requests_with_their_behind_count_and_whose(self):
         gh = mock.Mock()
-        gh.open_pulls.return_value = [{"number": 12, "updated_at": "2026-12-03T05:00:00Z"}, {"number": 13, "updated_at": "2026-12-03T04:00:00Z"}]
-
-        def pull(org, repo, number):
-            head = {"sha": SHA, "ref": "agent/issue-7" if number == 12 else "feature/x", "repo": {"full_name": "acme/app"}}
-            return {"number": number, "mergeable": number == 13, "title": "t", "html_url": "u", "head": head, "base": {"ref": "main"},
-                    "user": {"login": "acme-bot[bot]"}, "labels": [{"name": "agent-stuck"}], "draft": False}
-        gh.pull.side_effect = pull
-        gh.get.return_value = {"behind_by": 6, "ahead_by": 1}
+        gh.open_pulls.return_value = [
+            {"number": n, "title": "t", "html_url": "u", "head": {"sha": SHA, "ref": ref, "repo": {"full_name": "acme/app"}}, "base": {"ref": "main"},
+             "user": {"login": "acme-bot[bot]"}, "labels": [{"name": "agent-stuck"}], "draft": False, "updated_at": f"2026-12-03T0{n - 9}:00:00Z"}
+            for n, ref in ((12, "agent/issue-7"), (13, "feature/x"))]
+        gh.pull_conflicts.return_value = {12: "CONFLICTING", 13: "MERGEABLE"}
+        gh.behind_many.return_value = {("main", SHA): 6}
         collector = doctor_steps.Collector(gh, "acme", [{"name": "app"}], TAKEN, stuck_label="agent-stuck")
         (found,) = collector.stalled_pulls()
         self.assertEqual((found["number"], found["behind_by"], found["ghost"], found["stuck"]), (12, 6, True, True))
-        self.assertEqual(gh.get.call_args[0][0], f"repos/acme/app/compare/main...{SHA}")
+        gh.behind_many.assert_called_once_with("acme", "app", [("main", SHA)])
+        self.assertEqual((gh.pull.call_count, gh.get.call_count), (0, 0), "no call of its own for a pull request")
         # The open list is read once a run, whoever asks for it.
         collector.open_pulls("app")
         self.assertEqual(gh.open_pulls.call_count, 1)
 
-    def test_reads_are_capped_and_say_so(self):
+    def test_idle_pull_requests_come_from_the_open_lists_with_no_call_of_their_own(self):
         gh = mock.Mock()
-        gh.open_pulls.return_value = [{"number": n, "updated_at": f"2026-12-0{1 + n % 3}T00:00:00Z"} for n in range(1, doctor_steps.MAX_STALL_READS + 10)]
-        gh.pull.return_value = {"mergeable": True}
+        old = (TAKEN - timedelta(days=doctor.IDLE_PULL_DAYS + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.open_pulls.return_value = [
+            {"number": 40, "updated_at": old, "title": "Lore", "html_url": "u40", "user": {"login": "alice"}, "draft": False,
+             "head": {"sha": SHA, "ref": "lore", "repo": {"full_name": "acme/app"}}},
+            {"number": 41, "updated_at": "2026-12-03T05:00:00Z", "head": {"sha": SHA}}]
+        collector = doctor_steps.Collector(gh, "acme", [{"name": "app"}], TAKEN)
+        (found,) = collector.idle_pulls()
+        self.assertEqual((found["repo"], found["number"], found["head_ref"], found["same_repo"], found["author"]), ("app", 40, "lore", True, "alice"))
+        collector.idle_pulls()
+        self.assertEqual((gh.open_pulls.call_count, gh.pull.call_count, gh.get.call_count), (1, 0, 0))
+
+    def test_what_github_does_not_know_yet_is_asked_again_and_never_taken_for_no_conflict(self):
+        gh, waited = mock.Mock(), []
+        gh.open_pulls.side_effect = lambda _org, name: [{"number": n, "head": {"sha": SHA}, "base": {"ref": "main"}} for n in (1, 2)] if name != "none" else []
+        answers = {"app": [{1: "UNKNOWN", 2: "MERGEABLE"}, {1: "CONFLICTING", 2: "MERGEABLE"}], "lib": [{1: "UNKNOWN", 2: "MERGEABLE"}] * 9}
+        gh.pull_conflicts.side_effect = lambda _org, name: answers[name].pop(0)
+        gh.behind_many.return_value = {}
+        collector = doctor_steps.Collector(gh, "acme", [{"name": n} for n in ("app", "lib", "none")], TAKEN)
+        collector.wait = waited.append
+        (found,) = collector.stalled_pulls()
+        self.assertEqual((found["repo"], found["number"], found["behind_by"]), ("app", 1, None))
+        self.assertEqual([c.args[1] for c in gh.pull_conflicts.call_args_list], ["app", "lib", "app", "lib", "lib"])
+        self.assertEqual(len(waited), doctor_steps.CONFLICT_ASKS - 1)
+        self.assertEqual(collector.beyond["keys"], ["stalled:lib#1"])
+        self.assertTrue(any("whether 1 open pull requests conflict isn't known" in p for p in collector.problems), collector.problems)
+
+    def test_a_conflict_list_that_failed_says_so_and_holds_the_check(self):
+        gh = mock.Mock()
+        gh.open_pulls.return_value = [{"number": 1, "head": {"sha": SHA}, "base": {"ref": "main"}}]
+        gh.pull_conflicts.side_effect = doctor_steps.GitHubError(502, "POST", "graphql", "Bad gateway")
         collector = doctor_steps.Collector(gh, "acme", [{"name": "app"}], TAKEN)
         self.assertEqual(collector.stalled_pulls(), [])
-        self.assertEqual(gh.pull.call_count, doctor_steps.MAX_STALL_READS)
-        self.assertTrue(any("stalled pull requests" in p for p in collector.problems))
+        self.assertEqual(collector.unread_checks, {"stalled_pulls"})
 
 
 class SilentWaits(unittest.TestCase):

@@ -49,6 +49,11 @@ class FakeStore:
         if "/v1/mail/undo/" in url and url.endswith("/done"):
             self.done[url.split("/")[-2]] = json.loads(body)
             return 200, b'{"status": "done"}'
+        if url.endswith("/v1/mail/sends") and method == "GET":
+            return 200, json.dumps({"sends": getattr(self, "sends", [])}).encode()
+        if "/v1/mail/sends/" in url and url.endswith("/done"):
+            self.done[url.split("/")[-2]] = json.loads(body)
+            return 200, b'{"status": "done"}'
         return 404, b"{}"
 
 
@@ -107,6 +112,36 @@ class Ledger(unittest.TestCase):
         (record,) = [e for e in self.store.events if e["payload"].get("by") == "undo"]
         self.assertEqual((record["payload"]["op"], record["payload"]["undoes"]), ("unarchive", answer["act_id"]))
         self.assertIn(("GET", "http://store.test:8091/v1/mail/undo", "example"), self.store.calls)
+
+    def test_an_ask_is_recorded_and_the_founders_tap_sends_it(self):
+        from test_mail_switches import SwitchGmail
+        self.fake = SwitchGmail()
+        self.fake.threads[THREAD] = [THREAD]
+        self.desk = make(self.tmp.name, self.fake)
+        self.ledger = ml.MailLedger(Relay(self.store, ""), self.desk)
+        self.desk.switch_dir = os.path.join(self.tmp.name, "admin")
+        os.makedirs(os.path.join(self.desk.switch_dir, "example@mail-send"))
+        with open(os.path.join(self.desk.switch_dir, "example@mail-send", "mail_send"), "w") as handle:
+            handle.write('{"mode": "ask"}')
+        self.desk.read("example", "mail_thread", {"thread_id": THREAD})
+        made = self.desk.act("example", "draft_create", {"thread_id": THREAD, "text": "Thanks Bob, that works for us.", "key": "led/d001"})
+        self.assertEqual(self.ledger.drafted("example", made), "appended")
+        asked = self.desk.act("example", "send_request", {"draft_id": made["draft_id"], "key": "led/s001"})
+        self.assertEqual(self.ledger.send_requested("example", asked), "appended")
+        drafted, ask = self.store.events
+        self.assertEqual((drafted["payload"]["op"], drafted["payload"]["thread"]), ("draft_create", THREAD))
+        self.assertEqual((ask["type"], ask["source"]["key"], ask["payload"]["draft"], ask["payload"]["kind"]),
+                         ("mail.asked", f"mail/default/asked/{asked['ask_id']}", made["draft_id"], "reply"))
+        self.assertNotIn("@", json.dumps(self.store.events), "never an address")
+        self.store.sends = [{"send_id": "msa_" + "0" * 24, "ask_id": asked["ask_id"], "account": "default", "choice": "send"}]
+        self.assertEqual(self.ledger.sends_once("example"), ["done"])
+        self.assertEqual(self.fake.sent, [made["draft_id"]])
+        self.assertEqual(self.store.done["msa_" + "0" * 24], {"result": "done", "why": "sent"})
+        sent = self.store.events[-1]
+        self.assertEqual((sent["type"], sent["payload"]["by"], sent["source"]["key"]), ("mail.sent", "founder", f"mail/default/sent/{made['draft_id']}"))
+        self.store.sends = [{"send_id": "msa_" + "1" * 24, "ask_id": asked["ask_id"], "account": "default", "choice": "send"}]
+        self.assertEqual(self.ledger.sends_once("example"), ["refused"], "sent once: the ask is gone")
+        self.assertEqual(len(self.fake.sent), 1)
 
     def test_why_is_plain_words(self):
         self.assertEqual(ml.check_why(""), "")

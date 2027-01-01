@@ -21,7 +21,7 @@ import re
 import subprocess
 import tarfile
 
-__all__ = ["tree_size", "pack", "unpack", "take", "sha256", "unpack_verified"]
+__all__ = ["tree_size", "pack", "unpack", "take", "too_large", "sha256", "unpack_verified"]
 
 
 def tree_size(path: str) -> int:
@@ -49,17 +49,30 @@ def unpack(tar_path: str, dest: str) -> None:
     subprocess.run(["tar", "-xf", tar_path, "-C", dest], check=True)
 
 
-def take(tar_path: str, dest: str, allowed: dict[str, int], max_archive_bytes: int) -> dict[str, str]:
+def too_large(name: str, size: int, most: int, refused: list[str] | None = None) -> None:
+    """What a job handed over and nobody takes for its size: an error in the log of whoever reads it, never silence. On
+    2026-12-27 a night's 532 verdicts were left behind that way without a word."""
+    what = f"{name} ({size} bytes, at most {most})"
+    print(f"::error::too large to take, so it was not read: {what}")
+    if refused is not None:
+        refused.append(what)
+
+
+def take(tar_path: str, dest: str, allowed: dict[str, int], max_archive_bytes: int, refused: list[str] | None = None) -> dict[str, str]:
     """Take named files out of an UNTRUSTED archive.
 
     `allowed` maps a file name to its size cap. A member is taken only if it
     is a regular file, sits at the top of the archive under exactly one of
     those names, and fits its cap. Returns {name: path}; a missing or
-    unreadable archive gives an empty result.
+    unreadable archive gives an empty result. What is too large to take is
+    an error in the log (`too_large`); `refused` collects it for the caller.
     """
     taken: dict[str, str] = {}
     try:
-        if not os.path.isfile(tar_path) or os.path.getsize(tar_path) > max_archive_bytes:
+        if not os.path.isfile(tar_path):
+            return taken
+        if os.path.getsize(tar_path) > max_archive_bytes:
+            too_large(os.path.basename(tar_path), os.path.getsize(tar_path), max_archive_bytes, refused)
             return taken
         os.makedirs(dest, exist_ok=True)
         with tarfile.open(tar_path, "r:") as archive:
@@ -68,6 +81,7 @@ def take(tar_path: str, dest: str, allowed: dict[str, int], max_archive_bytes: i
                 if not member.isreg() or name not in allowed or name in taken:
                     continue
                 if member.size > allowed[name]:
+                    too_large(name, member.size, allowed[name], refused)
                     continue
                 source = archive.extractfile(member)
                 if source is None:

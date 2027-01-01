@@ -217,6 +217,34 @@ class Takes(Base):
             self.assertTrue(update["text"].startswith("No ghost takes this"), rule)
         self.assertIn("for ENG in business.yml", self.plan(cases["repo-missing"])["linear_updates"][0]["text"])
 
+    def test_an_issue_whose_only_repository_is_excluded_says_so(self):
+        # NORTHWIND's tick, 2026-12-09: "1 refused: repo-missing" for an issue that names only a repository
+        # business.yml leaves out (`exclude_repos`). Said as that, by name, when the issue names it outright.
+        self.gh.add_repo("paused")
+        for how, raw in (("its Repository: line", item(labels=["ghost-ready"], description="Repository: paused\n\nIt crashes.")),
+                         ("a reference", item(labels=["ghost-ready"], description="Follows paused#12: it crashes."))):
+            with self.subTest(how):
+                p = self.plan(raw)
+                self.assertEqual(self.filed(p), [])
+                (update,) = p["linear_updates"]
+                self.assertEqual(update["key"], f"refused/repo-excluded/{parsed(raw)['fingerprint']}")
+                self.assertIn("ghosts do not work on `paused`", update["text"])
+                self.assertIn("1 repo excluded: paused", p["ready_held"]["line"])
+                self.assertNotIn("repo-missing", p["ready_held"]["line"])
+
+    def test_a_phrase_never_names_an_excluded_repository(self):
+        # ticket 2008, 2026-12-09: "the agents' event topic" was read as the control repository `agents`, and the
+        # issue was told "ghosts do not work on `agents` (the control repo)". A word of the title names nothing.
+        self.gh.add_repo("paused")
+        self.gh.add_repo("control")
+        for raw in (item(labels=["ghost-ready"], name="Fix the parser in paused"), item(labels=["ghost-ready"], name="Move the control's event topic"),
+                    item(labels=["ghost-ready"])):
+            p = self.plan(raw)
+            (update,) = p["linear_updates"]
+            self.assertEqual(update["key"], f"refused/repo-missing/{parsed(raw)['fingerprint']}", raw["name"])
+            self.assertIn("1 which repo? (none set)", p["ready_held"]["line"])
+            self.assertNotIn("repo excluded", p["ready_held"]["line"])
+
     def test_who_cannot_be_told_yet_waits(self):
         p = self.plan(item(ready_by=None))
         self.assertEqual((self.filed(p), p["linear_updates"]), ([], []))
@@ -269,7 +297,7 @@ class FollowsBack(Base):
         self.gh.items["app"] = []
         self.gh.closed_pull_map["app"] = [dict(fx.pull(13, 501), state="closed", merged_at=fx.ago(minutes=5))]
         (update,) = self.plan()["linear_updates"]
-        self.assertEqual((update["key"], update["state"]), ("merged/app/13", ""))  # shipping, not done (EXAMPLE-1233)
+        self.assertEqual((update["key"], update["state"]), ("merged/app/13", ""))  # shipping, not done
 
     def test_the_ghost_on_each_followed_item_for_the_hub(self):
         self.mirror()
@@ -405,15 +433,26 @@ class Steps(unittest.TestCase):
         printed = self.run_step("fetch", "linear", os.path.join(self.dir, "linear.json"))
         self.assertIn("1 ready Linear item(s)", printed)
         (seen,) = self.broker.seen
-        self.assertEqual((seen["path"], json.loads(seen["body"])), ("/v1/linear/items", {"projects": ["ENG", "OPS"], "label": "ghost-ready", "start": ["ghosts"]}))
+        self.assertEqual((seen["path"], json.loads(seen["body"])), ("/v1/linear/items", {"projects": ["ENG", "OPS"], "label": "ghost-ready", "start": ["ghosts"],
+                                                                                          "waiting": ["activation-gated", "money-alert", "needs-founder"]}))
+
+    def test_a_broker_from_before_the_founders_labels_is_asked_for_the_changed_lately(self):
+        self.broker.queue(400, {"error": "bad request"})
+        self.broker.queue(200, document(item()))
+        printed = self.run_step("fetch", "linear", os.path.join(self.dir, "linear.json"))
+        self.assertIn("1 ready Linear item(s)", printed)
+        self.assertEqual([json.loads(s["body"])["waiting"] for s in self.broker.seen], [["activation-gated", "money-alert", "needs-founder"], True])
 
     def test_the_tick_form_does_every_configured_source_into_its_file(self):
         self.broker.queue(200, plane_document(plane_item()))
         self.broker.queue(200, document(item()))
         self.broker.queue(200, {"schema": 1, "choices": [], "next": 0})
         self.broker.queue(200, {"schema": 1, "questions": []})
+        self.broker.queue(200, {"schema": 1, "asks": []})
         printed = self.run_step("fetch", self.dir, business=cfg(BOTH))
-        self.assertEqual([s["path"] for s in self.broker.seen], ["/v1/plane/items", "/v1/linear/items", "/v1/sessions/choices", "/v1/sessions/questions"], "and the choices people made on cards")
+        # The business's own `on: call` jobs add the calendar read for events (docs/schedules.md, "Before a call"): not this test's.
+        self.assertEqual([s["path"] for s in self.broker.seen if s["path"] != "/v1/google/calendar"],
+                         ["/v1/plane/items", "/v1/linear/items", "/v1/sessions/choices", "/v1/sessions/questions", "/v1/sessions/asks"], "and the choices people made on cards")
         self.assertIn("1 ready Plane item(s)", printed)
         self.assertIn("1 ready Linear item(s)", printed)
         with open(os.path.join(self.dir, "linear.json"), encoding="ascii") as handle:
@@ -423,14 +462,16 @@ class Steps(unittest.TestCase):
         self.broker.queue(200, document(item()))
         self.broker.queue(200, {"schema": 1, "choices": [], "next": 0})
         self.broker.queue(200, {"schema": 1, "questions": []})
+        self.broker.queue(200, {"schema": 1, "asks": []})
         printed = self.run_step("fetch", self.dir)
-        self.assertEqual([s["path"] for s in self.broker.seen], ["/v1/linear/items", "/v1/sessions/choices", "/v1/sessions/questions"])
+        self.assertEqual([s["path"] for s in self.broker.seen if s["path"] != "/v1/google/calendar"],
+                         ["/v1/linear/items", "/v1/sessions/choices", "/v1/sessions/questions", "/v1/sessions/asks"])
         self.assertIn("No Plane to ask", printed)
         self.assertNotIn("::warning::", printed)
 
     def test_report_reads_each_sources_results_and_one_failing_leaves_the_other(self):
         plan = os.path.join(self.dir, "plan.json")
-        picked = trackers.update(uid(7), TEAM, "picked/app/501", "A ghost picked this up.")
+        picked = trackers.update(uid(7), TEAM, "picked/app/501", "Builder · Max picked this up.")
         with open(plan, "w", encoding="utf-8") as handle:
             json.dump({"plane_updates": [trackers.update(uid(8), TEAM, "picked/app/9", "x")], "linear_updates": []}, handle)
         with open(os.path.join(self.dir, "linear-results.json"), "w", encoding="utf-8") as handle:
@@ -442,6 +483,91 @@ class Steps(unittest.TestCase):
         self.assertIn("::warning::Plane: the account broker has no Plane", printed)
         self.assertIn("Linear: 1 update(s) posted", printed)
         self.assertEqual(json.loads(self.broker.seen[1]["body"]), {"updates": [picked]})
+
+
+class OwnCopy(unittest.TestCase):
+    """22 Dec 2026: an item handed over again after its first copy was closed
+    without a merge got a second copy, which the size check called the same as
+    the first and stopped. 4 of one company's tickets waited so since 11
+    December; 18 of our own 80 "duplicates" were the item's own earlier copy."""
+
+    def setUp(self):
+        self.gh = fx.FakeGitHub()
+        self.gh.add_repo("app")
+        self.gh.checks[("app", fx.TIP)] = [fx.check()]
+        self.gh.commits[("app", "main")] = {"sha": fx.TIP}
+        self.gh.closed["app"] = [{"number": 9, "title": "Fix the parser (ENG-7)", "body": "", "state": "closed", "state_reason": "not_planned",
+                                  "closed_at": fx.ago(days=3), "labels": []}]
+
+    def plan(self, *, ready, events, split=(), first=7, handed=True, labels=(), request=None, open_first=False):
+        from test_sizecheck import pol
+        self.gh.items["app"] = []
+        if open_first:
+            self.gh.add_issue("app", 9, labels=("agent-working",))
+            self.gh.items["app"][-1].update(title="Fix the parser (ENG-7)", body="")
+        self.gh.add_issue("app", 12, labels=("agent-filed", "agent-linear", *(("agent-ready",) if ready else ()), *labels), user=fx.BOT)
+        self.gh.items["app"][-1].update(title="Fix the parser (ENG-7)", body="It crashes on empty input.")
+        self.gh.events[("app", 12)] = events
+        self.gh.state_issue("Linear", 21, [ledger_line(issue=9, n=first), ledger_line(issue=12)])
+        self.gh.state_issue("Split", 11, list(split))
+        policy = pol()
+        return planner.build_plan(cfg(), self.gh, fx.NOW, 2, (), ghost_policy={"policy": policy, "autostart": True},
+                                  lead={"requests": [request] if request else [], "policy": policy, "autostart": True},
+                                  tickets={"linear": document(*([item()] if handed else []))})
+
+    ON = staticmethod(lambda **ago: fx.labeled("agent-ready", fx.BOT, fx.ago(**ago)))
+    OFF = staticmethod(lambda who=fx.BOT, **ago: dict(fx.labeled("agent-ready", who, fx.ago(**ago)), event="unlabeled"))
+
+    def line(self, of=9):
+        from test_sizecheck import split_line
+        return split_line("size/app/12/20261127T150000Z", outcome="duplicate", rule="duplicate.model", children=[], of=of, at=fx.ago(hours=4))
+
+    def test_an_items_own_earlier_copy_is_not_offered_as_the_same_ticket(self):
+        self.gh.closed["app"] = []
+        p = self.plan(ready=True, events=[self.ON(minutes=5)], open_first=True)
+        self.assertEqual([(e["issue"], e["candidates"]) for e in p["size_queue"]], [(12, [])])
+        p = self.plan(ready=True, events=[self.ON(minutes=5)], first=8, open_first=True)
+        self.assertEqual([[c["issue"] for c in e["candidates"]] for e in p["size_queue"]], [[9]], "another item's copy still is")
+
+    def test_one_stopped_for_that_starts_again_once(self):
+        off = [self.ON(hours=5), self.OFF(hours=4)]
+        p = self.plan(ready=False, events=off, split=[self.line()], labels=("for:lead",))
+        (again,) = [a for a in p["actions"] if a["type"] == "size_again"]
+        self.assertEqual((again["repo"], again["number"], again["of"], again["lanes"]), ("app", 12, 9, ["for:lead"]))
+        self.assertIn("app", p["write_repos"])
+        writes = mock.Mock()
+        doer = mock.Mock(cfg=cfg(), need_write=lambda: writes)
+        act.Actor.size_again(doer, again)
+        self.assertEqual([c[0] for c in writes.method_calls], ["remove_label", "add_labels", "comment"])
+        self.assertEqual((writes.remove_label.call_args[0][3], writes.add_labels.call_args[0][3]), ("for:lead", ["agent-ready"]))
+        # The label is back: it is not checked again, and starts whole.
+        p = self.plan(ready=True, events=[*off, self.ON(minutes=5)], split=[self.line()])
+        self.assertEqual((p["size_queue"], [a["type"] for a in p["actions"] if a["type"] in ("size", "size_again")]), ([], []))
+        self.assertEqual([a["issue"] for a in p["actions"] if a["type"] == "work"], [12])
+
+    def test_nothing_says_the_lead_grooms_a_tracker_it_does_not_groom(self):
+        by_bot = item(8, ready_by={"id": MEMBER, "name": "ghosts", "role": 15, "bot": True, "at": fx.ago(minutes=5)})
+        for groom, said in ((False, "a person hands it over: nothing grooms Linear here"), (True, "the lead grooms it instead")):
+            with self.subTest(groom=groom):
+                from test_groom import pol as groom_pol
+                p = planner.build_plan(cfg(), self.gh, NOW, 2, (), tickets={"linear": {**document(by_bot), "groom": groom}},
+                                       ghost_policy={"policy": groom_pol(), "autostart": True})
+                self.assertIn(f"Linear ready items: 1 made ready by a bot ({said})", p["ready_held"]["line"])
+
+    def test_it_stays_off_where_the_check_was_not_what_stopped_it(self):
+        off = [self.ON(hours=5), self.OFF(hours=4)]
+        for name, over in {
+            "another item's copy": {"first": 8},
+            "the item is not handed over any more": {"handed": False},
+            "a person took the label off": {"events": [self.ON(hours=5), self.OFF("nick", hours=4)]},
+            "it started again since, and was stopped": {"events": [*off, self.ON(hours=2), self.OFF(hours=1)]},
+            "it is stuck": {"labels": ("agent-stuck",)},
+            "it started again and stopped for a person's answer": {"events": [*off, self.ON(hours=2), self.OFF(hours=1)], "labels": ("agent-blocked",)},
+            "the check never called it a duplicate": {"split": []},
+        }.items():
+            with self.subTest(name):
+                p = self.plan(**{"ready": False, "events": off, "split": [self.line()], **over})
+                self.assertEqual([a for a in p["actions"] if a["type"] == "size_again"], [])
 
 
 if __name__ == "__main__":

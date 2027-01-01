@@ -1,12 +1,13 @@
 import io
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
 import fake_github as fx
 import work
-from agentlib import contractsource, markers
+from agentlib import continuation, contractsource, markers
 from agentlib.github import ACTIONS_BOT
 
 RAW = "Affected: operators\n1. The pin matches.\n   check: printf '%s' '  pkg@sha::<!-- literal -->'\n   pass: prints \"  pkg@sha::<!-- literal -->\"\n"
@@ -29,6 +30,38 @@ class ContractSource(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.carried(dict(value, version=2))
 
+    def test_one_github_dropped_on_the_way_is_taken_from_the_archive(self):
+        """control#6473 and #6764, 2026-12-26: "Skip output 'round_contract' since it may contain secret", and a finished round was lost."""
+        digest = work.contract_digest(work.clean_text(RAW, work.MAX_CONTRACT_CHARS))
+
+        def carried(handed, output="", named=digest):
+            with mock.patch.dict(os.environ, {"ROUND_CONTRACT": output}), mock.patch("sys.stdout", new_callable=io.StringIO):
+                return work.carried_contract({"contract": named}, handed)
+        self.assertEqual(carried(RAW), RAW)
+        for wrong in ("", RAW.replace("pkg", "other"), RAW.replace("pkg", "p\u200bkg"), RAW.replace("\n", "\r\n"), RAW + "2. More."):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
+                carried(wrong)
+        self.assertEqual(carried("anything", json.dumps(contractsource.envelope(RAW))), RAW, "the prepare job's goes first")
+        self.assertEqual(carried("the writer's own", named="none"), "", "an attempt that began with none gets none")
+
+    def test_one_too_long_is_told_and_never_cut(self):
+        self.assertEqual((work.contract_fault(RAW), work.contract_fault("x" * 12000)), ("", ""))
+        long = RAW + "x" * 12000
+        with tempfile.TemporaryDirectory() as out:
+            for own, name in ((True, "acceptance.md"), (False, "acceptance-amended.md")):
+                path = os.path.join(out, name)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(long)
+                self.assertEqual(work.author_contract({name: path}, name), "")
+                found = work.contract_precheck(out, out, 1e12, own=own)
+                self.assertEqual((found["n"], found["file"]), (0, name))
+                said = continuation.contract_message(found)
+                self.assertIn(f"your OUT/{name}. It can't be kept: it is {len(long):,} characters long, and a contract has at most 12,000.", said)
+                self.assertNotIn("check line", said)
+        for name in ("work-new.md", "work-new.gpt.md", "work-fix.md", "work-round.md"):
+            with open(os.path.join(os.path.dirname(work.__file__), "..", "prompts", name), encoding="utf-8") as handle:
+                self.assertIn(f"{contractsource.MAX_CHARS:,} characters at the very most", handle.read(), name)
+
     def test_legacy_presentation_is_never_guessed_back_into_executable_source(self):
         for raw in (RAW, "1. Works.\n   check: true\n   pass: exit 0\n"):
             display = work.clean_text(raw, work.MAX_CONTRACT_CHARS)
@@ -41,7 +74,7 @@ class ContractSource(unittest.TestCase):
         self.assertEqual(self.carried(prose, work.contract_digest(prose)), prose)
 
     def test_storage_preserves_unicode_and_command_bytes_with_bounded_public_data(self):
-        raw = RAW + "\U0001f600" * (contractsource.MAX_CHARS - len(RAW))
+        raw = RAW + "\U0001f600" * ((contractsource.MAX_BYTES - 2 * len(RAW)) // 4)
         display = work.clean_text(raw, work.MAX_CONTRACT_CHARS)
         body = contractsource.stored(display, raw)
         self.assertLess(len(body.encode("utf-8")), 65536)
@@ -50,7 +83,11 @@ class ContractSource(unittest.TestCase):
         self.assertNotIn("pkg@sha", body)
         self.assertNotIn("<!-- literal", body)
         with self.assertRaises(contractsource.SourceError):
-            contractsource.envelope(raw + "x")
+            contractsource.envelope(raw + "x" * len(RAW))
+        for most in ("x" * contractsource.MAX_CHARS, "\n" * contractsource.MAX_CHARS, "\U0001f600" * ((contractsource.MAX_BYTES - 2) // 4)):
+            self.assertLess(len(contractsource.stored(most, most).encode("utf-8")), 65536 - 500, "with the ledger's own line it fits a comment of GitHub's")
+            self.assertEqual(contractsource.executable(contractsource.stored(most, most)), most)
+            self.assertTrue(contractsource.too_long(most + most[0]))
         with self.assertRaises(contractsource.SourceError):
             contractsource.executable(body[:-1])
 

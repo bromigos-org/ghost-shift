@@ -49,11 +49,27 @@ NOTICE = "keeper.notice"
 # The watchdog's stalls (agents scripts/agentlib/watchdog.py): ready work not started, grooming
 # promoting nothing, stuck work growing; each once a day, in the founders' channel.
 # The broker's tick keeper (agents broker/tickkeeper.py): it started the
-# heartbeat again after the tick had stopped; once a day.
-NOTICE_KINDS = ("system_proposals", "unstick_moves", "watch_starts", "watch_grooming", "watch_stuck", "tick_keeper")
-NOTICE_KEY_RE = re.compile(r"keeper/notice/(system_proposals|unstick_moves|watch_starts|watch_grooming|watch_stuck|tick_keeper)/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+# heartbeat again after the tick had stopped (`tick_keeper`), or the ticks start
+# and fail, with the failed step and error line (`tick_failing`), or the heartbeat's
+# own runs fail two or more in a row, so its restarts do not take (`heartbeat_failing`),
+# or the shift doctor filed no digest for two of its periods (`doctor_silent`),
+# or no tick ran on the forge for 45 minutes and the one the broker started did
+# not come either (`tick_missing`, broker/tickclock.py),
+# or this store took no tick for half an hour or more (`ticks_not_stored`),
+# or private code stopped a public change (agents scripts/agentlib/privatecopy.py, `private_copy`);
+# each once a day.
+# And one line for each landing on a person's Approve on the lab forge (`person_landed`, agents
+# broker/queuepod.py), keyed by the day and the commit, so each is told and none twice.
+NOTICE_KINDS = ("system_proposals", "unstick_moves", "watch_starts", "watch_grooming", "watch_stuck", "tick_keeper", "tick_failing", "heartbeat_failing",
+                "doctor_silent", "tick_missing", "ticks_not_stored", "person_landed", "private_copy")
+NOTICE_KEY_RE = re.compile(r"keeper/notice/(system_proposals|unstick_moves|watch_starts|watch_grooming|watch_stuck|tick_keeper|tick_failing|heartbeat_failing"
+                           r"|doctor_silent|tick_missing|ticks_not_stored|private_copy)"
+                           r"/([0-9]{4}-[0-9]{2}-[0-9]{2})"
+                           r"|keeper/notice/(person_landed)/([0-9]{4}-[0-9]{2}-[0-9]{2})/([0-9a-f]{40})")
 TYPES = (TYPE, WAITING, CARRIED, NOTICE)
-MAX_CARRIED = 300
+MAX_CARRIED = 300                  # sessions one `keeper.carried` names; a longer list comes in parts
+MAX_CARRIED_PARTS = 100            # parts of one tick's list (agentlib/sessions.py `carried_event`)
+CARRIED_ROUNDS = 3                 # the ticks `carried` reads: two whole ones, and one whose parts are still on their way
 CARRIED_KEY_RE = re.compile(r"keeper/carried/([0-9]{8}T[0-9]{6}Z)/[0-9a-f]{64}")
 _SESSION_ID = re.compile(r"ses_[a-z0-9]{26}")
 WAITS_KINDS = ("pr", "issue", "pin", "date", "ticket", "owner-step", "coordinator")
@@ -81,7 +97,8 @@ def check_payload(payload: dict, anchor: str, key: str, kind: str = TYPE) -> str
     payload allowlist: the reason it is refused, in fixed words, or None."""
     if kind == NOTICE:
         found = NOTICE_KEY_RE.fullmatch(key)
-        if found is None or payload.get("kind") != found.group(1) or payload.get("date") != found.group(2):
+        if (found is None or payload.get("kind") != (found.group(1) or found.group(3)) or payload.get("date") != (found.group(2) or found.group(4))
+                or (payload.get("of") or None) != found.group(5)):
             return "keeper_notice_key_not_its_kind_and_date"
         return None if anchor == ANCHOR else "keeper_notice_in_another_session"
     if kind == CARRIED:
@@ -91,6 +108,9 @@ def check_payload(payload: dict, anchor: str, key: str, kind: str = TYPE) -> str
             return "keeper_carried_key_not_its_time"
         if anchor != ANCHOR:
             return "keeper_carried_in_another_session"
+        part, parts = payload.get("part"), payload.get("parts")
+        if (part is None) != (parts is None) or part is not None and not 1 <= part <= parts <= MAX_CARRIED_PARTS:
+            return "keeper_carried_part_not_known"
         if not all(isinstance(s.get("id"), str) and _SESSION_ID.fullmatch(s["id"]) for s in payload.get("sessions") or []):
             return "keeper_carried_not_a_session"
         return None
@@ -122,12 +142,34 @@ def check_payload(payload: dict, anchor: str, key: str, kind: str = TYPE) -> str
 
 
 def carried(conn, tenant_id: str) -> list:
-    """The last two `keeper.carried` events, newest first: [{at, complete,
-    ids}] (docs/sessions.md, "Gone from the feed")."""
-    rows = conn.execute("SELECT e.payload, e.occurred_at FROM event e WHERE e.tenant_id = %s AND e.type = %s ORDER BY e.occurred_at DESC, e.seq DESC "
-                        "LIMIT 2", (tenant_id, CARRIED)).fetchall()
-    return [{"at": at, "complete": bool((payload or {}).get("complete")), "ids": {s.get("id") for s in (payload or {}).get("sessions") or []}}
-            for payload, at in rows]
+    """The last two ticks' whole lists of carried sessions, newest first:
+    [{at, complete, ids}] (docs/sessions.md, "Gone from the feed"). A list
+    comes in one event or in parts, all of the tick's own time; one with a
+    part missing (on its way, or its run ended) counts for nothing but this:
+    a session it does name is carried. So is one a person has an open
+    question on, whatever the feed says: it leaves once that is settled."""
+    rows = conn.execute("SELECT e.payload, e.occurred_at FROM event e WHERE e.tenant_id = %s AND e.type = %s AND e.occurred_at IN "
+                        "(SELECT DISTINCT n.occurred_at FROM event n WHERE n.tenant_id = %s AND n.type = %s ORDER BY n.occurred_at DESC LIMIT %s) "
+                        "ORDER BY e.occurred_at DESC, e.seq DESC", (tenant_id, CARRIED, tenant_id, CARRIED, CARRIED_ROUNDS)).fetchall()
+    asked = {row[0] for row in conn.execute("SELECT DISTINCT session_id FROM request WHERE tenant_id = %s AND state = 'open'", (tenant_id,)).fetchall()}
+    return [{**found, "ids": found["ids"] | asked} for found in whole([(payload or {}, at) for payload, at in rows])]
+
+
+def whole(rows: list) -> list:
+    """`carried`'s answer from its rows, newest first: [(payload, at)]."""
+    rounds: dict = {}
+    for payload, at in rows:
+        rounds.setdefault(at, []).append(payload)
+    out, named = [], set()
+    for at in sorted(rounds, reverse=True):
+        parts = rounds[at]
+        ids = {s.get("id") for payload in parts for s in payload.get("sessions") or []}
+        of = {payload.get("parts") or 1 for payload in parts}
+        if len(of) != 1 or {payload.get("part") or 1 for payload in parts} != set(range(1, max(of) + 1)):
+            named |= ids
+            continue
+        out.append({"at": at, "complete": all(bool(payload.get("complete")) for payload in parts), "ids": ids | named})
+    return out[:2]
 
 
 def gone(found: list, session_id: str, changed) -> bool:
@@ -203,6 +245,16 @@ def waiting_line(found: dict, now: datetime) -> str | None:
     text = parked_part + ("On the coordinator's lane: " + "; ".join(parts) if parts else "Nothing waits on the coordinator's lane")
     text += f". By itself today: {len(found.get('readied') or [])} handed back to the ghosts, {len(found.get('closed') or [])} closed."
     return text if len(text) <= MAX_WAITING_LINE else text[:MAX_WAITING_LINE - 1].rstrip() + "…"
+
+
+def slowed_line(conn, tenant_id: str, now: datetime) -> str | None:
+    """The merge-share guard's sentence from the newest good tick of the
+    last two hours (`fleet.tick` `self_starts`), or None: a tick that no
+    longer says it ends it."""
+    row = conn.execute("SELECT payload->>'self_starts' FROM event WHERE tenant_id = %s AND type = 'fleet.tick' AND payload->'slots' IS NOT NULL "
+                       "AND occurred_at >= %s AND occurred_at <= %s ORDER BY occurred_at DESC, recorded_at DESC, seq DESC LIMIT 1",
+                       (tenant_id, now - timedelta(hours=2), now)).fetchone()
+    return row[0] if row and row[0] else None
 
 
 def _rows(conn, tenant_id: str, since: datetime, until: datetime | None = None) -> list:

@@ -1,0 +1,17 @@
+{
+  "recorded": "2026-12-25, read through the company's read-only records tool (ledger 'experiments', last 14 days, example-org/control), copied as it answered: every line of those days, newest first",
+  "lines": [
+    {
+      "at": "2026-12-17T18:34:04Z",
+      "body": "<!-- agent-experiment repo=agents issue=3946 version=9e339d55959ff300 outcome=kept run=50120841844 -->\n```json\n{\"cases\":3,\"change\":{\"answered\":3,\"cases\":3,\"right\":1,\"second\":0,\"second_agreed\":0},\"set\":\"capability\",\"target\":\"prompts/review.md\",\"today\":{\"answered\":3,\"cases\":3,\"right\":0,\"second\":0,\"second_agreed\":0}}\n```"
+    },
+    {
+      "at": "2026-12-14T18:19:55Z",
+      "body": "<!-- agent-experiment repo=agents issue=3051 version=90de2b3a6e23a22a outcome=dropped run=49354953463 -->\n```json\n{\"cases\":2,\"change\":{\"answered\":2,\"cases\":2,\"right\":2,\"second\":0,\"second_agreed\":0},\"set\":\"all\",\"target\":\"prompts/review.md\",\"today\":{\"answered\":2,\"cases\":2,\"right\":2,\"second\":0,\"second_agreed\":0}}\n```"
+    },
+    {
+      "at": "2026-12-13T00:38:46Z",
+      "body": "<!-- agent-experiment repo=agents issue=2757 version=1ff99f033d757b99 outcome=kept run=49043795210 -->\n```json\n{\"cases\":5,\"change\":{\"answered\":5,\"cases\":5,\"right\":5,\"second\":0,\"second_agreed\":0},\"set\":\"capability\",\"target\":\"prompts/review.md\",\"today\":{\"answered\":5,\"cases\":5,\"right\":4,\"second\":0,\"second_agreed\":0}}\n```"
+    }
+  ]
+}

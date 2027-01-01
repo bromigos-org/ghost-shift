@@ -4,7 +4,7 @@ one puller per Pub/Sub subscription the registry names.
   * **The pull.** `POST https://pubsub.googleapis.com/v1/<subscription>:pull`
     (`maxMessages` 100), held as long as Pub/Sub holds it, again at once
     after messages, with backoff on errors (1, 2, 5, 10, 30, 60 s). The
-    identity is the company's own cloud identity (gcp.py), with
+    identity is the company's own cloud identity (ticket 483, gcp.py), with
     `roles/pubsub.subscriber` on the named subscriptions only: never a
     founder's. Without it the puller says "held: no cloud identity" and pulls
     nothing.
@@ -28,7 +28,11 @@ Two kinds:
     resource type, the project, the severity, `kind` from the policy's user
     labels or the attributes, and `repo` from the registry's map). Billing
     budgets' notifications (`budgetDisplayName`) are `budget.notified`,
-    `kind: money`.
+    `kind: money`, `alert: budget`, provider `google-cloud` and the
+    threshold the spend passed. A `kind: money` policy with an `alert`
+    label (balance, quota or budget) is a provider's alert: its `provider`,
+    `product` and `threshold` labels ride along, for the founders' fixed
+    words.
   * `gmail`: the agents' mailbox's `users.watch` publishes `{emailAddress,
     historyId}` to a topic; the puller renews the watch daily (the mailbox's
     own Google sign-in, google_desk.py), reads the mailbox's history since
@@ -60,9 +64,9 @@ import time
 
 import gcp  # beside this file: the company's cloud identity
 from directacts import targets_of  # beside this file
-from relay import FACTS, INFORM_ACTIONS, WAITS, Rule, Source, _http, _iso, acted_event, append, store_event
+from relay import FACTS, INFORM_ACTIONS, PROVIDER_ALERTS, WAITS, Rule, Source, _http, _iso, acted_event, append, store_event
 
-__all__ = ["PubSubPuller", "classify", "incident_item", "mail_item", "SCOPE", "PULL_MAX", "WATCH_EVERY_SECONDS"]
+__all__ = ["PubSubPuller", "classify", "incident_item", "mail_item", "provider_facts", "SCOPE", "PULL_MAX", "WATCH_EVERY_SECONDS"]
 
 PUBSUB = "https://pubsub.googleapis.com/v1"
 SCOPE = "https://www.googleapis.com/auth/pubsub"
@@ -73,8 +77,9 @@ WATCH_EVERY_SECONDS = 86400       # Gmail's watch lasts seven days; renewed dail
 HELD_WAIT_SECONDS = 600
 MAX_MAIL_PER_NOTICE = 50
 MAIL_CURSORS_NAME = "event_mail_cursors.json"
-# An incident.opened is worked only while it is open.
-# One opened longer than this before the lab first saw it, one whose
+# A backlog of incidents is not work (2026-12-03: NORTHWIND's subscription, first
+# pulled, held 25 old openings): an incident.opened is worked only while it is
+# open. One opened longer than this before the lab first saw it, one whose
 # close came in the same pull or earlier, or one Cloud Monitoring says is
 # closed now is skipped: recorded, never routed, and counted in one line.
 STALE_SECONDS = 24 * 3600
@@ -95,11 +100,11 @@ _SKIP_LABELS = {"DRAFT", "SENT", "SPAM", "TRASH", "CHAT"}
 # reads as both an alert and a bill is a bill.
 _BILLING = re.compile(r"\b(bill(ing)?|invoice|receipt|payment|paid|charge[ds]?|refund|credits?|budget|quota|plan limit|subscription|renewal|"
                       r"overdue|past due|purchase|order|balance|top.?up|spend(ing)?|cost)\b", re.I)
-_BILLING_SENDERS = ("payments-noreply", "billing-noreply", "googlecloud-billing")
+_BILLING_SENDERS = ("payments-noreply@google.com", "billing-noreply@google.com", "googlecloud-billing@google.com")
 _BILLING_DOMAINS = ("stripe.com", "paypal.com", "billing.google.com")
 _LEGAL = re.compile(r"\b(legal|terms of (service|use)|privacy policy|dmca|subpoena|trademark|copyright|lawsuit|litigation|attorney|counsel|"
                     r"cease and desist|gdpr|data processing (agreement|addendum)|contract|agreement)\b", re.I)
-_ALERT_SENDERS = ("alerting-noreply", "monitoring-noreply", "noreply-monitoring")
+_ALERT_SENDERS = ("alerting-noreply@google.com", "monitoring-noreply@google.com", "noreply-monitoring@google.com")
 _ALERT = re.compile(r"\b(incident|alert(ing)?|uptime check|is (down|failing)|error rate|crash(ed|ing)?|outage)\b", re.I)
 _VENDOR = re.compile(r"^(no-?reply|do-?not-?reply|notifications?|notify|alerts?|updates?|support|team|hello|info|news|service)([+._-].*)?@", re.I)
 
@@ -109,14 +114,13 @@ def classify(sender: str, subject: str) -> str:
     subject, both read here and dropped: billing, legal, cloud-alert,
     vendor-notice or other."""
     sender = (sender or "").lower()
-    local = sender.rpartition("@")[0]
     domain = sender.rpartition("@")[2]
     subject = subject or ""
-    if (domain == "google.com" and local in _BILLING_SENDERS) or any(domain == d or domain.endswith("." + d) for d in _BILLING_DOMAINS) or _BILLING.search(subject):
+    if sender in _BILLING_SENDERS or any(domain == d or domain.endswith("." + d) for d in _BILLING_DOMAINS) or _BILLING.search(subject):
         return "billing"
     if _LEGAL.search(subject):
         return "legal"
-    if (domain == "google.com" and local in _ALERT_SENDERS) or (domain in ("google.com", "cloud.google.com") and _ALERT.search(subject)):
+    if sender in _ALERT_SENDERS or (domain in ("google.com", "cloud.google.com") and _ALERT.search(subject)):
         return "cloud-alert"
     if _VENDOR.match(sender):
         return "vendor-notice"
@@ -180,12 +184,22 @@ def incident_item(source: Source, message: dict) -> dict | None:
                  # The policy's own label first; else the registry's exact names (`facts.kind`).
                  "kind": labels.get("kind") or source.kind_for(str(incident.get("policy_name") or ""))}
         facts.update({k: v for k, v in found.items() if isinstance(v, str) and v})
+        money = provider_facts(labels, facts.get("kind"))
+        if money:
+            # A provider's money alert: what the founders' words need, in place of the resource and severity.
+            for name in ("resource", "severity", "project"):
+                facts.pop(name, None)
+            facts.update(money)
         at = _when(incident.get("ended_at") if state == "closed" else incident.get("started_at"), published)
         subject = f"incident/{incident_id}"
         targets = targets_of(incident)
     elif isinstance(data, dict) and isinstance(data.get("budgetDisplayName"), str):
         kind, at, targets = "budget.notified", published, {}
-        facts.update({"policy": data["budgetDisplayName"], "kind": "money"})
+        facts.update({"policy": data["budgetDisplayName"], "kind": "money", "alert": "budget", "provider": "google-cloud"})
+        # The threshold the spend (or the forecast) passed, as a whole percent; none when the notice crossed none.
+        crossed = data.get("alertThresholdExceeded", data.get("forecastThresholdExceeded"))
+        if isinstance(crossed, (int, float)) and not isinstance(crossed, bool) and 0 < crossed <= 10:
+            facts["threshold"] = str(int(round(crossed * 100)))
         budget = attributes.get("budgetId") if isinstance(attributes.get("budgetId"), str) else ""
         subject = f"budget/{budget}" if re.fullmatch(r"[A-Za-z0-9._-]{1,100}", budget) else f"budget/{delivery}"
     else:
@@ -196,6 +210,70 @@ def incident_item(source: Source, message: dict) -> dict | None:
             facts["repo"] = repo
     # `targets`: what a direct act may name (directacts.py); never stored.
     return {"source": source.name, "type": kind, "subject": subject, "delivery": delivery, "at": at or published, "facts": facts, "targets": targets}
+
+
+_LABEL_VALUE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,59}")
+
+
+def provider_facts(labels: dict, kind) -> dict:
+    """A money policy's provider alert, from its user labels:
+    `alert` (balance, quota or budget), `provider` (`google-cloud` when it
+    names none), `product` and `threshold` (a whole percent). {} for any
+    other incident: only `kind: money` policies with an `alert` label are."""
+    alert = labels.get("alert") if isinstance(labels, dict) else None
+    if kind != "money" or alert not in PROVIDER_ALERTS:
+        return {}
+    out = {"alert": alert, "provider": "google-cloud"}
+    for name in ("provider", "product"):
+        value = labels.get(name)
+        if isinstance(value, str) and _LABEL_VALUE_RE.fullmatch(value):
+            out[name] = value
+    threshold = labels.get("threshold")
+    if isinstance(threshold, str) and re.fullmatch(r"[1-9][0-9]{0,2}", threshold):
+        out["threshold"] = threshold
+    return out
+
+
+# Google Workspace Events' Meet events (developers.google.com/workspace/events/
+# guides/events-meet), as the bus's types: the CloudEvents type in the
+# message's `ce-type` attribute, the resource's name in its data. The
+# subscription's own lifecycle events renew it at once.
+MEET_TYPES = {"google.workspace.meet.conference.v2.ended": ("call.ended", "ended"),
+              "google.workspace.meet.transcript.v2.fileGenerated": ("call.transcript_ready", "transcript"),
+              "google.workspace.meet.smartNote.v2.fileGenerated": ("call.notes_ready", "notes"),
+              "google.workspace.events.subscription.v1.expirationReminder": ("subscription.expiring", "expiring"),
+              "google.workspace.events.subscription.v1.expired": ("subscription.expired", "expired"),
+              "google.workspace.events.subscription.v1.suspended": ("subscription.suspended", "suspended")}
+MEET_EVENT_TYPES = ("google.workspace.meet.conference.v2.ended", "google.workspace.meet.transcript.v2.fileGenerated",
+                    "google.workspace.meet.smartNote.v2.fileGenerated")
+WORKSPACE_EVENTS = "https://workspaceevents.googleapis.com/v1"
+USERINFO = "https://www.googleapis.com/oauth2/v3/userinfo"
+MEET_SCOPE = "https://www.googleapis.com/auth/meetings.space.readonly"
+MEET_SUBSCRIPTIONS_NAME = "meet_subscriptions.json"
+_RECORD_IN_RE = re.compile(r"conferenceRecords/([A-Za-z0-9_-]{1,200})")
+_SUBSCRIPTION_NAME_RE = re.compile(r"subscriptions/[A-Za-z0-9_-]{1,200}")
+_SUB_RE = re.compile(r"[0-9]{5,40}")
+
+
+def meet_item(source: Source, message: dict) -> dict | None:
+    """The event of one Workspace Events message of Meet's (or of the
+    subscription's own), or None when it is neither. The subject is the
+    call (`call/<conference record id>`) or the subscription; the facts the
+    kind and the account, never a word of the call."""
+    delivery = message.get("messageId")
+    attributes = message.get("attributes") if isinstance(message.get("attributes"), dict) else {}
+    found = MEET_TYPES.get(attributes.get("ce-type"))
+    if not isinstance(delivery, str) or found is None:
+        return None
+    kind, word = found
+    data = _data(message)
+    names = [v.get("name") for v in data.values() if isinstance(v, dict)] if isinstance(data, dict) else []
+    record = next((m.group(1) for m in (_RECORD_IN_RE.match(n) for n in names if isinstance(n, str)) if m), None)
+    if kind.startswith("call.") and record is None:
+        return None
+    published = _when(message.get("publishTime"), "")
+    return {"source": source.name, "type": kind, "subject": f"call/{record}" if record else f"subscription/{source.name}", "delivery": delivery,
+            "at": _when(attributes.get("ce-time"), published) or published, "facts": {"kind": word, "account": source.mailbox or "default"}}
 
 
 def mail_item(source: Source, message_id: str, thread_id: str, at: str, domain: str, kind: str) -> dict:
@@ -249,11 +327,15 @@ class PubSubPuller:
         `refused`, `status`, `broken`, `not_json`, `store_away`."""
         if self.source.kind == "gmail" and not self._mailbox_ready():
             return "no_mailbox"
+        if self.source.kind == "meet" and not self._meet_ready():
+            return "no_mailbox"
         token = self._token()
         if token is None:
             return "held"
         if self.source.kind == "gmail":
             self.watch_if_due()
+        if self.source.kind == "meet":
+            self.subscribe_if_due()
         try:
             status, raw = self._call(token, "pull", {"maxMessages": PULL_MAX})
         except OSError:
@@ -281,6 +363,11 @@ class PubSubPuller:
                 items, mail_cursor, ok = self._mail_items(message, mail_cursor)
                 if not ok:
                     continue          # not acknowledged: Pub/Sub delivers it again
+            elif self.source.kind == "meet":
+                item = meet_item(self.source, message)
+                items = [item] if item is not None else []
+                if item is None:
+                    self.log(result="refused", reason="not_a_meet_event", delivery=str(message.get("messageId"))[:40])
             else:
                 item = incident_item(self.source, message)
                 items = [item] if item is not None else []
@@ -314,6 +401,8 @@ class PubSubPuller:
                 self.log(result="stale", type=payload["type"], delivery=payload["delivery"], reason=why)
                 continue
             actions = self.route(payload, facts, targets) if word == "appended" else ()
+            if self.source.kind == "meet" and word in ("appended", "duplicate"):
+                self.meet_heard(payload["type"])
             self.log(result=word or "no_receipt", type=payload["type"], delivery=payload["delivery"], actions=list(actions))
         if stale:
             # One line for the founders' digest, on the first of them: never one per old alert.
@@ -399,6 +488,125 @@ class PubSubPuller:
             return self.router.route(self.business, borrowed, payload["type"], as_facts, payload)
         return self.router.route(self.business, self.source, payload["type"], facts, payload)
 
+    # ---- Meet (Google Workspace Events)
+
+    def _meet_ready(self) -> bool:
+        google = getattr(self.broker, "google", None)
+        try:
+            return bool(google is not None and self.business in google.sites and google.signed_in(self.business, self.source.mailbox or "default"))
+        except Exception:  # noqa: BLE001 - an account that cannot be asked is not ready
+            return False
+
+    def meet_heard(self, kind: str) -> None:
+        """A Meet event was written down: the call keeper checks the calls
+        now (meetcalls.py); the subscription's own events renew it now."""
+        if kind.startswith("subscription."):
+            self.last_watch = None
+            return
+        calls = getattr(self.broker, "meet_calls", None)
+        if calls is not None:
+            calls.heard(self.business, kind)
+
+    def _subscriptions_path(self) -> str:
+        return os.path.join(self.state_dir, MEET_SUBSCRIPTIONS_NAME) if self.state_dir else ""
+
+    def _kept_subscription(self) -> str:
+        try:
+            with open(self._subscriptions_path(), encoding="utf-8") as handle:
+                name = json.load(handle).get(f"{self.business}/{self.source.name}")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        return name if isinstance(name, str) and _SUBSCRIPTION_NAME_RE.fullmatch(name) else ""
+
+    def _keep_subscription(self, name: str) -> None:
+        path = self._subscriptions_path()
+        if not path:
+            return
+        try:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            data[f"{self.business}/{self.source.name}"] = name
+            with open(f"{path}.tmp", "w", encoding="utf-8") as handle:
+                json.dump(data, handle, sort_keys=True)
+            os.replace(f"{path}.tmp", path)
+        except OSError as error:
+            self.log(result="subscription_not_kept", reason=type(error).__name__)
+
+    def subscribe_if_due(self) -> None:
+        """The account's Workspace Events subscription to Meet's events,
+        kept alive (WATCH_EVERY_SECONDS, daily; it lasts at most seven
+        days): renewed (`ttl` 0, the longest Google allows) or reactivated
+        when it is there, made when it is not. Its target is the signed-in
+        person (`//cloudidentity.googleapis.com/users/<id>`, the id from
+        Google's own userinfo), so it carries the calls in every meeting
+        space that person owns; it publishes to the source's topic. The
+        account's existing Meet scope is what Google asks for; nothing new
+        is signed in."""
+        now = self.clock()
+        if self.last_watch is not None and now - self.last_watch < WATCH_EVERY_SECONDS:
+            return
+        self.last_watch = now
+        from google_desk import GoogleError, account_folder  # beside this file
+        google = self.broker.google
+        account = self.source.mailbox or "default"
+        folder = account_folder(self.business, account)
+        granted = google.granted_scopes(self.business, account)
+        if granted is not None and MEET_SCOPE not in granted:
+            self.log(result="subscription_failed", reason="scope_missing")
+            return
+        try:
+            name = self._kept_subscription()
+            held = None
+            if name:
+                try:
+                    held = google._call(folder, "GET", f"{WORKSPACE_EVENTS}/{name}")
+                except GoogleError as error:
+                    if error.reason != "not_found":
+                        raise
+            if isinstance(held, dict) and held.get("state") == "SUSPENDED":
+                google._call(folder, "POST", f"{WORKSPACE_EVENTS}/{name}:reactivate", body={})
+                self.log(result="subscription_reactivated")
+            elif isinstance(held, dict) and held.get("state") in ("ACTIVE", None):
+                google._call(folder, "PATCH", f"{WORKSPACE_EVENTS}/{name}", {"updateMask": "ttl"}, body={"ttl": "0s"})
+                self.log(result="subscription_renewed")
+            else:
+                self._keep_subscription(self._subscribe(google, folder))
+                self.log(result="subscribed")
+        except GoogleError as error:
+            self.log(result="subscription_failed", reason=error.reason[:40], detail=(getattr(error, "detail", "") or "")[:160] or None)
+            self.last_watch = now - WATCH_EVERY_SECONDS + HELD_WAIT_SECONDS   # tried again in ten minutes
+
+    def _subscribe(self, google, folder: str) -> str:
+        """Make the subscription, or find the one that is there already
+        (Google allows one per target and person: ALREADY_EXISTS). Its name."""
+        from google_desk import GoogleError  # beside this file
+        who = google._call(folder, "GET", USERINFO).get("sub")
+        if not isinstance(who, str) or not _SUB_RE.fullmatch(who):
+            raise GoogleError("not_json")
+        target = f"//cloudidentity.googleapis.com/users/{who}"
+        body = {"targetResource": target, "eventTypes": list(MEET_EVENT_TYPES), "notificationEndpoint": {"pubsubTopic": self.source.topic},
+                "payloadOptions": {"includeResource": False}}
+        try:
+            made = google._call(folder, "POST", f"{WORKSPACE_EVENTS}/subscriptions", body=body)
+        except GoogleError as error:
+            if error.reason != "conflict":
+                raise
+            query = f'event_types:"{MEET_EVENT_TYPES[0]}" AND target_resource="{target}"'
+            listed = google._call(folder, "GET", f"{WORKSPACE_EVENTS}/subscriptions", {"filter": query}).get("subscriptions") or []
+            names = [s.get("name") for s in listed if isinstance(s, dict) and _SUBSCRIPTION_NAME_RE.fullmatch(str(s.get("name") or ""))]
+            if not names:
+                raise
+            return names[0]
+        name = ((made.get("response") or {}).get("name") if isinstance(made, dict) else None) or ""
+        if not _SUBSCRIPTION_NAME_RE.fullmatch(name):
+            # A long-running operation not done yet: its name tells the subscription once it is; the next renewal finds it.
+            raise GoogleError("not_done")
+        return name
+
     def follow(self) -> None:
         tries = 0
         while not self.stop.is_set():
@@ -407,7 +615,8 @@ class PubSubPuller:
                 tries = 0
                 continue
             if why in ("held", "no_mailbox", "refused"):
-                reason = {"held": f"no cloud identity ({getattr(self, '_held_why', 'unavailable')})", "no_mailbox": "no mailbox",
+                reason = {"held": f"no cloud identity ({getattr(self, '_held_why', 'unavailable')})",
+                          "no_mailbox": "no mailbox" if self.source.kind == "gmail" else "the account is not signed in",
                           "refused": "the subscription refused this identity, or does not exist"}[why]
                 self.log(result="held", reason=reason)
                 self._sleep(HELD_WAIT_SECONDS)

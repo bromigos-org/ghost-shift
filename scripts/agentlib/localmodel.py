@@ -28,7 +28,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__all__ = ["run", "files_block", "pack", "Fit", "tokens_of", "first_turn_tokens", "too_long", "LOCAL_NOTE", "MAX_INPUT_CHARS"]
+from . import egress, snapshotfiles
+
+__all__ = ["run", "cascade", "refused", "files_block", "pack", "Fit", "tokens_of", "first_turn_tokens", "too_long", "LOCAL_NOTE", "MAX_INPUT_CHARS"]
 
 # Without a `Fit` (an older caller): the files are cut at this many
 # characters, as before. That was meant as about 150,000 tokens; our JSON
@@ -107,15 +109,13 @@ def too_long(result: dict) -> bool:
 
 def files_block(data_dir: str, budget: int = MAX_INPUT_CHARS) -> tuple[str, list[str]]:
     """The working directory's text files as one block, smallest first so
-    an oversized file is the one that is cut; and what was cut, in words."""
-    found = []
-    for root, _dirs, names in os.walk(data_dir):
-        for name in names:
-            path = os.path.join(root, name)
-            if name.endswith(_TEXT_SUFFIXES) and os.path.isfile(path) and not os.path.islink(path):
-                found.append((os.path.getsize(path), os.path.relpath(path, data_dir), path))
+    an oversized file is the one that is cut; and what was cut, in words. A
+    long list of closed items is code's to count: its newest are in the
+    repository's own file (agentlib/snapshotfiles.py)."""
     parts, cut, used = [], [], 0
-    for _size, rel, path in sorted(found, key=lambda f: (f[0], f[1])):
+    for _size, rel, path in _files(data_dir):
+        if rel.endswith(snapshotfiles.CLOSED):
+            continue
         with open(path, encoding="utf-8", errors="replace") as handle:
             text = handle.read(MAX_FILE_CHARS + 1)
         room = budget - used
@@ -154,7 +154,7 @@ def pack(data_dir: str, budget: int) -> tuple[str, dict]:
             text = handle.read()
         fence = "~~~~" if "```" in text else "```"
         whole = f"## File: {rel} ({len(text)} characters)\n\n{fence}\n{text}\n{fence}\n"
-        if used + len(whole) <= budget:
+        if used + len(whole) <= budget and not rel.endswith(snapshotfiles.CLOSED):
             parts.append(whole)
             used += len(whole)
             continue
@@ -297,9 +297,18 @@ def public_url(url: str) -> bool:
 
 
 def _get(url: str, limit: int, opener=urllib.request.urlopen, timeout: int = 20) -> tuple[bytes, str]:
+    raw, content_type, _landed = _get_landed(url, limit, opener, timeout)
+    return raw, content_type
+
+
+def _get_landed(url: str, limit: int, opener=urllib.request.urlopen, timeout: int = 20) -> tuple[bytes, str, str]:
+    """`_get`, and the address the response came from: after the redirects
+    the opener followed, or `url` when it cannot say."""
     request = urllib.request.Request(url, headers={"User-Agent": "scheduled-digest/1", "Accept": "text/html,application/json;q=0.9,*/*;q=0.5"})
     with opener(request, timeout=timeout) as response:
-        return response.read(limit), response.headers.get("Content-Type", "") if getattr(response, "headers", None) else ""
+        landed = response.geturl() if callable(getattr(response, "geturl", None)) else None
+        return (response.read(limit), response.headers.get("Content-Type", "") if getattr(response, "headers", None) else "",
+                landed if isinstance(landed, str) and landed else url)
 
 
 def web_search(search_url: str, query: str, opener=urllib.request.urlopen, seen: set | None = None) -> str:
@@ -318,14 +327,76 @@ def web_search(search_url: str, query: str, opener=urllib.request.urlopen, seen:
     return "\n".join(lines) or "No results."
 
 
-def fetch_page(url: str, opener=urllib.request.urlopen, seen: set | None = None) -> str:
+NOT_RENDERED = "[Not rendered: this page draws its text with JavaScript, and {why}. This is its text before rendering.]"
+
+# How fetch_page read a page (docs/schedules.md, "When a page is rendered"):
+# `static` HTML read as text, `text` a page that is not HTML, `sign_in` a
+# sign-in page read as fetched and never rendered, `rendered` a JavaScript
+# shell opened in the sandboxed browser, `not_rendered` a shell whose render
+# did not happen or failed (its `why`), `not_opened` an address that is not
+# public, `failed` a page that could not be fetched at all.
+READ_MODES = ("static", "text", "sign_in", "rendered", "not_rendered", "not_opened", "failed")
+
+
+def site_of(url) -> str:
+    """The host an address names, or "": all a digest says of a page that didn't open."""
+    try:
+        host = (urllib.parse.urlsplit(str(url).strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host if re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,98}[a-z0-9])?", host) else ""
+
+
+def read_record(mode: str, why: str = "") -> dict:
+    """One page's line of the run's record: how it was read and, when it was
+    not rendered or not opened, why. Never the page's address: the model
+    chose it, and a query or a user name in it can carry a token.
+    `why` is one of jsrender's fixed reasons or an error's class name."""
+    why = "".join(c if c.isprintable() else " " for c in str(why or ""))
+    return {"mode": mode if mode in READ_MODES else "failed", "why": why[:200]}
+
+
+def fetch_page(url: str, opener=urllib.request.urlopen, seen: set | None = None, *, render_opener=None, pages: list | None = None) -> str:
+    """One public page as text. A page that draws its text with JavaScript
+    (a shell, agentlib/jsrender.py `kind`) is rendered in the sandbox where a
+    browser is installed and comes back labeled; plain HTML and sign-in pages come back
+    as they always have (docs/schedules.md, "When a page is rendered").
+
+    `pages`: when given, how the page was read is appended to it
+    (`read_record`: mode and why, never the address), so the run can report it."""
     url = str(url).strip()
+
+    def said(mode: str, why: str = "") -> None:
+        if pages is not None:
+            pages.append(read_record(mode, why))
+
     if not public_url(url):
+        said("not_opened", "only public http(s) pages can be opened")
         return "Not opened: only public http(s) pages can be opened."
-    raw, content_type = _get(url, MAX_PAGE_BYTES, opener)
+    raw, content_type, landed = _get_landed(url, MAX_PAGE_BYTES, opener)
     if seen is not None:
         seen.add(url[:500])
-    return page_text(raw, content_type) or "The page has no text."
+    text = page_text(raw, content_type)
+    html_text = raw.decode("utf-8", "replace")
+    if "html" in content_type.lower() or html_text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+        from . import jsrender  # noqa: PLC0415 - only for HTML
+
+        # Classified by the address it landed on: a redirect to a sign-in
+        # page is a sign-in page, read as fetched.
+        page_kind = jsrender.kind(landed, html_text, text)
+        if page_kind == jsrender.SHELL:
+            # The ordinary opener can follow redirects. Only the dedicated
+            # no-redirect opener may serve Chromium.
+            rendered = jsrender.render(url, opener=render_opener)
+            if rendered.ok:
+                said("rendered")
+                return jsrender.label(rendered) + "\n\n" + rendered.text[:MAX_PAGE_CHARS]
+            said("not_rendered", rendered.why_not or "the page drew no text")
+            return NOT_RENDERED.format(why=rendered.why_not) + ("\n\n" + text if text else "")
+        said("sign_in" if page_kind == jsrender.SIGN_IN else "static")
+    else:
+        said("text")
+    return text or "The page has no text."
 
 
 def context_refusal(error) -> bool:
@@ -394,12 +465,20 @@ def run(prompt_text: str, data_dir: str, **kwargs) -> dict:
 
 
 def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: str, system_prompt: str, web: bool, search_url: str,
-         max_turns: int, timeout: int, opener=urllib.request.urlopen, clock=time.monotonic, follow_up=None, fit: "Fit | None" = None) -> dict:
-    """One job on the local model. Returns {ok, text, turns, limited, error,
+         max_turns: int, timeout: int, opener=urllib.request.urlopen, clock=time.monotonic, follow_up=None, fit: "Fit | None" = None,
+         exact: bool = False, end_user: str = "lab-job", page_opener=None, render_opener=None) -> dict:
+    """One job on the local model. `end_user`: the gateway's end user each
+    request names (a scheduled job's `schedule:<id>`), so its tokens are
+    counted by job. Returns {ok, text, turns, limited, error,
     usage, resets_at, sources}, like claude_cli.run_print; `usage` and
     `resets_at` are None (no subscription window is spent). `sources`: the
     pages fetch_page opened and the results web_search gave, as this code
     recorded them (a citing job's citations are checked against them).
+
+    `page_opener`, `render_opener`: how fetch_page opens a page, and what it
+    draws, when not as everything else here (a job that reads the web on the
+    lab's forge: agentlib/egress.py `web_opener`). `unread` of the answer: the
+    sites whose pages didn't open, [{site, why}], and never an address.
 
     `follow_up(text)`: asked of the finished answer; a message to send once
     more (no tools), or None. Its reply is added after the answer: a job
@@ -412,15 +491,26 @@ def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: 
     reads with `read_file`. A first request that cannot fit returns at once
     with `too_long` (the caller sends the job elsewhere); a later one stops
     reading and asks for the answer from what it has. A refusal for length
-    from the gateway is `too_long` too."""
+    from the gateway is `too_long` too.
+
+    `exact`: every request asks the gateway for `model` and no other
+    (`disable_fallbacks`): a caller that runs its own chain of models and
+    names in the run's first line the one that wrote it (schedule.py's
+    gateway-model jobs) is never answered by one of the gateway's fallback
+    chains (lab-infra helm/litellm-wrapper, since 2026-12-08) under the wrong
+    name."""
     seen: set = set()
+    # How each page fetch_page opened was read (`read_record`), for the run's record: every one, at most
+    # MAX_TOOL_CALLS, since no fetch is made past that.
+    pages: list = []
+    unread: list = []
     asked = False
 
     def failed(error: str, turns: int, long: bool = False, status: str = "", retry_at: str = "") -> dict:
         # `gateway_status`: what the gateway said, in fixed codes, for the
         # digest and the card (http_<code>, timeout, unreachable, ...).
         return {"ok": False, "text": "", "turns": turns, "limited": False, "error": error, "usage": None, "resets_at": None, "sources": sorted(seen),
-                "reads": reads_record(paged, reads),
+                "reads": reads_record(paged, reads), "pages": list(pages), "unread": list(unread),
                 "gateway_status": status or ("too_long" if long else "failed"), **({"retry_at": retry_at} if retry_at else {}),
                 **({"too_long": True} if long else {})}
 
@@ -453,7 +543,8 @@ def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: 
             forced = True
             messages.append({"role": "user", "content": FORCE_ANSWER})
             print(f"Forced: told the model to answer now (turn {turn}, {calls} tool call(s)).")
-        body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "no-log": True}
+        body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "user": end_user,
+                **({"disable_fallbacks": True} if exact else {})}
         # The tools stay in every request, also once the conversation is at its
         # context limit (`full`): a model that writes a tool call on a request
         # that offers none has it parsed away by the server, and the answer is
@@ -508,7 +599,17 @@ def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: 
                         if name == "web_search" and search_url:
                             result = web_search(search_url, arguments.get("query", ""), opener, seen)
                         elif name == "fetch_page":
-                            result = fetch_page(arguments.get("url", ""), opener, seen)
+                            before = len(pages)
+                            try:
+                                result = fetch_page(arguments.get("url", ""), page_opener or opener, seen, pages=pages, render_opener=render_opener)
+                            except (urllib.error.URLError, TimeoutError, OSError, ValueError, AttributeError) as error:
+                                pages.append(read_record("failed", type(error).__name__))
+                                unread.append({"site": site_of(arguments.get("url", "")), "why": egress.why_refused(error)})
+                                raise
+                            finally:
+                                # How each page was read, in the run's log: the mode only, never the address or the page's text.
+                                for page in pages[before:]:
+                                    print(f"Page read: {page['mode']}" + (f" ({page['why']})" if page["why"] else "") + ".")
                         else:
                             result = "No such tool."
                     except (urllib.error.URLError, TimeoutError, OSError, ValueError, AttributeError):
@@ -559,7 +660,8 @@ def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: 
             why = ""
             try:
                 answer = _post(f"{gateway_url}/v1/chat/completions", key, {"model": model, "messages": messages, "temperature": 0.2,
-                                                                            "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "no-log": True},
+                                                                            "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "user": end_user,
+                                                                            **({"disable_fallbacks": True} if exact else {})},
                                min(int(deadline - clock()), 900), opener)["choices"][0]
                 more = answer["message"].get("content")
                 if answer.get("finish_reason") == "length":
@@ -579,5 +681,85 @@ def _run(prompt_text: str, data_dir: str, *, gateway_url: str, key: str, model: 
             print(f"Follow-up: {follow}.")
             turn += 1
         return {"ok": True, "text": text, "turns": turn, "limited": False, "error": "", "usage": None, "resets_at": None, "stop_reason": "end_turn",
-                "sources": sorted(seen), "reads": reads_record(paged, reads)}
+                "sources": sorted(seen), "reads": reads_record(paged, reads), "pages": list(pages), "unread": list(unread)}
     return failed(f"the model was still calling tools after {max_turns} turns", max_turns, status="too_many_turns")
+
+
+# Small model first (docs/schedules.md, "Small model first"). An
+# answer that is only a refusal: short, and opening as one.
+REFUSAL = re.compile(r"\s*(?:I'm sorry|I am sorry|Sorry,|I can(?:no|')t|I cannot|I'm (?:not able|unable)|I am (?:not able|unable)|As an AI)\b", re.I)
+
+
+def refused(result: dict) -> bool:
+    """A finished answer that only declines the job."""
+    text = str(result.get("text") or "")
+    return bool(result.get("ok")) and len(text.strip()) < 600 and bool(REFUSAL.match(text))
+
+
+def _why(result: dict) -> str:
+    return "it declined the job" if refused(result) else str(result.get("error") or "it failed")
+
+
+def cascade(ask, small: str, large: str, gateway: str, budget: int, clock=time.monotonic) -> dict:
+    """Run the scheduler's existing small-first policy."""
+    return _cascade(ask, small, large, gateway, budget, clock, legacy=True)
+
+
+def scheduled_cascade(ask, small: str, large: str, gateway: str, budget: int, clock=time.monotonic) -> dict:
+    """Route a mechanical job independently of scheduler configuration.
+
+    `ask(model, timeout)` runs the job on one model and returns run()'s
+    result. The small model gets half the time (at
+    least 120 s, never more than the whole budget); on a timeout, a refusal,
+    an empty answer or any other failure the large model is asked once in the
+    time left; if that yields no usable reply either (a timeout, a refusal,
+    an empty answer or any other failure) and any time is left, `gateway`
+    (the gateway's model; "" for a lab-only job) writes the run in it. The
+    fallback timeout is the positive whole seconds remaining when the
+    fallback is chosen. The caller supplies a positive whole-second budget
+    and must ask for each named model exactly to preserve attribution.
+    Returns the answer that wrote it, with `model`, `cascade` (what each model
+    before it said) and, when ok, a first line naming the model."""
+    if budget <= 0:
+        raise ValueError("the cascade budget must be positive")
+    return _cascade(ask, small, large, gateway, budget, clock, legacy=False)
+
+
+def _cascade(ask, small: str, large: str, gateway: str, budget: int, clock, *, legacy: bool) -> dict:
+    began = clock()
+
+    def left() -> int:
+        return int(budget - (clock() - began))
+
+    tried: list = []
+    small_timeout = max(120, budget // 2)
+    result = dict(ask(small, small_timeout if legacy else min(budget, small_timeout)), model=small)
+    if result.get("ok") and not refused(result):
+        return _written(result, f"*Written by the lab's small model ({small}), asked first for this mechanical job.*", tried)
+    tried.append(f"{small}: {_why(result)}")
+    # The time left is read once per step: the time checked is the time given.
+    remaining = left()
+    minimum = 60 if legacy else 1
+    if remaining < minimum:
+        return dict(result, ok=False, text="", error="; ".join(tried) + f"; no time was left to ask {large}", cascade=tried)
+    result = dict(ask(large, remaining), model=large)
+    if result.get("ok") and not refused(result):
+        return _written(result, f"*Written by the lab's model ({large}): {tried[0]}.*", tried)
+    tried.append(f"{large}: {_why(result)}")
+    if not gateway or (legacy and not (refused(result) or result.get("gateway_status") == "empty_answer")):
+        return dict(result, ok=False, text="", error="; ".join(tried), cascade=tried)
+    remaining = left()
+    if remaining < minimum:
+        error = "; ".join(tried)
+        if not legacy:
+            error += f"; no time was left to ask {gateway}"
+        return dict(result, ok=False, text="", error=error, cascade=tried)
+    result = dict(ask(gateway, remaining), model=gateway)
+    if result.get("ok") and (legacy or not refused(result)):
+        return _written(result, f"*Written by {gateway} through the gateway, not the lab's models: {'; '.join(tried)}.*", tried)
+    tried.append(f"{gateway}: {_why(result)}")
+    return dict(result, ok=False, text="", error="; ".join(tried), cascade=tried)
+
+
+def _written(result: dict, line: str, tried: list) -> dict:
+    return dict(result, text=line + "\n\n" + str(result.get("text") or ""), cascade=list(tried))

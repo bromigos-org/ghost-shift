@@ -32,6 +32,15 @@ not that kind of webhook address is `not_a_webhook`. Nothing is ever read back f
 there starts nothing and answers nothing. Never logged: an address, a
 message's words.
 
+When the store itself does not answer, nothing above can go out: the store
+makes every message. So the sink says it itself (2026-12-12: the store
+crash-looped for two hours and nobody was told). Once the store has not
+answered the take for STORE_DOWN_SECONDS, one fixed message goes straight to
+every company channel whose address is held (`store_down_message`), tried
+again every STORE_DOWN_RETRY_SECONDS until one takes it; when the store
+answers again, one more says it is back and for how long it was down. Fixed
+words and times only; nothing from the store.
+
 Configuration (BROKER_NOTIFY_CONFIG, optional; without it nothing is sent):
     {"businesses": {"<b>": {"channel": "notify_slack",              the company's channel
                             "people": {"<sub>": "notify_slack_nick"}}},   direct, per founder (optional)
@@ -46,11 +55,13 @@ import re
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 
 WAIT_SECONDS = 25
 POST_SECONDS = 10
 FAILING_AFTER = 3          # consecutive failures before a channel is "not delivering"
+STORE_DOWN_SECONDS = 600   # the store unanswered this long: the founders are told directly
+STORE_DOWN_RETRY_SECONDS = 300
 _NAME_RE = re.compile(r"notify_(slack|discord)(_[a-z0-9][a-z0-9_]{0,30})?")
 _SUB_RE = re.compile(r"[A-Za-z0-9_.@|:-]{1,128}")
 _HOSTS = {"slack": ("hooks.slack.com",), "discord": ("discord.com", "discordapp.com")}
@@ -122,17 +133,44 @@ def slack_body(message: dict) -> dict:
 def discord_body(message: dict) -> dict:
     """Discord's webhook body: the title, one embed per line (linked), its
     steps as the description. Mentions are switched off."""
-    embeds = []
+    embeds, linked = [], set()
     for item in message["items"][:10]:
         embed = {"title": item["line"][:256], "description": " ".join(item.get("steps") or [])[:4096] or None}
-        if item["link"].startswith("https://"):
+        if item["link"].startswith("https://") and item["link"] not in linked:      # Discord makes one of several with the same link
             embed["url"] = item["link"]
+            linked.add(item["link"])
         embeds.append({k: v for k, v in embed.items() if v is not None})
     more = len(message["items"]) - len(embeds) + (message.get("more") or 0)
     content = message["title"] + (f" (and {more} more: open BRODEC or the board)" if more else "")
     if message.get("note"):
         content += "\n" + str(message["note"])[:300]
     return {"content": content[:2000], "embeds": embeds, "allowed_mentions": {"parse": []}}
+
+
+def _clock_text(moment: float) -> str:
+    """A time as the founders read it: Pacific (UTC when the zone is not there)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(moment, ZoneInfo("America/Los_Angeles")).strftime("%H:%M %Z")
+    except Exception:  # noqa: BLE001 - no tz database in the image: UTC, said as such
+        return datetime.fromtimestamp(moment, timezone.utc).strftime("%H:%M UTC")
+
+
+def store_down_message(since: float, now: float) -> dict:
+    """The fixed words for a store that does not answer: the one notice the
+    store cannot make."""
+    minutes = max(1, round((now - since) / 60))
+    return {"title": "The session store is not answering",
+            "items": [{"line": f"No answer from the session store since {_clock_text(since)} ({minutes} min): VECTOR, the ghosts, "
+                               "the pages and these notices wait on it.", "link": "",
+                       "steps": ["The brokers keep retrying and lose nothing.",
+                                 "The shift doctor files its repair (core_services) on its next run; another message here says when it is back."]}]}
+
+
+def store_back_message(since: float, now: float) -> dict:
+    minutes = max(1, round((now - since) / 60))
+    return {"title": "The session store answers again",
+            "items": [{"line": f"It did not answer from {_clock_text(since)} to {_clock_text(now)} ({minutes} min).", "link": "", "steps": []}]}
 
 
 class NotifySink:
@@ -155,6 +193,9 @@ class NotifySink:
         self.health: dict = {}
         # Businesses whose store refused the take's `company=` and `held=` (a store from before them).
         self.plain: set = set()
+        # Per business, while the store does not answer: since when, when the
+        # founders were told directly, and when that was last tried.
+        self.outage: dict = {}
 
     # -- addresses ---------------------------------------------------------------
 
@@ -326,7 +367,13 @@ class NotifySink:
         try:
             status, page = self._store(business, "GET", path, None, WAIT_SECONDS + 15)
         except (OSError, http.client.HTTPException):
+            self.store_unanswered(business)
             return 0
+        if status >= 500:
+            self.store_unanswered(business)
+            return 0
+        if status:
+            self.store_answered(business)
         if status == 400 and business not in self.plain:
             self.plain.add(business)         # a store from before `company=` and `held=`: ask without them
             return 0
@@ -351,6 +398,35 @@ class NotifySink:
             except (OSError, http.client.HTTPException):
                 pass
         return len(messages)
+
+    def store_unanswered(self, business: str) -> None:
+        """The take found no store: once that has lasted STORE_DOWN_SECONDS, the
+        company's channels hear it from here, the one notice the store cannot make."""
+        now = self.clock()
+        with self._lock:
+            row = self.outage.setdefault(business, {"since": now, "told": None, "tried": None})
+            if row["told"] is not None or now - row["since"] < STORE_DOWN_SECONDS:
+                return
+            if row["tried"] is not None and now - row["tried"] < STORE_DOWN_RETRY_SECONDS:
+                return
+            row["tried"] = now
+            since = row["since"]
+        state, why, _each = self.deliver_each(business, {"sub": None, "message": store_down_message(since, now)})
+        if state == "sent":
+            with self._lock:
+                if business in self.outage:
+                    self.outage[business]["told"] = now
+        self.log(event="notify_store_down", business=business, result=state, reason=why, minutes=round((now - since) / 60))
+
+    def store_answered(self, business: str) -> None:
+        """The store answers again: when the founders were told it was down, they are told it is back."""
+        with self._lock:
+            row = self.outage.pop(business, None)
+        if not row or row["told"] is None:
+            return
+        now = self.clock()
+        state, why, _each = self.deliver_each(business, {"sub": None, "message": store_back_message(row["since"], now)})
+        self.log(event="notify_store_back", business=business, result=state, reason=why, minutes=round((now - row["since"]) / 60))
 
     def follow(self, business: str) -> None:
         while not self.stop.is_set():

@@ -2,7 +2,7 @@
 (agentlib/machine.py, agentlib/pins.py): x64 on x86_64, arm64 on aarch64, each
 with its own pinned SHA-512. Any other machine stops with a clear message
 before anything is downloaded. Learned on 2026-12-01: the first model job on
-snap (arm64) could not start the x64-only CLI."""
+an arm64 machine could not start the x64-only CLI."""
 import os
 import sys
 import tempfile

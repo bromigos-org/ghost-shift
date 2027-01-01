@@ -15,7 +15,7 @@ name: Lead
 #            has the digest; the lab pins that digest, never a tag.
 #
 # These jobs use CI runner settings, never a business lane or its credentials.
-# GitHub-hosted in a public repository, its own runners in a private one. `publish` holds this run's
+# Publication defaults to the lab's Docker pool. `publish` holds this run's
 # own job token with `packages: write`, the one permission a push
 # to the registry needs. Nothing here runs a model: the image carries code
 # only, and its tokens reach the lead in the lab, from the lab's secret
@@ -33,29 +33,89 @@ on:
     paths:
       - "lead/**"
       - "scripts/agentlib/responses.py"
+      - "scripts/agentlib/generalwords.py"
       - "scripts/agentlib/coordination.py"
+      - "scripts/agentlib/founderwords.py"
+      - "scripts/agentlib/founderq.py"
+      - "scripts/agentlib/standing.py"
+      - "scripts/agentlib/companyrules.py"
+      - "scripts/agentlib/decisionnote.py"
+      - "scripts/agentlib/sessionids.py"
+      - "scripts/agentlib/linkpasswords.py"
+      # The image copies these two as well (lead/Dockerfile): a change to them builds it.
+      - "scripts/agentlib/decisions.py"
+      - "scripts/agentlib/pipeline.py"
       - ".github/workflows/lead.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "lead/**"
       - "scripts/agentlib/responses.py"
+      - "scripts/agentlib/generalwords.py"
       - "scripts/agentlib/coordination.py"
+      - "scripts/agentlib/founderwords.py"
+      - "scripts/agentlib/founderq.py"
+      - "scripts/agentlib/standing.py"
+      - "scripts/agentlib/companyrules.py"
+      - "scripts/agentlib/decisionnote.py"
+      - "scripts/agentlib/sessionids.py"
+      - "scripts/agentlib/linkpasswords.py"
+      # The image copies these two as well (lead/Dockerfile): a change to them builds it.
+      - "scripts/agentlib/decisions.py"
+      - "scripts/agentlib/pipeline.py"
       - ".github/workflows/lead.yml"
   merge_group:
+  # All of main, four times a day, whatever changed: a push here runs this only for its own
+  # files, so two changes that break each other across suites would pass unseen
+  # (docs/merge-queue.md, "The safety net"). Tested, never published.
+  schedule:
+    - cron: "20 1,13,17,21 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: lead-${{ github.ref }}
+  # the scheduled run in a group of its own: it never takes the place of a waiting push, which publishes
+  group: lead-${{ github.event_name == 'schedule' && 'whole-main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  tested:
+    name: Did the merge queue test exactly this
+    # A push to main lands what the merge queue tested on a commit of its own: then only
+    # `publish` has work here (scripts/tested_tree.py; docs/merge-queue.md, "Main tests nothing twice").
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Ask
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py lead.yml
+
   test:
     name: Tests and image build
     # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
     # is set on the engine's repository alone).
-    if: vars.ENGINE_BUILDS == 'true'
+    needs: tested
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event.pull_request.draft != true && needs.tested.outputs.same != 'yes')
     runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
     timeout-minutes: 15
     defaults:
@@ -105,11 +165,20 @@ jobs:
           test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/v1/lead/feed)" = 404
           test "$(docker inspect --format '{{.Config.User}}' agent-lead:test)" = "65532:65532"
           if docker exec lead /bin/sh -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+          # VECTOR's rounds from the same image, with no key at all: it stays up and says what it lacks.
+          printf '%s' '{"sessions_url":"http://127.0.0.1:9","gateway_url":"http://127.0.0.1:9","gateway_key_file":"/tokens/none","models":["m"],"companies":{"a":{"name":"A","key_file":"/tokens/none"}}}' > "$base/config/rounds.json"
+          chmod a+r "$base/config/rounds.json"
+          docker run -d --name rounds --read-only --tmpfs /tmp --network none --cap-drop ALL --security-opt no-new-privileges --user 65533:65532 \
+            -v "$base/config:/config:ro" --entrypoint /usr/bin/python3 agent-lead:test /app/vectorrounds.py
+          trap 'docker logs lead || true; docker logs rounds || true; docker rm -f lead rounds >/dev/null 2>&1 || true' EXIT
+          sleep 3
+          docker exec rounds /usr/bin/python3 /app/vectorrounds.py --healthy
+          docker logs rounds 2>&1 | grep -q '"result": "no_key"'
 
   publish:
     name: Publish the image
-    needs: test
-    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: [tested, test]
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.tested.outputs.same == 'yes' || needs.test.result == 'success'))
     runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:

@@ -69,6 +69,37 @@ class DeclarationTest(unittest.TestCase):
             self.check(widgets)
         return caught.exception.reason
 
+    def test_a_refusal_names_the_widget_and_the_field(self):
+        good = {"id": "landed", "kind": "series", "title": "Merged per day", "source": {"name": "store.stats", "params": {"days": 7}},
+                "map": {"select": "landed.series", "x": "at", "y": "count"}}
+        note = {"id": "say", "kind": "note", "title": "In short", "options": {"text": "22 merged."}}
+        self.check([good, note])
+        for widgets, words in (
+                ([{"type": "chart", "title": "x", "chart": {"labels": ["17"]}}], ("Widget 1 has `chart`, `type`", "id, kind, title")),
+                ([good, {"id": "say", "kind": "note", "title": "In short", "text": "hunter2"}], ("Widget 2 (`say`) has `text`", "options.text")),
+                ([{**good, "id": "Landed!"}], ("Widget 1 needs an `id`",)),
+                ([{**good, "kind": "chart"}], ("Widget 1 (`landed`): `kind` is one of number, series, bars",)),
+                ([{**good, "map": {"select": "landed.series", "date": "at"}}], ("(`landed`) has a `map`", "series needs select, x, y")),
+                ([{**good, "source": {"name": "store.nothing"}}], ("doesn't have", "store.stats")),
+                ([{**good, "source": {"name": "store.stats", "params": {"days": 3}}}], ("a param or a value",)),
+                ([{k: v for k, v in good.items() if k != "source"}], ("needs a `source`",)),
+                ([{**good, "title": ""}], ("needs a `title`",)),
+                ([good, good], ("same `id`",)),
+                ("none", ("a list of at most 24",))):
+            data = page_body(1, widgets=widgets)
+            with self.assertRaises(P.Invalid) as caught:
+                P.check_save(data, same)
+            said = P.refused_say(data, caught.exception.reason)
+            for part in words:
+                self.assertIn(part, said)
+            self.assertLessEqual(len(said), 300)
+            self.assertNotIn("hunter2", said)
+        self.assertEqual(P.refused_say(None, "save_not_valid"), "Not saved: save not valid.")
+        self.assertNotIn("secret words", P.refused_say({"widgets": [{"id": "secret words", "secret words": 1}]}, "widget_not_valid"))
+        for odd in ([None], [7], ["x"], [{"id": 7}], [{"id": ["x"], "kind": {}}]):
+            for reason in ("widget_not_valid", "widget_id_not_valid", "widget_kind_not_known", "widget_x_map_not_valid"):
+                P.refused_say({"widgets": odd}, reason)
+
     def test_a_dashboard_is_data(self):
         save = P.check_save(page_body(1), same)
         self.assertEqual([w["kind"] for w in save["declaration"]["widgets"]], ["number", "bars", "list", "series", "note"])
@@ -254,6 +285,28 @@ class PagesTest(T.DatabaseCase):
 
     # -- making and versions ---------------------------------------------------
 
+    def test_the_shelf_order_puts_a_pinned_page_first(self):
+        """docs/pages.md, "The shelf's order": among pinned pages, `order` 1 first,
+        then those with none, the latest change first; unpinned pages after."""
+        note = [{"id": "why", "kind": "note", "title": "Why", "options": {"text": "A note."}}]
+        made = {}
+        for n, (name, pinned, order) in enumerate((("shelf-a", True, None), ("shelf-first", True, 1), ("shelf-b", True, None), ("shelf-loose", False, None)), 700):
+            body = page_body(n, name=name, widgets=note, title=name, pinned=pinned, **({"order": order} if order else {}))
+            status, saved = self.send("POST", "/v1/t/bromigos/pages", body)
+            self.assertEqual(status, 200, saved)
+            made[name] = saved["page_id"]
+        status, listed = self.send("GET", "/v1/t/bromigos/pages?q=shelf&limit=50", scp=READ)
+        names = [p["name"] for p in listed["pages"] if p["name"].startswith("shelf-")]
+        # Pages saved in the same second tie on their latest change: only their place around the others is asserted.
+        self.assertEqual((names[0], sorted(names[1:3]), names[3]), ("shelf-first", ["shelf-a", "shelf-b"], "shelf-loose"))
+        self.assertEqual(next(p for p in listed["pages"] if p["name"] == "shelf-first")["order"], 1)
+        # A later version that says nothing of it keeps its place; a new one moves it.
+        status, saved = self.send("POST", "/v1/t/bromigos/pages", {**page_body(710, widgets=note, title="shelf-first again"), "page": made["shelf-first"]})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(self.send("GET", f"/v1/t/bromigos/pages?q=shelf&limit=50", scp=READ)[1]["pages"][0]["name"], "shelf-first")
+        for bad in (0, 100, True, "1"):
+            self.assertEqual(self.send("POST", "/v1/t/bromigos/pages", page_body(720, name="shelf-bad", widgets=note, pinned=True, order=bad))[0], 400, bad)
+
     def test_made_updated_kept_and_said_as_events(self):
         status, made = self.send("POST", "/v1/t/bromigos/pages", page_body(1, name="kept"))
         self.assertEqual((status, made["status"], made["version"]), (200, "saved", 1), made)
@@ -284,6 +337,9 @@ class PagesTest(T.DatabaseCase):
     def test_who_may_make_and_open(self):
         self.assertEqual(self.send("POST", "/v1/t/bromigos/pages", page_body(10, name="viewer"), sub=VIEWER)[0], 403)
         self.assertEqual(self.send("POST", "/v1/t/bromigos/pages", page_body(11, name="nosend"), scp=READ)[0], 403, "ghosts:send to make one")
+        wrong = self.send("POST", "/v1/t/bromigos/pages", page_body(12, name="wrong", widgets=[{"type": "chart", "title": "x"}]))
+        self.assertEqual((wrong[0], wrong[1]["error"]["message"]), (400, "widget_not_valid"), "the reason stays")
+        self.assertIn("Widget 1 has `type` that a widget doesn't take", wrong[1]["say"])
         self.assertEqual(self.send("POST", "/v1/t/bromigos/pages", page_body(12, name="m-owners", audience="owners"), sub=MEMBER)[0], 403)
         status, secret = self.send("POST", "/v1/t/bromigos/pages", page_body(13, name="owners-only", audience="owners"))
         self.assertEqual(status, 200)
@@ -606,7 +662,7 @@ class PagesTest(T.DatabaseCase):
         # Restored within its window.
         self.assertEqual(life(pid, "restore")[1]["status"], "restored")
         self.assertEqual(self.send("GET", f"/v1/t/bromigos/pages/{pid}/live", scp=READ)[0], 200)
-        # Past its window the clock removes it for good, logging ids and titles only; a pinned one is kept.
+        # Past its window the clock removes it for good; a pinned one is kept.
         held = self.send("POST", "/v1/t/bromigos/pages", page_body(203, name="held", title="Held page", pinned=True))[1]["page_id"]
         for p in (pid, held):
             life(p, "delete")
@@ -620,7 +676,21 @@ class PagesTest(T.DatabaseCase):
             owner.close()
         self.assertIn(pid, removed)
         self.assertNotIn(held, removed, "a pinned page is never removed")
-        self.assertIn({"event": "pages", "result": "removed", "page": pid, "title": "Quarterly churn by plan"}, seen)
+        for page_id, result, title in (
+            (pid, "removed", "Quarterly churn by plan"),
+            (held, "kept_past_window", "Held page"),
+        ):
+            with self.subTest(result=result):
+                records = [record for record in seen if record.get("page") == page_id]
+                self.assertEqual(len(records), 1, seen)
+                record = records[0]
+                self.assertEqual(record["event"], "pages")
+                self.assertEqual(record["result"], result)
+                with self.subTest(check="title field"):
+                    self.assertNotIn("title", record)
+                with self.subTest(check="title value"):
+                    self.assertNotIn(title, json.dumps(record, ensure_ascii=False))
+                self.assertEqual(record.get("tenant"), "bromigos")
         self.assertEqual(self.send("GET", f"/v1/t/bromigos/pages/{pid}/live", scp=READ)[0], 404)
         self.assertEqual(self.send("POST", f"/v1/t/bromigos/pages/{pid}/restore", {"schema": 1})[0], 404)
         events = [e for e in self.page_events() if e["type"] == "page.life" and e["payload"]["page_id"] == pid]
@@ -1349,21 +1419,21 @@ class PagesTest(T.DatabaseCase):
         self.assertEqual(self.send("POST", f"/v1/t/bromigos/pages/{pid}/items", {"title": "x"}, sub=VIEWER)[0], 403)
 
 
-    # -- EXAMPLE-370: the tracker item points at its page --
+    # -- ticket 370: the tracker item points at its page --
 
     def test_a_page_about_a_tracker_item_is_linked_from_it_once(self):
         import test_tracker as TT
 
         uuid = "66666666-6666-4666-8666-666666666699"
-        self.assertEqual(self.post([TT.item(native=uuid, ref="EXAMPLE-370", title="Pages on tracker items", project="BROMI")])[0], 200)
+        self.assertEqual(self.post([TT.item(native=uuid, ref="ENG-370", title="Pages on tracker items", project="ENG")])[0], 200)
         opened = fleet_event(key="9370/1", anchor=f"plane:{uuid}")
         session = self.post([opened])[1]["receipts"][0]["session_id"]
         made = self.send("POST", "/v1/t/bromigos/pages", page_body(140, name="on-item", home={"kind": "session", "ref": session}))[1]
         self.send("POST", "/v1/t/bromigos/pages", page_body(141, name="on-item-owners", home={"kind": "session", "ref": session}, audience="owners"))
         links = self.writer_call("/v1/pages/wanted", {}, profile="writer_broker")[1]["links"]
-        self.assertEqual([(l["page_id"], l["project"], l["ref"]) for l in links], [(made["page_id"], "BROMI", "EXAMPLE-370")],
+        self.assertEqual([(l["page_id"], l["project"], l["ref"]) for l in links], [(made["page_id"], "ENG", "ENG-370")],
                          "a members' page only: an owners' title never goes on a tracker item")
-        self.assertEqual(self.writer_call("/v1/pages/linked", {"page_id": made["page_id"], "ref": "EXAMPLE-370"}, profile="writer_broker")[1]["status"], "kept")
+        self.assertEqual(self.writer_call("/v1/pages/linked", {"page_id": made["page_id"], "ref": "ENG-370"}, profile="writer_broker")[1]["status"], "kept")
         self.assertEqual(self.writer_call("/v1/pages/wanted", {}, profile="writer_broker")[1]["links"], [], "asked once")
         self.assertEqual(self.writer_call("/v1/pages/linked", {"page_id": made["page_id"], "ref": "nope"}, profile="writer_broker")[0], 400)
 

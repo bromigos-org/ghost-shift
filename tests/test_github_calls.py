@@ -2,8 +2,12 @@
 `github_calls_lines`): on 2 and 3 Dec 2026 the App installation's budget ran
 low and only the tick's Plan step was measured. No network."""
 
+import io
+import json
 import os
 import unittest
+import urllib.error
+import urllib.request
 from types import SimpleNamespace
 from unittest import mock
 
@@ -54,6 +58,35 @@ class Calls(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith("GitHub calls (Tick/tick, a budget of 5000/h): 4 counted, 0 answered 304 (free); 0 left"), lines[0])
         self.assertIn("Most: repo 4.", lines[0])
+
+    def test_the_counted_ones_by_the_repository_they_were_about(self):
+        one, two = client(9, free=2, endpoints={"pulls": 9}), client(3, endpoints={"pulls": 3})
+        one.repo_calls, two.repo_calls = {"app": 5, "site": 2, "idle": 0}, {"app": 3}
+        lines = runtime.github_calls_lines([one, two])
+        self.assertEqual((len(lines), lines[1]), (2, "  Counted by repository: app 8, site 2."))
+
+    def test_which_repository_a_request_is_about(self):
+        def query(**variables):
+            return json.dumps({"query": "query { x }", "variables": {"owner": "acme", **variables}}).encode()
+        self.assertEqual([github.about("/repos/acme/app/pulls/3"), github.about("/api/v3/repos/acme/app"), github.about("/orgs/acme/repos")], ["app", "app", "none"])
+        self.assertEqual([github.about("/graphql", q) for q in (query(name="app", number=3), query(n0="app"), query(n0="app", n1="site"), query(), b"x")],
+                         ["app", "app", "several", "none", "none"])
+
+    def test_a_free_answer_and_a_second_try_are_counted_right(self):
+        gh, answers = github.GitHub("t", api="https://api.example"), [304, 500, None]
+
+        class Opener:
+            def open(self, request, timeout):
+                code = answers.pop(0)
+                if code:
+                    raise urllib.error.HTTPError(request.full_url, code, "", {}, io.BytesIO(b""))
+                return "ok"
+        gh.kept = SimpleNamespace(unchanged=lambda _url: (b"[]", ""))
+        request = urllib.request.Request("https://api.example/repos/acme/app/pulls")
+        with mock.patch.object(github.time, "sleep"):
+            gh._attempts(Opener(), request, "GET", "/repos/acme/app/pulls", False, True, "kept")
+            gh._attempts(Opener(), request, "GET", "/repos/acme/app/pulls", False, True)
+        self.assertEqual((gh.repo_calls, gh.calls - gh.not_modified), ({"app": 2}, 2))
 
     def test_a_broken_client_never_fails_the_job(self):
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), mock.patch.object(runtime, "github_calls_lines", side_effect=ValueError("x")):

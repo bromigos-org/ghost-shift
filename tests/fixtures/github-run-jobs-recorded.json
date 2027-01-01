@@ -1,0 +1,156 @@
+{
+ "recorded": "2026-12-25T03:41Z, unauthenticated GET from api.github.com, REST API version 2022-11-28 (GitHub's 'List jobs for a workflow run')",
+ "queued_from": "GET /repos/python/cpython/actions/runs/32216303284/jobs (a public repository's run, both jobs queued with no runner)",
+ "completed_from": "GET /repos/python/cpython/actions/runs/51713381924/jobs (the same repository's newest run, both jobs done)",
+ "dropped": "node_id, url, html_url, check_run_url, run_url, head_sha and head_branch were taken out of every job; nothing else was changed",
+ "queued": [
+  {
+   "id": 95958406577,
+   "run_id": 32216303284,
+   "workflow_name": "Check labels",
+   "run_attempt": 1,
+   "status": "queued",
+   "conclusion": null,
+   "created_at": "2026-08-19T04:35:35Z",
+   "started_at": "2026-08-19T04:35:35Z",
+   "completed_at": null,
+   "name": "DO-NOT-MERGE",
+   "steps": [],
+   "labels": [
+    "ubuntu-slim"
+   ],
+   "runner_id": null,
+   "runner_name": null,
+   "runner_group_id": null,
+   "runner_group_name": null
+  },
+  {
+   "id": 95958407180,
+   "run_id": 32216303284,
+   "workflow_name": "Check labels",
+   "run_attempt": 1,
+   "status": "queued",
+   "conclusion": null,
+   "created_at": "2026-08-19T04:35:35Z",
+   "started_at": "2026-08-19T04:35:35Z",
+   "completed_at": null,
+   "name": "Unresolved review",
+   "steps": [],
+   "labels": [
+    "ubuntu-slim"
+   ],
+   "runner_id": null,
+   "runner_name": null,
+   "runner_group_id": null,
+   "runner_group_name": null
+  }
+ ],
+ "completed": [
+  {
+   "id": 159862602878,
+   "run_id": 51713381924,
+   "workflow_name": "Check labels",
+   "run_attempt": 1,
+   "status": "completed",
+   "conclusion": "success",
+   "created_at": "2026-12-25T02:59:09Z",
+   "started_at": "2026-12-25T02:59:12Z",
+   "completed_at": "2026-12-25T02:59:18Z",
+   "name": "DO-NOT-MERGE",
+   "steps": [
+    {
+     "name": "Set up job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 1,
+     "started_at": "2026-12-25T02:59:14Z",
+     "completed_at": "2026-12-25T02:59:15Z"
+    },
+    {
+     "name": "Check there's no DO-NOT-MERGE",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 2,
+     "started_at": "2026-12-25T02:59:15Z",
+     "completed_at": "2026-12-25T02:59:16Z"
+    },
+    {
+     "name": "Complete job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 3,
+     "started_at": "2026-12-25T02:59:16Z",
+     "completed_at": "2026-12-25T02:59:16Z"
+    }
+   ],
+   "labels": [
+    "ubuntu-slim"
+   ],
+   "runner_id": 1003608952,
+   "runner_name": "GitHub Actions 1003608952",
+   "runner_group_id": 0,
+   "runner_group_name": "GitHub Actions"
+  },
+  {
+   "id": 159862603070,
+   "run_id": 51713381924,
+   "workflow_name": "Check labels",
+   "run_attempt": 1,
+   "status": "completed",
+   "conclusion": "success",
+   "created_at": "2026-12-25T02:59:09Z",
+   "started_at": "2026-12-25T02:59:11Z",
+   "completed_at": "2026-12-25T02:59:17Z",
+   "name": "Unresolved review",
+   "steps": [
+    {
+     "name": "Set up job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 1,
+     "started_at": "2026-12-25T02:59:13Z",
+     "completed_at": "2026-12-25T02:59:14Z"
+    },
+    {
+     "name": "Check there's no required changes",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 2,
+     "started_at": "2026-12-25T02:59:14Z",
+     "completed_at": "2026-12-25T02:59:15Z"
+    },
+    {
+     "name": "Check whether this PR is a feature (contains a \"type-feature\" label)",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 3,
+     "started_at": "2026-12-25T02:59:15Z",
+     "completed_at": "2026-12-25T02:59:15Z"
+    },
+    {
+     "name": "Check for complete review",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 4,
+     "started_at": "2026-12-25T02:59:15Z",
+     "completed_at": "2026-12-25T02:59:15Z"
+    },
+    {
+     "name": "Complete job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 5,
+     "started_at": "2026-12-25T02:59:15Z",
+     "completed_at": "2026-12-25T02:59:15Z"
+    }
+   ],
+   "labels": [
+    "ubuntu-slim"
+   ],
+   "runner_id": 1003608953,
+   "runner_name": "GitHub Actions 1003608953",
+   "runner_group_id": 0,
+   "runner_group_name": "GitHub Actions"
+  }
+ ]
+}

@@ -1,6 +1,7 @@
 """The broker's image carries every module of broker/ that its code imports.
 
-A module left out of broker/Dockerfile's COPY list passes every test here and
+broker/Dockerfile copies the folder's modules (`COPY *.py`); this holds it to that.
+A module left out of its COPY list passes every test here and
 then stops the image at start (ModuleNotFoundError): the image check in CI
 only says it exited. This finds it first.
 
@@ -13,6 +14,8 @@ import re
 import unittest
 
 BROKER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# What the image's build leaves out (broker/.dockerignore): its tests, caches and three example files.
+KEPT_OUT = ["tests/", "__pycache__/", "*.pyc", "config.example.json", "plane.example.json", "linear.example.json"]
 
 
 class ImageCarriesItsModules(unittest.TestCase):
@@ -20,6 +23,13 @@ class ImageCarriesItsModules(unittest.TestCase):
         with open(os.path.join(BROKER, "Dockerfile"), encoding="utf-8") as handle:
             copied = {name for line in handle if re.match(r"COPY (?!--)", line) for name in line.split()[1:-1] if name.endswith(".py")}
         own = {name[:-3] for name in os.listdir(BROKER) if name.endswith(".py")}
+        if "*.py" in copied:            # the folder's modules: .dockerignore, pinned here, keeps none of them out
+            with open(os.path.join(BROKER, ".dockerignore"), encoding="utf-8") as handle:
+                kept_out = [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+            self.assertEqual(kept_out, KEPT_OUT, "broker/.dockerignore changed: check it keeps no module out of the image, then change KEPT_OUT")
+            copied |= {m + ".py" for m in own}
+            folders = [n for n in os.listdir(BROKER) if n.endswith(".py") and os.path.isdir(os.path.join(BROKER, n))]
+            self.assertEqual(folders, [], "a folder named *.py would go into the image whole")
         needed, todo = set(), ["broker"]
         while todo:
             module = todo.pop()

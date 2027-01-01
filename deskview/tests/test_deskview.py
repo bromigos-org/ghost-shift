@@ -8,6 +8,7 @@ import http.client
 import http.server
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
@@ -98,7 +99,7 @@ class Store(http.server.BaseHTTPRequestHandler):
         if self.path == f"/v1/t/bromigos/pages/{PAGE}":
             return self._send(200, {"schema": 1, "page": {"page_id": PAGE, "version": 2}, "version": 2,
                                     "declaration": {"title": "Signups", "widgets": [{"id": "n", "kind": "note", "title": "Why", "options": {"text": "x"}}]}})
-        if self.path.startswith("/v1/t/bromigos/resolve?ref=example-org%2Fcontrol%2312"):
+        if self.path.startswith("/v1/t/bromigos/resolve?ref=bromigos-org%2Fagents%2312"):
             return self._send(200, {"session_id": SESSION})
         if self.path.startswith(f"/v1/t/bromigos/sessions/{SESSION}/messages"):
             return self._send(200, {"messages": [{"number": 1, "text": "Show the signups", "to_session": SESSION, "state": "queued",
@@ -171,11 +172,31 @@ class Bucket(http.server.BaseHTTPRequestHandler):
 
 
 class Desk(http.server.BaseHTTPRequestHandler):
+    mode = "call"
+    seat_asks: list = []
+    seat_answer = 200
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path != "/seat/open" or Desk.seat_answer == 404:
+            self.send_error(404)
+            return
+        Desk.seat_asks.append(body)
+        raw = json.dumps({"ok": True} if Desk.seat_answer == 200 else {"ok": False, "error": "opened a moment ago"}).encode()
+        self.send_response(Desk.seat_answer)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def log_message(self, *_a):
         pass
 
     def do_GET(self):
-        if self.path == "/status":
+        if self.path == "/status" and Desk.mode == "sign_in":
+            body = {"schema": 1, "desk": "VECTOR", "state": "signing in", "date": "2026-12-04", "repo": "example-org/control", "issue": 0,
+                    "business": "Bromigos", "mode": "sign_in", "seat": "signing_in"}
+        elif self.path == "/status":
             body = {"schema": 1, "desk": "VECTOR", "state": "listening", "date": "2026-12-04", "repo": "example-org/control", "issue": 12, "business": "Bromigos"}
         elif self.path.startswith("/replies"):
             body = {"replies": [{"n": 1, "at": "2026-11-30T20:00:05Z", "who": "", "text": "On it."}]}
@@ -244,7 +265,7 @@ class ViewTest(unittest.TestCase):
         cls.config = deskview.Config({
             "tenant": "bromigos", "store": f"http://127.0.0.1:{cls.store.server_address[1]}", "origin": "https://desk.example",
             "desk": {"host": "127.0.0.1", "status_port": cls.desk.server_address[1], "view_port": cls.view_vnc.getsockname()[1],
-                     "control_port": cls.control_vnc.getsockname()[1]},
+                     "control_port": cls.control_vnc.getsockname()[1], "seat": "seat@example.com"},
             "state_dir": cls.state, "secure_cookie": False,
             "media": {"endpoint": f"http://127.0.0.1:{cls.bucket.server_address[1]}", "bucket": "agent-media", "region": "us-east-1", "prefix": "bromigos",
                       "access_key_file": os.path.join(keys, "access"), "secret_key_file": os.path.join(keys, "secret")}})
@@ -439,6 +460,47 @@ class ViewTest(unittest.TestCase):
         self.assertEqual(Store.allowed[-1], ("sub-owner", {"schema": 1, "name": "sarah", "allow": True}), "under the owner's own account")
         self.assertEqual(self.request("POST", "/api/pages/names", {"name": "sarah"}, cookie=owner)[0], 400)
 
+    def test_an_owner_has_the_desk_open_googles_sign_in_for_the_seat(self):
+        """The guided sign-in: an owner's ask reaches the desk with the seat's address from the view's
+        settings, never from the page; a member's never does."""
+        Desk.seat_asks = []
+        _s, _d, owner = self.sign_in(OWNER_TOKEN)
+        self.assertEqual(self.request("GET", "/api/desk", cookie=owner)[1]["seat"], "seat@example.com")
+        status, data, _ = self.request("POST", "/api/seat/open", {"email": "someone@evil.example"}, cookie=owner)
+        self.assertEqual((status, data), (200, {"ok": True}))
+        self.assertEqual(Desk.seat_asks, [{"email": "seat@example.com"}])
+        _s, _d, member = self.sign_in(MEMBER_TOKEN)
+        self.assertEqual(self.request("POST", "/api/seat/open", {}, cookie=member)[0], 403)
+        self.assertEqual(self.request("POST", "/api/seat/open", {}, cookie=owner, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.request("POST", "/api/seat/open", {})[0], 401)
+        self.assertEqual(len(Desk.seat_asks), 1)
+        Desk.seat_answer = 429
+        self.addCleanup(setattr, Desk, "seat_answer", 200)
+        self.assertEqual(self.request("POST", "/api/seat/open", {}, cookie=owner)[0], 429)
+        Desk.seat_answer = 404
+        self.assertEqual(self.request("POST", "/api/seat/open", {}, cookie=owner)[0], 501, "a desk from before the guided sign-in")
+
+    def test_a_desk_that_is_not_running_opens_nothing(self):
+        _s, _d, owner = self.sign_in(OWNER_TOKEN)
+        port = self.config.status_port
+        self.config.status_port = 1
+        self.addCleanup(setattr, self.config, "status_port", port)
+        self.assertEqual(self.request("POST", "/api/seat/open", {}, cookie=owner)[0], 503)
+
+    def test_a_seat_is_one_lower_case_address(self):
+        for bad in ("Seat@Example.com", "vector", "a@b.c&x=y"):
+            with self.assertRaises(SystemExit):
+                deskview.Config({"tenant": "bromigos", "store": "http://s", "origin": "https://desk.example", "state_dir": "/tmp",
+                                 "desk": {"host": "desk", "seat": bad}})
+
+    def test_a_sign_in_desk_is_read_with_no_call_session(self):
+        """`bromigos desk sign-in`: the desk's state and its seat, with no call to resolve in the store."""
+        _s, _d, cookie = self.sign_in(MEMBER_TOKEN)
+        Desk.mode = "sign_in"
+        self.addCleanup(setattr, Desk, "mode", "call")
+        status, data, _ = self.request("GET", "/api/desk", cookie=cookie)
+        self.assertEqual((status, data["session"], data["desk"]["mode"], data["desk"]["seat"]), (200, None, "sign_in", "signing_in"))
+
     def test_chat_goes_to_the_calls_session_as_the_person(self):
         _s, _d, cookie = self.sign_in(MEMBER_TOKEN)
         status, data, _ = self.request("GET", "/api/desk", cookie=cookie)
@@ -495,7 +557,10 @@ class ViewTest(unittest.TestCase):
         _sock, head, _k = self.websocket(member, "control")
         self.assertIn("403", head.split("\r\n")[0])
         _s, _d, owner = self.sign_in(OWNER_TOKEN)
-        sock, head, _k = self.websocket(owner, "control")
+        _sock, head, _k = self.websocket(owner, "control")
+        self.assertIn("403", head.split("\r\n")[0], "each control screen needs a ticket of its own")
+        ticket = self.request("POST", "/api/wheel/ticket", {}, cookie=owner)[1]["ticket"]
+        sock, head, _k = self.websocket(owner, f"control&ticket={ticket}")
         self.assertIn("101", head.split("\r\n")[0])
         self.assertEqual(self.read_server_frame(sock)[1], b"RFB 003.008\nCONTROL")
         sock.close()
@@ -536,9 +601,95 @@ class ViewTest(unittest.TestCase):
         self.assertEqual(path, "/agent-media/bromigos/900-1/pricing.html")
         self.assertTrue(auth.startswith("AWS4-HMAC-SHA256 Credential=deskview-bromigos-ro/"))
         self.assertNotIn("s" * 40, auth)
-        for key in ("exampleco/900-1/pricing.html", "bromigos/900-1/../x.html", "bromigos/900-1/run.exe", "bromigos/900-1/gone.html"):
+        for key in ("northwind/900-1/pricing.html", "bromigos/900-1/../x.html", "bromigos/900-1/run.exe", "bromigos/900-1/gone.html"):
             status, _b, _c2 = self.request("GET", "/made/" + key, cookie=cookie, origin="")
             self.assertEqual(status, 404, key)
+
+    def test_a_slow_browser_keeps_the_screen_through_view_control_view(self):
+        # The owner on desk-northwind, 2026-12-09: with the 5 s send wait (#2115) the wheel closed after ~2 s
+        # and then every screen did. A browser that is slow but still taking the screen (a 1600x900 first
+        # frame, ~5.7 MB, over a throttled socket, with a pause) keeps each screen: view, wheel, view.
+        first = 1600 * 900 * 4
+        for mode in ("view", "control", "view"):
+            browser, client = socket.socketpair()
+            desk, upstream = socket.socketpair()
+            for sock in (browser, client):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            done = threading.Event()
+            threading.Thread(target=lambda: (deskview.bridge(client, upstream, threading.Lock()), done.set()), daemon=True).start()
+            threading.Thread(target=lambda: desk.sendall(bytes(range(256)) * (first // 256)), daemon=True).start()
+            browser.settimeout(10)
+            got, raw, started, paused = 0, b"", time.time(), False
+            while got < first:
+                chunk = browser.recv(65536)
+                self.assertTrue(chunk, f"{mode}: the bridge closed a slow browser after {got} of {first} bytes")
+                raw += chunk
+                while len(raw) >= 2:
+                    size, head = raw[1] & 0x7F, 2
+                    if size == 126:
+                        size, head = int.from_bytes(raw[2:4], "big"), 4
+                    elif size == 127:
+                        size, head = int.from_bytes(raw[2:10], "big"), 10
+                    if len(raw) < head + size:
+                        break
+                    self.assertEqual(raw[0] & 0x0F, 0x2, mode)
+                    got += size
+                    raw = raw[head + size:]
+                if not paused and got > first // 2:
+                    paused = True
+                    time.sleep(1.5)   # a slow phone: takes nothing for a moment, then goes on
+                else:
+                    time.sleep(0.002)   # a throttled link
+            self.assertEqual(got, first, mode)
+            self.assertFalse(done.is_set(), f"{mode}: the screen stays open")
+            self.assertLess(time.time() - started, 30)
+            browser.sendall(self.masked(b"", 0x8))   # the page switches screens: a close frame
+            self.assertTrue(done.wait(5), mode)
+            for sock in (browser, client, desk, upstream):
+                sock.close()
+
+    def test_on_sigterm_every_desk_socket_is_closed_and_the_view_stops(self):
+        # 2026-12-08: the lab replaced the view's pod while the owner was at the wheel, and the
+        # desk's x11vnc never answered a new screen again. The view now closes every desk socket
+        # when told to stop, so x11vnc reads each one's end at once instead of waiting on a peer
+        # that is gone; then it stops serving.
+        desk_listen = socket.socket()
+        desk_listen.bind(("127.0.0.1", 0))
+        desk_listen.listen(4)
+        pairs, desks, dones = [], [], []
+        for _ in range(2):
+            browser, client = socket.socketpair()
+            upstream = socket.create_connection(desk_listen.getsockname())
+            desk, _addr = desk_listen.accept()
+            done = threading.Event()
+            threading.Thread(target=lambda c=client, u=upstream, d=done: (deskview.bridge(c, u, threading.Lock()), d.set()),
+                             daemon=True).start()
+            pairs.append((browser, client, upstream))
+            desks.append(desk)
+            dones.append(done)
+        deadline = time.time() + 5
+        mine = {(client, upstream) for _browser, client, upstream in pairs}
+        while not mine <= deskview.SCREENS and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertLessEqual(mine, deskview.SCREENS)
+        server = deskview.Server(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        served = threading.Event()
+        threading.Thread(target=lambda: (server.serve_forever(poll_interval=0.05), served.set()), daemon=True).start()
+        previous = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        deskview.stop_on_term(server)
+        os.kill(os.getpid(), signal.SIGTERM)
+        for desk in desks:
+            desk.settimeout(5)
+            self.assertEqual(desk.recv(16), b"", "the desk's x11vnc reads the screen's end (FIN), not silence")
+        for done in dones:
+            self.assertTrue(done.wait(5))
+        self.assertTrue(served.wait(5), "the view stops serving, so the process exits within the pod's grace")
+        self.assertFalse(mine & deskview.SCREENS)
+        server.server_close()
+        for sock in desks + [s for pair in pairs for s in pair] + [desk_listen]:
+            sock.close()
 
     def test_frames(self):
         self.assertEqual(deskview.encode_frame(b"hi"), b"\x82\x02hi")

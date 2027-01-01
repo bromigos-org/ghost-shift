@@ -53,12 +53,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from . import markers
-from .github import ACTIONS_BOT
+from . import brokerclient, markers
+from .github import ACTIONS_BOT, ForgeRun, unproven_line
 
 __all__ = [
     "WORKFLOWS", "Refused", "NoLine", "new_nonce", "inputs_digest", "binding", "stamped", "schedule_start_marker", "records", "run_checks_out",
@@ -68,6 +69,7 @@ __all__ = [
 WORKFLOWS = {"work": "work.yml", "review": "review.yml", "schedule": "schedule.yml"}
 TICK = "tick.yml"
 _NONCE = re.compile(r"^[0-9a-f]{32}$")
+FORGE_ROW = "<!-- agent-forge-start "
 _BINDING = re.compile(r"^<!-- agent-start kind=(start|cancel) workflow=(work|review|schedule) nonce=([0-9a-f]{32})(?: inputs=([0-9a-f]{32}))? -->$")
 _SCHEDULE_ID = r"[a-z0-9][a-z0-9-]{0,48}"
 _SCHEDULE_START = re.compile(rf"\A<!-- agent-schedule-start kind=(start|cancel) id=({_SCHEDULE_ID}) account=([0-9]{{1,3}}) run=([0-9]{{1,15}}) -->")
@@ -153,7 +155,8 @@ def schedule_start_marker(schedule_id: str, account: int, run: int = 0, cancel: 
 
 def records(comments: list[dict], author: str = ACTIONS_BOT) -> list[dict]:
     """Every start, hand-over, round and cancel line of the ledger written by
-    `author`, oldest first: {workflow, kind, fields, run, at, nonce, inputs}.
+    `author`, oldest first: {workflow, kind, fields, run, at, nonce, inputs,
+    forge}. `forge`: it is for a run on the lab's forge (forgestarts.py `row`).
     `nonce` and `inputs` are '' for a line without a binding (a line from
     before bindings, or one whose binding does not fit its first line)."""
     out = []
@@ -168,7 +171,8 @@ def records(comments: list[dict], author: str = ACTIONS_BOT) -> list[dict]:
         schedule = _SCHEDULE_START.match(body)
         if work and work[0]["kind"] in ("start", "handover", "round", "cancel"):
             entry = work[0]
-            found = ("work", entry["kind"], {k: entry[k] for k in ("repo", "issue", "epoch", "mode", "account", "task")}, entry["run"], entry["at"])
+            found = ("work", entry["kind"], {**{k: entry[k] for k in ("repo", "issue", "epoch", "mode", "account", "task")},
+                                             "subject": entry.get("subject") or ""}, entry["run"], entry["at"])
         elif review:
             entry = review[0]
             found = ("review", entry["kind"], {k: entry[k] for k in ("repo", "pr", "sha")}, entry["run"], entry["at"])
@@ -184,12 +188,45 @@ def records(comments: list[dict], author: str = ACTIONS_BOT) -> list[dict]:
         if bound and (bound.group(2) != workflow or (bound.group(1) == "cancel") != (kind == "cancel")):
             bound = None
         out.append({"workflow": workflow, "kind": kind, "fields": fields, "run": run, "at": at,
-                    "nonce": bound.group(3) if bound else "", "inputs": (bound.group(4) or "") if bound else ""})
+                    "nonce": bound.group(3) if bound else "", "inputs": (bound.group(4) or "") if bound else "",
+                    "forge": len(rows) > 2 and rows[2].strip().startswith(FORGE_ROW)})
     out.sort(key=lambda e: e["at"] or datetime.min.replace(tzinfo=timezone.utc))
     return out
 
 
-def run_checks_out(info: dict | None, files: tuple, branch: str, at: datetime | None = None, match=None) -> bool:
+# A ghost's run on the lab's forge is a chain of runs (docs/sessions.md, "The run chain"): the one that ends it hands over,
+# starts the next round and takes a start back, as work.yml's own last job does on GitHub.
+FORGE_FINISH = ("work-finish.yml",)
+# And the last run of a review there, the only one that writes its verdict: it is review.yml's own wherever that is asked.
+FORGE_REVIEW = "review-report.yml"
+
+
+def ticket_is(started: dict, issue: int, subject: str = "") -> bool:
+    """Is a review run's `started` for this ticket (no issue and no subject: for none)? GitHub's name of a review run
+    says no ticket, so there it is not asked; on the lab's forge the store always says (`ledgerread._started_for`)."""
+    return "ticket" not in started or started["ticket"] == (issue or subject or "")
+
+
+def verdict_of(started: dict, entry) -> bool:
+    """Was a run `started` for what this line of the Reviews ledger is about?"""
+    subject = getattr(entry, "subject", "") or ""
+    if started.get("repo") != entry.repo:
+        return False
+    if started["kind"] == "work":
+        return started["issue"] == entry.issue and (bool(entry.issue) or started.get("subject", "") == subject)
+    return started["kind"] == "review" and started["sha"] == entry.sha and ticket_is(started, entry.issue, subject)
+
+
+TICKETS = "tickets"         # tick.yml `run-name` of a run that only moves a repository's tickets (started by hand)
+
+
+def a_tick(run: dict) -> bool:
+    """Is this run of tick.yml a tick? One that moves tickets has the tick's file and job, plans nothing and keeps nothing, and may take
+    an hour: whoever waits for the last tick, or starts the next, looks past it."""
+    return run.get("display_title") != TICKETS
+
+
+def run_checks_out(info: dict | None, files: tuple, branch: str, at: datetime | None = None, match=None, forge_files: tuple = ()) -> bool:
     """Was a ledger line written by a run of one of our own workflows, on
     the default branch, started by the schedule or a dispatch, and (for runs
     with inputs) for the thing the line is about? A line by
@@ -198,11 +235,20 @@ def run_checks_out(info: dict | None, files: tuple, branch: str, at: datetime | 
 
     With `at` (when GitHub says the line was written), the line must also
     fall inside the run's lifetime: naming some old run that fits is not
-    enough."""
+    enough. `forge_files`: files that count too for a run on the lab's forge,
+    where the line must be about one thing (`match`)."""
     if not info:
         return False
-    if (info.get("path") or "").split("@")[0] not in {f".github/workflows/{name}" for name in files}:
+    forge, more = isinstance(info, ForgeRun), ()
+    if forge:
+        ends = (FORGE_REVIEW,) if "review.yml" in files and (info.started or {}).get("kind") == "review" else ()
+        more = (*(forge_files if match is not None else ()), *ends)
+    if (info.get("path") or "").split("@")[0] not in {f".github/workflows/{name}" for name in (*files, *more)}:
         return False
+    # A run of the forge's own (github.py ForgeRun): the account broker proved its branch and what started it, and the store says
+    # when it wrote and what the broker started it for. A line that must be of one thing is not known to be where nobody kept that.
+    if forge:
+        return at is not None and markers.iso(at) in info.wrote and (match is None or bool(info.started and match(info.started)))
     if info.get("head_branch") != branch or info.get("event") not in ("schedule", "workflow_dispatch"):
         return False
     if at is not None:
@@ -219,8 +265,35 @@ def run_checks_out(info: dict | None, files: tuple, branch: str, at: datetime | 
     return bool(parsed and match(parsed))
 
 
+def page_line_checks_out(info: dict | None, files: tuple, branch: str, at: datetime | None) -> bool:
+    """The same of a line on a page of ours (a call's), which is no ledger's, while the engine runs on the lab's forge. The store has no
+    word of it. Its author is the proof that it is ours: the account broker alone writes there as the engine's account, for a run it
+    proved. So the run is the one the forge itself has by that number, under its own folder; and where the store knows it by its
+    ledger lines (`ForgeRun`), the page's was written within a run's slack of one of them."""
+    if isinstance(info, ForgeRun):
+        return (at is not None and (info.get("path") or "") in {f".github/workflows/{name}" for name in files}
+                and any(abs(at - markers.parse_time(wrote)) <= RUN_CLOCK_SLACK for wrote in info.wrote))
+    path = str((info or {}).get("path") or "")
+    if info and brokerclient.on_forge() and path.startswith(".forgejo/workflows/"):
+        info = {**info, "path": path.replace(".forgejo/", ".github/", 1)}
+    return run_checks_out(info, files, branch, at=at)
+
+
+def own_branch(gh, org: str, control: str) -> str:
+    """The branch a run must be of for its lines to count: the control repository's default one. A run on the lab's forge has
+    no word from GitHub, and is on that branch itself: the account broker proved it before it gave the run its passes."""
+    if brokerclient.on_forge():
+        return os.environ.get("GITHUB_REF_NAME") or "main"
+    return gh.repo(org, control).get("default_branch") or "main"
+
+
 def checked_run(gh, org: str, repo: str, run: int, info: dict | None, files: tuple, branch: str,
-                at: datetime | None = None, match=None) -> bool:
+                at: datetime | None = None, match=None, forge_files: tuple = (), page: bool = False) -> bool:
+    """`page`: the line is on a page of ours, not in a ledger (`page_line_checks_out`)."""
+    if info is None:
+        unproven_line(repo, run, at)
+    if page and brokerclient.on_forge():
+        return page_line_checks_out(info, files, branch, at)
     if at is not None and info and info.get("status") == "completed" and run_checks_out(info, files, branch, match=match):
         try:
             stale = at > markers.parse_time(info["updated_at"]) + RUN_CLOCK_SLACK
@@ -229,7 +302,7 @@ def checked_run(gh, org: str, repo: str, run: int, info: dict | None, files: tup
         refresh = getattr(gh, "refresh_workflow_run", None)
         if stale and refresh is not None:
             info = refresh(org, repo, run)
-    return run_checks_out(info, files, branch, at=at, match=match)
+    return run_checks_out(info, files, branch, at=at, match=match, forge_files=forge_files)
 
 
 # ----------------------------------------------------------------- the check
@@ -247,6 +320,8 @@ def _fits(workflow: str, record: dict, inputs: dict) -> bool:
     if workflow == "work":
         same = (fields["repo"] == _text(inputs, "repo") and str(fields["issue"]) == _text(inputs, "issue") and fields["epoch"] == _text(inputs, "epoch")
                 and str(fields["account"]) == _text(inputs, "account"))
+        # A run of a Plane item with no issue (issue 0) is the work of its subject (P4b 3c-2).
+        same = same and (str(fields["issue"]) != "0" or (fields.get("subject") or "") == _text(inputs, "subject"))
         # A hand-over or round line names no fingerprint; a start line does.
         return same and (record["kind"] in ("handover", "round") or fields["task"] == _text(inputs, "task_hash"))
     if workflow == "review":
@@ -295,7 +370,7 @@ def check(gh, cfg, workflow: str, inputs: dict, run_id: int, now: datetime, atte
     if workflow not in WORKFLOWS:
         raise Refused("not a workflow that needs a start")
     org, control = cfg.org, cfg.control_repo
-    branch = gh.repo(org, control).get("default_branch") or "main"
+    branch = own_branch(gh, org, control)
     me = gh.workflow_run(org, control, run_id) if run_id else None
     if not run_checks_out(me, (WORKFLOWS[workflow],), branch) or me.get("event") != "workflow_dispatch":
         raise Refused(f"it is not a dispatched run of {WORKFLOWS[workflow]} on the default branch")
@@ -304,13 +379,20 @@ def check(gh, cfg, workflow: str, inputs: dict, run_id: int, now: datetime, atte
         comments = runtime.ledger_comments(gh, cfg, planner.RUNS_TITLE, now)
     line, legacy = _line(workflow, _text(inputs, "nonce"), inputs, records(comments), now)
 
+    # A line is for one side. Each side lists only its own runs, so neither
+    # could tell that the other had used it ("first use wins", below).
+    if line["forge"] != (os.environ.get("AGENT_RUN_PLACE") == "forge"):
+        side = "the lab's forge" if line["forge"] else "GitHub"
+        raise Refused(f"its start line is for a run on {side}, and this is not one")
+
     # Who wrote the line: the tick, or (a hand-over, or the next fix round)
     # the work run for the same repository and issue.
     writer = gh.workflow_run(org, control, line["run"]) if line["run"] else None
     if line["kind"] in ("handover", "round"):
         fields = line["fields"]
         ok = checked_run(gh, org, control, line["run"], writer, (WORKFLOWS["work"],), branch, at=line["at"],
-                            match=lambda p: p["kind"] == "work" and p["repo"] == fields["repo"] and p["issue"] == fields["issue"])
+                            match=lambda p: p["kind"] == "work" and p["repo"] == fields["repo"] and p["issue"] == fields["issue"]
+                            and (bool(p["issue"]) or p.get("subject", "") == (fields.get("subject") or "")), forge_files=FORGE_FINISH)
     else:
         ok = checked_run(gh, org, control, line["run"], writer, (TICK,), branch, at=line["at"])
     if not ok:
@@ -351,13 +433,16 @@ def record_hand(gh, cfg, workflow: str, title: str, login: str, run: int, now: d
     """Write into the run ledger that a person started this run by hand.
     Once per run: a re-run adds nothing. True if a line was written. `gh`
     needs `issues: write` here."""
-    from . import planner, runtime
+    from . import ledgerread, ledgerwrite, planner, runtime
     if comments is None:
-        comments = runtime.ledger_comments(gh, cfg, planner.RUNS_TITLE, now)
+        try:
+            comments = runtime.ledger_comments(gh, cfg, planner.RUNS_TITLE, now)
+        except ledgerread.NoCopy:
+            comments = []      # the store alone has them and this job has no copy: the line's own key keeps it once
     for comment in comments:
         match = _HAND.match(str(comment.get("body") or "")) if (comment.get("user") or {}).get("login") == ACTIONS_BOT else None
         if match and int(match.group(3)) == int(run):
             return False
-    issue = runtime.state_issue(gh, cfg, planner.RUNS_TITLE, markers.RUNS_BODY, when=now)
-    gh.comment(cfg.org, cfg.control_repo, issue["number"], f"{hand_marker(workflow, login, run)}\n{title}: started by hand by {login}, not by the planner")
+    ledgerwrite.append(gh, cfg, planner.RUNS_TITLE, f"{hand_marker(workflow, login, run)}\n{title}: started by hand by {login}, not by the planner",
+                       once=f"hand {workflow} {int(run)} {login} {title}")
     return True

@@ -90,6 +90,7 @@ class FakeLinear:
         name, kind, _position = STATES[issue["state"]]
         return {"id": issue["id"], "number": issue["number"], "title": issue["title"], "description": issue["description"],
                 "createdAt": issue["createdAt"], "updatedAt": issue["updatedAt"], "creator": USERS.get(issue["creator"]),
+                **({"priority": 1, "dueDate": "2026-12-20"} if issue["number"] == 7 else {"priority": 0, "dueDate": None}),
                 "state": {"name": name, "type": kind},
                 "labels": {"nodes": [{"id": i, "name": LABELS[i][0], "parent": {"name": LABELS[i][2]} if LABELS[i][2] else None} for i in issue["labels"]]}}
 
@@ -129,6 +130,9 @@ class FakeLinear:
             return {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
         if operation == "GhostHistory":
             return {"issue": {"history": {"nodes": self.history.get(variables["id"], []), "pageInfo": {"hasNextPage": variables["id"] in self.long_history}}}}
+        if operation == "GhostDescribe":
+            return {"issues": {"nodes": [{"id": i["id"], "description": i["description"]} for i in self.issues
+                                         if i["id"] == variables["id"] and i["team"] == variables["team"]]}}
         if operation == "GhostStates":
             return {"team": {"states": {"nodes": [{"id": i, "name": n, "type": k, "position": p} for i, (n, k, p) in STATES.items()]}}}
         if operation == "GhostComment":
@@ -190,6 +194,19 @@ class LinearCase(Case):
         return [line for line in self.lines if line.get("event") == event][-1]
 
 
+class LinearDescribe(LinearCase):
+    def test_one_issues_description_for_the_seat(self):
+        desk = self.broker.linear
+        self.assertEqual(desk.describe("example", "ENG", ISSUE_B, "ENG-8"), ("x", False))
+        self.assertIsNone(desk.describe("example", "OPS", ISSUE_B, "OPS-8"), "only of the team the list names")
+        self.assertIsNone(desk.describe("example", "NONE", ISSUE_B, "NONE-8"))
+        self.fake.issues[1]["description"] = "y" * (linear.MAX_DESCRIPTION_CHARS + 1)
+        self.assertEqual(desk.describe("example", "ENG", ISSUE_B, "ENG-8"), ("y" * linear.MAX_DESCRIPTION_CHARS, True))
+        self.fake.http["GhostDescribe"] = 500
+        with self.assertRaises(linear.LinearError):
+            desk.describe("example", "ENG", ISSUE_B, "ENG-8")
+
+
 class LinearItems(LinearCase):
     def test_the_tick_gets_the_ready_issues_in_planes_shape(self):
         document = self.document()
@@ -206,6 +223,8 @@ class LinearItems(LinearCase):
         self.assertEqual(first["state"], {"name": "Todo", "group": "unstarted"})
         # No history entry added the label, quiet long enough: its creator.
         self.assertEqual((first["ready_by"]["id"], first["ready_by"]["name"], first["ready_by"]["role"]), (MEMBER, "nick", 15))
+        self.assertEqual((first["priority"], first["due"]), ("urgent", "2026-12-20"), "what the tick orders by")
+        self.assertEqual((second["priority"], second["due"]), ("none", None), "not marked")
         # The newest entry that added the ready label says who: a guest.
         self.assertEqual((second["ready_by"]["id"], second["ready_by"]["role"]), (GUEST, 5))
         self.assertEqual(second["state"], {"name": "Triage", "group": "backlog"})
@@ -364,13 +383,28 @@ class LinearUpdates(LinearCase):
         self.assertRegex(ident, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
         sent = self.fake.comments[ident]
         self.assertEqual(sent["issueId"], ISSUE_A)
-        # Plain text, escaped: no link, no mention, no emphasis of the tick's text is markup.
-        self.assertEqual(sent["body"], "A ghost picked this up\\.\n\nIt is \\[app\\#12\\]\\(https\\://evil\\.example\\) \\& \\@everyone\\.\n\n\\_Second\\_\\.\n\n"
-                                       "- [GitHub\\: app\\#12](https://github.com/example-org/app/issues/12)")
+        # Plain text, escaped: no link with a hidden address, no mention, no emphasis of the tick's text is markup;
+        # ordinary punctuation as written (Linear shows "\\." and "\\:" with their backslashes).
+        self.assertEqual(sent["body"], "A ghost picked this up.\n\nIt is \\[app#12\\](https://evil.example) & \\@everyone.\n\n\\_Second\\_.\n\n"
+                                       "- [GitHub: app#12](https://github.com/example-org/app/issues/12)")
         self.assertEqual(list(self.fake.attachments[ISSUE_A]), ["https://github.com/example-org/app/issues/12"])
         self.assertEqual(self.fake.states[ISSUE_A], DOING, "the first state of the group")
         writes = [c[0] for c in self.fake.calls if c[0] in ("GhostCommentCreate", "GhostLink", "GhostState")]
         self.assertEqual(writes, ["GhostCommentCreate", "GhostLink", "GhostState"], "the comment comes first")
+
+    def test_a_cards_close_names_the_team_by_its_key(self):
+        """A card's close (scripts/agentlib/choices.py `close_update`) names the issue's team by the ref's
+        key (ENG of ENG-3): until 2026-12-14 the broker refused the whole batch for it."""
+        import importlib
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
+        choices = importlib.import_module("agentlib.choices")
+        close = choices.close_update("linear", "ENG-3", ISSUE_A, "ENG", "cho_0123456789abcdefghjkmnpq", "close_done", "Shipped.", "coordinator", "")
+        self.assertIsNone(broker.parse_plane_updates(json.dumps({"updates": [close]}).encode()), "Plane's updates name a project by its id")
+        status, answer = self.update([close, linear_update(key="pr/app/2", project="NOPE", item=ISSUE_A)])
+        self.assertEqual(status, 200, answer)
+        self.assertEqual((answer["results"][0]["result"], answer["results"][0]["state"]), ("posted", "ok"))
+        self.assertEqual(self.fake.states[ISSUE_A], DONE, "closed as done, in the team ENG is the key of")
+        self.assertEqual(answer["results"][1], {"item": ISSUE_A, "key": "pr/app/2", "result": "failed", "why": "unknown_team"})
 
     def test_a_state_by_name_and_an_unknown_one(self):
         self.update([linear_update(state="done")])

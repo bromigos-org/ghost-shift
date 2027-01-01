@@ -1,4 +1,4 @@
-"""What became of each work run, as scores on its trace (the related change;
+"""What became of each work run, as scores on its trace (ticket 640;
 docs/how-it-works.md, "What a run spent"; the Dossier "Model costs and
 quality", docs/schedules.md).
 

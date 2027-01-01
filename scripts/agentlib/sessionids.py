@@ -37,7 +37,8 @@ _MACHINE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 # Anchor precedence (the first a writer knows wins): lead:<request id>, then
 # plane:<work item uuid>, then github:<numeric repo id>#<issue>, then
 # brodec:<machine>/<job id>, then claude:<machine>/<session uuid> (or
-# codex:<machine>/<session uuid>, since slice 2b). Numbers, not names: a
+# codex:<machine>/<session uuid>, since slice 2b; ghost:<machine>/<session
+# uuid> for a session of ghost, the coding harness, since GS-650). Numbers, not names: a
 # renamed repository keeps its sessions. `assistant:vector` is a tenant's one
 # standing session for VECTOR; `schedule:<job id>` a scheduled job's standing
 # session, where the job catalog logs it (the file's name in schedules/);
@@ -55,7 +56,7 @@ _MACHINE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 # changed files for the documents index (docs/sessions.md, "Documents").
 ANCHOR_RE = re.compile(
     rf"lead:[0-9a-f]{{32}}|plane:{_UUID}|github:[1-9][0-9]{{0,18}}#[1-9][0-9]{{0,9}}"
-    rf"|brodec:{_MACHINE}/{_UUID}|claude:{_MACHINE}/{_UUID}|codex:{_MACHINE}/{_UUID}|assistant:vector"
+    rf"|brodec:{_MACHINE}/{_UUID}|claude:{_MACHINE}/{_UUID}|codex:{_MACHINE}/{_UUID}|ghost:{_MACHINE}/{_UUID}|assistant:vector"
     r"|schedule:[a-z0-9][a-z0-9-]{0,62}|tracker:(?:plane|linear)/[A-Z0-9]{1,12}|calendar:google"
     r"|accounts:(?:claude|codex|copilot|lab)|release:[1-9][0-9]{0,18}|connections:lab|call:20[0-9]{2}-[0-9]{2}-[0-9]{2}|keeper:cards|wakes:engine|goals:company"
     r"|events:[a-z][a-z0-9-]{0,30}|documents:lab|mail:[a-z][a-z0-9-]{0,30}"

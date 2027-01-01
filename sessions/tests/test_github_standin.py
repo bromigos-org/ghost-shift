@@ -131,7 +131,7 @@ class StandInGitHub:
             return 401
         return app
 
-    def __call__(self, method, url, headers, body, timeout=15.0):
+    def __call__(self, method, url, headers, body, timeout=15.0, limit=None):
         path = re.sub(r"\A(" + re.escape(GITHUB_API) + "|" + re.escape(E.GITHUB_API) + ")", "", url)
         self.calls.append((method, path))
         m = re.fullmatch(r"/app-manifests/([^/]+)/conversions", path)
@@ -198,11 +198,6 @@ class StandIn(Harness):
             policy = handle.read()
         cls.root = lambda self_, method, path, body=None: C._http(method, f"{VAULT}/v1/{path}", {"X-Vault-Token": ROOT, "Content-Type": "application/json"},
                                                                   json.dumps(body).encode() if body is not None else None)
-        status, raw = cls.root(None, "GET", "sys/mounts")
-        assert status == 200, raw
-        if "example-secrets/" not in json.loads(raw)["data"]:
-            status, raw = cls.root(None, "POST", "sys/mounts/example-secrets", {"type": "kv", "options": {"version": "2"}})
-            assert status in (200, 204), raw
         status, _ = cls.root(None, "PUT", "sys/policies/acl/connections-receiver", {"policy": policy})
         assert status in (200, 204), status
         status, raw = cls.root(None, "POST", "auth/token/create", {"policies": ["connections-receiver"], "ttl": "15m", "no_default_policy": True})
@@ -236,7 +231,7 @@ class StandIn(Harness):
         self.now = time.time()
         self.receiver.github_states.clock = lambda: self.now
         for name in C.GITHUB_ENTRIES:
-            self.root("DELETE", f"example-secrets/metadata/fleet/arc/generated/bromigos/{name}")
+            self.root("DELETE", f"secret/metadata/fleet/generated/bromigos/{name}")
 
     def send(self, method, url, headers, body, timeout=15.0):
         if url.startswith(GITHUB_API + "/"):
@@ -249,7 +244,7 @@ class StandIn(Harness):
 
     # ---- the lab
     def read(self, name):
-        status, raw = self.root("GET", f"example-secrets/data/fleet/arc/generated/bromigos/{name}")
+        status, raw = self.root("GET", f"secret/data/fleet/generated/bromigos/{name}")
         return json.loads(raw)["data"]["data"]["value"] if status == 200 else None
 
     def sync(self):
@@ -357,10 +352,10 @@ class StandIn(Harness):
         self.sync()
         self.assertEqual(self.listing()["repositories"], ["agents", "app"])
         # The receiver still can't read one, nor retire anything else.
-        status, _raw = C._http("GET", f"{VAULT}/v1/example-secrets/data/fleet/arc/generated/bromigos/github-app-key", {"X-Vault-Token": self.vault_token}, None)
+        status, _raw = C._http("GET", f"{VAULT}/v1/secret/data/fleet/generated/bromigos/github-app-key", {"X-Vault-Token": self.vault_token}, None)
         self.assertEqual(status, 403)
-        for path in ("example-secrets/metadata/fleet/arc/generated/bromigos/session-key", "example-secrets/metadata/fleet/arc/google/bromigos",
-                     "example-secrets/metadata/fleet/arc/generated/bromigos", "example-secrets/data/fleet/arc/generated/bromigos/github-app-id"):
+        for path in ("secret/metadata/fleet/generated/bromigos/session-key", "secret/metadata/fleet/google/bromigos",
+                     "secret/metadata/fleet/generated/bromigos", "secret/data/fleet/generated/bromigos/github-app-id"):
             status, _raw = C._http("DELETE", f"{VAULT}/v1/{path}", {"X-Vault-Token": self.vault_token}, None)
             self.assertEqual(status, 403, path)
         self.assertEqual(self.read("github-app-id"), str(new))
@@ -416,7 +411,7 @@ class StandIn(Harness):
         self.assertEqual(self.read("github-app-id"), str(new))
 
     def test_a_control_repository_that_is_not_a_work_repository(self):
-        """EXAMPLECO's case: its project list doesn't include the control
+        """NORTHWIND's case: its project list doesn't include the control
         repository. All repositories covers it: the listing says so, and no
         shell gets a token for it."""
         self.broker.feeds = FeedsOf(["app", "site"])

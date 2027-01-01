@@ -114,6 +114,47 @@ class ActingTest(StatsCase):
         self.assertEqual(page["job"]["changes"][0]["change_id"], change)
         self.assertEqual(self.outcome(change, {"state": "done", "line": line, "url": "javascript:alert(1)"})[0], 400)
 
+    def owners_change(self, branch, token=None, **over):
+        headers = {"authorization": f"Bearer {token or self.tokens['writer_broker']}", "session-tenant": "example-co"}
+        return self.writer.handle("POST", "/v1/owners-change", headers, "192.0.2.1", json.dumps({"schema": 1, "branch": branch, **over}).encode())[:2]
+
+    def test_the_merge_lane_reads_what_an_owner_chose_by_its_branch(self):
+        """scripts/agentlib/approvals.py `_not_an_owners` decides by it; the branch is jobtext.py's."""
+        from agentlib import jobtext
+        status, answer, _ = self.act("ci-doctor", "edit", {"set": {"when": {"days": "daily", "times": ["06:35", "20:05"]}}})
+        self.assertEqual(status, 202, answer)
+        change = answer["change_id"]
+        branch = jobtext.branch_of("ci-doctor", change)
+        status, found = self.owners_change(branch)
+        self.assertEqual((status, found["branch"]), (200, branch))
+        choice = found["choice"]
+        self.assertEqual({k: choice[k] for k in ("id", "kind", "state", "owner", "own_hand", "newest")},
+                         {"id": change, "kind": "edit_job", "state": "queued", "owner": True, "own_hand": True, "newest": True})
+        self.assertEqual((choice["detail"]["from"], choice["detail"]["to"]), ({"when": "daily 06:35,18:35"}, {"when": "daily 06:35,20:05"}))
+        for other in (branch[:-1] + ("0" if branch[-1] != "0" else "1"), jobtext.branch_of("founders-brief", change), "schedule-draft/" + branch[14:], "main"):
+            self.assertEqual(self.owners_change(other), (200, {"schema": 1, "branch": other, "choice": None}), other)
+        for bad in (dict(schema=2), dict(more=1), dict(branch=7), dict(branch="x" * 201)):
+            self.assertEqual(self.owners_change(**{"branch": branch, **bad})[0], 400, bad)
+        self.assertIn(self.owners_change(branch, token="x")[0], (401, 403))
+
+        def said(words, *args):
+            with self.pool.connection() as conn, conn.transaction():
+                conn.execute("ALTER TABLE choice DISABLE TRIGGER USER")        # the store itself can change no recorded choice (053)
+                conn.execute(words, args)
+                conn.execute("ALTER TABLE choice ENABLE TRIGGER USER")
+            return self.owners_change(branch)[1]["choice"]
+        self.assertFalse(said("UPDATE choice SET detail = detail || '{\"via\": \"vector\"}' WHERE id = %s", change)["own_hand"], "VECTOR in their name is not their own hand")
+        self.assertFalse(said("UPDATE choice SET detail = detail - 'via' || '{\"by\": \"coordinator\"}' WHERE id = %s", change)["own_hand"])
+        self.assertTrue(said("UPDATE choice SET detail = detail - 'by' WHERE id = %s", change)["own_hand"])
+        self.assertFalse(said("UPDATE member SET role = 'member' WHERE sub = (SELECT sub FROM choice WHERE id = %s)", change)["owner"], "an owner no longer")
+        self.assertTrue(said("UPDATE member SET role = 'owner' WHERE sub = (SELECT sub FROM choice WHERE id = %s)", change)["owner"])
+        self.assertEqual(self.outcome(change, {"state": "refused", "line": "Not made."})[0], 200)
+        status, answer, _ = self.act("ci-doctor", "edit", {"set": {"model": "gateway"}})
+        self.assertEqual(status, 202, answer)
+        first = self.owners_change(branch)[1]["choice"]
+        self.assertEqual((first["state"], first["newest"]), ("refused", False))
+        self.assertTrue(self.owners_change(jobtext.branch_of("ci-doctor", answer["change_id"]))[1]["choice"]["newest"])
+
     def test_refused_before_anything_is_queued_in_plain_words(self):
         cases = [
             ({"set": {"when": {"days": "daily", "times": ["07:35"]}}}, 400, "Founders brief starts at 07:35 too: pick another minute."),
@@ -156,6 +197,13 @@ class ActingTest(StatsCase):
         self.assertEqual(status, 202, answer)
         status, followed = self.get(f"/v1/t/example-co/schedule-changes/{answer['change_id']}")
         self.assertIn("tickets it files start ghosts by themselves", followed["words"])
+        from agentlib import choices, jobtext
+        (queued,) = [c for c in self.tick() if c["choice_id"] == answer["change_id"]]
+        self.assertNotIn("confirmed", queued["detail"], "the tick takes no key it does not know")
+        self.assertIsNotNone(choices.detail_of(queued["detail"]))
+        kept = self.owners_change(jobtext.branch_of("evening-brief", answer["change_id"]))[1]["choice"]["detail"]
+        words = ["Tickets this job files will start ghosts by themselves.", "This job will file up to 2 tickets a run by itself."]
+        self.assertEqual(kept["confirmed"], {"words": words, "sha256": jobtext.confirmation(kept, words)})
         # Switching it off needs no confirmation (here refused only because the
         # copy asked for above is still being carried out: one at a time).
         status, answer, _ = self.act("ci-watch", "edit", {"set": {"auto_start": False}})

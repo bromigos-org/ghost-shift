@@ -1,4 +1,4 @@
-"""Lines of work have members (the related change; docs/sessions.md, "Lines of work").
+"""Lines of work have members (ticket 406; docs/sessions.md, "Lines of work").
 
 A line of work is a module of the company's tracker (its key, as the
 tracker names it). Here it gains people: its lead, set by an owner; its

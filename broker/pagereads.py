@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 
 from admin import PAGE_READS_PER_DAY, source_name
 
-# The last reads of a day are kept for a live call's page (docs/pages.md, "When the reads run short"; the related change): with
+# The last reads of a day are kept for a live call's page (docs/pages.md, "When the reads run short"): with
 # fewer than this many left, only a source the store marks `live` is read; an open or pinned page's waits for tomorrow.
 LIVE_RESERVE = PAGE_READS_PER_DAY // 10
 

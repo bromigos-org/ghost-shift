@@ -1,4 +1,4 @@
-"""A key or token pasted into a channel or chat message (EXAMPLE-915): it is
+"""A key or token pasted into a channel or chat message: it is
 never kept, and the person who pasted it is told to rotate it, in the
 answer and on a notice card. The values below are built at run time, never
 written whole, so this file holds nothing credential-shaped. The database

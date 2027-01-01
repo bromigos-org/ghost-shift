@@ -158,6 +158,20 @@ class CiGap(unittest.TestCase):
         self.assertEqual(self.check(repo_files("site", (".github/workflows/deploy.yml", DEPLOY))), [])
         self.assertEqual(self.check({"repo": "app", "default_branch": "main", "gaps": []}), [])
 
+    def test_a_workflow_meant_to_run_after_a_merge_says_so(self):
+        """the lab repository's lab-running and lab-verify check what the lab runs once
+        master moved: nothing to check on a pull request (lab-infra#486)."""
+        marked = "# after-merge-only: checks what the lab runs once master moved\n" + PUSH_ONLY
+        gap = doctor.ci_gaps(marked, "main")
+        self.assertEqual(gap["after_merge"], "checks what the lab runs once master moved")
+        self.assertEqual(doctor.ci_gaps(PUSH_ONLY, "main")["after_merge"], "")
+        self.assertEqual(doctor.after_merge_only("# after-merge-only:   \n"), "", "a marker with no why does not count")
+        self.assertEqual(doctor.after_merge_only("    run: echo '# after-merge-only: x'\n"), "", "only a whole-line comment")
+        self.assertEqual(self.check(repo_files("lab", (".github/workflows/lab-running.yml", marked))), [])
+        (finding,) = self.check(repo_files("lab", (".github/workflows/lab-running.yml", marked), (".github/workflows/core.yml", PUSH_ONLY)))
+        self.assertEqual(finding.paths, [".github/workflows/core.yml"], "listed, not asked to change")
+        self.assertIn("runs only after a merge on purpose (checks what the lab runs once master moved)", "\n".join(finding.evidence))
+
     def test_a_public_repository_may_get_it(self):
         self.assertIn("ci_gap", doctor.PUBLIC_SAFE, "workflow names are the repository's own, no lab facts")
 
@@ -200,6 +214,19 @@ class SilentSchedules(unittest.TestCase):
     def test_a_green_run_whose_digest_says_it_failed(self):
         (finding,) = self.check(schedule_item(runs=[run(2, ago(hours=3))], digests=[digest(6, ago(hours=2, minutes=58), "News: 2026-11-30 (failed)")]))
         self.assertEqual(finding.facts["problems"], ["success_but_failed"])
+
+    def test_green_runs_that_lacked_ledgers_are_said(self):
+        def lacked(number, hours, names=("grants", "runs")):
+            return dict(digest(number, ago(hours=hours)), lost=list(names))
+        few = self.check(schedule_item(runs=[run(1, ago(hours=3))], digests=[lacked(5, 2.95)]),
+                         schedule_item("morning", runs=[run(2, ago(hours=30))], digests=[lacked(6, 29.95)]))
+        self.assertEqual([(f.key, f.severity, f.action) for f in few], [("silent_schedules:ledgers", "info", "none")], "one run of the last day")
+        self.assertIn("`news`", few[0].evidence[0])
+        self.assertIn("2 missing (grants, runs)", few[0].evidence[0])
+        many = self.check(schedule_item(runs=[run(n, ago(hours=n)) for n in (1, 5, 9)], digests=[lacked(20 + n, n - 0.05) for n in (1, 5, 9)]))
+        self.assertEqual([(f.key, f.severity, f.action, f.repo, f.lane) for f in many], [("silent_schedules:ledgers", "slow", "ticket", "agents", "coordinator")])
+        self.assertIn("3 scheduled runs worked without some of the ledgers", many[0].title)
+        self.assertEqual(self.check(schedule_item(runs=[run(1, ago(hours=3))], digests=[digest(5, ago(hours=2.95))])), [])
 
     def test_the_same_silence_is_the_same_finding(self):
         one = self.check(schedule_item(runs=[run(1, ago(days=3))]))[0].fingerprint

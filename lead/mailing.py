@@ -56,13 +56,16 @@ import secrets
 import threading
 import time
 
+import passtime  # beside this file, here and in the image
+
 POLL_SECONDS = 25                  # the broker's longest wait
 MAX_PER_PASS = 20                  # threads sorted a pass: one model call each
 MAX_TEXT_CHARS = 4000              # of a message, in the model's prompt
-CATEGORIES = ("needs_reply", "fyi", "receipt", "notification", "newsletter", "unsure")
+CATEGORIES = ("needs_reply", "awaiting", "fyi", "receipt", "notification", "newsletter", "unsure")
 # What code does for each category: (acts on the thread, the reason's fixed words, whether it needs the founder).
 PLAN = {
     "needs_reply": ((("star", None),), "someone expects an answer from you", True),
+    "awaiting": ((("label_add", "Ghosts/Waiting"),), "they said they would get back to you: followed up if they go quiet", False),
     "fyi": ((("label_add", "Ghosts/FYI"),), "for your information, no answer expected", False),
     "receipt": ((("label_add", "Ghosts/Receipts"), ("archive", None)), "a receipt, nothing to answer", False),
     "notification": ((("label_add", "Ghosts/Notifications"), ("archive", None)), "an automated notice", False),
@@ -92,7 +95,16 @@ _ACT_RE = re.compile(r"a[0-9a-f]{16}")
 _PROPOSAL_RE = re.compile(r"p[0-9a-f]{16}")
 _DECISION_RE = re.compile(r"mpr_[0-9a-f]{24}")
 MAX_PROPOSALS = 500
+# Mail to work (docs/mail.md, "Mail to work"): a thread the founder marked becomes a tracker ticket.
+WORK_LABEL, WORKED_LABEL = "Ghosts/Work", "Ghosts/Ticketed"
+MAX_WORK_PER_PASS = 3
+WORK_PROVENANCE = "mail_marked"
 MAX_PENDING_REPORTS = 20
+# Drafting (docs/mail.md, "The keeper drafts"): replies and follow-ups the conversations say are needed.
+MAX_DRAFTS_PER_PASS = 5            # one model call each, on the lab's own model
+DRAFT_AGAIN_SECONDS = 86400        # a thread drafted for (or refused) is not tried again within this
+MAX_DRAFT_CHARS = 3500             # the desk refuses over 4,000
+MAX_THREAD_FOR_MODEL = 12000       # characters of a thread in the drafting prompt
 
 
 def _empty() -> dict:
@@ -283,6 +295,7 @@ class Mailing:
     def __init__(self, lead, h: dict, clock=time.time, learned_path: str = ""):
         self.lead, self.h, self.clock = lead, h, clock
         self._labels_made: set = set()
+        self._tried: dict = {}             # (account, thread id) -> when a draft was last tried, memory only
         self._learned_path = learned_path
         self._learned: Learned | None = None
 
@@ -300,6 +313,10 @@ class Mailing:
     @property
     def dry_run(self) -> bool:
         return getattr(self.lead.settings, "mail_dry_run", True) is not False
+
+    @property
+    def drafting(self) -> bool:
+        return not self.dry_run and getattr(self.lead.settings, "mail_drafts", True) is not False
 
     # -- the broker's mail desk
 
@@ -435,10 +452,137 @@ class Mailing:
         mail = {"from_domain": str((message.get("from") or {}).get("address") or "").rpartition("@")[2][:100],
                 "subject": str(message.get("subject") or "")[:300], "text": str(message.get("text") or "")[:MAX_TEXT_CHARS]}
         user = self.h["block"]("THE EMAIL", self.h["redact"](json.dumps(mail, ensure_ascii=True)), tag)
-        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.lead.mail_prompt, user, max_tokens=60)
+        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.lead.mail_prompt, user, max_tokens=60, caller="lead-mail", seconds=passtime.lab_seconds(self.lead.settings))
         found = self.h["strict_object"](answer or "", {"category"}) if answer is not None else None
         word = (found or {}).get("category")
         return word if word in CATEGORIES else "unsure"
+
+    # -- drafting (docs/mail.md, "The keeper drafts")
+
+    def draft_text(self, messages: list) -> dict | None:
+        """The lab's own model writes one reply or follow-up for one thread,
+        seeing that thread alone, as quoted material: {"text", "to_named"}
+        or None. Its words are checked again by the desk; whom it goes to is
+        code's, but for a contact address the thread itself gives."""
+        shown = []
+        for m in messages[-10:]:
+            shown.append({"ours": bool(m.get("ours")), "from_name": str((m.get("from") or {}).get("name") or "")[:80],
+                          "date": str(m.get("date") or "")[:40], "subject": str(m.get("subject") or "")[:200],
+                          "text": str(m.get("text") or "")[:MAX_TEXT_CHARS]})
+        body = json.dumps({"messages": shown}, ensure_ascii=True)[:MAX_THREAD_FOR_MODEL]
+        user = self.h["block"]("THE THREAD", self.h["redact"](body), self.h["new_tag"]())
+        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.lead.mail_draft_prompt, user, max_tokens=900, caller="lead-mail", seconds=passtime.lab_seconds(self.lead.settings))
+        found = self.h["strict_object"](answer or "", {"text", "to_named"}, frozenset({"to_named"})) if answer is not None else None
+        text = (found or {}).get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_DRAFT_CHARS:
+            return None
+        named = (found or {}).get("to_named")
+        return {"text": text.strip(), "to_named": named if isinstance(named, str) and _ADDRESS_RE.fullmatch(named.strip()) else None}
+
+    def draft_pass(self) -> dict:
+        """Each conversation that needs a reply or a follow-up and has no
+        draft gets one (at most MAX_DRAFTS_PER_PASS a pass): the thread read,
+        a draft written by the lab's own model, made in its thread by the
+        desk, then offered to send (`send_request`): whether it goes is the
+        founder's own switch for the mailbox, never the keeper's. Customers'
+        and flagged mail is left alone. {account: {"drafted", "asked", "sent"}}."""
+        if not self.drafting:
+            return {}
+        listed = self._read("mail_conversations", {})
+        out, budget, now = {}, MAX_DRAFTS_PER_PASS, self.clock()
+        for box in (listed or {}).get("mailboxes") or ([listed] if listed else []):
+            account = box.get("account") if isinstance(box, dict) else None
+            if not isinstance(account, str):
+                continue
+            counts = out.setdefault(account, {"drafted": 0, "asked": 0, "sent": 0})
+            wanted = [c for c in box.get("conversations") or [] if isinstance(c, dict) and c.get("draft") == "needed" and not c.get("customer")
+                      and isinstance(c.get("thread_id"), str) and _THREAD_RE.fullmatch(c["thread_id"])
+                      and now - self._tried.get((account, c["thread_id"]), 0) > DRAFT_AGAIN_SECONDS]
+            batch = [c["thread_id"] for c in wanted[:budget]]
+            for record in wanted[:budget]:
+                thread = record["thread_id"]
+                self._tried[(account, thread)] = now
+                budget -= 1
+                read = self._read("mail_thread", {"account": account, "thread_id": thread})
+                messages = [m for m in (read or {}).get("messages") or [] if isinstance(m, dict) and "DRAFT" not in (m.get("labels") or [])]
+                if not messages or any(m.get("customer") or m.get("flags") for m in messages):
+                    continue
+                for m in messages:
+                    m["ours"] = "SENT" in (m.get("labels") or []) or bool(m.get("own_domain"))
+                written = self.draft_text(messages)
+                if written is None:
+                    continue
+                args = {"thread_id": thread, "text": written["text"], "batch": [t for t in batch if t != thread],
+                        "key": f"keeper/draft/{account}/{thread}/{int(now) // DRAFT_AGAIN_SECONDS}"}
+                if written["to_named"]:
+                    args["to_named"] = written["to_named"].strip()
+                made = self._acted(account, "draft_create", args)
+                if not made or not isinstance(made.get("draft_id"), str):
+                    continue
+                counts["drafted"] += 1
+                offered = self._acted(account, "send_request", {"draft_id": made["draft_id"], "key": f"keeper/send/{account}/{made['draft_id']}"})
+                if offered and offered.get("sent"):
+                    counts["sent"] += 1
+                elif offered and offered.get("asked"):
+                    counts["asked"] += 1
+            if budget <= 0:
+                break
+        if out:
+            self.lead.log.say(event="mail_drafts", result="ok", mailboxes=len(out), drafted=sum(c["drafted"] for c in out.values()),
+                              asked=sum(c["asked"] for c in out.values()), sent=sum(c["sent"] for c in out.values()))
+        return out
+
+    # -- mail to work (docs/mail.md, "Mail to work")
+
+    def work_pass(self) -> int:
+        """Each thread a founder marked `Ghosts/Work` becomes a ticket for the
+        company's tracker, under the lead's ticket rules (policy.yml's
+        `tracker_items`, which must list the `mail_marked` provenance): its
+        title from the thread's subject, its body the thread's Gmail link,
+        never a word of its body. Then the mark becomes `Ghosts/Ticketed`
+        (each a logged act with Undo). Customers' and flagged threads are not
+        filed. How many were filed."""
+        if self.dry_run or getattr(self.lead.settings, "mail_work", True) is False:
+            return 0
+        listed = self._read("mail_marked", {})
+        filed = refused = 0
+        for box in (listed or {}).get("mailboxes") or ([listed] if listed else []):
+            account = box.get("account") if isinstance(box, dict) else None
+            if not isinstance(account, str):
+                continue
+            for label in (WORK_LABEL, WORKED_LABEL):
+                if (account, label) not in self._labels_made:
+                    self._act(account, "label_create", {"label": label, "key": f"keeper/label/{account}/{label}"[:100]})
+                    self._labels_made.add((account, label))
+            for item in (box.get("marked") or [])[:MAX_WORK_PER_PASS]:
+                thread = item.get("thread_id") if isinstance(item, dict) else None
+                if not isinstance(thread, str) or not _THREAD_RE.fullmatch(thread):
+                    continue
+                read = self._read("mail_thread", {"account": account, "thread_id": thread})
+                messages = [m for m in (read or {}).get("messages") or [] if isinstance(m, dict)]
+                if not messages or any(m.get("customer") or m.get("flags") for m in messages):
+                    continue
+                subject = re.sub(r"^(?:(?:re|fwd?|aw)\s*:\s*)+", "", str(messages[0].get("subject") or ""), flags=re.I)
+                subject = self.h["redact"](" ".join(subject.split()))[:120] or "a marked thread"
+                link = f"https://mail.google.com/mail/u/0/#all/{thread}"
+                request = {"request_id": self.lead.new_id(), "business": self.lead.settings.business, "kind": "ticket", "repo": "",
+                           "title": f"Mail: {subject}"[:120], "paths": [], "size": 1, "target": "tracker", "assignee": "",
+                           "body": f"From mail ({account}'s mailbox): {link}\n\nDone when: what the thread asks for is done, and the thread is answered.",
+                           "source": {"intake_id": self.lead.new_id(), "provenance": WORK_PROVENANCE, "quote": subject},
+                           "agreement": "agreed", "decided_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))}
+                taken = self.lead.broker.leave(request)
+                if taken not in ("queued", "known"):
+                    self.lead.log.say(event="mail_work", result="refused", reason=self.lead.log.word(taken))
+                    refused += 1
+                    continue
+                why = "you marked it for work: it is a ticket in the tracker now"
+                self._act(account, "label_add", {"thread_id": thread, "label": WORKED_LABEL, "key": f"keeper/work/{thread}/done", "why": why})
+                self._act(account, "label_remove", {"thread_id": thread, "label": WORK_LABEL, "key": f"keeper/work/{thread}/unmark", "why": why})
+                filed += 1
+        if filed or refused:
+            # Counts only: no thread, no request (docs/mail.md, "Mail to work").
+            self.lead.log.say(event="mail_work", result="ok", filed=filed, refused=refused)
+        return filed
 
     # -- one pass
 
@@ -521,6 +665,16 @@ class Mailing:
             if filters or unfiltered or box.get("corrections"):
                 self.lead.log.say(event="mail_learned", result="ok", corrections=len(box.get("corrections") or []), filters=filters,
                                   unfiltered=unfiltered)
+        if self.drafting:
+            try:
+                self.draft_pass()
+            except Exception as error:  # noqa: BLE001  (drafting never stops the sorting)
+                self.lead.log.say(event="mail_drafts", result="error", reason=type(error).__name__)
+        if not self.dry_run:
+            try:
+                self.work_pass()
+            except Exception as error:  # noqa: BLE001  (filing never stops the sorting)
+                self.lead.log.say(event="mail_work", result="error", reason=type(error).__name__)
         self.lead.log.say(event="mail_pass", result="ok", dry_run=self.dry_run, mailboxes=len(out), decisions=taken, seen=sum(c["seen"] for c in out.values()),
                           acted=sum(c["acted"] for c in out.values()), would=sum(c["would"] for c in out.values()))
         return out

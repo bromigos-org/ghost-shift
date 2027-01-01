@@ -1,0 +1,182 @@
+{"id": "owner_profile-1", "section": "owner_profile", "text": "Prefers one short written update on the Board each morning"}
+{"id": "owner_profile-2", "section": "owner_profile", "text": "Reads the Board changes on the phone between calls"}
+{"id": "owner_profile-3", "section": "owner_profile", "text": "Prefers one short written update on the Command Center each morning"}
+{"id": "owner_profile-4", "section": "owner_profile", "text": "Reads the Command Center changes on the phone between calls"}
+{"id": "owner_profile-5", "section": "owner_profile", "text": "Prefers one short written update on Overnight each morning"}
+{"id": "owner_profile-6", "section": "owner_profile", "text": "Reads Overnight changes on the phone between calls"}
+{"id": "owner_profile-7", "section": "owner_profile", "text": "Prefers one short written update on the founders' brief each morning"}
+{"id": "owner_profile-8", "section": "owner_profile", "text": "Reads the founders' brief changes on the phone between calls"}
+{"id": "owner_profile-9", "section": "owner_profile", "text": "Prefers one short written update on the session store each morning"}
+{"id": "owner_profile-10", "section": "owner_profile", "text": "Reads the session store changes on the phone between calls"}
+{"id": "owner_profile-11", "section": "owner_profile", "text": "Prefers one short written update on the broker each morning"}
+{"id": "owner_profile-12", "section": "owner_profile", "text": "Reads the broker changes on the phone between calls"}
+{"id": "owner_profile-13", "section": "owner_profile", "text": "Prefers one short written update on the tick each morning"}
+{"id": "owner_profile-14", "section": "owner_profile", "text": "Reads the tick changes on the phone between calls"}
+{"id": "owner_profile-15", "section": "owner_profile", "text": "Prefers one short written update on the review queue each morning"}
+{"id": "owner_profile-16", "section": "owner_profile", "text": "Reads the review queue changes on the phone between calls"}
+{"id": "owner_profile-17", "section": "owner_profile", "text": "Prefers one short written update on the lab gateway each morning"}
+{"id": "owner_profile-18", "section": "owner_profile", "text": "Reads the lab gateway changes on the phone between calls"}
+{"id": "owner_profile-19", "section": "owner_profile", "text": "Prefers one short written update on the network fence each morning"}
+{"id": "owner_profile-20", "section": "owner_profile", "text": "Reads the network fence changes on the phone between calls"}
+{"id": "owner_profile-21", "section": "owner_profile", "text": "Prefers one short written update on meetings each morning"}
+{"id": "owner_profile-22", "section": "owner_profile", "text": "Reads meetings changes on the phone between calls"}
+{"id": "owner_profile-23", "section": "owner_profile", "text": "Prefers one short written update on the mail keeper each morning"}
+{"id": "owner_profile-24", "section": "owner_profile", "text": "Reads the mail keeper changes on the phone between calls"}
+{"id": "owner_profile-25", "section": "owner_profile", "text": "Prefers one short written update on the desktop app each morning"}
+{"id": "owner_profile-26", "section": "owner_profile", "text": "Reads the desktop app changes on the phone between calls"}
+{"id": "owner_profile-27", "section": "owner_profile", "text": "Prefers one short written update on the phone app each morning"}
+{"id": "owner_profile-28", "section": "owner_profile", "text": "Reads the phone app changes on the phone between calls"}
+{"id": "owner_profile-29", "section": "owner_profile", "text": "Prefers one short written update on the watch app each morning"}
+{"id": "owner_profile-30", "section": "owner_profile", "text": "Reads the watch app changes on the phone between calls"}
+{"id": "owner_profile-31", "section": "owner_profile", "text": "Answers in the private chat, never in a channel"}
+{"id": "owner_profile-32", "section": "owner_profile", "text": "Wants numbers before opinions"}
+{"id": "owner_profile-33", "section": "owner_profile", "text": "Asks for one recommendation, not a survey of options"}
+{"id": "owner_profile-34", "section": "owner_profile", "text": "Keeps Friday afternoons free of calls"}
+{"id": "owner_profile-35", "section": "owner_profile", "text": "Prefers plain words over internal ids in briefs"}
+{"id": "owner_profile-36", "section": "owner_profile", "text": "Signs off money, secrets and legal terms personally"}
+{"id": "owner_profile-37", "section": "owner_profile", "text": "Wants a one-line reason when the Board is late"}
+{"id": "owner_profile-38", "section": "owner_profile", "text": "Wants a one-line reason when the Command Center is late"}
+{"id": "owner_profile-39", "section": "owner_profile", "text": "Wants a one-line reason when Overnight is late"}
+{"id": "owner_profile-40", "section": "owner_profile", "text": "Wants a one-line reason when the founders' brief is late"}
+{"id": "owner_profile-41", "section": "owner_profile", "text": "Wants a one-line reason when the session store is late"}
+{"id": "owner_profile-42", "section": "owner_profile", "text": "Wants a one-line reason when the broker is late"}
+{"id": "owner_profile-43", "section": "owner_profile", "text": "Wants a one-line reason when the tick is late"}
+{"id": "owner_profile-44", "section": "owner_profile", "text": "Wants a one-line reason when the review queue is late"}
+{"id": "owner_profile-45", "section": "owner_profile", "text": "Wants a one-line reason when the lab gateway is late"}
+{"id": "owner_profile-46", "section": "owner_profile", "text": "Wants a one-line reason when the network fence is late"}
+{"id": "owner_profile-47", "section": "owner_profile", "text": "Wants a one-line reason when meetings is late"}
+{"id": "standing_order-1", "section": "standing_order", "text": "Ask before changing how the Board looks to the founders"}
+{"id": "standing_order-2", "section": "standing_order", "text": "File a ticket for every stopped item on the Board"}
+{"id": "standing_order-3", "section": "standing_order", "text": "Report the Board failures in the morning brief with the run link"}
+{"id": "standing_order-4", "section": "standing_order", "text": "Ask before changing how the Command Center looks to the founders"}
+{"id": "standing_order-5", "section": "standing_order", "text": "File a ticket for every stopped item on the Command Center"}
+{"id": "standing_order-6", "section": "standing_order", "text": "Report the Command Center failures in the morning brief with the run link"}
+{"id": "standing_order-7", "section": "standing_order", "text": "Ask before changing how Overnight looks to the founders"}
+{"id": "standing_order-8", "section": "standing_order", "text": "File a ticket for every stopped item on Overnight"}
+{"id": "standing_order-9", "section": "standing_order", "text": "Report Overnight failures in the morning brief with the run link"}
+{"id": "standing_order-10", "section": "standing_order", "text": "Ask before changing how the founders' brief looks to the founders"}
+{"id": "standing_order-11", "section": "standing_order", "text": "File a ticket for every stopped item on the founders' brief"}
+{"id": "standing_order-12", "section": "standing_order", "text": "Report the founders' brief failures in the morning brief with the run link"}
+{"id": "standing_order-13", "section": "standing_order", "text": "Ask before changing how the session store looks to the founders"}
+{"id": "standing_order-14", "section": "standing_order", "text": "File a ticket for every stopped item on the session store"}
+{"id": "standing_order-15", "section": "standing_order", "text": "Report the session store failures in the morning brief with the run link"}
+{"id": "standing_order-16", "section": "standing_order", "text": "Ask before changing how the broker looks to the founders"}
+{"id": "standing_order-17", "section": "standing_order", "text": "File a ticket for every stopped item on the broker"}
+{"id": "standing_order-18", "section": "standing_order", "text": "Report the broker failures in the morning brief with the run link"}
+{"id": "standing_order-19", "section": "standing_order", "text": "Ask before changing how the tick looks to the founders"}
+{"id": "standing_order-20", "section": "standing_order", "text": "File a ticket for every stopped item on the tick"}
+{"id": "standing_order-21", "section": "standing_order", "text": "Report the tick failures in the morning brief with the run link"}
+{"id": "standing_order-22", "section": "standing_order", "text": "Ask before changing how the review queue looks to the founders"}
+{"id": "standing_order-23", "section": "standing_order", "text": "File a ticket for every stopped item on the review queue"}
+{"id": "standing_order-24", "section": "standing_order", "text": "Report the review queue failures in the morning brief with the run link"}
+{"id": "standing_order-25", "section": "standing_order", "text": "Ask before changing how the lab gateway looks to the founders"}
+{"id": "standing_order-26", "section": "standing_order", "text": "File a ticket for every stopped item on the lab gateway"}
+{"id": "standing_order-27", "section": "standing_order", "text": "Report the lab gateway failures in the morning brief with the run link"}
+{"id": "standing_order-28", "section": "standing_order", "text": "Ask before changing how the network fence looks to the founders"}
+{"id": "standing_order-29", "section": "standing_order", "text": "File a ticket for every stopped item on the network fence"}
+{"id": "standing_order-30", "section": "standing_order", "text": "Report the network fence failures in the morning brief with the run link"}
+{"id": "standing_order-31", "section": "standing_order", "text": "Ask before changing how meetings looks to the founders"}
+{"id": "standing_order-32", "section": "standing_order", "text": "File a ticket for every stopped item on meetings"}
+{"id": "standing_order-33", "section": "standing_order", "text": "Report meetings failures in the morning brief with the run link"}
+{"id": "standing_order-34", "section": "standing_order", "text": "Ask before changing how the mail keeper looks to the founders"}
+{"id": "standing_order-35", "section": "standing_order", "text": "File a ticket for every stopped item on the mail keeper"}
+{"id": "standing_order-36", "section": "standing_order", "text": "Report the mail keeper failures in the morning brief with the run link"}
+{"id": "standing_order-37", "section": "standing_order", "text": "Ask before changing how the desktop app looks to the founders"}
+{"id": "standing_order-38", "section": "standing_order", "text": "File a ticket for every stopped item on the desktop app"}
+{"id": "standing_order-39", "section": "standing_order", "text": "Report the desktop app failures in the morning brief with the run link"}
+{"id": "standing_order-40", "section": "standing_order", "text": "Ask before changing how the phone app looks to the founders"}
+{"id": "standing_order-41", "section": "standing_order", "text": "File a ticket for every stopped item on the phone app"}
+{"id": "standing_order-42", "section": "standing_order", "text": "Report the phone app failures in the morning brief with the run link"}
+{"id": "standing_order-43", "section": "standing_order", "text": "Ask before changing how the watch app looks to the founders"}
+{"id": "standing_order-44", "section": "standing_order", "text": "File a ticket for every stopped item on the watch app"}
+{"id": "standing_order-45", "section": "standing_order", "text": "Report the watch app failures in the morning brief with the run link"}
+{"id": "standing_order-46", "section": "standing_order", "text": "Never send mail in a founder's name"}
+{"id": "standing_order-47", "section": "standing_order", "text": "Keep the outward switch off unless a founder turns it on"}
+{"id": "standing_order-48", "section": "standing_order", "text": "Hand stuck work up the ladder instead of waiting"}
+{"id": "standing_order-49", "section": "standing_order", "text": "Cite the record for every decision you make"}
+{"id": "policy_summary-1", "section": "policy_summary", "text": "Changes to the Board need a review from a second model family"}
+{"id": "policy_summary-2", "section": "policy_summary", "text": "Merges to the Board wait for green checks"}
+{"id": "policy_summary-3", "section": "policy_summary", "text": "Changes to the Command Center need a review from a second model family"}
+{"id": "policy_summary-4", "section": "policy_summary", "text": "Merges to the Command Center wait for green checks"}
+{"id": "policy_summary-5", "section": "policy_summary", "text": "Changes to Overnight need a review from a second model family"}
+{"id": "policy_summary-6", "section": "policy_summary", "text": "Merges to Overnight wait for green checks"}
+{"id": "policy_summary-7", "section": "policy_summary", "text": "Changes to the founders' brief need a review from a second model family"}
+{"id": "policy_summary-8", "section": "policy_summary", "text": "Merges to the founders' brief wait for green checks"}
+{"id": "policy_summary-9", "section": "policy_summary", "text": "Changes to the session store need a review from a second model family"}
+{"id": "policy_summary-10", "section": "policy_summary", "text": "Merges to the session store wait for green checks"}
+{"id": "policy_summary-11", "section": "policy_summary", "text": "Changes to the broker need a review from a second model family"}
+{"id": "policy_summary-12", "section": "policy_summary", "text": "Merges to the broker wait for green checks"}
+{"id": "policy_summary-13", "section": "policy_summary", "text": "Changes to the tick need a review from a second model family"}
+{"id": "policy_summary-14", "section": "policy_summary", "text": "Merges to the tick wait for green checks"}
+{"id": "policy_summary-15", "section": "policy_summary", "text": "Changes to the review queue need a review from a second model family"}
+{"id": "policy_summary-16", "section": "policy_summary", "text": "Merges to the review queue wait for green checks"}
+{"id": "policy_summary-17", "section": "policy_summary", "text": "Changes to the lab gateway need a review from a second model family"}
+{"id": "policy_summary-18", "section": "policy_summary", "text": "Merges to the lab gateway wait for green checks"}
+{"id": "policy_summary-19", "section": "policy_summary", "text": "Changes to the network fence need a review from a second model family"}
+{"id": "policy_summary-20", "section": "policy_summary", "text": "Merges to the network fence wait for green checks"}
+{"id": "policy_summary-21", "section": "policy_summary", "text": "Changes to meetings need a review from a second model family"}
+{"id": "policy_summary-22", "section": "policy_summary", "text": "Merges to meetings wait for green checks"}
+{"id": "policy_summary-23", "section": "policy_summary", "text": "Changes to the mail keeper need a review from a second model family"}
+{"id": "policy_summary-24", "section": "policy_summary", "text": "Merges to the mail keeper wait for green checks"}
+{"id": "policy_summary-25", "section": "policy_summary", "text": "Changes to the desktop app need a review from a second model family"}
+{"id": "policy_summary-26", "section": "policy_summary", "text": "Merges to the desktop app wait for green checks"}
+{"id": "policy_summary-27", "section": "policy_summary", "text": "Changes to the phone app need a review from a second model family"}
+{"id": "policy_summary-28", "section": "policy_summary", "text": "Merges to the phone app wait for green checks"}
+{"id": "policy_summary-29", "section": "policy_summary", "text": "Changes to the watch app need a review from a second model family"}
+{"id": "policy_summary-30", "section": "policy_summary", "text": "Merges to the watch app wait for green checks"}
+{"id": "policy_summary-31", "section": "policy_summary", "text": "Closed paths are changed by a builder only"}
+{"id": "policy_summary-32", "section": "policy_summary", "text": "Workflows change only by a person"}
+{"id": "policy_summary-33", "section": "policy_summary", "text": "Credentials never leave the broker"}
+{"id": "policy_summary-34", "section": "policy_summary", "text": "A weakened test is refused at review"}
+{"id": "policy_summary-35", "section": "policy_summary", "text": "Lab models do non-code work first"}
+{"id": "policy_summary-36", "section": "policy_summary", "text": "Public repositories keep lab addresses out"}
+{"id": "policy_summary-37", "section": "policy_summary", "text": "Releases of the Board are cut by the coordinator"}
+{"id": "policy_summary-38", "section": "policy_summary", "text": "Releases of the Command Center are cut by the coordinator"}
+{"id": "policy_summary-39", "section": "policy_summary", "text": "Releases of Overnight are cut by the coordinator"}
+{"id": "policy_summary-40", "section": "policy_summary", "text": "Releases of the founders' brief are cut by the coordinator"}
+{"id": "policy_summary-41", "section": "policy_summary", "text": "Releases of the session store are cut by the coordinator"}
+{"id": "policy_summary-42", "section": "policy_summary", "text": "Releases of the broker are cut by the coordinator"}
+{"id": "policy_summary-43", "section": "policy_summary", "text": "Releases of the tick are cut by the coordinator"}
+{"id": "policy_summary-44", "section": "policy_summary", "text": "Releases of the review queue are cut by the coordinator"}
+{"id": "policy_summary-45", "section": "policy_summary", "text": "Releases of the lab gateway are cut by the coordinator"}
+{"id": "policy_summary-46", "section": "policy_summary", "text": "Releases of the network fence are cut by the coordinator"}
+{"id": "policy_summary-47", "section": "policy_summary", "text": "Releases of meetings are cut by the coordinator"}
+{"id": "policy_summary-48", "section": "policy_summary", "text": "Releases of the mail keeper are cut by the coordinator"}
+{"id": "policy_summary-49", "section": "policy_summary", "text": "Releases of the desktop app are cut by the coordinator"}
+{"id": "policy_summary-50", "section": "policy_summary", "text": "Releases of the phone app are cut by the coordinator"}
+{"id": "policy_summary-51", "section": "policy_summary", "text": "Releases of the watch app are cut by the coordinator"}
+{"id": "open_commitment-1", "section": "open_commitment", "text": "Send the weekly summary for the Board on Monday"}
+{"id": "open_commitment-2", "section": "open_commitment", "text": "Close the open questions on the Board before Friday"}
+{"id": "open_commitment-3", "section": "open_commitment", "text": "Send the weekly summary for the Command Center on Monday"}
+{"id": "open_commitment-4", "section": "open_commitment", "text": "Close the open questions on the Command Center before Friday"}
+{"id": "open_commitment-5", "section": "open_commitment", "text": "Send the weekly summary for Overnight on Monday"}
+{"id": "open_commitment-6", "section": "open_commitment", "text": "Close the open questions on Overnight before Friday"}
+{"id": "open_commitment-7", "section": "open_commitment", "text": "Send the weekly summary for the founders' brief on Monday"}
+{"id": "open_commitment-8", "section": "open_commitment", "text": "Close the open questions on the founders' brief before Friday"}
+{"id": "open_commitment-9", "section": "open_commitment", "text": "Send the weekly summary for the session store on Monday"}
+{"id": "open_commitment-10", "section": "open_commitment", "text": "Close the open questions on the session store before Friday"}
+{"id": "open_commitment-11", "section": "open_commitment", "text": "Send the weekly summary for the broker on Monday"}
+{"id": "open_commitment-12", "section": "open_commitment", "text": "Close the open questions on the broker before Friday"}
+{"id": "open_commitment-13", "section": "open_commitment", "text": "Send the weekly summary for the tick on Monday"}
+{"id": "open_commitment-14", "section": "open_commitment", "text": "Close the open questions on the tick before Friday"}
+{"id": "open_commitment-15", "section": "open_commitment", "text": "Send the weekly summary for the review queue on Monday"}
+{"id": "open_commitment-16", "section": "open_commitment", "text": "Close the open questions on the review queue before Friday"}
+{"id": "open_commitment-17", "section": "open_commitment", "text": "Send the weekly summary for the lab gateway on Monday"}
+{"id": "open_commitment-18", "section": "open_commitment", "text": "Close the open questions on the lab gateway before Friday"}
+{"id": "open_commitment-19", "section": "open_commitment", "text": "Send the weekly summary for the network fence on Monday"}
+{"id": "open_commitment-20", "section": "open_commitment", "text": "Close the open questions on the network fence before Friday"}
+{"id": "open_commitment-21", "section": "open_commitment", "text": "Send the weekly summary for meetings on Monday"}
+{"id": "open_commitment-22", "section": "open_commitment", "text": "Close the open questions on meetings before Friday"}
+{"id": "open_commitment-23", "section": "open_commitment", "text": "Send the weekly summary for the mail keeper on Monday"}
+{"id": "open_commitment-24", "section": "open_commitment", "text": "Close the open questions on the mail keeper before Friday"}
+{"id": "open_commitment-25", "section": "open_commitment", "text": "Send the weekly summary for the desktop app on Monday"}
+{"id": "open_commitment-26", "section": "open_commitment", "text": "Close the open questions on the desktop app before Friday"}
+{"id": "open_commitment-27", "section": "open_commitment", "text": "Send the weekly summary for the phone app on Monday"}
+{"id": "open_commitment-28", "section": "open_commitment", "text": "Close the open questions on the phone app before Friday"}
+{"id": "open_commitment-29", "section": "open_commitment", "text": "Send the weekly summary for the watch app on Monday"}
+{"id": "open_commitment-30", "section": "open_commitment", "text": "Close the open questions on the watch app before Friday"}
+{"id": "open_commitment-31", "section": "open_commitment", "text": "Prepare the agenda for the next founders' call"}
+{"id": "open_commitment-32", "section": "open_commitment", "text": "Confirm the memory service export date"}
+{"id": "open_commitment-33", "section": "open_commitment", "text": "Follow up on the Dossier for the quarter's goals"}
+{"id": "open_commitment-34", "section": "open_commitment", "text": "Review the overnight merge trend with the owner"}
+{"id": "open_commitment-35", "section": "open_commitment", "text": "Draft the notebook rollout note"}

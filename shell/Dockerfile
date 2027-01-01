@@ -4,7 +4,7 @@
 #
 # It is the reference for what a ghost's shell has. A business lane runs
 # GitHub's public runner image itself (the lab's lanes take no image of ours
-# and hold no pull secret; infrastructure docs/business-lanes.md), and the agent job
+# and hold no pull secret; lab-infra docs/business-lanes.md), and the agent job
 # installs the same tools there at its start with the same script,
 # shell/ensure-media.sh, so the two cannot drift.
 #

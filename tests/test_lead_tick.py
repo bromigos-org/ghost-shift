@@ -224,10 +224,10 @@ class Decides(Base):
         self.ledger(*[line(issue=20 + n, req=request(60 + n, source={"intake_id": f"{60 + n:032x}"}), at=fx.ago(days=2)) for n in range(3)])
         self.assertEqual(self.decided(self.plan(request(repo="site"))), [("propose", "limit.open_at_once")])
 
-    def test_at_most_ten_requests_a_tick(self):
-        p = self.plan(*[request(n, repo="app", kind="docs") for n in range(1, 13)])
-        self.assertEqual(len(self.filed(p)), planner.MAX_LEAD_REQUESTS)
-        self.assertTrue(any("wait for the next tick" in w for w in p["warnings"]))
+    def test_every_request_the_broker_serves_is_decided_this_tick(self):
+        """30 a tick until 2026-12-22, when up to 95 waited, the oldest for eight hours."""
+        p = self.plan(*[request(n, repo="app", kind="docs") for n in range(1, 121)])
+        self.assertEqual(len(self.filed(p)), 120)
 
     def test_unreadable_ledgers_decide_nothing(self):
         self.ledger(line(issue=12, req=request(50)))
@@ -506,7 +506,7 @@ class Files(unittest.TestCase):
             self.actor.lead_results.clear()
             self.gh.fail["create_issue"] = GitHubError(status, "POST", "issues", "Gone")
             # The Lead issue already exists: only the ticket fails.
-            self.actor._lead_issue = {"number": LEAD_ISSUE}
+            self.gh.state_issue(leadtickets.TITLE, LEAD_ISSUE, month=f"{act.runtime.now():%Y-%m}")
             self.actor.run({"actions": [self.action()]})
             self.assertEqual(self.steps(), [("line", "control")], status)
             (written,) = self.lines()

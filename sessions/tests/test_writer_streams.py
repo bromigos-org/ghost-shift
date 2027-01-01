@@ -1,15 +1,18 @@
 """The writers' port's change streams (docs/sessions.md, "Change streams"):
-a writer's new stream takes the place of its own oldest when every place is
-held, so a lab service that restarts (the broker's pod rolls) gets its
-streams back at once instead of waiting minutes for the dead pod's to time
-out. Another writer is still refused at the cap, and no writer ever holds
-more than it. No database: the store and its notifier are stand-ins."""
+a writer's new stream always ends the one it has for the same company, so a
+lab service that restarts (the broker's pod rolls) gets its streams back at
+once instead of waiting minutes for the dead pod's to time out, and the dead
+one takes no other writer's place. Of two pods of one writer the newer keeps
+it. Another writer is still refused at the cap, and nobody but the same
+writer, as its token names it, ends a stream. No database: the store and its
+notifier are stand-ins."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -68,6 +71,8 @@ class WriterStreamsTest(unittest.TestCase):
         self.port = S.WriterPort(QuietStore(), config(self.dir.name), log=lambda **f: self.logs.append(f), notifier=self.notifier,
                                  streams=S.WriterStreams(2))
         self.opened = []
+        self.now = 1000.0
+        self.port.streams.monotonic = lambda: self.now
 
     def tearDown(self):
         for stream in self.opened:
@@ -75,11 +80,11 @@ class WriterStreamsTest(unittest.TestCase):
         S.HEARTBEAT_SECONDS = self.heartbeat
         self.dir.cleanup()
 
-    def open(self, writer, tenant=None):
+    def open(self, writer, tenant=None, remote="192.0.2.9"):
         headers = {"authorization": f"Bearer {self.tokens[writer]}"}
         if tenant:
             headers["session-tenant"] = tenant
-        answer = self.port.handle("GET", "/v1/changes/stream", headers, "192.0.2.9")
+        answer = self.port.handle("GET", "/v1/changes/stream", headers, remote)
         if isinstance(answer, S.Stream):
             self.opened.append(answer)
             self.assertIn("event: ready\n", "".join(messages(answer, "ready")))
@@ -124,11 +129,76 @@ class WriterStreamsTest(unittest.TestCase):
         refused = [f for f in self.logs if f.get("decision") == "refused"]
         self.assertEqual([(f["reason"], f["writer"]) for f in refused], [("too_many_streams", "lead-bromigos"), ("too_many_streams", "broker-one")])
 
-    def test_a_writer_never_holds_more_than_the_cap(self):
+    def test_one_for_a_writer_and_a_company_with_places_free(self):
+        for n in range(5):
+            self.assertIsInstance(self.open("writer_broker", "bromigos", f"192.0.2.{n}"), S.Stream)
+            self.assertEqual(self.held(), [("broker", "bromigos")])
+        for stream in self.opened[:-1]:
+            self.assertIn('"reason":"replaced"', "".join(messages(stream, "end")))
+        self.assertIn(": keep-alive", next(self.opened[-1].chunks).decode())
+
+    def test_two_leads_restart_and_each_has_its_place(self):
+        """25 December 2026, 22:52 PT, all places held: one lead's old stream closed at once, the other's stayed as a dead
+        socket. The other came back first, took the free place beside its own dead one, and the first was refused for an hour."""
+        gone = self.open("writer_lead_bromigos", remote="192.0.2.1")
+        self.open("writer_broker", "bromigos", "192.0.2.2")         # its pod dies, and nobody closes it
+        gone.close()
+        self.assertIsInstance(self.open("writer_broker", "bromigos", "192.0.2.12"), S.Stream)
+        self.assertIsInstance(self.open("writer_lead_bromigos", remote="192.0.2.11"), S.Stream)
+        self.assertEqual(self.held(), [("broker", "bromigos"), ("lead-bromigos", "bromigos")])
+        self.assertEqual([f for f in self.logs if f["decision"] == "refused"], [])
+
+    def test_an_older_pod_does_not_take_the_place_back(self):
+        old, new = "192.0.2.1", "192.0.2.2"
+        self.open("writer_broker", "bromigos", old)
+        newer = self.open("writer_broker", "bromigos", new)
+        # Told `replaced`, the older pod asks again at once, and goes on asking for longer than the time it is kept out.
         for _ in range(5):
-            self.assertIsInstance(self.open("writer_broker", "bromigos"), S.Stream)
-            self.assertLessEqual(len(self.held()), 2)
+            self.assertEqual(self.open("writer_broker", "bromigos", old)[0], 503)
+            self.assertEqual((self.logs[-1]["decision"], self.logs[-1]["reason"]), ("refused", "newer_stream"))
+            self.now += S.LIVE_REPLACED_SECONDS - 1
+        self.assertIn(": keep-alive", next(newer.chunks).decode())
+        # Its other company's stream is not in question, nor is the newer pod's own next stream.
+        self.assertIsInstance(self.open("writer_broker", "example-co", old), S.Stream)
+        self.assertIsInstance(self.open("writer_broker", "bromigos", new), S.Stream)
+        self.assertEqual(self.held(), [("broker", "example-co"), ("broker", "bromigos")])
+
+    def test_an_address_used_again_later_is_a_new_pod(self):
+        self.open("writer_broker", "bromigos", "192.0.2.1")
+        self.open("writer_broker", "bromigos", "192.0.2.2")
+        self.now += S.LIVE_REPLACED_SECONDS + 1
+        self.assertIsInstance(self.open("writer_broker", "bromigos", "192.0.2.1"), S.Stream)
+        self.assertEqual(self.held(), [("broker", "bromigos")])
+
+    def test_with_the_newer_stream_gone_the_older_pod_may_follow(self):
+        self.open("writer_broker", "bromigos", "192.0.2.1")
+        self.open("writer_broker", "bromigos", "192.0.2.2").close()
+        self.assertIsInstance(self.open("writer_broker", "bromigos", "192.0.2.1"), S.Stream)
+        # The newer one comes back (each stream ends after an hour): it was never the one put away.
+        self.assertIsInstance(self.open("writer_broker", "bromigos", "192.0.2.2"), S.Stream)
+        self.assertEqual(self.open("writer_broker", "bromigos", "192.0.2.1")[0], 503)
+
+    def test_nobody_ends_another_writers_stream(self):
+        """The writer is the token's, whatever the request says: from the same address, for the same company."""
+        broker = self.open("writer_broker", "bromigos")
+        self.assertIsInstance(self.open("writer_lead_bromigos"), S.Stream)
+        self.assertEqual(self.held(), [("broker", "bromigos"), ("lead-bromigos", "bromigos")])
+        answer = self.port.handle("GET", "/v1/changes/stream", {"authorization": "Bearer " + "x" * 43, "session-tenant": "bromigos"}, "192.0.2.9")
+        self.assertIn(answer[0], (401, 403))
+        self.assertIn(": keep-alive", next(broker.chunks).decode())
         self.assertEqual(len(self.held()), 2)
+
+    def test_there_are_places_over(self):
+        """Eight are in use: a broker and a lead for each of four companies."""
+        self.assertGreater(S.LIVE_WRITER_STREAMS, 8)
+        self.assertLess(S.LIVE_WRITER_STREAMS, S.WRITER_LIMITS["max_connections"] // 4)
+
+    def test_kept_out_for_longer_than_anyone_waits_between_two_tries(self):
+        root = os.path.dirname(os.path.dirname(HERE))
+        for name in ("lead/storewake.py", "broker/bell.py"):
+            with open(os.path.join(root, name), encoding="utf-8") as handle:
+                waits = re.search(r"^WAITS = \(([0-9, ]+)\)", handle.read(), re.M)
+            self.assertLess(max(map(int, waits[1].split(","))), S.LIVE_REPLACED_SECONDS, name)
 
     def test_the_log_line(self):
         self.open("writer_broker", "bromigos")

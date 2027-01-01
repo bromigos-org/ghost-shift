@@ -22,8 +22,8 @@ Write it into the lab's Vault, at the path for your business and the connection'
 
 | What | Vault path | Field(s) |
 | --- | --- | --- |
-| a token | `example-secrets/fleet/arc/admin/<business>-<connection>` | `token` |
-| an OAuth client | `example-secrets/fleet/arc/admin/<business>-<connection>` | `client_id`, `client_secret` |
+| a token | `secret/fleet/admin/<business>-<connection>` | `token` |
+| an OAuth client | `secret/fleet/admin/<business>-<connection>` | `client_id`, `client_secret` |
 
 Until it is there, everything below is refused with a plain reason, and nothing is spent.
 
@@ -51,7 +51,7 @@ If your product can price a request before it runs (a quote or a `--cost-only`),
 
 ## Stopping it
 
-**Stop**, one command, any time: `bromigos ghosts acts stop --company <business>` (and `acts start` to go on). It goes through the lab's receiver to **`example-secrets/fleet/arc/admin/<business>-stop`, field `acts_stop`**, which the lab mounts beside the admin client; within a few minutes (the lab's secret store copies it, then the broker reads it before every act) every act of your business is refused, with no restart, and the command waits until the lab itself reports it stopped. Writing that entry by hand does the same. Turning **Make things** off does the same, more slowly (a configuration change).
+**Stop**, one command, any time: `bromigos ghosts acts stop --company <business>` (and `acts start` to go on). It goes through the lab's receiver to **`secret/fleet/admin/<business>-stop`, field `acts_stop`**, which the lab mounts beside the admin client; within a few minutes (the lab's secret store copies it, then the broker reads it before every act) every act of your business is refused, with no restart, and the command waits until the lab itself reports it stopped. Writing that entry by hand does the same. Turning **Make things** off does the same, more slowly (a configuration change).
 
 ## What you will see
 

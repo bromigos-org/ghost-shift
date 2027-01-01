@@ -97,4 +97,7 @@ seed_step bots.py -e GHOSTS_WORKSPACE=acme -e GHOSTS_USERNAME=ghosts -e GHOSTS_D
   -e "GHOSTS_ACCOUNTS=$accounts" -e "GHOSTS_TOKEN_SEED=$seed"
 PLANE_E2E_PHASE=admin PLANE_E2E_URL="http://127.0.0.1:$PORT" PLANE_E2E_OWNER_TOKEN="$owner_token" PLANE_E2E_BOT_TOKEN="$bot_token" PLANE_E2E_SEED="$seed" \
   "$PY" "$here/plane_e2e.py"
+# A created ticket's blockers as Plane's own blocked-by, both ways (control#5452), the bot still the admin (it accepts a proposal).
+PLANE_E2E_URL="http://127.0.0.1:$PORT" PLANE_E2E_OWNER_TOKEN="$owner_token" PLANE_E2E_BOT_TOKEN="$bot_token" PLANE_E2E_SEED="$seed" \
+  "$PY" "$here/plane_e2e_create_relations.py"
 echo "plane_e2e: every check ran"

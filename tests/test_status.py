@@ -16,8 +16,10 @@ from unittest import mock
 import fake_github as fx
 from fake_github import BOT, CONTROL, EPOCH, NOW, OWNER, SHA, SHA2, FakeGitHub
 
+import fake_tick
+from test_way_back import as_a_tick
 import status
-from agentlib import config, feed, feedtext, goals, markers, planner, runtime, sizeplan, schedules
+from agentlib import builderprs, config, feed, feedtext, goals, held, markers, planner, runtime, sessions, sizeplan, schedules, unstickplan
 from agentlib.github import ACTIONS_BOT, GitHub, GitHubError
 
 TICK = 9001  # the tick run that writes the feed
@@ -233,6 +235,13 @@ class Collect(unittest.TestCase):
         facts = feed.collect(Broken())
         self.assertEqual((facts["items"], facts["merged"], facts["merged_complete"]), ([], [], False))
         self.assertEqual(facts["warnings"], ["the status details could not be collected (AttributeError)"])
+        self.assertTrue(facts["unread"], "the cards it could not collect are not closed (agentlib/sessions.py `carried_event`)")
+
+    def test_a_repository_whose_items_could_not_be_listed_is_named(self):
+        gh = fleet()
+        self.assertEqual(plan_of(gh)["status"]["unread"], [])
+        gh.fail["open_items:app"] = GitHubError(502, "GET", "x", "bad gateway")
+        self.assertEqual(plan_of(gh)["status"]["unread"], ["app"])
 
     def test_plan_py_asks_for_the_facts(self):
         import plan
@@ -468,7 +477,8 @@ class Sections(unittest.TestCase):
         gh.fail["workflow_runs_since"] = GitHubError(500, "GET", "x", "broken")   # the schedule runs, read whole
         f = built(gh, plan)
         self.assertEqual({k: f["counts"]["today"][k] for k in ("started", "rejected", "merged", "stuck")}, {"started": None, "rejected": None, "merged": 1, "stuck": 0})
-        self.assertEqual([e["stage"] for e in f["working"]], ["checks"], "no run list: only what the plan knows")
+        self.assertEqual([e["stage"] for e in f["working"]], ["checks", "review"],
+                         "no run list: only what the plan knows, its review run going as the Plan read the runs (active_runs)")
         self.assertEqual(f["working"][0]["attempt"], None)
         self.assertEqual(sorted(f["warnings"]), [
             "the review ledger could not be read (503); what depends on it is missing from this status",
@@ -736,6 +746,32 @@ class Lanes(unittest.TestCase):
         said = {(e["issue"], e["phrase"], e["lane"]) for e in self.feed["working"]}
         self.assertEqual(said, {(3, "Reviewing", "working"), (31, "Fixing", "working"), (13, "Reviewing", "working"), (7, "Checks running", "working")})
 
+    def test_work_queued_on_an_accounts_reset_says_when_it_resumes(self):
+        """ticket 648: "Waiting for the limit to reset, resumes at 3:40 PM",
+        from the account's own reading in the business's time zone, with
+        `resumes_at` set to the reset; with no reading, "not known yet"."""
+        gh = self.repo()
+        gh.add_issue("app", 7)
+        line = markers.account_line(1, NOW - timedelta(hours=1), "schedule morning", fx.schedule_run("morning"), until=NOW + timedelta(hours=3, minutes=40))
+        gh.state_issue("Accounts", 4, [fx.comment(line, user=ACTIONS_BOT)])
+        entry, _f = self.one_wait(gh, accounts=1)
+        self.assertEqual((entry["phrase"], entry["waiting_on"]), ("Queued · no Claude account is free", "account_reset"))
+        self.assertEqual(entry["plain"], "Waiting for the limit to reset, resumes at 3:40 PM.", "NOW is 12:00 in Los Angeles")
+        self.assertEqual(entry["resumes_at"], "2026-11-27T23:40:00Z")
+        # The store's card: `until` is the card's own reset.
+        ctx = sessions.Context("acme", fx.ORG, CONTROL, "https://github.com", {"app": 11})
+        (state,) = [e for e in sessions.feed_events(ctx, {"generated_at": markers.iso(NOW), "waiting": [entry]}, "2026-11-30T00:00:00Z")
+                    if e["type"] == "state.changed"]
+        self.assertEqual((state["payload"]["until"], state["payload"]["plain"]), ("2026-11-27T23:40:00Z", entry["plain"]))
+        # A reset on another day names the day.
+        line = markers.account_line(1, NOW - timedelta(hours=1), "schedule morning", fx.schedule_run("morning"), until=NOW + timedelta(hours=21, minutes=5))
+        gh.state_issue("Accounts", 4, [fx.comment(line, user=ACTIONS_BOT)])
+        self.assertEqual(self.one_wait(gh, accounts=1)[0]["plain"], "Waiting for the limit to reset, resumes at Sat 9:05 AM.")
+        # No reading: the limit named no reset, so the time is not guessed from the cooldown.
+        gh.state_issue("Accounts", 4, [fx.limit(1, "schedule morning")])
+        entry, _f = self.one_wait(gh, accounts=1)
+        self.assertEqual((entry["plain"], entry["resumes_at"]), ("Waiting for the limit to reset; the reset time is not known yet.", None))
+
     def test_a_fix_run_says_which_round_it_is(self):
         gh = self.repo()
         gh.add_issue("app", 7)
@@ -774,13 +810,13 @@ class Lanes(unittest.TestCase):
     def test_what_only_the_owner_can_move_is_in_needs_you_and_says_what_to_do(self):
         untrusted = one(self.feed["waiting"], "app", 10)
         self.assertEqual((untrusted["kind"], untrusted["lane"], untrusted["phrase"]), ("untrusted", "needs_you", "Not started · re-apply agent-ready yourself"))
-        # More work runs than starts in the ledger.
+        # More work runs than starts in the ledger: VECTOR's lane, not his.
         gh = self.repo()
         gh.add_issue("app", 7)
         gh.runs = [fx.run("work app#7 new a1", status="completed", created=fx.ago(minutes=30))]
         entry, f = self.one_wait(gh)
-        self.assertEqual((entry["kind"], entry["lane"], entry["phrase"]), ("ledger", "needs_you", "Run records are missing · check the Runs ledger, then re-apply agent-ready"))
-        self.assertEqual(f["headline"], "1 needs you · 0 working · 0 waiting · 0 merged today")
+        self.assertEqual((entry["kind"], entry["lane"], entry["phrase"]), ("ledger", "lead", "Run records are missing · the shift doctor takes it to the coordinator"))
+        self.assertEqual(f["headline"], "Nothing needs you · 1 with VECTOR · 0 working · 0 waiting · 0 merged today")
         # Its pull request ended after the label went on.
         for ended, words in (({"merged_at": fx.ago(minutes=10)}, "Pull request merged"), ({"merged_at": None, "closed_at": fx.ago(minutes=10)}, "Pull request closed")):
             gh = self.repo()
@@ -788,14 +824,49 @@ class Lanes(unittest.TestCase):
             gh.branch_pulls[("app", "agent/issue-7")] = [dict(fx.pull(12, 7), state="closed", **ended)]
             entry, _ = self.one_wait(gh)
             self.assertEqual((entry["kind"], entry["lane"], entry["phrase"]), ("has-pr", "needs_you", f"{words} · close the issue, or re-apply agent-ready"))
-        # Approved and green, but a draft.
+        # Approved and green, but a draft: VECTOR's lane too.
         gh = self.repo()
         self.green(gh, draft=True)
         gh.state_issue("Reviews", 2, [fx.ledger("app", 7, SHA, "approve", "low")])
         entry, _ = self.one_wait(gh)
-        self.assertEqual((entry["kind"], entry["pr"], entry["lane"], entry["phrase"]), ("merge", 12, "needs_you", "Ready to merge · mark the draft ready for review"))
+        self.assertEqual((entry["kind"], entry["pr"], entry["lane"], entry["phrase"]), ("merge", 12, "lead", "Approved and green, but a draft · VECTOR decides: ready for review, or closed"))
         # The start label under another name.
         self.assertEqual(feed.waiting_words("untrusted", "x", "go")[1], "Not started · re-apply go yourself")
+
+    def test_the_last_non_founder_waits_are_vectors_and_untrusted_stays_the_owners(self):
+        """ticket 2914: missing run records and an approved, green draft hold
+        no founder's decision (decided 2026-12-03), so they stand in VECTOR's
+        lane naming who moves them next, with triage and the Unstick on or
+        off; a start by someone outside allowed_actors stays the owner's."""
+        gh = self.repo()
+        self.green(gh, draft=True)                              # app#7: approved and green, a draft
+        gh.state_issue("Reviews", 2, [fx.ledger("app", 7, SHA, "approve", "low")])
+        gh.add_issue("app", 8)                                  # app#8: more work runs than starts in the ledger
+        gh.runs = [fx.run("work app#8 new a1", status="completed", created=fx.ago(minutes=30))]
+        gh.add_issue("app", 10, actor="mallory")                # app#10: labelled by someone who may not start work
+        cfg = fx.cfg()
+        base = planner.build_plan(cfg, gh, NOW, 2, [], facts=feed.collect)
+        self.assertLessEqual({(12, "merge"), (8, "ledger"), (10, "untrusted")}, {(w["number"], w["kind"]) for w in base["waiting"]})
+        settings = {"triage and the Unstick off": {}, "triage only": {"triage": {}}, "the Unstick only": {"unstick": {"day": {}}},
+                    "both on": {"triage": {}, "unstick": {"day": {}}}}
+        for name, extra in settings.items():
+            plan = {k: v for k, v in base.items() if k not in ("triage", "unstick")}
+            f = feed.build(cfg, gh, dict(plan, **extra), [], NOW, True, TICK)
+            draft, ledger, untrusted = (one(f["waiting"], "app", n) for n in (7, 8, 10))
+            self.assertEqual((ledger["kind"], ledger["lane"], ledger.get("owner_level"), ledger["phrase"]),
+                             ("ledger", "lead", False, "Run records are missing · the shift doctor takes it to the coordinator"), name)
+            self.assertEqual(ledger["plain"], "Its run records are missing, so it won't start again on its own. Next: the shift doctor files it for the "
+                                              "coordinator after 2 hours.", name)
+            self.assertEqual((draft["kind"], draft["pr"], draft["lane"], draft.get("owner_level"), draft["phrase"]),
+                             ("merge", 12, "lead", False, "Approved and green, but a draft · VECTOR decides: ready for review, or closed"), name)
+            self.assertEqual(draft["plain"], "Its pull request is approved and green but still a draft. Next: VECTOR decides whether it goes "
+                                             "ready for review (then the tick merges it) or is closed.", name)
+            self.assertEqual((untrusted["kind"], untrusted["lane"], untrusted["phrase"]), ("untrusted", "needs_you", "Not started · re-apply agent-ready yourself"), name)
+            lanes = {lane["id"]: lane["count"] for lane in f["lanes"]}
+            self.assertEqual((lanes["needs_you"], lanes["lead"]), (1, 2), name)
+            self.assertEqual(f["headline"], "1 needs you · 2 with VECTOR · 0 working · 0 waiting · 0 merged today", name)
+            sections = {heading: [row["label"] for row in rows] for heading, rows, _empty, _more, _after in feedtext.outline(f)["sections"]}
+            self.assertEqual((sections["Needs you"], sorted(sections["With VECTOR"])), (["app#10"], ["app#7", "app#8"]), name)
 
     def test_what_waits_or_has_begun_without_him(self):
         # Marked as working, its run not listed yet.
@@ -806,6 +877,19 @@ class Lanes(unittest.TestCase):
         self.assertEqual((f["waiting"], f["headline"]), ([entry], "Nothing needs you · 0 working · 1 waiting · 0 merged today"))
         self.assertEqual(feed.waiting_words("working", "an agent run is in progress"), ("waiting", "No active workflow observed"))
         self.assertEqual(feed.waiting_words("review", "a review is in progress"), ("waiting", "No active workflow observed"))
+        # Marked as working, its run just ended: no lost run, the next plan reads its result.
+        gh = self.repo()
+        gh.add_issue("app", 7, labels=("agent-ready", "agent-working"))
+        gh.runs = [dict(fx.run("work app#7 new a1", status="completed", created=fx.ago(minutes=40)), id=555, conclusion="success", updated_at=fx.ago(minutes=3))]
+        entry, _ = self.one_wait(gh)
+        self.assertEqual((entry["kind"], entry["lane"], entry["phrase"]), ("dispatch", "waiting", "Workflow finished · awaiting next plan"))
+        self.assertIn("run 555 ended success", entry["why"])
+        # Ended long ago: that says nothing of this label.
+        gh.runs[0]["updated_at"] = fx.ago(minutes=feed.FINISHED_MINUTES + 5)
+        self.assertEqual(self.one_wait(gh)[0]["phrase"], "No active workflow observed")
+        # Another issue's run says nothing either.
+        gh.runs = [dict(fx.run("work app#8 new a1", status="completed"), id=556, conclusion="success", updated_at=fx.ago(minutes=3))]
+        self.assertEqual(self.one_wait(gh)[0]["phrase"], "No active workflow observed")
         # A person's pull request on the agent branch.
         gh = self.repo()
         gh.add_issue("app", 7)
@@ -830,6 +914,36 @@ class Lanes(unittest.TestCase):
         self.assertEqual(feed.waiting_words("has-pr", "pull request #3 is somewhere"), ("waiting", "Waiting · pull request #3 is somewhere"))
         self.assertEqual(feed.waiting_words("something-new", None), ("waiting", "Waiting"))
 
+    def test_a_schedule_run_beside_a_working_card_is_no_crash(self):
+        # 2026-12-14: a schedule's run (no repository in its name) in the runs
+        # list stopped every Status issue and mirrored feed with KeyError 'repo'.
+        gh = self.repo()
+        gh.add_issue("app", 7, labels=("agent-ready", "agent-working"))
+        gh.runs = [dict(fx.run("schedule doctor", status="completed"), id=557, conclusion="success", updated_at=fx.ago(minutes=3))]
+        self.assertEqual(self.one_wait(gh)[0]["phrase"], "No active workflow observed")
+
+    def test_runs_unread_after_the_plan_take_the_plans_view(self):
+        # 2026-12-14: the App's allowance ran out between the Plan's read of the
+        # runs and the feed's, and 13 cards read "Workflow status unavailable".
+        cfg = fx.cfg()
+        gh = self.repo()
+        gh.add_issue("app", 7, labels=("agent-ready", "agent-working"))
+        plan = planner.build_plan(cfg, gh, NOW, 2, [], facts=feed.collect)
+        gh.fail["workflow_runs"] = GitHubError(403, "GET", "x", "API rate limit exceeded for installation")
+
+        def card(active):
+            f = feed.build(cfg, gh, dict(plan, **({"active_runs": active} if active is not None else {})), [], NOW, True, TICK)
+            (entry,) = f["working"] + f["waiting"] + f["needs_person"]
+            return entry
+
+        entry = card({"work": [], "review": [], "schedule": []})
+        self.assertEqual(entry["phrase"], "No active workflow observed")
+        self.assertIn("when this tick's Plan read the runs", entry["why"])
+        entry = card({"work": ["app#7"], "review": [], "schedule": []})
+        self.assertEqual((entry["lane"], entry["stage"]), ("working", "agent"))
+        plan.pop("active_runs", None)
+        self.assertEqual(card(None)["phrase"], "Workflow status unavailable", "a plan without the list: unknown, and said so")
+
     def test_checks_and_merging_are_working(self):
         gh = self.repo()
         gh.add_issue("app", 7)
@@ -848,8 +962,8 @@ class Lanes(unittest.TestCase):
         self.assertEqual((entry["kind"], entry["lane"], entry["phrase"]), ("ignored", None, "Left alone"))
         self.assertEqual((f["ignored"], [lane["count"] for lane in f["lanes"]]), (1, [0, 0, 0, 0, 0, 0]))
         self.assertEqual(f["headline"], "Nothing needs you · 0 working · 0 waiting · 0 merged today")
-        body = feedtext.render_body(f)
-        self.assertNotIn("app#30", body.split("<details>")[0])
+        body = feedtext.render_markdown(f)
+        self.assertNotIn("app#30", body)
         self.assertIn("- and 1 more that the system leaves alone, not shown", body.split("\n"))
         text = feedtext.render_text(f, NOW)
         self.assertNotIn("app#30", text)
@@ -868,14 +982,67 @@ class Lanes(unittest.TestCase):
                 source += handle.read()
         kinds = set(re.findall(r"self\.wait\([^\n]*?, \"([a-z-]+)\", ", source))
         self.assertEqual(len(re.findall(r"self\.wait\(", source)), len(re.findall(r"self\.wait\([^\n]*?, \"([a-z-]+)\", ", source)), "every `wait` names its kind in a way this test can read")
+        with open(unstickplan.__file__, encoding="utf-8") as handle:   # a wait only the lead's steps say: `not-told`
+            kinds |= set(re.findall(r"self\.wait\([^\n]*?, \"([a-z-]+)\", ", handle.read())) & {kind for kind, *_rest in feed.WAIT_RULES}
+        with open(builderprs.__file__, encoding="utf-8") as handle:   # and an engine change that waits for the lab: `lab-live`, `lab-gone`
+            kinds |= set(re.findall(r"p\.wait\([^\n]*?, \"([a-z-]+)\", ", handle.read())) & {kind for kind, *_rest in feed.WAIT_RULES}
         self.assertEqual(kinds, {kind for kind, *_rest in feed.WAIT_RULES} | set(feed.WAIT_ELSEWHERE), "a new kind needs a lane and a phrase in agentlib/feed.py, and a row in docs/status-feed.md")
         for kind in sorted(kinds - set(feed.WAIT_ELSEWHERE)):
             rules = [rule for rule in feed.WAIT_RULES if rule[0] == kind]
             self.assertIsNone(rules[-1][1], f"{kind}: the last rule takes any reason")
-            self.assertTrue(all(rule[2] in ("needs_you", "working", "waiting", None) for rule in rules))
+            self.assertTrue(all(rule[2] in ("needs_you", feed.LEAD_LANE, "working", "waiting", None) for rule in rules))
         # Every phrase that tells the owner to do something is in needs_you.
         for kind, _pattern, lane, words, _with_why in feed.WAIT_RULES:
             self.assertEqual(lane == "needs_you", bool(re.search(r"re-apply|mark the draft", words)), words)
+
+    def test_what_a_job_did_to_a_label_on_the_forge(self):
+        added = [{"label": "agent-may-merge", "did": "added"}]
+        said = planner.job_label_words(added)
+        lists = ("working", "waiting", "needs_person", "proposed")
+
+        def cards(plan=None, outside=(), pull=None, more=None, **item):
+            """Each list's cards, without what a job did and with it: the same cards, and the ticket's one card says it."""
+            out = []
+            for changes in (None, added):
+                gh, cfg = self.repo(), fx.cfg()
+                gh.items["app"].append({**(pull or fx.issue(5, item.get("labels", []))), **(more or {}), **({"labels_by_jobs": changes} if changes else {})})
+                made = planner.build_plan(cfg, gh, NOW, 2, [], facts=feed.collect)
+                made.update(plan or {})
+                made["status"] = {**(made.get("status") or {}), "outside": list(outside)}
+                out.append(feed.build(cfg, gh, made, [], NOW, True, TICK))
+            return out
+
+        # Nothing else says why it stands still: a card of its own, for an issue and for a person's pull request.
+        for pull, link in ((None, "issues/5"), (fx.pr_item(5, (), user="somebody"), "pull/5")):
+            before, after = cards(pull=pull)
+            self.assertEqual([len(before[k]) for k in lists], [0, 0, 0, 0])
+            (card,) = after["waiting"]
+            self.assertEqual((card["kind"], card["lane"], card["phrase"], card["title"]), ("job-labels", "waiting", f"Waiting \u00b7 {said}", (pull or fx.issue(5))["title"]))
+            self.assertIn(link, card["url"])
+            self.assertEqual(held.for_entry("waiting", card)["class"], "job-labels", "VECTOR's, with its own time (agentlib/statetable.py)")
+        # A ticket this tick starts, or asks for again on the forge, has none.
+        for action in ({"type": "work", "repo": "app", "issue": 5, "why": "x"}, {"type": "forge_start", "why": "x", "words": {"repo": "app", "issue": "5"}}):
+            _, after = cards(plan={"actions": [action]})
+            self.assertNotIn("job-labels", [card.get("kind") for k in lists for card in after[k]], action)
+        # Any other card stays the one it was, in its list, and says it at the end of its plain sentence.
+        wait = {"repo": "app", "number": 5, "rule": "x"}
+        lane = {"repo": "app", "issue": 5, "title": "x", "lane": "builder", "who": "a builder", "both": False}
+        for where, given in (
+                ("proposed", {"labels": ["agent-filed"]}), ("proposed", {"labels": ["agent-filed"], "more": {"sub_issues_summary": {"total": 2, "completed": 0}}}),
+                ("needs_person", {"labels": ["agent-stuck"]}), ("needs_person", {"labels": ["agent-blocked"]}),
+                ("waiting", {"outside": [lane]}), ("working", {"outside": [{**lane, "pr": 9, "pr_state": "open"}]}),
+                ("waiting", {"plan": {"actions": [], "waiting": [{**wait, "kind": "queued", "why": "ready; no free work slot (5 at once)"}]}}),
+                ("waiting", {"plan": {"actions": [], "waiting": [{**wait, "kind": "working", "why": "an agent run is in progress"}]}}),
+                ("working", {"plan": {"actions": [], "waiting": [{**wait, "kind": "working", "why": "an agent run is in progress on the lab's forge"}]}})):
+            before, after = cards(**given)
+            self.assertEqual([len(after[k]) for k in lists], [int(k == where) for k in lists], given)
+            (was,), (now,) = before[where], after[where]
+            self.assertEqual(now.pop("labels_said"), said)
+            own, _, short = now.pop("plain").partition(" Its labels: ")
+            self.assertEqual((was["plain"].startswith(own.rstrip("\u2026. ")), short), (True, "a job put `agent-may-merge` on, which doesn't count."), given)
+            self.assertLessEqual(len(own) + len(short) + 13, feed.PLAIN_CHARS)
+            del was["plain"]
+            self.assertEqual({**was, "origin": now["origin"], "title": now["title"]}, now)        # a ticket the plan had not listed: now it knows both
 
     def test_needs_a_person_says_stuck_or_blocked_and_why(self):
         stuck, blocked = one(self.feed["needs_person"], "app", 9), one(self.feed["needs_person"], "web", 6)
@@ -885,7 +1052,9 @@ class Lanes(unittest.TestCase):
         gh = self.repo()
         gh.items["app"].append(fx.issue(5, ("agent-stuck",)))
         entry, _ = self.one_wait(gh)
-        self.assertEqual((entry["why"], entry["phrase"]), (None, "Stuck"), "no reason found: the fixed word alone")
+        # No reason found, and nobody to name: it says so, never nothing (ticket 1243; tests/test_blocked_reasons.py).
+        nothing = "marked stuck; no reason was recorded, and who did it could not be read"
+        self.assertEqual((entry["why"], entry["phrase"]), (nothing, f"Stuck · {nothing}"))
         self.assertLessEqual(len(feed.say("Stuck", "x" * 400)), 300)
 
     def test_recent_says_merged_or_not_merged_and_why(self):
@@ -902,7 +1071,7 @@ class Lanes(unittest.TestCase):
         # Marked by this tick, with no reason found yet.
         f = feed.build(fx.cfg(), self.repo(), {"generated_at": markers.iso(NOW), "actions": [{"type": "stuck", "repo": "app", "number": 9, "why": "", "comment": "x"}], "waiting": [],
                                                "status": {"items": [], "merged": [], "merged_complete": True, "warnings": []}}, [], NOW, True, TICK)
-        self.assertEqual([(e["outcome"], e["phrase"]) for e in f["recent"]], [("stuck", "Not merged · stuck")])
+        self.assertEqual([(e["outcome"], e["phrase"]) for e in f["recent"]], [("stuck", f"Not merged · marked stuck by this tick at {markers.iso(NOW)}; no reason was recorded")])
 
     def test_the_headline_in_each_situation(self):
         self.assertEqual(self.feed["headline"], "3 need you · 4 working · 1 waiting · 1 merged today")
@@ -928,14 +1097,13 @@ class Lanes(unittest.TestCase):
 
     def test_a_cut_feed_keeps_its_counts_and_its_headline(self):
         f = built(proposals())
-        f["proposed"] = [dict(f["proposed"][0], issue=n, title="x" * 200) for n in range(500)]
-        cut, body = feed.fit(f)
-        self.assertLessEqual(len(body), feed.STATUS_BODY_LIMIT)
-        self.assertEqual(len(cut["proposed"]) + cut["omitted"]["proposed"], 500)
+        f["proposed"] = [dict(f["proposed"][0], issue=n, title="x" * 8000) for n in range(700)]
+        cut = feed.fit_file(f)
+        self.assertLess(len(cut["proposed"]), 700)
+        self.assertEqual(len(cut["proposed"]) + cut["omitted"]["proposed"], 700)
         self.assertEqual((cut["headline"], cut["lanes"], cut["ignored"]), (f["headline"], f["lanes"], f["ignored"]))
-        self.assertEqual(feedtext.parse_body(body), cut)
 
-    def test_the_ticks_file_keeps_what_the_issue_cuts(self):
+    def test_the_ticks_file_keeps_every_entry(self):
         """2026-12-01: the file the session step reads was cut like the
         issue, to two entries a list, so most cards in the session store
         never heard their tickets had moved on, and the step's
@@ -943,25 +1111,23 @@ class Lanes(unittest.TestCase):
         broker's mirror takes."""
         f = built(proposals())
         f["waiting"] = [dict(f["proposed"][0], issue=n, lane="waiting", title="x" * 200) for n in range(120)]
-        cut, _body = feed.fit(f)
-        self.assertLess(len(cut["waiting"]), 120, "the issue is cut")
         whole = feed.fit_file(f)
         self.assertEqual((len(whole["waiting"]), whole["omitted"].get("waiting", 0)), (120, 0))
-        huge = dict(f, waiting=[dict(e, title="y" * 2000) for e in f["waiting"] * 6])
+        huge = dict(f, waiting=[dict(e, title="y" * 8000) for e in f["waiting"] * 6])
         trimmed = feed.fit_file(huge)
         self.assertLessEqual(len(json.dumps(trimmed, ensure_ascii=True, separators=(",", ":"))), feed.FILE_FEED_BYTES)
         self.assertEqual(len(trimmed["waiting"]) + trimmed["omitted"]["waiting"], 720, "past the mirror's limit it is cut, and says so")
 
-    def test_a_feed_of_600_kb_is_kept_whole_and_one_over_a_megabyte_is_cut_evenly(self):
-        """EXAMPLE-1243: on 3 Dec 2026 a tick's feed was 248,720 bytes, under a
-        file cap of 250,000, and the lead's queues had to widen. The file may
-        now be 1 MB (the broker takes 1 MiB); past that, every list is cut to
+    def test_a_feed_of_2_mb_is_kept_whole_and_one_over_the_limit_is_cut_evenly(self):
+        """ticket 1243: on 3 Dec 2026 a tick's feed was 248,720 bytes, under a
+        file cap of 250,000, and the lead's queues had to widen. On 24 Dec it was
+        992,473 of 1,000,000. The file may now be 4 MB; past that, every list is cut to
         the same length, never to nothing, and `omitted` says how many each
         lost, as before."""
         def size(doc):
             return len(json.dumps(doc, ensure_ascii=True, separators=(",", ":")))
 
-        self.assertEqual(feed.FILE_FEED_BYTES, 1000000)
+        self.assertEqual(feed.FILE_FEED_BYTES, 4000000)
         f = built(proposals())
         card = dict(f["proposed"][0], why="w" * 1000, plain="p" * 1000, title="t" * 200)
         lists = ("working", "waiting", "needs_person", "proposed")
@@ -969,13 +1135,13 @@ class Lanes(unittest.TestCase):
         def with_cards(n):
             return dict(f, **{name: [dict(card, issue=i, lane=name) for i in range(n)] for name in lists})
 
-        mid = with_cards(65)
-        self.assertGreater(size(mid), 600000)
+        mid = with_cards(220)
+        self.assertGreater(size(mid), 2000000)
         self.assertLess(size(mid), feed.FILE_FEED_BYTES)
         whole = feed.fit_file(mid)
-        self.assertEqual(whole, mid, "a 600 KB feed passes whole")
-        self.assertEqual({name: len(whole[name]) for name in lists}, {name: 65 for name in lists})
-        over = with_cards(200)
+        self.assertEqual(whole, mid, "a 2 MB feed passes whole")
+        self.assertEqual({name: len(whole[name]) for name in lists}, {name: 220 for name in lists})
+        over = with_cards(700)
         self.assertGreater(size(over), feed.FILE_FEED_BYTES)
         cut = feed.fit_file(over)
         self.assertLessEqual(size(cut), feed.FILE_FEED_BYTES)
@@ -983,7 +1149,7 @@ class Lanes(unittest.TestCase):
         self.assertEqual(len(lengths), 1, "every list cut to the same length")
         self.assertGreater(min(lengths), 0)
         for name in lists:
-            self.assertEqual(len(cut[name]) + cut["omitted"][name], 200, name)
+            self.assertEqual(len(cut[name]) + cut["omitted"][name], 700, name)
 
     def vector_heavy(self):
         """A feed like the tick's of 2026-12-02 15:40: 22 stopped tickets that
@@ -1003,34 +1169,38 @@ class Lanes(unittest.TestCase):
         f["lanes"][0].update(count=1, others=22)
         return f
 
-    def test_a_long_feed_keeps_cards_in_every_list_and_counts_by_section(self):
-        """2026-12-02: only the lists were cut, so the lead's blocks and the
-        schedules filled the issue, every list was cut to nothing, and the
-        issue said "Nothing needs you" above "and 22 more, not shown"."""
+    def test_the_issue_is_a_short_summary_however_large_the_feed(self):
+        """2026-12-17: the body held the whole feed too, was 70,079 characters
+        against a limit of 60,000 after every list was cut to one card, and
+        64 schedules alone took 27,664 of it. Now it is a summary: what needs
+        the owner, what is worked on, what went wrong, and the counts."""
         f = self.vector_heavy()
-        cut, body = feed.fit(f)
+        f["schedules"] = [dict(f["schedules"][0], id=f"job-{n}", note="n" * 2000) for n in range(64)]
+        f["working"] = [dict(f["working"][0], issue=600 + n, title="w" * 200) for n in range(40)]
+        f["warnings"] = ["z" * 300] * 200
+        f["rules"] = [{"id": f"rule-{n}", "rule": "r" * 900} for n in range(220)]
+        self.assertGreater(len(json.dumps(f)), 450_000, "as large as the live feed of that night")
+        body = feed.status_body(f)
         self.assertLessEqual(len(body), feed.STATUS_BODY_LIMIT)
-        self.assertEqual(feedtext.parse_body(body), cut)
-        for name in feedtext.LISTS:
-            if f.get(name):
-                self.assertGreater(len(cut[name]), 0, f"{name}: never cut to nothing while it holds anything")
-        self.assertEqual(sorted(cut["mirror_only"]), sorted(["for_keeper", "size_check", "goals"] + [k for k in ("for_lead", "for_words", "for_unstick", "learning", "records") if f.get(k)]))
-        self.assertEqual((cut["for_keeper"], cut["size_check"], cut["goals"]), ([], [], None), "the lead reads those from the mirror")
-        self.assertEqual(cut["needs_person"][0]["issue"], 99, "the owner's own card is cut last")
-        self.assertNotIn("ask", cut["needs_person"][0], "what the picture does not draw is left out of a short issue")
-        shown = [e for e in cut["needs_person"] if e.get("owner_level") is False]
-        self.assertEqual(len(shown) + cut["omitted_lanes"]["others"], 22)
-        self.assertEqual((cut["omitted_lanes"]["needs_you"], cut["headline"], cut["lanes"]), (0, f["headline"], f["lanes"]))
-        self.assertEqual(len(cut["waiting"]) + cut["omitted_lanes"]["waiting"], 20)
-        markdown = body.split("<details>")[0]
-        mine, _, rest = markdown.partition("### With VECTOR")
-        self.assertIn("Buy the domain", mine.split("### Needs you")[1])
-        self.assertNotIn("more, not shown", mine.split("### Needs you")[1], "nothing of the owner's was cut")
-        if cut["omitted_lanes"]["others"]:
-            self.assertIn(f"- and {cut['omitted_lanes']['others']} more, not shown", rest.split("### Proposed")[0])
-        self.assertIn("Stopped ticket 0", rest.split("### Proposed")[0])
+        self.assertLessEqual(4 * feed.STATUS_BODY_LIMIT, 65536, "a quarter of what GitHub takes, at most")
+        self.assertEqual(re.findall(r"(?m)^### (.*)$", body), ["Needs you", "Working", "Warnings"], "no schedules, no accounts")
+        for left_out in ("job-1", "rule-1", "```json", "<details>", "Stopped ticket"):
+            self.assertNotIn(left_out, body)
+        self.assertEqual(body.split("\n")[0], "**" + f["headline"] + "**", "the counts are the whole feed's")
+        self.assertIn("Buy the domain", body.split("### Needs you")[1].split("###")[0], "the owner's own card is shown")
+        self.assertIn("- and 30 more, not shown", body.split("### Working")[1].split("###")[0])
+        self.assertIn("Command Center", body)
         whole = feed.fit_file(f)
-        self.assertEqual((len(whole["needs_person"]), whole["for_keeper"]), (23, f["for_keeper"]), "the tick's file keeps everything")
+        self.assertEqual((len(whole["needs_person"]), whole["for_keeper"], len(whole["schedules"])), (23, f["for_keeper"], 64), "the tick's file keeps everything")
+
+    def test_no_feed_at_all_makes_a_body_over_the_limit(self):
+        f = dict(self.vector_heavy(), headline="h" * 90_000, ready_held={"line": "r" * 90_000},
+                 warnings=["\u4e16" * 300] * 5000, business="b" * 90_000)
+        f["needs_person"] = [dict(f["needs_person"][-1], issue=n, title="\u4e16" * 200, why="y" * 300) for n in range(3000)]
+        for limit in (feed.STATUS_BODY_LIMIT, 3000, 900):
+            body = feedtext.render_summary(f, limit)
+            self.assertLessEqual(len(body), limit)
+            self.assertEqual(feedtext.summary_times(body)["generated_at"], f["generated_at"], "its last line is whole")
 
     def test_a_card_the_lead_decides_is_in_its_lane_and_never_needs_you(self):
         """2026-12-03: every one of the tick's 77 needs_person cards was
@@ -1136,6 +1306,16 @@ class Proposed(unittest.TestCase):
         # The decisions are the ones the planner made without the feed.
         self.assertEqual({k: v for k, v in self.plan.items() if k != "status"}, planner.build_plan(fx.cfg(), proposals(), NOW, 2, SCHEDULES))
 
+    def test_a_ticket_handed_to_a_builder_is_the_coordinators_not_the_owners(self):
+        """From the issue to the feed. 2026-12-17: the feed looked for the
+        builder label and the planner had dropped it, so five such tickets
+        stayed in the owner's Needs you."""
+        gh = proposals()
+        next(i for i in gh.items["app"] if i["number"] == 40)["labels"].append({"name": fx.cfg().label("builder")})
+        entry = one(built(gh)["proposed"], "app", 40)
+        self.assertEqual((entry["owner_level"], entry["plain"]), (False, "Proposed; the coordinator decides it."))
+        self.assertNotIn("owner_level", {k: v for k, v in one(self.feed["proposed"], "app", 40).items() if v is False}, "without it: as before")
+
     def test_a_split_parent_is_not_a_proposal(self):
         """1 Dec 2026: three tickets the size check split sat on the lead's
         lane as "From Plane, not started"; each waits on its parts."""
@@ -1192,9 +1372,34 @@ class Proposed(unittest.TestCase):
         self.assertEqual((len(f["proposed"]), f["omitted"]["proposed"], f["proposed"][0]["issue"], f["proposed"][-1]["issue"]), (30, 5, 300, 329))
         self.assertEqual(next(lane["count"] for lane in f["lanes"] if lane["id"] == "proposed"), 35)
         self.assertEqual(f["headline"], "3 need you · 35 proposed · 4 working · 1 waiting · 1 merged today")
+        # Every one is still named, for the session store's carried event (2026-12-14).
+        self.assertEqual(len(f["proposed_refs"]), 35)
+        self.assertEqual({(r["repo"], r["issue"]) for r in f["proposed_refs"]}, {("web", 300 + n) for n in range(35)})
+
+    def test_those_past_the_thirty_are_whole_too_the_worked_on_first(self):
+        """2026-12-23: eight tickets the size check split, or a builder took, kept their stopped card with the Lead for up to a week."""
+        gh = fleet()
+        for n in range(35):
+            item = fx.issue(300 + n, ("agent-filed",), user=BOT, title=f"Ticket {n}")
+            item["created_at"] = fx.ago(hours=n + 1)
+            gh.items["web"].append(item)
+        with mock.patch.object(feed._Feed, "recorded_starts", lambda _self, repo, issue: 2 if issue in (301, 333) else 0):
+            f = built(gh)
+        self.assertEqual([(e["issue"], e["phrase"]) for e in f["proposed_more"]],
+                         [(333, "Proposed, 2 recorded starts"), *((n, "Proposed") for n in (330, 331, 332, 334))], "and the others after it, so a cut takes those")
+        ctx = sessions.Context(tenant="acme", org="acme", control=CONTROL, server="https://github.com", repo_ids={"web": 5, "app": 6})
+        told = {e["payload"]["issue"]: e["payload"]["lane"] for e in sessions.feed_events(ctx, f) if e["type"] == "state.changed"}
+        self.assertEqual({told[300 + n] for n in range(35)}, {"proposed"}, "every open proposal's card hears where it is")
+        # A cut says so, and takes nothing else first.
+        size = len(json.dumps(f, ensure_ascii=True, separators=(",", ":")))
+        cut = feed.fit_file(f, size - 100)
+        self.assertEqual(([e["issue"] for e in cut["proposed_more"]], cut["omitted"]["proposed_more"], len(cut["proposed"]), cut["omitted"]["proposed"]),
+                         ([333, 330, 331, 332], 1, 30, 5))
+        self.assertLessEqual(len(json.dumps(cut, ensure_ascii=True, separators=(",", ":"))), size - 100)
+        self.assertNotIn("proposed_more", feed.fit_file(f, size)["omitted"])
 
     def test_they_are_shown_under_proposed_on_both_screens(self):
-        body = feedtext.render_body(self.feed)
+        body = feedtext.render_markdown(self.feed)
         section = body.split("### Proposed\n", 1)[1].split("\n###", 1)[0].strip().split("\n")
         self.assertEqual(section, [
             f"- **Proposed by Morning** · [app#40]({SERVER}/acme/app/issues/40) · `Pin the CI image` · filed 07:00",
@@ -1474,7 +1679,7 @@ class StatusIssue(unittest.TestCase):
         self.assertEqual(what, "created")
         ((_, repo, title, body, labels, assignees),) = self.gh.did("create_issue")
         self.assertEqual((repo, title, labels, assignees), (CONTROL, "Status", ("agent-state",), ()), "the exact title, the existing state label, nobody assigned")
-        self.assertEqual(feedtext.parse_body(body), built(fleet()))
+        self.assertEqual(body, feed.status_body(built(fleet())))
         self.assertEqual(self.gh.did("update_issue"), [])
         self.assertEqual(number, 500)
 
@@ -1494,16 +1699,16 @@ class StatusIssue(unittest.TestCase):
         self.assertEqual(self.tick(10, TICK + 1), ("updated", 500))
         ((_, repo, number, body),) = self.gh.did("update_issue")
         self.assertEqual((repo, number), (CONTROL, 500))
-        written = feedtext.parse_body(body)
+        written = feedtext.summary_times(body)
         self.assertEqual((written["generated_at"], written["tick_url"]), (markers.iso(NOW + timedelta(minutes=10)), f"{SERVER}/acme/control/actions/runs/{TICK + 1}"))
-        self.assertEqual(sorted(e["issue"] for e in written["working"]), [7, 13, 31])
+        self.assertEqual(sorted(int(n) for n in re.findall(r"(?m)^- \*\*[^\[]*\[[a-z]+#([0-9]+)\]", body.split("### Working")[1].split("###")[0])), [7, 13, 31])
         self.assertEqual(self.tick(20)[0], "unchanged")
 
     def test_it_is_refreshed_within_the_hour_although_nothing_changed(self):
         self.tick()
         self.assertEqual(self.tick(50)[0], "unchanged")
         self.assertEqual(self.tick(60), ("updated", 500))
-        self.assertEqual(feedtext.parse_body(self.body())["generated_at"], markers.iso(NOW + timedelta(minutes=60)))
+        self.assertEqual(feedtext.summary_times(self.body())["generated_at"], markers.iso(NOW + timedelta(minutes=60)))
         self.assertEqual(self.tick(70)[0], "unchanged", "the hour counts from the last write")
         self.assertEqual(self.tick(120)[0], "updated")
         self.assertLessEqual(feed.REFRESH, timedelta(hours=1))
@@ -1517,7 +1722,8 @@ class StatusIssue(unittest.TestCase):
         self.assertIn("**Agents: on**", self.body())
         issue["body"] = "nothing like a feed"
         self.assertEqual(self.tick(20)[0], "updated")
-        issue["body"] = issue["body"].replace('"generated_at":"2026-11-27T20:20:00Z"', '"generated_at":"2026-11-27T23:00:00Z"')
+        self.assertIn("generated_at=2026-11-27T20:20:00Z", issue["body"])
+        issue["body"] = issue["body"].replace("generated_at=2026-11-27T20:20:00Z", "generated_at=2026-11-27T23:00:00Z")
         self.assertEqual(self.tick(30)[0], "updated", "a time in the future is not a reason to wait")
 
     def test_only_a_workflows_own_status_issue_counts_open_or_closed(self):
@@ -1540,18 +1746,14 @@ class StatusIssue(unittest.TestCase):
         self.assertEqual(runtime.titled_issue(gh, cfg, "Runs 2026-11", "body")["number"], 500)
         self.assertEqual(len(gh.did("create_issue")), 1)
 
-    def test_a_feed_too_long_for_an_issue_is_cut_and_says_by_how_much(self):
-        f = built(self.gh)
-        entry = f["waiting"][0]
-        f["waiting"] = [dict(entry, issue=n, title="x" * 200) for n in range(400)]
-        cut, body = feed.fit(f)
-        self.assertLessEqual(len(body), feed.STATUS_BODY_LIMIT)
-        self.assertEqual(feedtext.parse_body(body), cut)
-        self.assertEqual(len(cut["waiting"]) + cut["omitted"]["waiting"], 400)
-        self.assertGreater(len(cut["waiting"]), 0)
-        self.assertEqual(cut["counts"], f["counts"])
-        self.assertIn(f"- and {cut['omitted']['waiting']} more, not shown", body)
-        self.assertEqual(feed.fit(built(self.gh))[0]["omitted"]["waiting"], 0, "an ordinary feed is not cut")
+    def test_the_body_of_before_is_replaced_at_once(self):
+        """The whole feed in a JSON block, as every tick wrote it until 2026-12-17."""
+        self.tick()
+        issue = next(i for i in self.gh.control_issues if i["title"] == "Status")
+        issue["body"] = "**Agents: on**\n\n<details>\n\n```json\n{\"schema\":1,\"generated_at\":\"2026-11-27T20:00:00Z\"}\n```\n\n</details>"
+        self.assertIsNone(feedtext.summary_times(issue["body"]))
+        self.assertEqual(self.tick(10)[0], "updated")
+        self.assertNotIn("```json", self.body())
 
     def test_the_github_client_edits_a_body_and_lists_closed_pull_requests(self):
         client, calls = GitHub("t"), []
@@ -1606,7 +1808,9 @@ def hostile_feed():
     # Fixed goals, not this repository's goals.md: the feed's size must not
     # move with the business's objectives (the round trip below is about the
     # hostile strings, and one more objective once pushed it past the cut).
-    with mock.patch.object(feed.goals_mod, "load", lambda path=None: goals.parse(HOSTILE_GOALS)):
+    # The company's rules (company-rules.yml) are the company's own words, each up to 900 characters, not text other
+    # people wrote: left out here, as the issue tests leave them out (tests/test_company_rules.py holds them).
+    with mock.patch.object(feed.goals_mod, "load", lambda path=None: goals.parse(HOSTILE_GOALS)), mock.patch.object(feed._Feed, "rules", lambda self: None):
         return feed.build(fx.cfg(), gh, plan, SCHEDULES, NOW, True, TICK)
 
 
@@ -1643,9 +1847,8 @@ class HostileText(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.feed = hostile_feed()
-        cls.body = feedtext.render_body(cls.feed)
-        cls.lines = cls.body.split("\n")
-        cls.markdown = cls.lines[:cls.lines.index("<details>")]
+        cls.markdown = feedtext.render_markdown(cls.feed).split("\n")
+        cls.summary = feed.status_body(cls.feed).split("\n")
 
     def test_the_hostile_strings_are_really_in_the_feed(self):
         text = json.dumps(self.feed)
@@ -1691,23 +1894,20 @@ class HostileText(unittest.TestCase):
         self.assertRegex(self.markdown[0], r"\A\*\*[0-9]+ need you( \u00b7 [0-9]+ [a-z ]+)+\*\*\Z", "the headline leads, and holds counts and fixed words only")
         for line in self.markdown[1:]:
             self.assertRegex(line, r"\A(|\*\*Agents: on\*\*.*|- .*|### .*|---|The tick rewrites this .*|[A-Z][A-Za-z0-9 ,.-]*\.)\Z")
-        self.assertEqual([self.lines.count(line) for line in ("<details>", "</details>", "```json", "```")], [1, 1, 1, 1])
-        self.assertEqual(self.lines[-1], "</details>")
-        self.assertNotIn("\r", self.body)
+        self.assertNotIn("\r", "\n".join(self.markdown + self.summary))
 
-    def test_the_json_block_holds_no_character_that_could_end_it(self):
-        start, end = self.lines.index("```json"), len(self.lines) - 1 - self.lines[::-1].index("```")
-        block = "\n".join(self.lines[start + 1:end])
-        for char in "`<>&@":
-            self.assertNotIn(char, block, char)
-        self.assertTrue(block.isascii())
-        self.assertNotIn("", [line.strip() for line in self.lines[start + 1:end]], "no blank line inside the block")
-        self.assertEqual(json.loads(block), self.feed)
-        self.assertEqual(self.lines[start - 3:start], ["<details>", "<summary>The feed (JSON, schema 1): what the screens read</summary>", ""])
+    def test_the_issues_summary_holds_them_the_same_way(self):
+        self.assertGreater(sum(line.count("MARK") for line in self.summary), 3)
+        for line in self.summary[:-1]:
+            self.assertNotIn("MARK", outside_code(line))
+            self.assertNotRegex(outside_code(line), r"[@<>$]|evil|Closes|fixes|!\[")
+        self.assertRegex(self.summary[-1], r"\A<!-- agent-status generated_at=[0-9TZ:-]+ stale_after=[0-9TZ:-]+ tick_url=https://[A-Za-z0-9./-]+ -->\Z")
+        forged = feed.status_body(dict(self.feed, generated_at="x --> <b>", tick_url="https://evil.example/a b"))
+        self.assertTrue(forged.endswith("<!-- agent-status generated_at= stale_after=" + self.feed["stale_after"] + " tick_url= -->"))
+        self.assertIsNone(feedtext.summary_times(forged))
 
     def test_no_title_changes_the_document(self):
-        parsed = feedtext.parse_body(self.body)
-        self.assertEqual(parsed, self.feed)
+        parsed = self.feed
         self.assertIs(parsed["enabled"], True)
         self.assertEqual(sorted(parsed), sorted(built(fleet())), "the same keys as any other feed")
         forged = [e for e in parsed["waiting"] if e["issue"] == 10]
@@ -1744,21 +1944,6 @@ class HostileText(unittest.TestCase):
         self.assertIn("my token is [REDACTED_GITHUB_TOKEN] MARK", strings)
         self.assertEqual(feed.clean(" a\n b\t\x1b[0m c ", 100), "a b [0m c")
         self.assertEqual(len(one(self.feed["needs_person"], "app", 13)["title"]), 200)
-
-    def test_a_body_with_two_blocks_or_none_is_refused(self):
-        good = self.body
-        for broken, why in (
-            (good.replace("<details>", "```json\n{\"schema\": 1}\n```\n\n<details>"), "two"),
-            ("no block here", "none"),
-            (good.replace("\n```\n\n</details>", "\n\n</details>"), "not closed"),
-            ("```json\nnot json\n```", "not JSON"),
-            ("```json\n[1]\n```", "not an object"),
-            ("```json\n{\"schema\": \"1\"}\n```", "schema is not a number"),
-            ("```json\n{\"schema\": true}\n```", "schema is not a number"),
-        ):
-            with self.assertRaises(feedtext.FeedError, msg=why):
-                feedtext.parse_body(broken)
-        self.assertEqual(feedtext.parse_body(good.replace("\n", "\r\n")), self.feed, "line endings do not matter")
 
     def test_the_systems_own_words_are_plain_and_anything_else_is_a_code_span(self):
         self.assertEqual(feedtext.own("Fri 27 Nov 2026, 12:00 PST"), "Fri 27 Nov 2026, 12:00 PST")
@@ -1801,15 +1986,14 @@ class Terminal(unittest.TestCase):
 
     def setUp(self):
         self.feed = built(fleet())
-        self.issue = {"number": 9, "title": "Status", "user": {"login": ACTIONS_BOT}, "body": feedtext.render_body(self.feed)}
 
-    def run_cli(self, *argv, issues=None, **patches):
+    def run_cli(self, *argv, feeds=None, **patches):
         out, err = io.StringIO(), io.StringIO()
-        issues = [self.issue] if issues is None else issues
-        with mock.patch.object(status, "state_issues", lambda repo, label: self.asked.append((repo, label)) or issues), \
+        client = fake_tick.keeps(mock.Mock(), *([self.feed] if feeds is None else feeds))
+        self.client = client
+        with mock.patch.object(status, "GhCli", lambda: client), mock.patch.object(status.shutil, "which", lambda name: "/usr/bin/gh"), \
                 mock.patch.object(status.config, "load", lambda **kwargs: fx.cfg()), mock.patch.object(status.runtime, "now", lambda: patches.get("now", NOW)), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.asked = []
             code = status.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
@@ -1817,11 +2001,10 @@ class Terminal(unittest.TestCase):
         code, out, err = self.run_cli("--json")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(json.loads(out), self.feed, "what the tick built is what a reader gets")
-        self.assertEqual(self.asked, [("acme/control", "agent-state")])
+        self.assertEqual(self.client.repo.call_args.args, ("acme", "control"))
 
     def test_the_hostile_feed_round_trips_too(self):
-        hostile, body = feed.fit(hostile_feed())    # (cut to the issue's size, with `omitted` saying how much)
-        self.issue["body"] = body
+        hostile = self.feed = hostile_feed()
         code, out, _ = self.run_cli("--json")
         self.assertEqual((code, json.loads(out)), (0, hostile))
         self.assertTrue(out.isascii())
@@ -1855,8 +2038,8 @@ class Terminal(unittest.TestCase):
         ):
             self.assertIn(expected, lines)
         self.assertNotIn("STALE", out)
-        # The same items under the same lanes, with the same words, as in the Status issue.
-        issue = self.issue["body"].split("<details>")[0]
+        # The same items under the same lanes, with the same words, as in Markdown.
+        issue = feedtext.render_markdown(self.feed)
         for title, count in (("Needs you", 3), ("Proposed", 0), ("Working", 4), ("Waiting", 1), ("Done", 6)):
             here = [line for line in out.split(f"\n{title.upper()}\n", 1)[1].split("\n\n", 1)[0].split("\n") if line.startswith("  [")]
             there = [line for line in issue.split(f"### {title}\n", 1)[1].split("\n###", 1)[0].split("\n") if line.startswith("- **")]
@@ -1867,8 +2050,9 @@ class Terminal(unittest.TestCase):
 
     def test_a_feed_from_before_the_lanes_still_reads(self):
         added = {"headline", "lanes", "proposed", "ignored", "lane", "phrase", "account", "turns", "minutes", "reviewers", "gate_model", "last_words", "tickets", "driver",
-                 "origin", "repos", "decisions", "goals", "records", "for_lead", "for_words", "for_keeper", "size_check", "engine", "ready_held", "omitted_lanes",
-                 "flow", "flow_step"}
+                 "origin", "repos", "decisions", "goals", "records", "standing", "rules", "for_lead", "for_words", "for_general", "for_facts", "for_keeper", "size_check", "engine", "ready_held", "omitted_lanes",
+                 "flow", "flow_step", "report_work", "owner_list", "proposed_refs", "proposed_more", "unfiled_tickets", "questions_whole", "lead_backlog", "tracker_lanes",
+                 "owner_answers", "answers_unmoved", "idle_ghosts", "site_repos", "ended_findings", "cuts"}
         old = {key: value for key, value in self.feed.items() if key not in added}
         for part in ("working", "waiting", "needs_person", "schedules"):
             old[part] = [{key: value for key, value in entry.items() if key not in added - {"account"}} for entry in self.feed[part]]
@@ -1877,7 +2061,7 @@ class Terminal(unittest.TestCase):
         old["accounts"] = [{key: value for key, value in entry.items() if key in ("number", "state", "until")} for entry in self.feed["accounts"]]
         self.assertEqual(sorted(old), ["accounts", "business", "control_repo", "counts", "enabled", "generated_at", "needs_person", "omitted", "recent", "schedules", "schema",
                                        "stale_after", "tick_url", "timezone", "waiting", "warnings", "working"], "the feed as it was first merged")
-        self.issue["body"] = feedtext.render_body(old)
+        self.feed = old
         code, out, err = self.run_cli()
         self.assertEqual((code, err), (0, ""))
         lines = out.split("\n")
@@ -1892,22 +2076,23 @@ class Terminal(unittest.TestCase):
         waiting = out.split("WAITING\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual((waiting.count("  ["), "app#10" in waiting), (2, True), "each entry under the lane of its list")
         self.assertEqual(json.loads(self.run_cli("--json")[1]), old)
-        self.assertIn("**Agents: on**", self.issue["body"].split("\n")[0])
+        self.assertIn("**Agents: on**", feedtext.render_markdown(old).split("\n")[0])
 
     def test_every_section_says_so_when_it_is_empty(self):
         gh = FakeGitHub()
         gh.add_repo(CONTROL)
         empty = feed.build(fx.cfg(), gh, planner.build_plan(fx.cfg(), gh, NOW, 0, [], facts=feed.collect), [], NOW, True)
-        self.issue["body"] = feedtext.render_body(empty)
+        self.feed = empty
+        body = feedtext.render_markdown(empty).split("\n")
         _, out, _ = self.run_cli()
         sentences = ["Nothing needs you.", "Nothing is proposed.", "No agent is running and no pull request is on its way.", "Nothing is waiting.", "Nothing finished in the last 7 days.",
                      "No schedules.", "No Claude account is configured."]
         for sentence in sentences:
             self.assertIn("  " + sentence, out.split("\n"))
-            self.assertIn(sentence, self.issue["body"].split("\n"))
+            self.assertIn(sentence, body)
         self.assertIn("Today: 0 started, 0 merged, 0 stuck, 0 blocked, 0 rejected", out)
         self.assertEqual(out.split("\n")[0], "Nothing needs you \u00b7 0 working \u00b7 0 waiting \u00b7 0 merged today")
-        self.assertEqual(self.issue["body"].split("\n")[0], "**Nothing needs you \u00b7 0 working \u00b7 0 waiting \u00b7 0 merged today**")
+        self.assertEqual(body[0], "**Nothing needs you \u00b7 0 working \u00b7 0 waiting \u00b7 0 merged today**")
 
     def test_a_feed_past_its_time_is_called_stale(self):
         _, fresh, _ = self.run_cli(now=NOW + timedelta(minutes=89))
@@ -1918,58 +2103,59 @@ class Terminal(unittest.TestCase):
         self.assertLessEqual(max(len(line) for line in late.split("\n")), 80)
 
     def test_it_says_plainly_when_there_is_nothing_to_read(self):
-        code, out, err = self.run_cli(issues=[])
+        code, out, err = self.run_cli(feeds=[])
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("has no Status issue yet", err)
-        self.issue["user"] = {"login": "mallory"}
-        self.assertEqual(self.run_cli()[0], 1, "an issue someone else opened is not the status")
-        self.issue["user"], self.issue["body"] = {"login": ACTIONS_BOT}, "edited by hand"
-        code, _, err = self.run_cli()
+        self.assertIn("acme/control has no tick yet", err)
+        code, _, err = self.run_cli(feeds=[None, None])
         self.assertEqual(code, 1)
-        self.assertIn("holds no feed: the body must hold exactly one ```json block", err)
+        self.assertIn("none of the newest 2 ticks kept its status feed", err)
 
     def test_a_newer_schema_is_said_and_json_still_prints_it(self):
         newer = dict(self.feed, schema=2)
-        self.issue["body"] = feedtext.render_body(newer)
+        self.feed = newer
         code, out, err = self.run_cli()
         self.assertEqual(code, 0)
         self.assertIn("this feed is schema 2; this script was written for schema 1", err)
         self.assertEqual(json.loads(self.run_cli("--json")[1]), newer)
 
     def test_it_reads_through_gh_when_gh_is_there(self):
-        pages = json.dumps([{"number": 1, "title": "Runs 2026-11"}]) + "\n" + json.dumps([self.issue])
-        done = subprocess.CompletedProcess([], 0, stdout=pages, stderr="")
-        with mock.patch.object(status.shutil, "which", lambda name: "/usr/bin/gh"), mock.patch.object(status.subprocess, "run", return_value=done) as run, \
-                mock.patch.dict(os.environ, {"GH_TOKEN": ""}):
-            self.assertEqual(status.read_feed("acme/control", "agent-state"), self.feed)
-        self.assertEqual(run.call_args.args[0], ["gh", "api", "--paginate", "repos/acme/control/issues?labels=agent-state&state=all&per_page=100"])
-        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 404: Not Found")
-        with mock.patch.object(status.shutil, "which", lambda name: "/usr/bin/gh"), mock.patch.object(status.subprocess, "run", return_value=failed):
-            with self.assertRaisesRegex(status.ReadError, "could not read acme/control: HTTP 404"):
-                status.read_feed("acme/control", "agent-state")
-
-    def test_without_gh_it_reads_with_the_token_and_needs_nothing_else(self):
+        """No Status issue is read: the newest tick that checks out and kept a feed."""
+        run = fake_tick.run(700)
+        answers = {
+            "repos/acme/control": {"default_branch": "main"},
+            "repos/acme/control/actions/workflows/tick.yml/runs?per_page=100": {"workflow_runs": [fake_tick.run(701, "2026-12-01T01:00:00Z", head_branch="mallory"), run]},
+            "repos/acme/control/actions/runs/700/artifacts?name=sessions-input&per_page=10": {"artifacts": [{"id": 9, "name": "sessions-input"}]},
+        }
         asked = []
 
-        class Reader:
-            def __init__(self, token, api="x"):
-                asked.append(token)
+        def gh(argv, **kwargs):
+            asked.append(argv)
+            if argv[2] == "repos/acme/control/actions/artifacts/9/zip":
+                return subprocess.CompletedProcess(argv, 0, stdout=fake_tick.zipped({"schema": 1, "run_id": 700, "plan": {}, "feed": self.feed}), stderr=b"")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(answers[argv[2]]).encode(), stderr=b"")
+        with mock.patch.object(status.shutil, "which", lambda name: "/usr/bin/gh"), mock.patch.object(status.subprocess, "run", gh), \
+                mock.patch.dict(os.environ, {"GH_TOKEN": ""}):
+            self.assertEqual(status.read_feed("acme/control"), self.feed)
+        self.assertEqual({tuple(argv[:2]) for argv in asked}, {("gh", "api")})
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"HTTP 404: Not Found")
+        with mock.patch.object(status.shutil, "which", lambda name: "/usr/bin/gh"), mock.patch.object(status.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(status.ReadError, "could not read repos/acme/control: HTTP 404"):
+                status.read_feed("acme/control")
 
-            def issues(self, owner, name, labels=None, state="open", since=None):
-                asked.append((owner, name, labels, state))
-                return [self_issue]
-
-        self_issue = self.issue
-        with mock.patch.object(status.shutil, "which", lambda name: None), mock.patch.object(status, "GitHub", Reader), mock.patch.dict(os.environ, {"GH_TOKEN": "t0ken"}):
-            self.assertEqual(status.read_feed("acme/control", "agent-state"), self.feed)
-        self.assertEqual(asked, ["t0ken", ("acme", "control", "agent-state", "all")])
+    def test_without_gh_it_reads_with_the_token_and_needs_nothing_else(self):
+        tokens = []
+        client = fake_tick.keeps(mock.Mock(), self.feed)
+        with mock.patch.object(status.shutil, "which", lambda name: None), mock.patch.object(status, "GitHub", lambda token, api="x": tokens.append(token) or client), \
+                mock.patch.dict(os.environ, {"GH_TOKEN": "t0ken"}):
+            self.assertEqual(status.read_feed("acme/control"), self.feed)
+        self.assertEqual(tokens, ["t0ken"])
         with mock.patch.object(status.shutil, "which", lambda name: None), mock.patch.dict(os.environ, {"GH_TOKEN": ""}):
             with self.assertRaisesRegex(status.ReadError, "`gh` is not installed and GH_TOKEN is not set"):
-                status.read_feed("acme/control", "agent-state")
+                status.read_feed("acme/control")
 
     def test_the_repository_can_be_named(self):
         self.assertEqual(self.run_cli("--json", "--repo", "other/place")[0], 0)
-        self.assertEqual(self.asked, [("other/place", "agent-state")])
+        self.assertEqual(self.client.repo.call_args.args, ("other", "place"))
         self.assertEqual(self.run_cli("--repo", "not a repo")[0], 1)
 
 
@@ -2006,12 +2192,11 @@ class TickStep(unittest.TestCase):
 
     def test_it_leaves_the_feed_it_built_in_a_file_for_the_mirror(self):
         """The mirror step posts this file. It is the document this process
-        built, the one the issue gets: nothing is read back from the issue,
-        whose body anyone who can edit issues here can change."""
+        built, whole, the one the issue is a summary of: nothing is read back
+        from the issue, whose body anyone who can edit issues here can change."""
         code, out = self.kept()
         self.assertEqual(code, 0)
-        written = feedtext.parse_body(self.gh.did("create_issue")[0][3])
-        self.assertEqual(self.file_document(), written, "the same document as the issue's")
+        self.assertEqual(self.gh.did("create_issue")[0][3], feed.status_body(self.file_document()), "the issue's summary is this document's")
         self.assertEqual(self.file_document()["schema"], feed.SCHEMA)
         self.assertEqual(os.stat(self.file).st_mode & 0o777, 0o600, "titles of private repositories: this user only")
         with open(self.file, "rb") as handle:
@@ -2041,8 +2226,8 @@ class TickStep(unittest.TestCase):
         self.assertEqual({key for key in second if second[key] != first[key]} - set(feed.VOLATILE), set())
 
     def test_the_file_does_not_wait_for_the_issue_and_an_old_one_never_survives(self):
-        # GitHub does not take the issue: the mirror still has this tick's feed.
-        self.gh.fail["create_issue"] = GitHubError(500, "POST", "x", "down")
+        # GitHub does not take the issue (down, or a body it finds too long): the mirror still has this tick's feed.
+        self.gh.fail["create_issue"] = GitHubError(422, "POST", "x", "Validation Failed: body is too long (maximum is 65536 characters)")
         code, out = self.kept()
         self.assertEqual(code, 0)
         self.assertIn("::warning::the Status issue was not updated", out)
@@ -2056,6 +2241,42 @@ class TickStep(unittest.TestCase):
             handle.write('{"schema":1,"planted":true}')
         self.assertEqual(self.kept({"GITHUB_REPOSITORY": "someone/else"})[0], 0)
         self.assertFalse(os.path.exists(self.file), "in another repository nothing is kept either")
+
+    def test_the_feed_reads_with_the_plans_token_and_answers_and_writes_with_its_own(self):
+        """2026-12-14: the Status step read with the workflow's own token, 24 to 148 calls a tick of
+        the 5,000 an hour every job here shares; at 19:53Z it was 0 and the tick's Act could start no
+        ghost. With READ_TOKEN the feed is built with the read-only token Plan read with, carrying this
+        run's Plan's kept answers (their ETags are that token's), and the issue is still written with
+        the workflow's own token."""
+        from agentlib import kept as kept_mod
+        reader = fx.FakeGitHub()
+        clients = {"CONTROL_TOKEN": self.gh, "READ_TOKEN": reader}
+        built = []
+        real_build = status.feed.build
+
+        def build(cfg, gh, *args, **kwargs):
+            built.append(gh)
+            return real_build(cfg, self.gh, *args, **kwargs)
+        mine = kept_mod.Kept(fx.cfg().org, fx.cfg().control_repo, fx.cfg().label("state"), ACTIONS_BOT)
+        for run, used in ((TICK, True), (TICK - 1, False)):
+            with open(os.path.join(self.dir.name, status.PLAN_KEPT), "w", encoding="utf-8") as handle:
+                json.dump(mine.dump(run), handle)
+            built.clear()
+            reader.kept = None
+            out = io.StringIO()
+            variables = {"GITHUB_REPOSITORY": "acme/control", "AGENTS_ENABLED": "true", "GITHUB_RUN_ID": str(TICK), "CONTROL_TOKEN": "t",
+                         "READ_TOKEN": "r", "GITHUB_STEP_SUMMARY": "", "GITHUB_SERVER_URL": ""}
+            with mock.patch.dict(os.environ, variables), mock.patch.object(status.config, "load", lambda **kwargs: fx.cfg()), \
+                    mock.patch.object(status.runtime, "github_from_env", lambda name: clients[name]), \
+                    mock.patch.object(status.feed, "build", side_effect=build), \
+                    mock.patch.object(status.runtime, "now", lambda: NOW), contextlib.redirect_stdout(out):
+                self.assertEqual(status.main(["--update", self.plan]), 0)
+            self.assertEqual(built, [reader], "the feed's reads: the App's read-only token")
+            self.assertTrue(self.gh.did("create_issue") or self.gh.did("edit_issue"), "the issue: the workflow's own token")
+            self.assertEqual(isinstance(reader.kept, kept_mod.Kept), used, "only this run's own Plan's answers")
+        # Without READ_TOKEN (no App): the workflow's own token, as before.
+        self.update()
+        self.assertEqual(self.asked, ["CONTROL_TOKEN"])
 
     def test_a_file_that_cannot_be_written_is_a_warning_and_the_issue_is_still_updated(self):
         self.file = os.path.join(self.dir.name, "no-such-directory", "feed.json")
@@ -2079,10 +2300,13 @@ class TickStep(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Status issue #500: created.", out)
         self.assertEqual(self.asked, ["CONTROL_TOKEN"])
-        written = feedtext.parse_body(self.gh.did("create_issue")[0][3])
-        self.assertEqual((written["enabled"], written["tick_url"], written["generated_at"]), (True, f"{SERVER}/acme/control/actions/runs/{TICK}", markers.iso(NOW)))
-        self.assertEqual(len(written["schedules"]), len(os.listdir(os.path.join(config.repo_root(), "schedules"))), "the schedules of this repository")
+        body = self.gh.did("create_issue")[0][3]
+        written = feedtext.summary_times(body)
+        self.assertEqual((written["tick_url"], written["generated_at"]), (f"{SERVER}/acme/control/actions/runs/{TICK}", markers.iso(NOW)))
+        self.assertIn("**Agents: on**", body)
         self.assertIn("Status issue #500: unchanged.", self.update()[1])
+        self.kept()
+        self.assertEqual(len(self.file_document()["schedules"]), len(os.listdir(os.path.join(config.repo_root(), "schedules"))), "the schedules of this repository")
 
     def test_the_feed_says_what_started_the_tick(self):
         """`driver`: from the run's own context. `heartbeat` only for a
@@ -2152,19 +2376,38 @@ class TickStep(unittest.TestCase):
         # of its requests (tests/test_workflows.py holds those).
         # And last, the tick's hand-over to the session store's run (docs/sessions.md, "The session store's run").
         broker_only = ("Mirror the status feed into the lab", "Tell the lead what became of its requests", "Tell the trackers what the ghosts did",
-                       "Keep what the session store needs", "Upload what the session store needs", "Start the session store's run")
+                       "Write the ledgers to the lab", "Move the ledgers the configuration names", "Keep what the session store needs", "Upload what the session store needs", "Start the session store's run",
+                       # The incremental Plan's answers, to the lab (scripts/plan_answers.py keep).
+                       "Keep the answers in the lab",
+                       # A repository's tickets, once, when it moves to the lab's forge (scripts/reopen.py).
+                       "Open the tickets of a repository that moved")
         # Before it, after Act, with the broker only: the step that sends the items for the tracker.
         before = names[at - 2] if names[at - 1] == "File the tracker items" else names[at - 1]
-        self.assertEqual((before, [name for name in names[at + 1:] if name not in broker_only]), ("Act", ["Remove the plan and the feed"]))
+        # After it with the same token, in both forms: the tick's line in the GitHub spend ledger (scripts/github_spend.py), a measurement.
+        self.assertEqual((before, [name for name in names[at + 1:] if name not in broker_only]),
+                         ("Act", ["Write down what this run spent of GitHub's allowances", "Remove the plan and the feed", "Say that the session store is away"]))
         step = steps[at + 1]
-        self.assertEqual(re.findall(r"(?m)^          ([A-Z_]+): (.*)$", step), [("CONTROL_TOKEN", "${{ github.token }}"), ("TICK_BY", "${{ inputs.by }}")],
-                         "the token the run ledger is written with, the word that says who started the tick, and nothing else")
+        self.assertEqual(re.findall(r"(?m)^          ([A-Z_]+): (.*)$", step), [("CONTROL_TOKEN", "${{ github.token }}"),
+                                                                              ("READ_TOKEN", "${{ steps.read-token.outputs.token }}"),
+                                                                              ("TICK_BY", "${{ inputs.by }}"),
+                                                                              ("AGENT_BROKER_URL", "${{ vars.AGENT_BROKER_URL }}"),
+                                                                              ("AGENT_LEDGER_PATIENCE", "40"),
+                                                                              ("AGENT_FORGE_WEB", "${{ vars.AGENT_FORGE_WEB }}")],
+                         "the token the run ledger is written with, the read-only token Plan read with (its reads only: "
+                         "2026-12-14 the workflow's own token ran out and no ghost could start), the word that says who "
+                         "started the tick, the broker's address for a repository on the lab's forge and its ledger lines, the forge's web "
+                         "address for links to a moved repository's tickets (agentlib/ticketlinks.py), and nothing else")
+        # That token is the read-only one (tests/test_workflows.py holds its mint to read permissions).
+        self.assertNotIn("write", text.split("id: read-token")[1].split("- name:")[0])
         self.assertIn('        run: python3 scripts/status.py --update "$RUNNER_TEMP/plan.json" --feed-out "$RUNNER_TEMP/feed.json" --ledgers "$RUNNER_TEMP/ledgers.json"\n', step)
         # The feed's file is beside the plan, and goes with it, whatever happened in between.
-        self.assertTrue(steps[-1].startswith('Remove the plan and the feed\n        if: always()\n        run: rm -f "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json"'))
-        self.assertIn("        if: (!cancelled()) && steps.plan.outcome == 'success'\n", step, "after a failed Act too; never without a plan")
-        for banned in ("secrets", "WRITE_TOKEN", "read-token", "write-token", "create-github-app-token", "uses:"):
+        self.assertTrue(as_a_tick("\n      - name: " + steps[-2]).startswith('\n      - name: Remove the plan and the feed\n        if: always()\n        run: rm -f "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json"'))
+        # In the broker's form it waits for the yes too: only the tick that counts writes the Status issue (docs/security.md, "Whose tick counts").
+        counts = " && steps.turn.outputs.turn == 'yes'" if "\n        id: turn\n" in text else ""
+        self.assertIn(f"        if: (!cancelled()) && steps.plan.outcome == 'success'{counts}\n", step, "after a failed Act too; never without a plan")
+        for banned in ("secrets", "WRITE_TOKEN", "write-token", "create-github-app-token", "uses:"):
             self.assertNotIn(banned, step)
+        self.assertEqual(step.count("read-token"), 1, "only READ_TOKEN, for the feed's reads")
         # What the job may do is what it could do before.
         # (The broker form's identity token and the lead's jobs' writes are
         # held in test_workflows.py.)

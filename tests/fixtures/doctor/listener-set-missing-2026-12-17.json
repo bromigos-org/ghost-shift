@@ -1,0 +1,15 @@
+{
+  "note": "The broker's /v1/observe answer (broker/broker.py, POST /v1/observe: results by query name, each {status, series: [{labels, value}]}) for the query listener_crashloop, rebuilt from the 2026-12-17 incident as the ticket records it: ARC 0.14.2 made lab-infra-amd64-kata-trial-5jj92 and -z7q9z in the same second, kept -5jj92, and the AutoscalingListener named -z7q9z; its pod failed on 'could not patch ephemeral runner set ... not found'. The set names, pool and namespace are the incident's; the listener's hash and the counts are made up (the lab did not answer this query then). Not a capture of the live broker.",
+  "schema": 1,
+  "taken_at": "2026-12-17T21:20:00Z",
+  "results": {
+    "listener_crashloop": {
+      "status": "ok",
+      "series": [
+        {"labels": {"pool": "lab-infra-amd64-kata-trial", "listener": "lab-infra-amd64-kata-trial-7d4b9c8f-listener", "set": "lab-infra-amd64-kata-trial-z7q9z", "namespace": "arc-runners-kata-trial", "what": "set_missing"}, "value": 1},
+        {"labels": {"pool": "lab-infra-amd64-kata-trial", "listener": "lab-infra-amd64-kata-trial-7d4b9c8f-listener", "set": "lab-infra-amd64-kata-trial-z7q9z", "namespace": "arc-runners-kata-trial", "what": "restarts_10m"}, "value": 96},
+        {"labels": {"pool": "lab-infra-amd64-kata-trial", "listener": "lab-infra-amd64-kata-trial-7d4b9c8f-listener", "set": "lab-infra-amd64-kata-trial-z7q9z", "namespace": "arc-runners-kata-trial", "what": "log_not_found"}, "value": 96}
+      ]
+    }
+  }
+}

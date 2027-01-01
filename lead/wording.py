@@ -30,6 +30,8 @@ import threading
 import time
 from datetime import datetime
 
+import passtime  # beside this file, here and in the image
+
 POLL_SECONDS = 300.0
 RESEND_SECONDS = 3600.0           # listed again this long after a send: the line never arrived, or was refused
 MAX_SENDS = 3                     # lines sent for one item, in all
@@ -102,7 +104,7 @@ class Wording:
         tag = secrets.token_hex(8)
         data = json.dumps({k: entry.get(k) for k in FIELDS}, ensure_ascii=True)
         user = self.h["block"]("ITEM", data, tag) + "\nNow answer with the one JSON object.\n"
-        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.prompt, user)
+        answer = self.lead.gateway.chat(self.lead.settings.local_model, self.prompt, user, seconds=passtime.lab_seconds(self.lead.settings))
         line = parse_line(answer, strict_object, text_ok) if answer is not None else None
         if line is None:
             answer = self.lead.gateway.respond(self.prompt, user)

@@ -2,12 +2,19 @@
 (agentlib/projects.py), its rules, the keeper's rota, and this business's own
 file (when it has one) against its schedules."""
 
+import ast
+import contextlib
 import os
 import sys
+import tempfile
 import unittest
-from fake_github import own_business, own_policy  # noqa: F401  (this repository's files, for what any business's hold)
+from unittest import mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+from fake_github import BUSINESS, own_business, own_policy, unmoved  # noqa: F401  (this repository's files, for what any business's hold)
+
+SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+sys.path.insert(0, SCRIPTS)
+OWN = os.path.join(os.path.dirname(SCRIPTS), "projects.yml")        # the file itself: without a path the tests read it as if nothing had moved (tests/fake_github.py)
 
 from agentlib import config, projects, schedules  # noqa: E402
 
@@ -235,8 +242,160 @@ class ThisBusiness(unittest.TestCase):
                 self.assertIsNone(reason, f"{project.name} is kept but excluded: {reason}")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class Home(unittest.TestCase):
+    """projects.yml `home`: where a repository's code and pull requests live."""
+    BASE = "projects:\n  app:\n    status: paused\n    about: \"An app for testing.\"\n    visibility: private\n"
+
+    def test_github_unless_it_says_forge(self):
+        for extra, home in (("", "github"), ("    home: github\n", "github"), ("    home: forge\n", "forge")):
+            registry = projects.parse(self.BASE + extra)
+            self.assertEqual((registry.get("app").home, projects.home(registry, "app"), projects.home(registry, "APP")), (home,) * 3)
+        for bad in ("Forge", "both", "true", "[github, forge]", '""'):
+            with self.assertRaises(projects.ProjectsError, msg=bad):
+                projects.parse(self.BASE + f"    home: {bad}\n")
+
+    def test_nothing_to_bring_over_from_github(self):
+        moved = self.BASE + "    home: forge\n"
+        self.assertIsNone(projects.parse(moved).get("app").left_on_github, "not said: every open ticket moves")
+        for said, found in (("[]", ()), ("[1]", (1,)), ("[41, 7, 9]", (7, 9, 41))):
+            self.assertEqual(projects.parse(moved + f"    left_on_github: {said}\n").get("app").left_on_github, found)
+        for bad in ("1", "true", '""', "none", '["1"]', "[true]", "[0]", "[-1]", "[100001]", "[1, 1]", "[1, 2, 3, 4]"):
+            with self.assertRaisesRegex(projects.ProjectsError, "left_on_github", msg=bad):
+                projects.parse(moved + f"    left_on_github: {bad}\n")
+        for home in ("", "    home: github\n"):
+            with self.assertRaisesRegex(projects.ProjectsError, "goes with `home: forge`"):
+                projects.parse(self.BASE + home + "    left_on_github: []\n")
+
+    def test_an_unlisted_name_is_not_known_once_anything_has_moved(self):
+        for said, number in (("", 0), ("    github_id: 41\n", 41)):
+            self.assertEqual(projects.parse(self.BASE + said).get("app").github_id, number)
+        for bad in ("0", "-4", "true", "\"41\"", "4.0"):
+            with self.assertRaises(projects.ProjectsError):
+                projects.parse(self.BASE + f"    github_id: {bad}\n")
+        with self.assertRaisesRegex(projects.ProjectsError, "the same `github_id`"):
+            projects.parse(self.BASE + "    github_id: 41\n  lab:\n    status: paused\n    about: \"Another app for testing.\"\n    visibility: private\n    github_id: 41\n")
+        moved = "  lab:\n    status: paused\n    about: \"Another app for testing.\"\n    visibility: private\n    home: forge\n"
+        self.assertEqual(projects.home(projects.parse(self.BASE), "lab"), "github", "nothing moved: as before")
+        registry = projects.parse(self.BASE + moved)
+        self.assertEqual((projects.home(registry, "app"), projects.home(registry, "lab")), ("github", "forge"))
+        self.assertIsNone(projects.home(registry, "lab-renamed"), "it could be the one that moved")
+
+    def test_a_file_that_does_not_load_is_not_github(self):
+        self.assertIsNone(projects.home(None, "app"), "not known: the caller holds that repository's work")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "projects.yml")
+            self.assertEqual(projects.home(projects.load_homes(path), "app"), "github", "a business with no projects.yml never moved one")
+            os.symlink(os.path.join(folder, "nowhere.yml"), path)
+            for broken in (path, os.path.join(folder, "no-such-folder", "projects.yml")):
+                with self.assertRaises(projects.ProjectsError):
+                    projects.load_homes(broken)
+            os.remove(path)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self.BASE + "    hoem: forge\n")
+            with self.assertRaises(projects.ProjectsError):
+                projects.load_homes(path)
+            for error in (PermissionError(13, "no"), OSError(5, "io")):
+                for call in ("os.lstat", "builtins.open"):
+                    with mock.patch(call, side_effect=error), self.assertRaises(projects.ProjectsError):
+                        projects.load_homes(path)
+
+
+class Moving(unittest.TestCase):
+    """A repository gets `home: forge` here once everything that works on it asks where it lives. One reader that
+    doesn't would go on with the copy at GitHub, or be refused by agentlib/moved.py. READERS names each by the
+    functions its clients are made in, and what they ask agentlib/homes.py (each reader's own tests show what it
+    does with the answer; tests/test_client_makers.py finds a client made anywhere else)."""
+    READERS = {
+        "the planner": ("plan.py", ("main",), ("by_home",)),
+        "Act": ("act.py", ("main",), ("by_home",)),
+        "Status": ("status.py", ("update",), ("by_home",)),
+        "a work run": ("work.py", ("prepare", "reads", "verify", "finish", "kept"), ("by_pass",)),
+        "a review run": ("review.py", ("fetch", "report"), ("by_pass",)),
+        "a scheduled run": ("schedule.py", ("prepare", "plan_tickets", "filer"), ("by_pass",)),
+        "the shift doctor": ("doctor.py", ("Collector",), ("code_side", "engine_side")),
+    }
+    # {repository: {reader: the pull request that brings it}}: what may still be missing for that one alone.
+    # The day a reader is here its entry goes (`test_an_exception_ends`).
+    EXCEPTIONS: dict = {}
+
+    @staticmethod
+    def asks(text: str, where, how) -> bool:
+        """Does each function (or class) named in `where` call each of agentlib/homes.py's `how`?"""
+        found = {name: set() for name in where}
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in found:
+                found[node.name] |= {c.func.attr for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and getattr(c.func.value, "id", "") == "homes"}
+        return all(set(how) <= asked for asked in found.values())
+
+    def missing(self) -> set:
+        """The readers that don't ask yet."""
+        out = set()
+        for reader, (name, where, how) in self.READERS.items():
+            with open(os.path.join(SCRIPTS, name), encoding="utf-8") as handle:
+                if not self.asks(handle.read(), where, how):
+                    out.add(reader)
+        return out
+
+    def refused(self, moved, missing) -> dict:
+        """{a moved repository: the readers it still waits for}."""
+        left = {name: sorted(missing - set(self.EXCEPTIONS.get(name, {}))) for name in moved}
+        return {name: readers for name, readers in left.items() if readers}
+
+    def test_nothing_has_moved_before_every_reader_asks_where_it_lives(self):
+        self.assertEqual(self.refused([p.name for p in projects.load_homes(OWN).projects if p.home != "github"], self.missing()), {},
+                         "these would still be read at GitHub, or not at all")
+
+    def test_the_other_tests_read_a_list_where_nothing_has_moved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "projects.yml"), "w", encoding="utf-8") as handle:
+                handle.write(Home.BASE + "    home: forge\n")
+            with mock.patch.object(projects, "repo_root", return_value=folder):
+                self.assertEqual([projects.home(projects.load_homes(), name) for name in ("app", "made-up")], ["github", "github"])
+                own = projects.load_homes(os.path.join(folder, "projects.yml"))
+                self.assertEqual([projects.home(own, name) for name in ("app", "made-up")], ["forge", None], "the file by its path is read as it is")
+        self.assertEqual([p.name for p in unmoved(own).projects], ["app"])
+
+    def test_a_business_file_is_held_to_where_its_own_control_repository_lives(self):
+        text = BUSINESS.replace("control_repo: control", "control_repo: {}") + "ledger_sources:\n  reviews: store\n"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(projects, "repo_root", return_value=folder):
+            for home, taken in (("forge", True), ("github", False)):
+                with open(os.path.join(folder, "projects.yml"), "w", encoding="utf-8") as handle:
+                    handle.write(Home.BASE + f"    home: {home}\n")
+                with self.subTest(home=home), contextlib.nullcontext() if taken else self.assertRaisesRegex(config.ConfigError, "can't be store yet"):
+                    self.assertEqual(config.parse(text.format("app")).ledger_sources, {"reviews": "store"})
+                with self.subTest(home=home, control="made up"), self.assertRaisesRegex(config.ConfigError, "can't be store yet"):
+                    config.parse(text.format("control"))
+                self.assertEqual(projects.home(projects.load_homes(), "app"), "github", "and afterwards nothing has moved again")
+
+    def test_the_other_tests_read_settings_where_no_ledger_has_moved(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(config, "repo_root", return_value=folder):
+            own = os.path.join(folder, "business.yml")
+            with open(own, "w", encoding="utf-8") as handle:
+                handle.write(BUSINESS + "ledger_sources:\n  runs: store\n")
+            for_tests = own_business()
+            self.assertEqual((for_tests.ledger_sources, config.load(own).ledger_sources), ({}, {"runs": "store"}))
+            self.assertEqual(for_tests.org, "acme", "and the rest is the file's")
+
+    def test_an_exception_ends(self):
+        self.assertEqual([f"{reader} asks now (#{number}): take its exception for {name} out"
+                          for name, readers in self.EXCEPTIONS.items() for reader, number in readers.items() if reader not in self.missing()], [])
+
+    def test_an_exception_is_for_one_repository_and_one_reader(self):
+        late = {"the shift doctor"}
+        with mock.patch.object(Moving, "EXCEPTIONS", {"sandbox-work": {"the shift doctor": 1}}):
+            self.assertEqual(self.refused(["sandbox-work"], late), {})
+            self.assertEqual(self.refused(["sandbox-control", "agents"], late), {"sandbox-control": sorted(late), "agents": sorted(late)})
+            for reader in set(self.READERS) - late:
+                self.assertEqual(self.refused(["sandbox-work"], {reader}), {"sandbox-work": [reader]}, "no exception for any other")
+            with mock.patch.object(Moving, "missing", return_value=set()), self.assertRaisesRegex(AssertionError, "take its exception for sandbox-work out"):
+                self.test_an_exception_ends()
+        self.assertEqual(self.refused(["sandbox-work"], late), {"sandbox-work": sorted(late)}, "without an exception it waits too")
+
+    def test_one_place_that_does_not_ask_is_a_reader_that_does_not(self):
+        two = "def a():\n    gh = homes.by_pass(client(), cfg)\ndef b():\n    gh = {}\n"
+        self.assertTrue(self.asks(two.format("other(homes.by_pass(client(), cfg))"), ("a", "b"), ("by_pass",)))
+        for text in (two.format("client()"), two.format("homes.by_home(client(), cfg)"), "def a():\n    gh = homes.by_pass(client(), cfg)\n"):
+            self.assertFalse(self.asks(text, ("a", "b"), ("by_pass",)), text)
 
 
 class TestCommand(unittest.TestCase):
@@ -270,3 +429,7 @@ class QaProfiles(unittest.TestCase):
                          text.replace('    qa_profile: board\n', '')):
             with self.assertRaises(projects.ProjectsError):
                 projects.parse(bad_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,16 +11,22 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
 import fake_github as fx  # (puts scripts/ on the path)
 from agentlib import pagefile, planner, schedules
 
+# Its tests that build a plan, the only ones tests/test_batched_reads.py runs again with batched reads
+# (fake_github.py: one that builds a plan and is not named here fails).
+BATCHED_READS_ONLY = (
+    "Anchor",
+)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import schedule as schedule_script  # noqa: E402
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 ANSWER = """Read the digests of the agent summary and the shift doctor.
 
@@ -44,11 +50,11 @@ PAGE = {
     "schema": 1, "title": "Overnight", "about": "What needs you, what is going on, what was done, each morning",
     "topics": ["overnight", "morning"], "pinned": True, "time_zone": "America/Los_Angeles", "layout": "grid",
     "widgets": [
-        {"id": "needs-you", "kind": "list", "title": "Needs you", "hint": "What only a person can decide",
+        {"id": "needs-you", "kind": "list", "title": "Needs you", "hint": "What only a person can decide. Empty when nothing waits on a person.",
          "source": {"name": "store.work", "params": {"days": 1}}, "map": {"select": "needs_you", "title": "title", "detail": "plain", "link": "open"}},
-        {"id": "merged-by-project", "kind": "bars", "title": "Merged this week, by project", "hint": "Pull requests merged in 7 days",
+        {"id": "merged-by-project", "kind": "bars", "title": "Merged this week, by project", "hint": "Pull requests merged in 7 days. Empty when nothing merged this week.",
          "source": {"name": "store.prs", "params": {"days": 7}}, "map": {"select": "by_repo", "label": "key", "value": "merged"}},
-        {"id": "waiting", "kind": "number", "title": "Waiting on you", "hint": "How many things wait on a person",
+        {"id": "waiting", "kind": "number", "title": "Waiting on you", "hint": "How many things wait on a person. Empty when the store has not counted them yet.",
          "source": {"name": "store.stats", "params": {"days": 7}}, "map": {"select": "waiting_on_you", "value": "count"}},
         {"id": "note", "kind": "note", "title": "The night, in words", "hint": "Written each morning from the night's digests"},
     ],
@@ -98,12 +104,13 @@ def fixed_words(body: dict) -> list:
             options = widget.get("options") or {}
             out.append(options.get("text") or "")
             out += [line for item in options.get("items") or [] for line in (item["text"], item.get("who") or "")]
+            out += list(options.get("columns") or []) + [c for row in options.get("rows") or [] for c in row if isinstance(c, str)]
     return [text for text in out if text]
 
 
 def tree(page: dict | None = PAGE, job_id: str = "overnight") -> str:
     """A control repository of one page job: schedules/<id>.md and pages/<id>.json."""
-    root = tempfile.mkdtemp()
+    root = mkdtemp()
     os.makedirs(os.path.join(root, "schedules"))
     os.makedirs(os.path.join(root, "pages"))
     with open(os.path.join(root, "schedules", f"{job_id}.md"), "w", encoding="utf-8") as handle:
@@ -158,7 +165,7 @@ class PageFile(unittest.TestCase):
 
 
 class AdminSources(unittest.TestCase):
-    """A job's page binds the business's own reads (EXAMPLE-1166, EXAMPLECO's pipeline page): `admin.<query>` like any source;
+    """A job's page binds the business's own reads (ticket 1166, NORTHWIND's pipeline page): `admin.<query>` like any source;
     the store says when the page is read whether the business's broker lists it for pages."""
 
     def test_a_page_of_the_pipelines_counts(self):
@@ -174,11 +181,11 @@ class AdminSources(unittest.TestCase):
 
 
 class EmailAndProgress(unittest.TestCase):
-    """A job's page holds email cards and goals (EXAMPLECO's Email and Money Dossiers): the same map and options the store
+    """A job's page holds email cards and goals (NORTHWIND's Email and Money Dossiers): the same map and options the store
     takes for them, so a file the store would refuse is refused before a run sends it."""
 
     EMAIL = {"id": "emails", "kind": "email", "title": "Lifecycle emails", "source": {"name": "admin.lifecycle_messages", "params": {"days": 30}},
-             "map": {"select": "messages"}, "options": {"pictures": {"winback-3": "exampleco/77-1/winback-3.png"}, "changes": {"winback-3": "A shorter subject"}}}
+             "map": {"select": "messages"}, "options": {"pictures": {"winback-3": "northwind/77-1/winback-3.png"}, "changes": {"winback-3": "A shorter subject"}}}
     GOAL = {"id": "o1", "kind": "progress", "title": "New paying customers", "source": {"name": "admin.money_counts"},
             "map": {"value": "new_paying_30d", "target": "visitors_30d"},
             "options": {"target_scale": 0.02, "agreed": True, "milestones": [5, 10, 20], "look": "coins", "goal": "2% of visitors pay",
@@ -198,7 +205,7 @@ class EmailAndProgress(unittest.TestCase):
         page = pagefile.check(self.page(self.EMAIL, self.GOAL), "money-week")
         widgets = {w["id"]: w for w in page["widgets"]}
         self.assertEqual(widgets["o1"]["options"]["milestones"], [5, 10, 20])
-        self.assertEqual(widgets["emails"]["options"]["pictures"], {"winback-3": "exampleco/77-1/winback-3.png"})
+        self.assertEqual(widgets["emails"]["options"]["pictures"], {"winback-3": "northwind/77-1/winback-3.png"})
         body = pagefile.save_body(page, "money-week", "Margins held.", "money-week-1", "this run")
         # The store takes it as it takes any save.
         declaration = store_pages().check_declaration(body, store_screen().Screen(STORE_KEEPS))
@@ -278,6 +285,28 @@ class FixedParts(unittest.TestCase):
         self.assertEqual(stored["steps"]["options"]["items"][0], {"text": "Review findings in round one (ABC-726)", "done": False, "who": "Todo"})
         self.assertIn("```", stored["how-it-works"]["options"]["text"])
 
+    def test_a_fixed_table_is_sent_as_the_file_says_it_and_the_store_takes_it(self):
+        table = {"id": "compare", "kind": "table", "title": "Compared", "size": "wide",
+                 "options": {"columns": ["Product", "Cost"], "rows": [["Alpha", 3], ["Beta", None], ["Gamma", "free"]]}}
+        data = {**FIXED, "widgets": FIXED["widgets"][:2] + [table] + FIXED["widgets"][2:]}
+        root = tree(data)
+        self.addCleanup(shutil.rmtree, root, True)
+        page = pagefile.load(root, "overnight")
+        body = pagefile.save_body(page, "overnight", "The run's note.", "overnight-1-1", "this run")
+        sent = {w["id"]: w for w in body["widgets"]}["compare"]
+        self.assertEqual(sent["options"], table["options"])
+        self.assertNotIn("source", sent)
+        declaration = store_pages().check_declaration(body, store_screen().Screen(STORE_KEEPS))
+        stored = {w["id"]: w for w in declaration["widgets"]}["compare"]
+        self.assertEqual(stored["options"]["rows"][0], ["Alpha", 3])
+        for options in ({}, {"columns": ["A"]}, {"columns": [], "rows": []}, {"columns": ["A"] * 9, "rows": []},
+                        {"columns": ["A"], "rows": [["x", "y"]]}, {"columns": ["A"], "rows": [["two\nlines"]]},
+                        {"columns": ["A"], "rows": [["ses_a5cq2eefatjb36e6c15s2pkafh"]]}, {"columns": ["A"], "rows": [[True]]},
+                        {"columns": ["A"], "rows": [], "extra": 1}):
+            with self.subTest(options=options):
+                with self.assertRaises(pagefile.PageFileError):
+                    pagefile.check({**data, "widgets": [dict(table, options=options)] + FIXED["widgets"][3:]}, "overnight")
+
     def test_fixed_parts_that_break_the_rules_refuse_the_file(self):
         note, steps = FIXED["widgets"][0], FIXED["widgets"][1]
 
@@ -337,6 +366,18 @@ class FixedParts(unittest.TestCase):
         self.assertEqual(page["widgets"][0]["source"]["name"], "store.tracker")
         with self.assertRaises(pagefile.PageFileError):
             pagefile.check({**PAGE, "widgets": [dict(sourced, source={"name": "tracker"})] + PAGE["widgets"]}, "overnight")
+
+
+class ShelfOrder(unittest.TestCase):
+    def test_a_pinned_page_file_says_where_it_sits(self):
+        page = pagefile.check({**PAGE, "order": 1}, "overnight")
+        body = pagefile.save_body(page, "overnight", "note", "k", "why")
+        self.assertEqual(body["order"], 1)
+        store_pages().check_save({**body, "key": "a" * 32}, store_screen().Screen(STORE_KEEPS))
+        self.assertNotIn("order", pagefile.save_body(pagefile.check(PAGE, "overnight"), "overnight", "note", "k", "why"))
+        for bad in ({**PAGE, "order": 0}, {**PAGE, "order": 100}, {**PAGE, "order": True}, {**PAGE, "order": "1"}, {**PAGE, "pinned": False, "order": 1}):
+            with self.subTest(bad={k: bad[k] for k in ("pinned", "order")}), self.assertRaises(pagefile.PageFileError):
+                pagefile.check(bad, "overnight")
 
 
 class Names(unittest.TestCase):
@@ -437,7 +478,7 @@ class Written(unittest.TestCase):
     def test_no_grant_or_no_file_writes_nothing_and_fails_nothing(self):
         with mock.patch("ghosts_mcp.with_retries") as broker:
             self.assertFalse(schedule_script.write_page(self.job, ANSWER, None, root=self.root, run="7-1")["written"])
-            missing = schedule_script.write_page(self.job, ANSWER, {"grant": "x"}, root=tempfile.mkdtemp(), run="7-1")
+            missing = schedule_script.write_page(self.job, ANSWER, {"grant": "x"}, root=mkdtemp(), run="7-1")
             self.assertEqual((missing["written"], missing["why"][:40]), (False, "No page this run: its page file is wrong"))
         broker.assert_not_called()
 
@@ -469,7 +510,7 @@ class Anchor(unittest.TestCase):
     def test_the_file_job_opens_the_page_jobs_own_issue(self):
         gh = self.gh()
         self.assertIsNone(schedule_script.runtime.titled_issue(gh, fx.cfg(), "Overnight", "", create=False))
-        issue = schedule_script.runtime.titled_issue(gh, fx.cfg(), "Overnight", schedule_script.PAGE_ISSUE_BODY)
+        issue = schedule_script.runtime.titled_issue(gh, fx.cfg(), "Overnight", schedule_script.ownissue.BODY)
         found = schedule_script.runtime.titled_issue(gh, fx.cfg(), "Overnight", "", create=False)
         self.assertEqual((found["number"], found["title"]), (issue["number"], "Overnight"), "the planner finds it on the next run")
         self.assertEqual(self.plan(gh, schedules.parse("overnight", PAGE_JOB))["overnight"].get("session_anchor"), f"github:4242#{issue['number']}")

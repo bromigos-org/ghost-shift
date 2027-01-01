@@ -16,6 +16,7 @@ import fake_github  # noqa: F401  (puts scripts/ on the path)
 import doctor as doctor_steps
 import schedule
 from agentlib import doctor, feed, media, schedules
+from agentlib.github import GitHub
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LA = ZoneInfo("America/Los_Angeles")
@@ -192,20 +193,20 @@ class FakeApi:
         from agentlib.github import GitHubError
 
         self.calls.append(path)
-        if path == "repos/acme/app/contents/media.toml":
-            return {"type": "file"}
+        if path in ("repos/acme/app/contents/media.toml", "repos/acme/app/contents/media.lock.json"):
+            text = MANIFEST if path.endswith("toml") else self.lock
+            return {"type": "file", "encoding": "base64", "sha": "0" * 40, "size": len(text), "content": base64.b64encode(text.encode()).decode()}
         if path.endswith("/contents/media.toml"):
             raise GitHubError(404, "GET", path, "Not Found")
         if path == f"repos/acme/app/git/trees/{HEAD}":
             tree = dict(TREE, **({"media.lock.json": "l" * 40} if self.lock else {}))
             return {"truncated": False, "tree": [{"path": p, "type": "blob", "sha": s} for p, s in tree.items()]}
-        if path.startswith("repos/acme/app/git/blobs/"):
-            text = MANIFEST if path.endswith("0" * 40) else self.lock
-            return {"encoding": "base64", "size": len(text), "content": base64.b64encode(text.encode()).decode()}
         raise AssertionError(f"unexpected call {path}")
 
     def branch_sha(self, owner, name, branch):
         return HEAD
+
+    file_text, file_bytes = GitHub.file_text, GitHub.file_bytes
 
 
 class Fetch(unittest.TestCase):

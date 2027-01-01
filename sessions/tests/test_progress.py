@@ -30,10 +30,26 @@ PIECE = "module:EXA:m1"
 
 class WordsTest(unittest.TestCase):
     def test_a_highlight_has_no_ticket_ids(self):
-        self.assertEqual(P._words("Mail: filters for one sender, never a forward (EXAMPLE-705, part)"), "Mail: filters for one sender, never a forward")
+        self.assertEqual(P._words("Mail: filters for one sender, never a forward"), "Mail: filters for one sender, never a forward")
         self.assertEqual(P._words("Fix EXA-12 crash on start"), "Fix crash on start")
         self.assertIsNone(P._words("(EXA-3)"))
         self.assertEqual(len(P._words("word " * 60)), P.MAX_TEXT)
+
+    def test_merged_by_day_counts_each_local_day(self):
+        from datetime import datetime
+        # 03:00 UTC on the 20th is still the 19th in Los Angeles: today is the local day
+        now = datetime(2026, 12, 20, 3, 0, tzinfo=UTC)
+        times = [datetime(2026, 12, 19, 9, 0, tzinfo=UTC), datetime(2026, 12, 19, 7, 59, tzinfo=UTC),
+                 datetime(2026, 12, 6, 12, 0, tzinfo=UTC), datetime(2026, 12, 6, 7, 0, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC)]
+        days = P.merged_by_day(times, now, "America/Los_Angeles")
+        self.assertEqual(len(days), P.BURNUP_DAYS)
+        self.assertEqual(days[-1], {"day": "2026-12-19", "merged": 1})
+        # 07:59 UTC is still the 18th in Los Angeles
+        self.assertEqual(days[-2], {"day": "2026-12-18", "merged": 1})
+        # the 6th at 07:00 UTC was the 5th there, before the window
+        self.assertEqual(days[0], {"day": "2026-12-06", "merged": 1})
+        self.assertEqual(sum(d["merged"] for d in days), 3)
+        self.assertEqual(P.merged_by_day(times, now, "UTC")[-1], {"day": "2026-12-20", "merged": 0})
 
     def test_piece_ids_are_url_safe(self):
         for good in ("module:EXA:m1", "module:EXA:4f2a-11", "project:app", "project:brodec.desktop"):
@@ -65,7 +81,7 @@ class ProgressTest(StatsCase):
              "actor": {"kind": "planner", "id": "tick"}, "source": {"adapter": "goals", "key": "goals/" + "a" * 24 + "/20261202"}, "class": "index",
              "payload": {"quarter": "2026-Q4", "status": "draft", "objectives": [{"id": "O2", "north_star": "G2", "text": "Settings people can find", "check": "They find it."}]}},
             # EXA-7: started, reviewed twice (asked for a change, then approved), merged, released.
-            a.ref(7, t0, "EXA-7"), a.ghost(7, t0, "fandroid"),
+            a.ref(7, t0, "EXA-7"), a.ghost(7, t0, "builder"),
             dict(a.start(7, t0 + timedelta(hours=1)), attempt={"native": "ghrun:7001", "mode": "new", "engine": "claude", "model": "claude-opus-5-5",
                                                                  "account": "account 1", "started_at": S.iso(t0 + timedelta(hours=1))}),
             a.pr(7, t0 + timedelta(hours=2), 41, "opened"),
@@ -75,7 +91,10 @@ class ProgressTest(StatsCase):
                                                                                     "sha": "b" * 40, "model": "gpt-6.2-sol"}),
             a.pr(7, t0 + timedelta(hours=6), 41, "merged"),
             # EXA-8: started, its pull request open.
-            a.ref(8, t0, "EXA-8"), a.ghost(8, t0, "koschei"), a.start(8, t0 + timedelta(days=1)), a.pr(8, t0 + timedelta(days=2), 42, "opened"),
+            a.ref(8, t0, "EXA-8"), a.ghost(8, t0, "designer"), a.start(8, t0 + timedelta(days=1)), a.pr(8, t0 + timedelta(days=2), 42, "opened"),
+            # Its one verdict names no model.
+            dict(a.verdict(8, t0 + timedelta(days=2, hours=1), "request_changes", sha="c"), payload={
+                k: v for k, v in {**a.verdict(8, t0, "x")["payload"], "verdict": "request_changes", "sha": "c" * 40}.items() if k not in ("model", "engine")}),
             # Merged work no module holds.
             a.start(20, t0 + timedelta(days=1)), a.pr(20, t0 + timedelta(days=1, hours=4), 43, "merged"),
         ]
@@ -102,6 +121,9 @@ class ProgressTest(StatsCase):
         self.assertTrue(settings["status_words"].startswith("1 of 3 done"))
         self.assertEqual(settings["next"], {"text": "Item"}, "the started ticket first, its words without the ticket id")
         self.assertEqual([s["release"] for s in settings["shipped"]], ["v1.4"])
+        # its one merge, on its day of the burn-up
+        self.assertEqual(len(settings["merged_by_day"]), P.BURNUP_DAYS)
+        self.assertEqual(sum(d["merged"] for d in settings["merged_by_day"]), 1)
         later = pieces["module:EXA:m2"]
         self.assertEqual((later["band"], later["progress"]["done"], later["counts"]["merged"]), ("coming", 0, 0))
         other = pieces["project:app"]
@@ -117,21 +139,23 @@ class ProgressTest(StatsCase):
         self.assertEqual(answer["piece"]["id"], PIECE)
         tickets = {t["short_id"]: t for t in answer["tickets"]}
         self.assertEqual(set(tickets), {"EXA-7", "EXA-8", "EXA-10"})
-        self.assertEqual((tickets["EXA-7"]["lane"], tickets["EXA-7"]["ghost"]), ("done", "fandroid"))
-        self.assertEqual(tickets["EXA-8"]["ghost"], "koschei")
+        self.assertEqual((tickets["EXA-7"]["lane"], tickets["EXA-7"]["ghost"]), ("done", "builder"))
+        self.assertEqual(tickets["EXA-8"]["ghost"], "designer")
         self.assertIsNone(tickets["EXA-10"]["session_id"])
         changes = {c["pr"]: c for c in answer["changes"]}
         self.assertEqual(set(changes), {41, 42})
         merged = changes[41]
         self.assertEqual(merged["ticket"], "EXA-7")
-        self.assertEqual(merged["author"], {"ghost": "fandroid", "engine": "claude", "model": "claude-opus-5-5", "account": "account 1"})
+        self.assertEqual(merged["author"], {"ghost": "builder", "engine": "claude", "model": "claude-opus-5-5", "account": "account 1"})
         self.assertEqual([(r["verdict"], r["model"], r["round"]) for r in merged["reviews"]], [("request_changes", "gpt-6.2-sol", 1), ("approve", "gpt-6.2-sol", 2)])
         self.assertIsNotNone(merged["merged_at"])
         self.assertIsNone(changes[42]["merged_at"], "still in review")
+        self.assertEqual([(r["verdict"], r["model"]) for r in changes[42]["reviews"]], [("request_changes", None)],
+                         "a verdict that names no model: the reviewer's model is unknown, never guessed and never another one's")
         kinds = [e["kind"] for e in answer["timeline"]]
         self.assertIn("started", kinds)
         self.assertIn("merge", kinds)
-        self.assertEqual(kinds.count("review"), 2)
+        self.assertEqual(kinds.count("review"), 3)
         self.assertEqual([e["at"] for e in answer["timeline"]], sorted(e["at"] for e in answer["timeline"]))
 
     def test_who_may_read(self):

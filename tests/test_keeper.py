@@ -11,7 +11,7 @@ from unittest import mock
 import fake_github as fx
 from fake_github import ACTIONS_BOT, NOW, FakeGitHub
 
-from agentlib import config, feed, keeper, planner, policy as policies, sessions
+from agentlib import ghosttickets, config, feed, keeper, markers, planner, runtime, policy as policies, sessions
 
 import test_plane as tp
 import test_triage as tt
@@ -93,7 +93,8 @@ class Policy(unittest.TestCase):
         policies.parse_request(request(verdict="done", evidence="site#40"))
         policies.parse_request(request(verdict="agent", lane="coordinator"))
         for bad in (request(verdict="done"), request(evidence="site#40"), request(verdict="agent"), request(lane="lead"),
-                    dict(request(), repo="app"), dict(request(), key="keep/app#12/today"), dict(request(), agreement="split")):
+                    dict(request(), repo="app"), dict(request(), key="keep/app#12/today"), dict(request(), agreement="maybe"),
+                    request(verdict="split"), request(verdict="unread")):
             with self.assertRaises(policies.RequestError, msg=bad):
                 policies.parse_request(bad)
 
@@ -117,10 +118,10 @@ class Planned(unittest.TestCase):
     def keeper_ledger(self, *lines):
         self.gh.state_issue("Keeper", 77, lines)
 
-    def plan(self, requests=(), policy=None, doc=None, pulls=None):
+    def plan(self, requests=(), policy=None, doc=None, pulls=None, now=NOW):
         policy = policy or pol()
         with mock.patch.object(planner._Planner, "keep_evidence_pulls", return_value=self.pulls if pulls is None else pulls):
-            return planner.build_plan(self.cfg, self.gh, NOW, 2, (), plane=doc, ghost_policy={"policy": policy, "autostart": True},
+            return planner.build_plan(self.cfg, self.gh, now, 2, (), plane=doc, ghost_policy={"policy": policy, "autostart": True},
                                       lead={"requests": list(requests), "policy": policy, "autostart": True})
 
     def kept(self, p):
@@ -135,7 +136,7 @@ class Planned(unittest.TestCase):
         self.card()
         p = self.plan()
         (entry,) = p["keeper_queue"]
-        self.assertEqual((entry["card"], entry["source"], entry["lane"], entry["key"]), ("app#12", "github", "proposed", "keep/app#12/20261127T18"))
+        self.assertEqual((entry["card"], entry["source"], entry["lane"], entry["key"]), ("app#12", "github", "proposed", "keep/app#12/20261127T20"))
         self.assertEqual([e["ref"] for e in entry["evidence"]], ["site#40"])
         self.assertTrue(entry["may_take"])
 
@@ -157,6 +158,124 @@ class Planned(unittest.TestCase):
         p = self.plan()
         self.assertEqual([e["card"] for e in p["keeper_queue"]], ["app#13", "app#12"])
         self.assertTrue(p["keeper_queue"][0]["untouched"])
+
+    # -- every reading written down (2026-12-22)
+
+    def read(self, card="app#12", outcome="split", at=None, id=50, text="The lab's model: owner, x; the frontier: done, y", **changes):
+        words = keeper.words_read({"title": TITLE, "text": "The upload page needs words.", "lane_now": "proposed", **changes})
+        return fx.comment(keeper.read_comment(card, outcome, words, "", fx.TICK_RUN, text), user=ACTIONS_BOT, at=at or fx.ago(hours=1), id=id)
+
+    def day(self):
+        return pol(extra=KEEP.replace("every_hours: 6", "every_hours: 24"))
+
+    def test_a_reading_that_changes_nothing_is_written_down_and_holds_for_the_day(self):
+        self.card()
+        for sent, outcome, rule in ((request(verdict="split", body="The lab's model: owner, x; the frontier: done, y"), "split", "split"),
+                                    (request(verdict="unread", body="The lab's model: no answer that can be used"), "unread", "unread"),
+                                    (request(body="It is the owner's decision, nobody else's at all."), "refused", "refused")):
+            if sent["decision"] in policies.KEEP_READ:
+                sent["agreement"] = "split"
+            p = self.plan([sent], policy=self.day())
+            (action,) = [a for a in p["actions"] if a["type"] == "keep_read"]
+            self.assertEqual((action["card"], action["outcome"], action["repo"], action["request_id"]), ("app#12", outcome, fx.CONTROL, "d" * 32))
+            self.assertRegex(action["read"], r"\A[0-9a-f]{16}\Z")
+            self.assertEqual((self.kept(p), self.results(p), p["keeper_queue"], p["write_repos"]), ([], {f"keep.{rule}"}, [], []))
+        self.keeper_ledger(self.read(at=fx.ago(hours=23)))
+        self.assertEqual(self.plan(policy=self.day())["keeper_queue"], [], "read today, and unchanged")
+        self.keeper_ledger(self.read(at=fx.ago(hours=23), text="x" * 12, title="Another title"))
+        self.assertEqual(len(self.plan(policy=self.day())["keeper_queue"]), 1, "its words changed since")
+
+    def test_a_card_the_models_differ_on_gets_an_outcome_and_then_rest(self):
+        """ticket 29, read 47 times from 15 to 22 December with nothing changed."""
+        self.card()
+        self.keeper_ledger(self.read(at=fx.ago(hours=25)))
+        (entry,) = self.plan(policy=self.day())["keeper_queue"]
+        self.assertEqual(entry["settle"], "any", "they differed on these words before")
+        third = request(verdict="not_yet", body="Waits for one fact: does site#40 cover empty uploads too?")
+        third.update(agreement="split", sided="neither", read="0" * 16)
+        p = self.plan([dict(third)], policy=self.day())
+        (stale,) = [a for a in p["actions"] if a["type"] == "keep_read"]
+        self.assertEqual((self.kept(p), stale["outcome"], stale["read"]), ([], "split", ""), "the card's words changed after it was read: read again")
+        third["read"] = entry["read"]
+        p = self.plan([third], policy=self.day())
+        (action,) = self.kept(p)
+        self.assertEqual(action["sided"], "neither")
+        self.assertEqual(action["settled"], entry["read"])
+        self.assertEqual((action["verdict"], action["settled"], p["write_repos"]), ("not_yet", keeper.words_read({"title": TITLE, "text":
+                         "The upload page needs words.", "lane_now": "proposed"}), ["app"]))
+        written = fx.comment(keeper.comment("app#12", "not_yet", "lead", "", "", "d" * 32, fx.TICK_RUN, third["body"], action["settled"], action["sided"]),
+                             user=ACTIONS_BOT, at=fx.ago(days=2), id=60)
+        self.keeper_ledger(self.read(at=fx.ago(days=2, hours=1)), written)
+        p = self.plan(policy=self.day())
+        self.assertEqual((p["keeper_queue"], p["keeper_readings"]["sided"]), ([], {"neither": 1}), "decided: not again tomorrow, and which side it took is counted")
+        self.assertEqual(self.state(days=8, settled=True), (True, False), "a week later it is read again, never to be settled twice")
+        self.assertEqual(self.state(days=8, settled=True, splits=(24 * 2,)), (False, False))
+        self.assertEqual(self.state(days=2, settled=True, text="Another text"), (True, False), "its words changed")
+        self.assertEqual(self.state(days=8, settled=True, splits=(30,), text="Another text"), (True, True), "new words, differed on once")
+
+    def state(self, days, settled, splits=(), text="y", updated=None):
+        """(due, settle) of an item decided `days` ago and read so many hours ago since."""
+        planned = planner._Planner.__new__(planner._Planner)
+        planned.now, planned.ghost_policy, planned.lead = NOW, {"policy": self.day()}, None
+        card = {"card": "ACME-9", "source": "plane", "title": "x", "text": text, "lane_now": "proposed", "updated_at": updated}
+        last = {"at": NOW - timedelta(days=days), "verdict": "owner", "settled": keeper.words_read(dict(card, text="y")) if settled else ""}
+        found = planned.keep_state(card, last, [{"at": NOW - timedelta(hours=h), "outcome": "split", "read": keeper.words_read(card)} for h in splits])
+        return found["due"], found["settle"]
+
+    def test_one_model_decides_nothing_before_they_differed_on_these_words(self):
+        self.card()
+        lone = request(verdict="agent", lane="coordinator", body="An engineer can pick the words.")
+        lone["agreement"] = "split"
+        lone["read"] = keeper.words_read({"title": TITLE, "text": "The upload page needs words.", "lane_now": "proposed"})
+        old = dict(request(verdict="split", body="The lab's model: owner, x; the frontier: done, y"), agreement="split", read="0" * 16)
+        (kept,) = [a for a in self.plan([old], policy=self.day())["actions"] if a["type"] == "keep_read"]
+        self.assertEqual(kept["read"], "", "they differed on words the card no longer has: that counts for nothing")
+        p = self.plan([lone], policy=self.day())
+        self.assertEqual((self.kept(p), [a["outcome"] for a in p["actions"] if a["type"] == "keep_read"]), ([], ["split"]))
+
+    def test_readings_that_settle_nothing_end_in_one_a_week(self):
+        self.card()
+        self.keeper_ledger(*[self.read(at=fx.ago(hours=25 + 15 * n), id=70 + n) for n in range(3)])
+        self.assertEqual(self.plan(policy=self.day())["keeper_queue"], [])
+        self.keeper_ledger(*[self.read(outcome="unread", at=fx.ago(hours=h), id=70 + h) for h in (2, 4)])
+        self.assertEqual(len(self.plan(policy=self.day())["keeper_queue"]), 1, "no answer twice: again after two hours")
+        self.keeper_ledger(*[self.read(outcome="unread", at=fx.ago(hours=h), id=70 + h) for h in (2, 4, 6)])
+        self.assertEqual(self.plan(policy=self.day())["keeper_queue"], [], "three times: after four")
+        self.keeper_ledger(self.read(at=fx.ago(hours=30)), self.read(outcome="unread", at=fx.ago(hours=2), id=51))
+        (entry,) = self.plan(policy=self.day())["keeper_queue"]
+        self.assertEqual(entry["settle"], "any", "the best model had not had its say: asked again within the hour")
+
+    def test_a_reading_that_waits_is_not_asked_for_again(self):
+        for n in (12, 13, 14):
+            self.card(n)
+        p = self.plan([request(f"app#{n}", request_id=f"{n:032x}") for n in (12, 13, 14)])
+        self.assertEqual((len(self.kept(p)), p["keeper_queue"]), (2, []), "the third is decided by a later tick")
+
+    def test_the_keepers_own_comment_on_an_item_is_no_change(self):
+        for minutes, due in ((100, False), (60, True)):
+            self.assertEqual(self.state(days=1 / 12, settled=False, updated=fx.ago(minutes=minutes))[0], due, minutes)
+
+    def test_a_trackers_question_is_sent_again_until_it_is_there(self):
+        planned = planner._Planner.__new__(planner._Planner)
+        question = "Waits for one fact: does site#40 cover empty uploads too?"
+        planned.now = NOW
+        for hours, updated, words, sent in ((1, 30, question, 1), (1, 0.5, question, 1), (7, 30, question, 0), (1, 30, "Waits for the sign-in page first.", 0)):
+            planned.ticket_updates = {"plane": []}
+            at = NOW - timedelta(hours=hours)
+            planned.keep_cards = lambda updated=updated: [{"card": "ACME-9", "source": "plane", "item": "i", "project": "p", "updated_at": fx.ago(hours=updated)}]
+            planned.keep_latest = lambda at=at, words=words: {"ACME-9": {"verdict": "not_yet", "line": words, "at": at}}
+            planned.keep_ask_again()
+            found = planned.ticket_updates["plane"]
+            self.assertEqual(len(found), sent, (hours, updated, words))
+            if sent:
+                self.assertEqual((found[0]["key"], question[-38:] in found[0]["text"]), (keeper.item_key("not_yet", at), True))
+
+    def test_the_week_is_told(self):
+        self.card()
+        self.keeper_ledger(line(at=fx.ago(days=2), id=1), self.read(at=fx.ago(days=1), id=2), self.read(at=fx.ago(hours=1), id=3))
+        found = self.plan(policy=self.day())["keeper_readings"]
+        self.assertEqual(sorted((name, n) for day in found["days"].values() for name, n in day.items()), [("owner", 1), ("split", 1), ("split", 1)])
+        self.assertEqual([(e["card"], e["times"]) for e in found["undecided"]], [("app#12", 2)])
 
     # -- the lead's readings
 
@@ -193,9 +312,14 @@ class Planned(unittest.TestCase):
 
     def test_agent_only_when_policy_does_not_make_it_the_owners(self):
         self.card()
-        p = self.plan([request(verdict="agent", lane="lead", body="A routine proposal the lead can accept or decline.")])
-        (action,) = self.kept(p)
-        self.assertEqual((action["verdict"], action["lane"]), ("agent", "lead"))
+        def sent():
+            return request(verdict="agent", lane="lead", body="A routine proposal the lead can accept or decline.")
+        (action,) = self.kept(self.plan([sent()]))
+        self.assertEqual((action["verdict"], action["lane"]), ("agent", "coordinator"),
+                         "a GitHub issue outside the lead's triage feed: the lead could never decide it (2026-12-15, 43 parked on its lane)")
+        with mock.patch.object(planner._Planner, "lead_decides_issue", return_value=True):
+            (action,) = self.kept(self.plan([sent()]))
+        self.assertEqual((action["verdict"], action["lane"]), ("agent", "lead"), "a ghost's proposal in the lead's triage feed")
         p = self.plan([request(verdict="agent", lane="coordinator", body="An engineer can pick the words.")], policy=pol(triage=False))
         self.assertEqual((self.kept(p), self.results(p)), ([], {"keep.owners"}), "no one else is set up")
 
@@ -218,6 +342,9 @@ class Planned(unittest.TestCase):
         self.keeper_ledger(*[line(f"app#{n}", at=fx.ago(hours=n), id=n) for n in range(10, 15)])
         p = self.plan([request()])
         self.assertEqual(self.kept(p), [], "per_day")
+        # Readings that changed nothing count too, once they are written down.
+        self.keeper_ledger(*[self.read(at=fx.ago(hours=n), id=n) for n in range(10, 15)])
+        self.assertEqual(self.kept(self.plan([request()])), [], "per_day")
 
     # -- the facts
 
@@ -251,6 +378,84 @@ class Planned(unittest.TestCase):
         p = self.plan([request("ACME-9", verdict="not_yet", body="Waits for the new upload page to ship first.")], doc=doc)
         (action,) = self.kept(p)
         self.assertEqual((action["card"]["item"], action["verdict"]), (tp.uid(9), "not_yet"))
+
+
+    # -- the lead's lane (2026-12-15: 43 GitHub issues waited there, up to 15 days, that it could not decide)
+
+    def test_a_builders_ticket_is_no_ones_yes(self):
+        self.card(labels=("agent-filed", "agent-builder"))
+        p = self.plan()
+        self.assertEqual((p["keeper_queue"], self.kept(p)), ([], []), "its builder's ticket waits on the coordinator's lane")
+
+    def test_a_github_issue_on_the_leads_lane_moves_to_the_coordinator_once(self):
+        self.card(labels=("agent-filed", "for:lead"))
+        (action,) = self.kept(self.plan())
+        self.assertEqual((action["card"]["card"], action["verdict"], action["by"], action["lane"], action["was"]),
+                         ("app#12", "agent", "rule", "coordinator", "lead"))
+        self.assertIn("this issue is not one", action["line"])
+        self.keeper_ledger(line(verdict="agent", by="rule", lane="coordinator", text=action["line"]))
+        self.assertEqual(self.kept(self.plan()), [], "moved already")
+        self.keeper_ledger()
+        with mock.patch.object(planner._Planner, "lead_decides_issue", return_value=True):
+            self.assertEqual(self.kept(self.plan()), [], "a ghost's proposal in the lead's triage feed stays the lead's")
+
+    def test_an_intake_proposal_whose_request_is_gone_is_decided_from_its_own_text(self):
+        """Triage decides a ghost's proposal again only while it has its request's fields; the owner's
+        rule left every one of the last 14 days to it, so one with the fields gone waited until day 14."""
+        import test_ghost_tickets as gt
+        import test_triage_lead as tl
+        key = "ghost/2000001/author/1"
+        self.gh.state_issue("Ghost tickets", 9, [tl.lead_line(key, lane="owner", at=fx.ago(days=3))])
+        doc = tp.document()
+        doc.update(keep=True)
+        doc["projects"][0].update(intake_refs={key: "ACME-9"}, keep={"closed": [], "cards": [
+            {"id": tp.uid(9), "ref": "ACME-9", "key": key, "name": TITLE, "labels": ["needs-owner"], "group": "triage", "intake": True, "created_at": fx.ago(days=3),
+             "updated_at": fx.ago(days=2), "assignees": [], "description_html": "<h3>What this is</h3><p>The upload page needs words.</p>"}]})
+        rules = pol(extra=KEEP + "owner_lane:\n  enabled: true\n")
+        moved = lambda: [(a["card"]["card"], a["by"]) for a in self.kept(self.plan(policy=rules, doc=doc))]  # noqa: E731
+        self.assertEqual(moved(), [("ACME-9", "rule")], "its request is gone: this rule takes it, from its own text")
+        asked = gt.request_line(gt.items(gt.proposal("Speed up the parser's reads", size=900, paths=["src/parser.py"])))
+        self.gh.state_issue("Reviews", 4, [asked])
+        found = next(e for e in ghosttickets.request_entries([asked], fx.ACTIONS_BOT))
+        self.gh.state_issue("Ghost tickets", 9, [tl.lead_line(ghosttickets.key(found["run"], found["source"], 1), lane="owner", at=fx.ago(days=3))])
+        doc["projects"][0]["intake_refs"] = {ghosttickets.key(found["run"], found["source"], 1): "ACME-9"}
+        self.assertEqual(moved(), [], "its request is here: triage decides it again")
+        doc["projects"][0]["keep"]["cards"][0]["description_html"] = "<p>Why you: only you can approve this purchase.</p>"
+        doc["projects"][0]["intake_refs"] = {}
+        self.assertEqual(moved(), [], "a reserved reason in its text keeps it his")
+
+    def test_a_part_only_the_owner_may_let_start_stays_on_their_list(self):
+        """What a run handed over about money (splitparts.owners_parts): no rule and no reading of the lead's takes it off, whatever its words say."""
+        from agentlib import splitparts, trackeritems
+        row = {"id": tp.uid(21), "ref": "ACME-21", "project": "ACME", "name": "Show it", "priority": "none"}
+        part = {"title": TITLE, "what": "The upload page needs words.", "why": "People guess.", "acceptance": "a test shows them.", "repo": "app"}
+        (made,) = splitparts.size_items(row, [part], "site", 12, {1: ("the owner", "it is about money")})
+        doc, self.cfg = tp.document(), tp.cfg()
+        doc.update(keep=True)
+        card = {"id": tp.uid(9), "ref": "ACME-9", "name": TITLE, "labels": ["needs-owner"], "group": "backlog", "intake": False,
+                "created_at": fx.ago(days=3), "updated_at": fx.ago(days=2), "assignees": []}
+        rules, ordinary = pol(extra=KEEP + "owner_lane:\n  enabled: true\n"), splitparts.size_key(tp.uid(21), 1)
+        words = "<p>The upload page needs words.</p>"
+        said = words + "<ul><li><strong>Waits for the owner&#x27;s yes:</strong> It is about money.</li></ul>"
+        filed = [fx.comment(trackeritems.comment("plane", "size:parts", fx.TICK_RUN, made, "n"), user=ACTIONS_BOT, at=fx.ago(days=2))]
+        self.gh.state_issue("Tracker", 990, filed)
+        for name, key, text, days, theirs in (("filed this month", made["key"], words, 0, True),
+                                              ("filed longer ago than the ledger is read back", made["key"], words, 75, True),
+                                              ("filed before its key said it, by its own words", ordinary, said, 75, True),
+                                              ("an ordinary part", ordinary, words, 75, False)):
+            with self.subTest(name):
+                now = NOW + timedelta(days=days)
+                doc["projects"][0]["keep"] = {"closed": [], "cards": [dict(card, key=key, description_html=text)]}
+                ask = dict(request("ACME-9", verdict="agent", lane="coordinator", body="An engineer can do it.", when=keeper.window(now, 6)),
+                           decided_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                self.assertEqual([a["by"] for a in self.kept(self.plan(policy=rules, doc=doc, now=now))], [] if theirs else ["rule"])
+                self.assertEqual(self.results(self.plan([ask], policy=pol(), doc=doc, now=now)), {"keep.never-kind" if theirs else "keep.agent"})
+
+    def test_the_owners_rule_hands_a_github_proposal_to_the_coordinator(self):
+        self.card(body="Who can start it: the owner.")
+        p = self.plan(policy=pol(extra=KEEP + "owner_lane:\n  enabled: true\n"))
+        (action,) = [a for a in self.kept(p) if a["by"] == "rule"]
+        self.assertEqual((action["card"]["card"], action["lane"]), ("app#12", "coordinator"), "never the lead's: it could not decide it")
 
 
 class Settles(Planned):
@@ -345,11 +550,61 @@ class Acted(unittest.TestCase):
         actor.keep({"card": {"card": "app#12", "source": "github", "repo": "app", "issue": 12}, "verdict": "agent", "by": "lead", "evidence": "",
                     "lane": "coordinator", "line": "An engineer can choose this.", "request_id": "d" * 32})
         self.assertIn(("add_labels", "app", 12, ("for:coordinator",)), [entry[:4] for entry in gh.log])
+        self.assertNotIn("remove_label", [entry[0] for entry in gh.log], "from the owner's list: no lane label to take off")
+        actor.keep({"card": {"card": "app#12", "source": "github", "repo": "app", "issue": 12}, "verdict": "agent", "by": "rule", "evidence": "",
+                    "lane": "coordinator", "was": "lead", "line": "The lead could not decide it.", "request_id": ""})
+        self.assertIn(("remove_label", "app", 12, "for:lead"), gh.log)
+        said = [e[3] for e in gh.log if e[0] == "comment" and e[1] == "app"]
+        self.assertTrue(said[-1].startswith("Moved off the lead's lane to the coordinator: The lead could not decide it."), said[-1])
         actor.keep({"card": {"card": "ACME-9", "source": "plane", "item": tp.uid(9), "project": "p" * 8, "intake": True}, "verdict": "done", "by": "lead",
                     "evidence": "site#40", "lane": "", "line": "Shipped in site#40.", "request_id": "e" * 32, "lead": "vector"})
         (update,) = actor.ticket_updates["plane"]
         self.assertEqual((update["item"], update["state"], update["intake"], update["lane"]), (tp.uid(9), "group:completed", "accept", "none"))
         self.assertTrue(update["text"].startswith("Settled by site#40"))
+
+
+    def test_a_reading_is_one_ledger_line_and_one_fact_is_asked_on_the_ticket(self):
+        actor, gh = self.actor()
+        gh.items["app"] = [fx.issue(12, ("agent-filed",), user=fx.BOT)]
+        actor.keep_read({"card": "app#12", "outcome": "split", "read": "a" * 16, "request_id": "d" * 32, "line": "The lab's model: owner; the frontier: done"})
+        self.assertEqual([e[1] for e in gh.log if e[0] == "comment"], [fx.CONTROL], "nothing on the ticket")
+        (written,) = keeper.reads([{"user": {"login": ACTIONS_BOT}, "body": e[3], "created_at": fx.ago(minutes=1)} for e in gh.log if e[0] == "comment"], ACTIONS_BOT)
+        self.assertEqual((written["card"], written["outcome"], written["read"], written["request"]), ("app#12", "split", "a" * 16, "d" * 32))
+        gh.log.clear()
+        actor.keep({"card": {"card": "app#12", "source": "github", "repo": "app", "issue": 12}, "verdict": "not_yet", "by": "lead", "evidence": "", "lane": "",
+                    "line": "Waits for one fact: does site#40 cover empty uploads too?", "request_id": "d" * 32, "settled": "b" * 16})
+        ticket, ledger = [e for e in gh.log if e[0] == "comment"]
+        (kept,) = keeper.lines([{"user": {"login": ACTIONS_BOT}, "body": ledger[3], "created_at": fx.ago(minutes=1)}], ACTIONS_BOT)
+        self.assertEqual((kept["verdict"], kept["settled"], kept["line"]), ("not_yet", "b" * 16, "Waits for one fact: does site#40 cover empty uploads too?"))
+        self.assertEqual(kept["sided"], "", "a line without it still reads")
+        said = keeper.comment("app#12", "not_yet", "lead", "", "", "d" * 32, 7, "Waits for one fact: which?", "b" * 16, "own")
+        (kept,) = keeper.lines([fx.comment(said, user=ACTIONS_BOT)], ACTIONS_BOT)
+        self.assertEqual((kept["settled"], kept["sided"]), ("b" * 16, "own"))
+        with self.assertRaises(ValueError):
+            keeper.comment("app#12", "not_yet", "lead", "", "", "d" * 32, 7, "Waits for one fact: which?", "", "own")
+        self.assertEqual((ticket[1], ticket[3]), ("app", "Not yet: waits for one fact: does site#40 cover empty uploads too?"))
+
+    def test_a_question_whose_ledger_line_failed_is_not_asked_twice(self):
+        actor, gh = self.actor()
+        question = "Not yet: waits for one fact: does site#40 cover empty uploads too?"
+        for user, asked in ((self.bot(actor), 0), ("someone", 1)):
+            gh.log.clear()
+            gh.comment_map[("app", 12)] = [fx.comment(question, user=user, at=markers.iso(runtime.now()))]
+            actor.keep({"card": {"card": "app#12", "source": "github", "repo": "app", "issue": 12}, "verdict": "not_yet", "by": "lead", "evidence": "", "lane": "",
+                        "line": "Waits for one fact: does site#40 cover empty uploads too?", "request_id": "d" * 32, "settled": "b" * 16})
+            self.assertEqual(len([e for e in gh.log if e[:2] == ("comment", "app")]), asked, user)
+
+    @staticmethod
+    def bot(actor):
+        return actor.cfg.bot_login
+
+    def test_a_question_that_could_not_be_posted_is_not_written_down_as_asked(self):
+        actor, gh = self.actor()
+        actor.need_write = mock.Mock(side_effect=RuntimeError("GitHub did not take it"))
+        with self.assertRaises(RuntimeError):
+            actor.keep({"card": {"card": "app#12", "source": "github", "repo": "app", "issue": 12}, "verdict": "not_yet", "by": "lead", "evidence": "", "lane": "",
+                        "line": "Waits for one fact: does site#40 cover empty uploads too?", "request_id": "d" * 32, "settled": "b" * 16})
+        self.assertEqual([e for e in gh.log if e[0] == "comment"], [], "so the next tick asks it")
 
 
 class Fed(unittest.TestCase):

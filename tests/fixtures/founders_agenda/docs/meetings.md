@@ -1,0 +1,1 @@
+Open the newest issue in the [Founders brief digest list](https://github.com/example-labs/example-control/issues?q=is%3Aissue+label%3Adigest+label%3A%22schedule%3Afounders-brief%22+sort%3Acreated-desc).

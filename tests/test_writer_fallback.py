@@ -174,6 +174,29 @@ class Selection(unittest.TestCase):
         self.assertEqual(receipt["state"], "resumed")
         self.assertEqual(original.read_text(), '{"type":"session_meta"}\n')
 
+    def test_a_session_codex_does_not_take_starts_the_round_cold_and_is_no_attempt(self) -> None:
+        # control#6887 and 63 rounds more since 2026-12-04: over at once, and what they had been handed was judged as their answer.
+        writer, keys = self.writer(), []
+
+        def call(text, resume="", timeout_s=None):
+            keys.append(text)
+            return writer.run(lambda model, seconds: self.cli(model, seconds, "lost_session", resume), timeout_s, resumed=bool(resume))
+
+        with mock.patch.object(work, "restore_session", lambda *_a: ("12345678-1234-1234-1234-00000000000a", "")), \
+                mock.patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}):
+            result, receipt = work.session_writer(S.inputs(family="gpt"), "codex", call, "OUT\n\nRepair.", str(self.repo), "fixture-key")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((receipt["state"], receipt["why"]), ("cold", "refused"))
+        self.assertEqual([bool(c["resume"]) for c in self.calls()], [True, False, False], "refused, then the first model at capacity, then the second")
+        self.assertEqual([a["model"] for a in result["model_attempts"]], list(MODELS), "the refusal tried no model")
+        self.assertEqual(keys[1], "OUT\n\nRepair.", "the cold start is not told of a conversation it does not have")
+
+    def test_an_account_that_refuses_a_resumed_round_is_not_asked_again_cold(self) -> None:
+        for mode in ("auth", "unknown", "contradictory_auth", "killed", "plain_output"):
+            with self.subTest(mode=mode):
+                result = self.writer().run(lambda model, seconds: self.cli(model, seconds, mode, "saved-thread"), resumed=True)
+                self.assertFalse(work.resume_refused(result), result)
+
 
 class Configuration(unittest.TestCase):
     def parse(self, fallbacks: str, extra: str = "", primary: str = "gpt-6.2-sol", harness: str = "codex") -> config.Config:

@@ -1,0 +1,27 @@
+{
+  "recorded": "2026-12-27, read through the company's read-only records tool from the issue text of example-org/control#2757 and #3946: the JSON object under each issue's 'Experiment' heading. Only evidence about it is kept here, never its rule text: where it is, its target, find and set, the sha256 and length of its replace and should, and the full sha256 of the exact JSON the experiments job hashes for its version (agentlib/experiments.py fingerprint: target, find, replace and set, sort_keys), whose first 16 characters are the version.",
+  "blocks": {
+    "control#2757": {
+      "source": "https://github.com/example-org/control/issues/2757",
+      "target": "prompts/review.md",
+      "find": "",
+      "set": "capability",
+      "replace_sha256": "4761f92cb1ec28696a33b9e0ff3c7a50a45b51860bdaad26c6a48febf2b43fa4",
+      "replace_chars": 346,
+      "should_sha256": "7e4e43ca975c8b42048b8abf551c3638728c7129a2bd9f81e30a2e5c09edd88a",
+      "should_chars": 102,
+      "fingerprint_input_sha256": "1ff99f033d757b996c0e1a8fe9279d1c1be0935e88295236a0ed1ef0bbbb89b8"
+    },
+    "control#3946": {
+      "source": "https://github.com/example-org/control/issues/3946",
+      "target": "prompts/review.md",
+      "find": "",
+      "set": "capability",
+      "replace_sha256": "10145a5ce62700c2c4a7d71df094ca6d76a5a43ac0938b8ec1fb83d0f97b82b2",
+      "replace_chars": 355,
+      "should_sha256": "f934854de7005f38f864d2c825cfd56ed716e23312788777d4269a9fd982566b",
+      "should_chars": 82,
+      "fingerprint_input_sha256": "9e339d55959ff3006e761d5985168341fc0795cce35f207cbef55b3bda504d13"
+    }
+  }
+}

@@ -2,7 +2,7 @@
 /api/v1/workspaces/<slug>/ and the verbs it serves (`http_method_names` in
 makeplane/plane-backend:v1.5.1, plane/api/urls/*.py). Read from the image
 sha256:d7b76302e6e3f9b79cde7fc55deb2731cab7f9d1bb699df85ac5710ab2c75ae0, the
-one the lab runs (infrastructure helm/plane). Only the url modules plane/api/urls/__init__.py
+one the lab runs (lab-infra helm/plane). Only the url modules plane/api/urls/__init__.py
 includes are served: estimate.py and schema.py are in the image but not included, so Plane
 1.5.1 answers 404 ("Page not found.") for every estimates path (found by plane_e2e.sh, after
 this table first listed them).

@@ -1,0 +1,78 @@
+{
+ "answered_by_lead": [],
+ "kinds": [
+  {
+   "agreement": {
+    "agreed": 0,
+    "basis": "the lead's prediction matched the owner's answer in 0 of his last 0",
+    "needed_percent": 95,
+    "of": 0,
+    "rate": null,
+    "window": 30
+   },
+   "answered_by_lead": 0,
+   "answers_seen": 0,
+   "eligible": false,
+   "kind": "request.design",
+   "label": "a ghost asking for a design call",
+   "last_answer_at": null,
+   "lessons": [
+    {
+     "at": "2026-12-10T09:00:00Z",
+     "fire_count": 1,
+     "meaning": null,
+     "renew_by": "2027-01-09",
+     "words": "Icons over words."
+    }
+   ],
+   "never": null,
+   "offered_at": null,
+   "predicted": 1,
+   "state": "learning",
+   "switched_at": null
+  },
+  {
+   "agreement": {
+    "agreed": 0,
+    "basis": "the lead's prediction matched the owner's answer in 0 of his last 0",
+    "needed_percent": 95,
+    "of": 0,
+    "rate": null,
+    "window": 30
+   },
+   "answered_by_lead": 0,
+   "answers_seen": 0,
+   "eligible": false,
+   "kind": "request.direction",
+   "label": "a ghost asking which way to go",
+   "last_answer_at": null,
+   "lessons": [
+    {
+     "at": "2026-11-22T09:00:00Z",
+     "fire_count": 0,
+     "meaning": null,
+     "renew_by": "2026-12-22",
+     "words": "Prefer the smaller change."
+    },
+    {
+     "at": "2026-11-01T09:00:00Z",
+     "fire_count": 3,
+     "meaning": null,
+     "renew_by": "2026-12-01",
+     "words": "Use the house track."
+    },
+    {
+     "at": "2026-09-02T09:00:00Z",
+     "meaning": null,
+     "words": "Keep the title short."
+    }
+   ],
+   "never": null,
+   "offered_at": null,
+   "predicted": 3,
+   "state": "learning",
+   "switched_at": null
+  }
+ ],
+ "schema": 1
+}

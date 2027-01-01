@@ -69,6 +69,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import contextvars
 import hashlib
 import hmac
 import json
@@ -89,6 +90,16 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+# The image starts the store as `python3 /app/sessions.py`, so this module runs
+# as `__main__`. The modules beside it reach back with `from sessions import
+# Busy, ...` (coordination.py); without this they would load a second copy of
+# this file, with its own Busy and PoolFull, and `except Busy` there would
+# never match the PoolFull the running store raises. On 2026-12-14 that let a
+# full pool end the coordination thread, /healthz answered 503 and the kubelet
+# restarted the store, which the pin bot read as a7f2b30 not starting.
+if __name__ == "__main__":
+    sys.modules.setdefault("sessions", sys.modules[__name__])
+
 # agentlib/sessionids.py: beside this file in the image, in scripts/ in the
 # repository. One implementation of the ids for the store and its writers.
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,48 +109,77 @@ for _candidate in (_HERE, os.path.join(os.path.dirname(_HERE), "scripts")):
             sys.path.insert(0, _candidate)
         break
 from agentlib import sessionids as ids  # noqa: E402
-from agentlib import scrub  # noqa: E402  (the same scrubber as the sandbox)
+from agentlib import linkpasswords, scrub  # noqa: E402  (the same rule for links, the same scrubber as the sandbox)
+from agentlib import founderq  # noqa: E402  (what only the founders decide, by kind: the one list, held in the engine)
+from agentlib import founderwords  # noqa: E402  (the founders' words in their founders' sense only, as the lead reads them)
 
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+import history  # noqa: E402  (a person's own sessions' full history)
 import objstore  # noqa: E402  (beside this file, in the image too)
+import owndevices  # noqa: E402  (beside this file: a person's own new computer)
 import overview  # noqa: E402  (beside this file: the job catalog, the calendar, the crew, the Command Center)
 import tracker  # noqa: E402  (beside this file: the tracker projection)
+import founderitems  # noqa: E402  (beside this file: what a call gave a founder, and its reminders)
+import asks  # noqa: E402  (beside this file: a ghost's question is held until it is answered)
 import channelwork  # noqa: E402  (beside this file: work posts in the channels, card edges)
+import rounds  # noqa: E402  (beside this file: VECTOR's rounds, its asks and its record)
 import stats  # noqa: E402  (beside this file: the dashboards' statistics)
+import mergeline  # noqa: E402  (beside this file: the merge queue's line, read from the queue)
+import improving as improving_mod  # noqa: E402  (beside this file: the dashboards' How we're improving)
+import evaluation as evaluation_mod  # noqa: E402  (beside this file: evaluate the system, /v1/evaluation)
+import labweeks  # noqa: E402  (beside this file: the lab's weekly readings for it)
+import labpools  # noqa: E402  (beside this file: the lab's runner pools now, for the fleet row)
 import progress as progress_mod  # noqa: E402  (beside this file: larger pieces of work for the desktop's Progress)
+import forgetexts  # noqa: E402  (beside this file: who edited what on the lab forge)
+import ticketorigin  # noqa: E402  (beside this file: who wrote a ticket before its repository moved)
+import verdicts  # noqa: E402  (beside this file: a review's verdict on the lab forge, and what a commit's reviews say)
+import chainrows  # noqa: E402  (beside this file, and not the broker's runchain.py: a ghost's run on the lab forge, as a chain of runs)
 import schedboard  # noqa: E402  (beside this file: the Schedules screen)
 import schedpreview  # noqa: E402  (beside this file: the Schedules screen's preview and words box)
+import ownerdraft  # noqa: E402  (beside this file: what an owner said yes to when VECTOR drafted it)
 import schedact  # noqa: E402  (beside this file: acting on a job from the Schedules screen)
 import schedtemplates  # noqa: E402  (beside this file: the Schedules screen's templates)
 import wakes  # noqa: E402  (beside this file: what wakes the system)
-import plans  # noqa: E402  (beside this file: every subscription, the related change)
+import plans  # noqa: E402  (beside this file: every subscription)
 import calendar_feed  # noqa: E402  (beside this file: the business's own calendar)
 import sources  # noqa: E402
 import calls  # noqa: E402  (beside this file: a founders' call as events)  (beside this file: the accounts' usage and the projects' releases)
 import transcripts  # noqa: E402  (beside this file: a session's live transcript)
 import connection_feed  # noqa: E402  (beside this file: a business's connections)
 import documents as documents_mod  # noqa: E402  (beside this file: every company document in one index)
+import companyfiles  # noqa: E402  (beside this file: Company Files, the keeper's groups and notes, people's marks, the archive log)
+import aside  # noqa: E402  (beside this file: an event the store can't write is set aside, and nothing waits for it)
+import leadquestions  # noqa: E402  (beside this file: one company's lead asks another's for a typed fact)
+import runwords  # noqa: E402  (beside this file: what a run may read of earlier runs)
+import yeses  # noqa: E402  (beside this file: an owner's yes for an outward act that lasts for a task or until taken back)
 import mailstore as mailbox_mod  # noqa: E402  (beside this file: what the mail keeper did in each mailbox, and Undo)
+import claudeimports  # noqa: E402  (beside this file: a Claude Team export handed to the lab, until the broker writes it)
 import attention  # noqa: E402  (beside this file: when a session notifies, its card and its purpose line)
 import outbound  # noqa: E402  (beside this file: the founders' notices out to Slack or Discord)
-import otelspans  # noqa: E402  (beside this file: the log as OpenTelemetry spans, the related change)
+import otelspans  # noqa: E402  (beside this file: the log as OpenTelemetry spans)
 import learning  # noqa: E402  (beside this file: VECTOR learns the owner's answers before it answers for him)
 import wheels  # noqa: E402  (beside this file: the wheel, a ghost's terminal taken by an owner)
 import deskrequests  # noqa: E402  (beside this file: an owner starts or stops VECTOR's desk from the app)
+import meetingrequests  # noqa: E402  (beside this file: a founder's new meeting from the app, on their own calendar)
+import seatqueue  # noqa: E402  (beside this file: the coordinator's seat reads calls and documents through the broker)
+import screen as audience_screen  # noqa: E402  (beside this file: the address shape and its marker, for a ticket's description)
+import seattracker  # noqa: E402  (beside this file: VECTOR's seat labels, links and files tracker items through the broker)
+import builders as builders_mod  # noqa: E402  (beside this file: VECTOR's builders, carried out by the builder host)
+import ghostowner  # noqa: E402  (beside this file: the owner's own ghost asks for a builder)
 import keeping  # noqa: E402  (beside this file: the card keeper's verdicts, parked cards, the digest line)
 import waitwords  # noqa: E402  (beside this file: what a card waits for and who moves it, in plain words)
-import questions  # noqa: E402  (beside this file: the question a waiting card asks, the related change)
-import links as links_mod  # noqa: E402  (beside this file: the link graph, the related change)
+import questions  # noqa: E402  (beside this file: the question a waiting card asks)
+import links as links_mod  # noqa: E402  (beside this file: the link graph)
 
 
-def _waits(kind: str, snapshot: dict) -> tuple:
+def _waits(kind: str, snapshot: dict, lead: str = waitwords.LEAD) -> tuple:
     """(waits_for, mover) of a session for every screen, or (None, None):
     a closed one, one in Needs you (its card asks), or one that is not work."""
     lane = snapshot.get("lane")
     if kind not in attention.PURPOSE_KINDS or lane in (None, "done", "needs_you", "lead", "proposed"):
         if lane == "lead" or (lane in ("needs_you", "proposed") and snapshot.get("owner_level") is False):
-            return waitwords.other({"kind": "proposal" if lane == "proposed" else "stuck"}, snapshot)
+            return waitwords.other({"kind": "proposal" if lane == "proposed" else "stuck"}, snapshot, lead)
         return None, None
     if lane == "not_yet":
         return waitwords.not_yet(snapshot.get("plain"))
@@ -147,7 +187,9 @@ def _waits(kind: str, snapshot: dict) -> tuple:
 import pages  # noqa: E402  (beside this file: living pages and dashboards)
 import sealed  # noqa: E402  (beside this file: a page shared outside, drawn once to plain HTML)
 import lines  # noqa: E402  (beside this file: a line of work's people)
+import audience_review  # noqa: E402  (beside this file: who may see a company's numbers when its people change)
 import linestatus  # noqa: E402  (beside this file: a line of work's Status)
+import shipped  # noqa: E402  (beside this file: what shipped since the last call, store.shipped)
 import emoji as emoji_mod  # noqa: E402  (beside this file: a company's own emoji and packs)
 
 MIGRATIONS = os.path.join(_HERE, "migrations")
@@ -164,7 +206,13 @@ MAX_APPEND_BYTES = 512 * 1024
 # And the tick markers (`wakes/tick/<run id>`, adapter `wakes`): the session
 # store's run sends one after each tick's other events, and reads the newest
 # it holds back as its cursor (docs/sessions.md, "The session store's run").
-HELD_ADAPTERS = ("gh-ledger", "wakes")
+# And a day's notices (`keeper/notice/<kind>/<date>`, adapter `keeper`): the
+# tick sends each kind once a day, never a later tick's other words under the
+# day's key (2026-12-12: every tick's `watch_starts` refused as
+# `same_key_other_content`).
+# And a pull request's opening (`pr/<repo id>/<number>/opened`, adapter `gh-pr`): its diff is read once. Every adapter
+# the broker relays is here (sessions/tests/test_held.py): this one was not, and the store refused it from its first day.
+HELD_ADAPTERS = ("gh-ledger", "wakes", "keeper", "gh-pr")
 MAX_HELD_KEYS = 2000
 # An owners-only job's digest (docs/schedules.md, "Owners only"): its text
 # at most MAX_SCHEDULE_DIGEST characters, the request at most this.
@@ -183,6 +231,9 @@ MAX_BODY_BYTES = 1024
 MAX_BATCH = 200
 MAX_PAYLOAD_BYTES = 16 * 1024
 MAX_DEPTH = 8
+# A batch on POST /v1/append nests deeper: the Connections report's waiting reviews are at 9 (body, events, event, payload,
+# entries, the fleet's row, `fleet`, `review_waits`, one wait). At 8 the whole report was refused, live on 2026-12-23.
+MAX_APPEND_DEPTH = 10
 MAX_EVIDENCE = 10
 MAX_STREAMS = 64
 HEARTBEAT_SECONDS = 15.0
@@ -195,7 +246,12 @@ LIVE_PAGE = 200
 LIVE_REPLAY_MAX = 1000
 LIVE_MAX_TYPES = 20
 LIVE_WRITER_SECONDS = 3600
-LIVE_WRITER_STREAMS = 8
+# 12, four more than there are (four companies' brokers and leads, 2026-12-25): at 8 there was no place over. It keeps the
+# streams from taking the port's threads, one each of WRITER_LIMITS' 96.
+LIVE_WRITER_STREAMS = 12
+# The address a writer's stream was replaced from by one from elsewhere gets no place while the newer stream stands, until it
+# has not asked for this long: twice the lead's and the broker's longest wait between two tries (storewake.py, bell.py WAITS).
+LIVE_REPLACED_SECONDS = 120.0
 _LIVE_TYPE_RE = re.compile(r"[a-z][a-z_]{0,30}\.(?:[a-z][a-z_]{0,30}|\*)")
 # A long poll of the notices looks again at least this often even without
 # a wake (a missed notification, a held notice whose hour came).
@@ -210,14 +266,81 @@ HEALTH_LIMITS = {"request_seconds": 2.0, "idle_seconds": 2.0, "max_connections":
 # The service readers (the board's follower, the bridge): a few pods.
 SERVICE_LIMITS = {"request_seconds": 10.0, "idle_seconds": 5.0, "max_connections": 32, "max_per_source": 16}
 RESPONSE_SECONDS = 10.0
-POOL_SIZE = 10
+# Postgres connections the store holds at most. 10 until 2026-12-19, for a few hundred request threads:
+# at 10:09 PT that day the tick's ledger reads (about 50 in 45 s) and the owner's app opening (stats, the
+# Command Center, each company's lines and sessions) held all ten past POOL_WAIT_SECONDS, and 33 reads
+# answered "database unavailable" (PoolFull) in 14 seconds. The database takes 100 (Postgres's default).
+# At most 40 a process: two stores at the most (a rollout's overlap) stay under Postgres's 100 with the probes and the backup.
+POOL_SIZE_DEFAULT, POOL_SIZE_RANGE = 24, (4, 40)
+
+
+def pool_size(environ=os.environ) -> int:
+    """SESSIONS_POOL_SIZE when it is a whole number in POOL_SIZE_RANGE, else POOL_SIZE_DEFAULT."""
+    try:
+        size = int(str(environ.get("SESSIONS_POOL_SIZE", "")).strip())
+    except ValueError:
+        return POOL_SIZE_DEFAULT
+    low, high = POOL_SIZE_RANGE
+    return size if low <= size <= high else POOL_SIZE_DEFAULT
+
+
+POOL_SIZE = pool_size()
 POOL_WAIT_SECONDS = 5.0
+# The readiness probe waits this long for a pooled connection, then asks the
+# database on one of its own: a busy pool is a busy store, not a dead one
+# (2026-12-12: probes that waited on the pool killed the store in a loop).
+PING_POOL_WAIT_SECONDS = 0.5
+PING_CONNECT_SECONDS = 2
+PING_STATEMENT_MS = 1000
+# The brokers' bulk reads (a ledger's lines, kept runs): at most this many at
+# once for one company, so one broker's burst after a restart cannot take
+# every pooled connection; a read waits for a turn up to the wait, then is
+# answered 503 and the broker tries again.
+BULK_READS_PER_TENANT = 2
+BULK_READ_WAIT_SECONDS = 20.0
+# Whole-ledger page reads (POST /v1/ledger/read), store-wide: at most this many
+# served at once, below the pool (POOL_SIZE), each admitted in the order it came
+# (`FairGate`), waiting up to LEDGER_READ_WAIT_SECONDS. 2026-12-19: once the fleet
+# started again every work, review and schedule run's `ledgers` job read every
+# ledger at once through the brokers; with 24 connections the store served
+# those pages side by side and was OOMKilled at its 1Gi limit 3 times in 142
+# minutes. A burst now queues in order instead of growing memory. The wait, the
+# pool's own wait (POOL_WAIT_SECONDS) and the longest statement
+# (STATEMENT_TIMEOUT_MS) together end inside the broker's own 30 s for the store
+# (broker.py SESSIONS_SECONDS), so an answer never comes after the broker gave
+# up; past LEDGER_QUEUE_MOST waiting, a read is answered 503 at once instead of
+# holding one of the writer listener's connections (WRITER_LIMITS) in line.
+LEDGER_READS_AT_ONCE = 6
+LEDGER_READ_WAIT_SECONDS = 8.0
+# Each of a ledger read's three statements (its lines, its comparisons, its
+# intervals) may run this long (its own, below STATEMENT_TIMEOUT_MS, set for its
+# transaction alone): line, pool and every statement end inside the broker's 30 s. One that runs over is answered 503,
+# and ledgers_fetch asks again for a smaller page.
+LEDGER_READ_STATEMENT_MS = 5000
+LEDGER_READ_STATEMENTS = 3
+LEDGER_QUEUE_MOST = 16
 STATEMENT_TIMEOUT_MS = 15000
+# The Command Center's screens that read a company's whole history (`Shared`): at most this many worked out at once,
+# store-wide. 2026-12-22: one person's app asked for the same four screens 37 times each in under two minutes, the store
+# worked each out on its own, and that held all 24 connections and took 0.9 GiB in a minute; 47 of the 49 times its
+# memory had jumped in two days, such a burst was running. The rest wait their turn, then are answered 503. A person's
+# app and the engine's own reads and writes have the other connections.
+OVERVIEW_AT_ONCE = 4
+OVERVIEW_WAIT_SECONDS = 20.0
+OVERVIEW_QUEUE_MOST = 32
+# A screen being worked out ends by its statements' own limits; nobody waits for one longer than this after its turn came.
+OVERVIEW_WORK_SECONDS = 60.0
+# An answer is given again to the same question for this long after its work began, and never once an event was written
+# or a person changed something (Shared.changed). What is written without an event (a tracker's list, a calendar) is on
+# the screens at most this many seconds later.
+OVERVIEW_KEEP_SECONDS = 5.0
+OVERVIEW_HEAVY = frozenset({"command", "stats", "calendar", "schedules", "schedules/board", "crew", "progress", "improving", "evaluation"})
 JWKS_SECONDS = 5.0
 MAX_JWKS_BYTES = 65536
 MAX_JWKS_KEYS = 16
 MIN_RSA_BITS = 2048
-DEFAULT_RETENTION = {"index_days": 730, "work_days": 730, "sensitive_days": 90, "transcript_days": transcripts.DEFAULT_DAYS}
+DEFAULT_RETENTION = {"index_days": 730, "work_days": 730, "sensitive_days": 90, "transcript_days": transcripts.DEFAULT_DAYS,
+                     "history_days": history.DEFAULT_DAYS}
 
 ISSUER = "https://auth.bromigos.org/"
 JWKS_URL = "https://auth.bromigos.org/.well-known/jwks.json"
@@ -262,6 +385,10 @@ _CARD_KEY_RE = re.compile(r"request:req_[0-9a-hjkmnp-tv-z]{26}|stop:ses_[0-9a-hj
 _KIND_RE = re.compile(r"[a-z_]{1,20}\.[a-z_]{1,30}")
 _REPO_REF_RE = re.compile(r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})")
 _PLANE_REF_RE = re.compile(r"plane:([A-Z0-9]{1,12}-[1-9][0-9]{0,9})")
+# A tracker item's own reference, as a ghost writes it (ABC-12): read as `plane:ABC-12`.
+# How long an owner's message in a channel may still say which tickets go first (`direction_order`).
+ORDER_BY_MESSAGE = timedelta(days=1)
+_TICKET_REF_RE = re.compile(r"[A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,9}")
 _LEAD_REF_RE = re.compile(r"lead:([0-9a-f]{32}|[!-~]{1,255})")
 _BRODEC_REF_RE = re.compile(r"brodec:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
@@ -269,6 +396,7 @@ _BRODEC_REF_RE = re.compile(r"brodec:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 # the control repository's sanitiser knows (scripts/agentlib/sanitizer.py),
 # copied as the lead copies them: this image carries nothing else of it.
 _SECRETS = (
+    (linkpasswords.RULE, "[REDACTED]"),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"github_pat_[A-Za-z0-9_]{30,}"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}"), "[REDACTED_ANTHROPIC_KEY]"),
@@ -282,10 +410,41 @@ _SECRETS = (
 )
 
 
+# The adapters whose key names a state a thing can come back to: the same key
+# with other content is a new event, keyed after the one before it (`_append_in`).
+CHAINED_ADAPTERS = ("feed", "catalog", "tracker", "accounts", "release", "wakes", "goals")
+# A key's chain from its first event: to the event that holds this very content
+# (a resend), or to the newest. Walked in the database, however long it is: it
+# stopped at 100 events once, and every later one was refused as `conflict`
+# (2026-12-16: the tracker's list was not synced for six hours).
+# Each row carries the key of the one after it (`next`), and the step compares
+# that column alone. Row-level security lets a plain comparison use the key's
+# unique index; one that computes the key as it compares may not, and each step
+# then read the whole event table (2026-12-24: 0.3 s a step at a million events,
+# past the time limit, and no tick was stored for hours).
+CHAIN_SQL = """WITH RECURSIVE chain AS (
+    SELECT 1 AS hop, session_id, seq, event_id, digest, source_key, %(key)s || '#' || seq AS next FROM event
+    WHERE tenant_id = %(tenant)s AND source_adapter = %(adapter)s AND source_key = %(key)s
+  UNION ALL
+    SELECT c.hop + 1, e.session_id, e.seq, e.event_id, e.digest, e.source_key, %(key)s || '#' || e.seq FROM chain c JOIN event e
+      ON e.tenant_id = %(tenant)s AND e.source_adapter = %(adapter)s AND e.source_key = c.next
+    WHERE c.digest <> %(digest)s
+) SELECT session_id, seq, event_id, digest, source_key FROM chain ORDER BY hop DESC LIMIT 1"""
+
+
 def redact(text: str) -> str:
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def _kept_words(value):
+    """What a writer sent, cleaned as `check_event` cleans it, for an event kept beside the log: no credential, no control character."""
+    if isinstance(value, str):
+        return redact(_CONTROL_RE.sub("", value))
+    if isinstance(value, dict):
+        return {_kept_words(key): _kept_words(item) for key, item in value.items()}
+    return [_kept_words(item) for item in value] if isinstance(value, list) else value
 
 
 # What each shape is called when a person is told they pasted one.
@@ -386,18 +545,21 @@ LINE_TYPES = ("line.member",)
 # Messages in a channel (docs/sessions.md, "Messages in a channel"): an answer
 # to a founder's message and a post nobody asked for, written by the store
 # from their routes into the line's session; their words stay on their rows.
-CHANNEL_TYPES = ("direction.answered", "line.posted", "line.reacted")
+CHANNEL_TYPES = ("direction.answered", "line.posted", "line.reacted", "direction.carried")
 # A company's own emoji (docs/sessions.md, "Custom emoji"): added, removed, a pack installed; never an image.
 EMOJI_TYPES = emoji_mod.TYPES
 # The company's goals (docs/sessions.md, "Goals"): the objectives of its goals.md, sent by the tick into `goals:company`.
 GOAL_TYPES = ("goals.synced",)
+# A meeting a founder made from the app (docs/google.md, "A new meeting from the app"), written by the store when the broker made it.
+MEETING_TYPES = meetingrequests.TYPES
 EVENT_TYPES = (SLICE1_TYPES + SLICE2A_TYPES + SLICE2B_TYPES + CATALOG_TYPES + OWNER_TYPES + TRACKER_TYPES + CALENDAR_TYPES + SOURCE_TYPES
                + CONNECTION_TYPES + CHANGE_TYPES + WHEEL_TYPES + CALL_TYPES + KEEPER_TYPES + PAGE_TYPES + TAG_TYPES + LINE_TYPES + CHANNEL_TYPES + EMOJI_TYPES
-               + GOAL_TYPES + DOCUMENT_TYPES + MAIL_TYPES)
+               + GOAL_TYPES + DOCUMENT_TYPES + MAIL_TYPES + MEETING_TYPES)
 # Written by the store itself, never by a writer: messages and editions are
 # made through their own routes, and the store logs what happened.
 STORE_TYPES = ("session.opened", "request.answered", "request.expired", "request.noted", "endpoint.changed", "message.sent", "message.state", "edition.sealed",
-               "edition.revoked", "edition.published") + OWNER_TYPES + WHEEL_TYPES + PAGE_TYPES + LINE_TYPES + CHANNEL_TYPES + EMOJI_TYPES
+               "edition.revoked", "edition.published") + OWNER_TYPES + WHEEL_TYPES + PAGE_TYPES + LINE_TYPES + CHANNEL_TYPES + EMOJI_TYPES \
+    + MEETING_TYPES
 _SLICE1_WRITABLE = tuple(t for t in SLICE1_TYPES if t not in STORE_TYPES)
 # A request's category. The reserved ones are the owner's alone: the store
 # forces `eligible` to the owner and refuses any option of kind `choose`, so
@@ -405,6 +567,23 @@ _SLICE1_WRITABLE = tuple(t for t in SLICE1_TYPES if t not in STORE_TYPES)
 # that already sign them.
 RESERVED = ("money", "arming", "funds", "legal", "secret", "send_as_person")
 CATEGORIES = ("direction", "clarify", "priority", "design") + RESERVED
+# What the lead may answer (docs/sessions.md, "The lead answers"), if a ghost asks it (`leads_question`).
+LEAD_CATEGORIES = ("direction", "clarify", "priority", "design")
+
+
+def leads_question(requester, category, cost, eligible, order_kind) -> bool:
+    """Is this question the lead's to look at first? A ghost's, in the lead's
+    categories, that names no cost, no person and no order. The store's one
+    rule for both who may answer (`Store._lead_may`) and who is told
+    (`NoticeMaker`): a person is told of one only once the lead passed it on."""
+    return ((requester or {}).get("kind") == "ghost" and category in LEAD_CATEGORIES and category not in RESERVED
+            and cost is None and not (eligible or {}).get("subs") and not order_kind)
+
+
+# The same rule over a `request r`, for a read that must not fetch the others (`NoticeMaker._overdue`);
+# test_told_after_the_lead.py holds the two together. %(lead)s: LEAD_CATEGORIES, as a list.
+LEADS_QUESTION_SQL = ("r.requester->>'kind' = 'ghost' AND r.category = ANY(%(lead)s) AND COALESCE(r.cost, 'null') = 'null' "
+                      "AND COALESCE(r.eligible->'subs', '[]') IN ('[]', 'null') AND r.order_kind IS NULL")
 OPTION_KINDS = ("choose", "decline", "alternative", "owner_does_it")
 SURFACES = ("phone", "watch", "desktop", "tui", "cli", "board")   # `board`: the Lab board, acting for its signed-in owner
 GHOST_ASSIGNED_BY = ("pin", "role", "registry", "rotation",
@@ -427,14 +606,20 @@ MAX_MESSAGE_SECONDS, DEFAULT_MESSAGE_SECONDS = 86400, 3600
 # A person's note to a fleet ghost may wait for the work's next run
 # (docs/sessions.md, "A note to a running ghost"): kept up to a week.
 MAX_WAITING_NOTE_SECONDS = 7 * 86400
+# A note the owner writes on the watch, relayed by the BRODEC bridge (POST /v1/relay/note): its words at most.
+MAX_RELAYED_NOTE_CHARS = 500
 # A run that called the store through its grant this recently is working now.
 GHOST_LIVE_SECONDS = 600
 _RUN_RE = re.compile(r"[0-9]{1,15}\.[0-9]{1,4}")
+_RUN_TICKET_RE = re.compile(r"[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}")
 MAILBOX_ACCEPT = ("off", "preview", "on")
 SENDER_KINDS = ("ghost", "vector", "person")
 MESSAGE_STATES = ("queued", "delivered", "read", "answered", "held", "expired", "stale_pane", "refused", "declined", "withdrawn")
-ENGINES = ("claude", "codex")
-ENDPOINT_ADAPTERS = ("herdr", "claude", "codex", "brodecd")
+# `ghost` is the coding harness (bromigos-org/ghost): its own sessions, synced by the person's ghost (GS-650).
+ENGINES = ("claude", "codex", "ghost")
+ENDPOINT_ADAPTERS = ("herdr", "claude", "codex", "brodecd", "ghost")
+# The programs a person's own session runs in, as the session list names them (`engine`): its anchor's scheme.
+OWN_ENGINES = ("brodec", "claude", "codex", "ghost")
 # Proof editions (slice 2b).
 MAX_EDITION_ITEMS = 20
 MAX_EDITION_AUDIENCE = 20
@@ -502,8 +687,10 @@ PROFILES = {
         "adapters": ("lead",),
         "anchors": ("lead", "assistant"),
         "kinds": ("fleet_task", "assistant"),
-        # The lead may ask the owner which reading of a `split` intake.
-        "types": _SLICE1_WRITABLE + ("request.opened",) + TAG_TYPES,
+        # The lead may ask the owner which reading of a `split` intake, and asks the founders about a tracker item
+        # that waits on them: one question per item, revised when the item changes and withdrawn when it stops
+        # waiting (docs/lead.md, "Questions for the founders"). Only its own requests: the store checks the adapter.
+        "types": _SLICE1_WRITABLE + ("request.opened", "request.revised", "request.withdrawn") + TAG_TYPES,
     },
     # A ghost in a lane, through the account broker's session grant: its
     # own session only (the anchor the broker sets), and only these. A
@@ -516,15 +703,16 @@ PROFILES = {
         "types": ("request.opened", "request.revised", "request.withdrawn", "ghost.report", "ticket.given") + TAG_TYPES,
     },
     # The BRODEC bridge relays the owner's answers (POST /v1/relay/answer)
-    # and appends nothing.
+    # and his notes to a ghost's session (POST /v1/relay/note), and appends
+    # nothing.
     "bridge": {"adapters": (), "anchors": (), "kinds": (), "types": ()},
     # Slice 2b: a person's own device (brodecd, the Claude Code and Codex
-    # hooks, `bromigos ghosts register`), with that person's token on the
+    # hooks, `bromigos ghosts register`; since GS-650 ghost's account sync), with that person's token on the
     # people's port (POST /v1/t/{t}/own/append). Never a writer token: this
     # profile has no token file. The first account to open an anchor owns it.
     "device": {
         "adapters": ("brodecd", "interactive"),
-        "anchors": ("brodec", "claude", "codex"),
+        "anchors": ("brodec", "claude", "codex", "ghost"),
         "kinds": ("machine_job", "interactive"),
         "types": ("session.registered", "state.changed", "attempt.started", "attempt.cancelled", "attempt.finished", "ref.added", "pr.opened"),
     },
@@ -535,9 +723,12 @@ PROFILES = {
     # what a founder connected, changed or disconnected, into the company's
     # `connections:lab` session, and nothing else anywhere.
     "connect": {"adapters": ("connect",), "anchors": ("connections",), "kinds": ("connections",), "types": CHANGE_TYPES},
+    # VECTOR's own key (rounds.py; docs/sessions.md, "VECTOR's rounds"): one company, its three routes, and nothing appended.
+    # Nothing else holds it, so it is what `by: vector` means.
+    "rounds": {"adapters": (), "anchors": (), "kinds": (), "types": ()},
 }
 # Profiles a writer token may have (the device profile is a person's).
-WRITER_PROFILES = ("relay", "lead", "ghost", "bridge", "publisher", "connect")
+WRITER_PROFILES = ("relay", "lead", "ghost", "bridge", "publisher", "connect", "rounds")
 # The service readers' profiles (port 8094): what each may read.
 READER_PROFILES = ("board", "bridge")
 # How often an adapter's writer reports when all is well (the tick, every
@@ -554,7 +745,11 @@ SOURCE_KEYS = {
     "gh-run": re.compile(r"run/[1-9][0-9]{0,19}/[a-z0-9][a-z0-9._-]{0,40}"),
     "gh-pr": re.compile(r"pr/[1-9][0-9]{0,18}/[1-9][0-9]{0,9}/(?:opened|merged|closed)"),
     "feed": re.compile(r"state/ses_[0-9a-hjkmnp-tv-z]{26}/[0-9a-f]{64}"),
-    "lead": re.compile(r"intake/[!-~]{1,255}|outcome/[0-9a-f]{32}|ask/[0-9a-f]{32}"),
+    # `withdraw/<request id>`: the lead takes back a founder question VECTOR decided, or one whose item no longer
+    # waits (lead/asking.py). Refused until 2026-12-14 (`source_not_for_this_writer`): every such withdrawal since
+    # 2026-12-11 was dropped and the questions stayed in the founders' Needs you (Q-145, Q-116).
+    # `…/again-<n>`: the n-th pass of a message the lead kept until a plan was back (docs/lead.md, "One reading is not two").
+    "lead": re.compile(r"intake/[!-~]{1,255}|outcome/[0-9a-f]{32}(?:/again-[1-9][0-9]{0,3})?|ask/[0-9a-f]{32}|withdraw/req_[0-9a-hjkmnp-tv-z]{26}"),
     # The account broker's session grant: the run, its attempt, and the key
     # the ghost gave (docs/sessions.md, "The ghost writer").
     "ghost": re.compile(r"run/[1-9][0-9]{0,19}\.[1-9][0-9]{0,3}/[a-z0-9][a-z0-9._-]{0,63}"),
@@ -590,7 +785,7 @@ SOURCE_KEYS = {
     "documents": documents_mod.KEY_RE,
     # What the mail keeper did in a mailbox: a pass, an act, a founder's own move (mailstore.py).
     "mail": mailbox_mod.KEY_RE,
-    "interactive": re.compile(r"(?:claude|codex)/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    "interactive": re.compile(r"(?:claude|codex|ghost)/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
                               r"/[a-z0-9][a-z0-9._-]{0,40}"),
 }
 
@@ -607,6 +802,11 @@ SOURCE_KEYS = {
 # A value may always be null. Nothing else enters: no issue bodies, no
 # transcripts, nothing from a production system (docs/sessions.md).
 _L = lambda n: ("line", n)  # noqa: E731
+# What a card may ask someone to look at (docs/sessions.md, "What to look at"): a picture, a clip, a page, a palette's
+# swatches and a diff, with at most this many swatches and changed files.
+LOOK_KINDS = ("picture", "clip", "page", "palette", "diff")
+LOOK_SWATCHES = 12
+LOOK_DIFF_FILES = 20
 _X = lambda n: ("text", n)  # noqa: E731
 _I, _B, _U, _C, _T = ("int",), ("bool",), ("url",), ("counts",), ("time",)
 #   ("date",)               a calendar date, YYYY-MM-DD
@@ -622,21 +822,35 @@ NEXT_ACTORS = ("owner", "ghost", "reviewer", "planner", "schedule", "quota", "no
 WAITING_ON = ("free_slot", "reviewer", "account_reset", "owner", "ghost", "schedule", "other")
 # Why a ticket waits (state.changed `held`): the classes of the tick's "Ready tickets" line
 # (scripts/agentlib/held.py CLASSES, the same words), and who has it now.
-HELD_CLASSES = ("working", "stuck", "has-pr", "blocked", "parked", "split", "needs-split", "size", "needs-file", "for-builder", "paused", "untrusted",
-                "ledger", "queued-slots", "queued-tick", "queued-account", "queued-read", "review", "checks", "merging", "unexplained", "other")
+HELD_CLASSES = ("working", "stuck", "has-pr", "blocked", "parked", "split", "needs-split", "size", "needs-file", "cannot-pass", "base-red", "for-builder", "needs-lane", "public-words", "not-told", "paused", "untrusted",
+                "outside", "ledger", "queued-slots", "queued-tick", "queued-account", "queued-read", "queued-infra", "queued-forge", "review", "checks", "merging", "job-labels", "unexplained", "other")
 HELD_WHO = ("ghost", "reviewer", "vector", "founder", "builder", "system", "nobody")
 # Where a card stands between "worked on" and "fully done" (state.changed
-# `flow_step`; the status feed's, agentlib/feed.py FLOW_STEPS; the related change).
+# `flow_step`; the status feed's, agentlib/feed.py FLOW_STEPS).
 FLOW_STEPS = ("review", "merge", "pin", "roll", "publish", "check", "live")
 CHOICE_KINDS = ("retry", "retry_narrow", "handoff", "drop", "accept", "decline", "run_again", "pause_job", "resume_job", "answer", "stop", "pause",
-                "resume", "edit_job", "duplicate_job", "remove_job", "add_job")
+                "resume", "edit_job", "duplicate_job", "remove_job", "add_job", "close_done", "close_not_planned")
 # The choices the decide route carries today (the tick acts on them); the rest
 # have routes of their own or come with triage and the job catalog.
 CHOICE_ROUTE_KINDS = ("retry", "retry_narrow", "handoff", "drop", "accept", "decline", "run_again", "pause_job", "resume_job")
 SESSION_CHOICE_KINDS = ("retry", "retry_narrow", "handoff", "drop")    # POST /v1/t/{t}/sessions/{id}/decide
+# The words a person may write with an answer to a request, the same everywhere they go: the route, the bridge's
+# relay, the event and the lead (lead/resolutions.py). Until 2026-12-17 the store refused more than 300 with a bare
+# 400 while `answer_request` promised 500.
+MAX_ANSWER_NOTE = 500
 ITEM_CHOICE_KINDS = ("accept", "decline")                               # POST /v1/t/{t}/intake/{ref}/decide
 ORDER_KINDS = ("stop", "pause", "resume")                               # POST /v1/t/{t}/sessions/{id}/orders
+DIRECT_CONTROLS = ("steer", "stop")
 JOB_CHOICE_KINDS = ("run_again", "pause_job", "resume_job")             # POST /v1/t/{t}/schedules/{id}/run and /pause
+# Closing a card (docs/sessions.md, "Closing a card"): POST /v1/t/{t}/cards/{ref}/close,
+# a ghost's ticket (GS-<n> or ses_…) or a tracker item (PROJECT-<n>), done or not planned.
+CLOSE_KINDS = {"done": "close_done", "not_planned": "close_not_planned"}
+# Closing a tracker item in progress (`_item_run`): how old the cards' states may be to say no run is going (a whole tick tells
+# them every 12 to 32 minutes), and how long a start counts as a run its card does not show yet.
+ITEM_RUN_FEED = timedelta(hours=1)
+ITEM_RUN_START = timedelta(hours=1)
+CARD_SESSION_RE = re.compile(r"GS-([1-9][0-9]{0,8})")
+CARD_ITEM_RE = re.compile(r"[A-Z0-9]{1,12}-[1-9][0-9]{0,8}")
 # The receipt (scripts/agentlib/receipt.py): the agent's parts and the
 # system's own verification, as records, never the rendered text.
 _RECEIPT = {
@@ -649,7 +863,7 @@ _RECEIPT = {
     "measurement": ("object", {"state": _L(20), "metric": _L(200)}),
 }
 _FLEET = {"repo": _L(100), "repo_id": _I, "issue": _I, "pr": _I, "run_id": _I, "url": _U, "sha": _L(64), "ledger": _L(20)}
-# A code-carrying step's diff in brief (the related change, "A step's diff"): files and counts only, the
+# A code-carrying step's diff in brief (ticket 1121, "A step's diff"): files and counts only, the
 # hunks are read by GET /v1/t/{t}/sessions/{sid}/diffs/{seq}.
 DIFF_STATUSES = ("added", "removed", "modified", "renamed", "copied")
 _DIFF_SUMMARY = ("object", {"totals": ("object", {"files": _I, "added": _I, "removed": _I}), "truncated": _B,
@@ -659,7 +873,7 @@ PAYLOADS = {
     "ref.added": {"provider": _L(20), "native_kind": _L(20), "native_id": _L(200), "display": _L(200), "url": _U, "confidence": _L(10)},
     "intake.received": {"intake_id": _L(64), "ref": _L(255), "channel": _L(40), "provenance": _L(40), "received_at": _L(40), "quote": _X(500)},
     "intake.outcome": {"intake_id": _L(64), "outcome": _L(20), "request_id": _L(64), "line": _X(600), "repo": _L(100), "kind": _L(40),
-                       "agreement": _L(10)},
+                       "agreement": _L(20)},
     "ticket.filed": {**_FLEET, "source": _L(20), "request_id": _L(64), "intake_id": _L(64), "item": _L(64), "project": _L(64), "ref": _L(40),
                      "outcome": _L(20), "rule": _L(60), "title": _L(120),
                      # A ticket a ghost filed (docs/tickets.md, "Tickets from the
@@ -677,7 +891,13 @@ PAYLOADS = {
                                               "why": _L(20)})},
     "attempt.cancelled": {**_FLEET, "reason": _L(200), "epoch": _L(20), "workflow": _L(40)},
     "attempt.finished": {**_FLEET, "outcome": _L(40), "summary": _X(1000), "duration_seconds": _I, "turns": _I, "workflow": _L(40),
-                         "diff_summary": _DIFF_SUMMARY},
+                         "diff_summary": _DIFF_SUMMARY, "stop_source": ("one", ("person", "rule", "model")), "stop_reason": _L(200),
+                         # Its hand-on (docs/sessions.md, "How an attempt ended"; agents scripts/agentlib/stoppedwork.py):
+                         # its state in the A2A words, where its work is, who takes it next, what done means,
+                         # when a spent plan has room again, and where the attempt started.
+                         "handoff": ("object", {"state": ("one", ("input-required", "auth-required", "canceled", "failed")), "ref": _L(200),
+                                                "head": _L(64), "next": _L(300), "done_when": _L(300), "resume_after": _T,
+                                                "started_from": ("one", ("handed-on", "branch", "default", "fix", "round")), "attempt": _I})},
     "state.changed": {**_FLEET, "lane": _L(40), "phrase": _L(200), "attempt": _I, "next_actor": ("one", NEXT_ACTORS), "until": _T, "origin": _L(20),
                       "plane_url": _U,
                       # For people (docs/ticket-style.md): one everyday sentence,
@@ -724,7 +944,7 @@ PAYLOADS = {
     "request.revised": {**_FLEET, "request_id": _L(30), "short_id": _L(20), "version": _I},
     "request.withdrawn": {**_FLEET, "request_id": _L(30), "short_id": _L(20), "why": _L(200)},
     "request.answered": {"request_id": _L(30), "short_id": _L(20), "version": _I, "choice": _L(24), "option_kind": ("one", OPTION_KINDS),
-                         "note": _L(300), "via": _L(20), "resolution": ("object", {}), "sig": _L(200), "evidence": ("object", {})},
+                         "note": _L(MAX_ANSWER_NOTE), "via": _L(20), "resolution": ("object", {}), "sig": _L(200), "evidence": ("object", {})},
     "request.expired": {"request_id": _L(30), "short_id": _L(20), "version": _I},
     "request.noted": {"request_id": _L(30), "short_id": _L(20), "version": _I, "note": ("one", ("no_basis", "for_a_person")), "why": _L(300),
                       "retry": ("one", ("files",)), "grounds": _I, "rules": _I},
@@ -742,7 +962,14 @@ PAYLOADS = {
     "message.sent": {"message_id": _L(30), "number": _I, "kind": _L(10), "from_session": _L(30), "from_short": _L(20),
                      "from_actor": ("object", {"kind": _L(20), "id": _L(128)}), "to_session": _L(30), "hop": _I, "thread_root": _L(30),
                      "reply_to": _L(30), "refs": ("list", 10, {"kind": _L(20), "ref": _L(200)}), "expires_at": _T, "state": _L(20),
-                     "reason": _L(40), "bound_generation": _I},
+                     "reason": _L(40), "bound_generation": _I,
+                     # Both ends by their ghosts (docs/sessions.md, "Ghost-to-ghost messages"); `out` on the sender's own copy.
+                     "from_ghost": _L(41), "from_kind": _L(20), "to_short": _L(20), "to_ghost": _L(41), "to_kind": _L(20), "out": _B,
+                     # A question (docs/sessions.md, "A question is answered"): the work it named, when a part of it got it, and who holds it.
+                     "asked_short": _L(20), "holder": _L(20),
+                     "from_work": ("object", {"title": _L(80), "url": _L(300)}), "to_work": ("object", {"title": _L(80), "url": _L(300)}),
+                     # A note the BRODEC bridge relayed from the owner's watch (control#2594): how it came and the bridge's evidence.
+                     "via": _L(20), "relayed_by": _L(40), "evidence": ("object", {"room": _L(255), "event_id": _L(255)})},
     "message.state": {"message_id": _L(30), "state": _L(20), "reason": _L(40), "by": _L(20)},
     "artifact.recorded": {**_FLEET, "artifact_id": _L(30), "bucket": _L(63), "key": _L(300), "name": _L(80), "kind": _L(20), "bytes": _I,
                           "sha256": _L(64), "state": ("one", ("before", "after", "other")), "caption": _L(120)},
@@ -755,11 +982,13 @@ PAYLOADS = {
 _SCHEDULE = {
     "id": _L(63), "title": _L(120), "when": _L(60), "timezone": _L(64), "kind": ("one", overview.KINDS), "ghost_role": _L(40), "ghost": _L(41),
     "tools": ("words", 4, overview.TOOLS), "may_file": _I, "auto_start": _B, "visibility": ("one", overview.VISIBILITY), "file_to": _L(100),
-    "model_tier": ("one", overview.TIERS), "model": _L(60), "enabled": _B, "next_run": _T, "window_hours": _I,
+    "model_tier": ("one", overview.TIERS), "model": _L(60), "enabled": _B, "next_run": _T, "window_hours": _I, "effective_at": _T,
     "last_run": ("object", {"at": _T, "result": ("one", overview.RESULTS), "words": _L(200), "url": _U, "digest_url": _U, "tickets": _I,
                             # The Schedules screen (docs/sessions.md): what started the run, which
                             # model wrote it, how long it took, the step that failed.
                             "started_by": ("one", schedboard.STARTED_BY), "model": _L(60), "duration_s": _I, "failed_step": _L(80),
+                            # Why it failed, one line the engine made (scripts/agentlib/runreason.py).
+                            "reason": _L(200),
                             "choice_id": _L(30),
                             # The tick's one late run of a missed slot (docs/schedules.md, "When a job is due").
                             "late": _B,
@@ -816,7 +1045,12 @@ PAYLOADS["direction.given"] = {"direction_id": _L(30), "surface": _L(20), "voice
                                # Where it goes (docs/sessions.md, "Messages in a channel"); never its words or links.
                                "target": ("object", {"kind": ("one", ("line", "company", "goal")), "ref": _L(64)}), "to": _L(48)}
 PAYLOADS["direction.answered"] = {"direction_id": _L(30), "by_kind": ("one", ("vector", "ghost")), "did_kind": ("one", ("ticket", "page", "steer", "answer"))}
-PAYLOADS["line.posted"] = {"post_id": _L(30), "author_kind": ("one", ("vector", "ghost", "job")), "attachments": _I}
+PAYLOADS["line.posted"] = {"post_id": _L(30), "author_kind": ("one", ("vector", "ghost", "job", "person")), "attachments": _I,
+                           # A fact carried from another company (docs/sessions.md, "Carrying a fact between companies").
+                           "carried": _B}
+# A carry's own record in the company that answered: to whom (in words), and what came of it.
+PAYLOADS["direction.carried"] = {"direction_id": _L(30), "to": _L(80), "state": ("one", ("delivered", "refused")),
+                                 "reason": ("one", ("no_such_company", "not_a_member_there", "no_such_channel_there"))}
 PAYLOADS["emoji.changed"] = {"name": _L(32), "action": ("one", ("added", "removed", "installed")), "pack": _L(40), "count": _I}
 PAYLOADS["goals.synced"] = {"quarter": _L(10), "status": ("one", ("draft", "approved")),
                             "objectives": ("list", 40, {"id": _L(8), "north_star": _L(8), "text": _L(300), "check": _L(300)})}
@@ -842,13 +1076,18 @@ PAYLOADS["page.life"] = {"page_id": _L(30), "action": ("one", ("deleted", "resto
                          "ghosts": ("one", ("open", "closed")), "why": _L(200)}
 PAYLOADS["page.share"] = {"page_id": _L(30), "share_id": _L(30), "action": ("one", ("shared", "kept", "revoked", "lapsed", "removed")), "lapses_at": _L(30),
                           "kind": ("one", ("company", "line", "person", "outside")), "people": _I}
+PAYLOADS["meeting.made"] = {"title": _L(200), "start": _T, "end": _T, "account": _L(120), "url": _L(1100), "people": _I, "seat": _B,
+                            "guests_waiting": _I, "request_id": _L(30)}
 PAYLOADS["line.member"] = {"line": _L(64), "action": ("one", lines.ACTIONS), "person": _L(30), "role": ("one", ("lead", "member")),
                            "audience": ("one", ("members", "owners")), "by_kind": ("one", ("person", "steward")), "change_id": _L(30), "undoes": _L(30),
                            "rule": _L(60)}
 PAYLOADS["page.data"] = {"source": _L(60), "params_sha": _L(64), "state": ("one", pages.READING_STATES), "data_sha": _L(64), "as_of": _T}
 # A person's choice on a card and what came of it (docs/sessions.md, "Choices"):
 # the kind and the outcome's plain line, never the brief.
-PAYLOADS["choice.made"] = {"choice_id": _L(30), "choice": ("one", CHOICE_KINDS), "surface": _L(20), "ref": _L(24), "schedule_id": _L(64), "live": _B}
+PAYLOADS["choice.made"] = {"choice_id": _L(30), "choice": ("one", CHOICE_KINDS), "surface": _L(20), "ref": _L(24), "schedule_id": _L(64), "live": _B,
+                           "by": ("one", ("vector", "coordinator")), "asked_by": _L(128), "asked_by_name": _L(80),
+                           # A person's own VECTOR moved the card for them (docs/sessions.md, "A person's VECTOR (delegation)").
+                           "via": ("one", ("vector",)), "for_name": _L(80)}
 PAYLOADS["choice.outcome"] = {"choice_id": _L(30), "state": ("one", ("done", "refused")), "line": _L(200), "url": _U}
 # The wheel: who and when come from the event's actor and time; counts, never a key.
 PAYLOADS["wheel.requested"] = {"epoch": _I, "surface": _L(20)}
@@ -865,9 +1104,11 @@ _TRACKER = {"tracker": ("one", tracker.KINDS), "project": _L(12), "pass": _L(40)
 PAYLOADS["tracker.item"] = {
     **_TRACKER, "item": _L(64), "ref": _L(40), "title": _L(120), "state": _L(60), "group": ("one", tracker.GROUPS),
     "priority": ("one", tracker.PRIORITIES), "assignees": ("list", 10, _WHO), "due": _D, "start": _D, "cycle": _L(64), "modules": ("lines", 5, 64),
-    "labels": ("lines", 10, 50), "intake": ("one", tracker.INTAKE), "link_only": _B, "handed": _B,
+    "labels": ("lines", 10, 50), "filed": _D, "intake": ("one", tracker.INTAKE), "link_only": _B, "handed": _B,
     "mirror_of": ("object", {"tracker": _L(20), "ref": _L(40), "url": _U}), "url": _U,
     "card": ("object", {"what": _L(200), "why_you": _L(300), "checked": _L(300)}),
+    # A parent's sub-items: how many, how many done (GS-909).
+    "parts": ("object", {"total": _I, "done": _I}),
 }
 PAYLOADS["tracker.cycle"] = {**_TRACKER, "cycle": _L(64), "name": _L(80), "start": _D, "end": _D, "total": _I, "done": _I}
 PAYLOADS["tracker.module"] = {**_TRACKER, "module": _L(64), "name": _L(80), "status": _L(20), "start": _D, "target": _D, "total": _I, "done": _I,
@@ -878,10 +1119,17 @@ PAYLOADS["tracker.module"] = {**_TRACKER, "module": _L(64), "name": _L(80), "sta
 PAYLOADS["connections.synced"] = connection_feed.PAYLOAD
 PAYLOADS["connection.changed"] = connection_feed.CHANGE_PAYLOAD
 PAYLOADS["documents.synced"] = documents_mod.PAYLOAD
+PAYLOADS.update(companyfiles.PAYLOADS)
 PAYLOADS.update(mailbox_mod.PAYLOADS)
 PAYLOADS["calendar.synced"] = {"pass": _L(40), "timezone": _L(64), "events": ("list", calendar_feed.MAX_EVENTS, {
     "id": _L(200), "start": _T, "end": _T, "all_day": _B, "title": _L(120), "kind": ("one", calendar_feed.KINDS)})}
 PAYLOADS["tracker.synced"] = {**_TRACKER, "complete": _B, "items": _I, "cycles": _I, "modules": _I, "timezone": _L(64),
+                              # The project's display name: a Plane project's, a Linear team's (docs/sessions.md, "The tracker").
+                              "name": _L(80),
+                              # What comes next and why, as the tick orders it (docs/lead.md, "Which ticket is next").
+                              "next": ("list", tracker.MAX_NEXT, {"ref": _L(40), "why": _L(300)}),
+                              # On the Lead's lane, and decided by it already, and when: the ticket is still to be told.
+                              "decided": ("list", tracker.MAX_DECIDED, {"ref": _L(40), "at": _T}),
                               "removed": ("list", tracker.MAX_REMOVED, {"what": ("one", ("item", "cycle", "module")), "id": _L(64)})}
 # The model accounts' usage (sources.py): one account's latest reading, as the
 # status feed has it from the Accounts ledger. `used_pct` is the binding
@@ -896,10 +1144,10 @@ PAYLOADS["keeper.verdict"] = {**_FLEET, "card": _L(120), "source": ("one", ("git
 # back to the ghosts or closed by itself.
 PAYLOADS["keeper.waiting"] = {"date": _L(10), "items": ("list", 60, {"ref": _L(20), "kind": ("one", keeping.WAITS_KINDS), "line": _L(200), "since": _T}),
                               "readied": ("list", 40, {"ref": _L(20)}), "closed": ("list", 40, {"ref": _L(20)})}
-# A day's allowance the system reached (keeping.py `NOTICE`, the related change): the founders' channel hears it as an alert.
-PAYLOADS["keeper.notice"] = {"kind": ("one", keeping.NOTICE_KINDS), "date": _L(10), "line": _L(160)}
+# A day's allowance the system reached (keeping.py `NOTICE`): the founders' channel hears it as an alert.
+PAYLOADS["keeper.notice"] = {"kind": ("one", keeping.NOTICE_KINDS), "date": _L(10), "of": _L(40), "line": _L(160)}
 # Which sessions the tick's feed carried (keeping.py `carried`).
-PAYLOADS["keeper.carried"] = {"at": _T, "complete": _B, "sessions": ("list", keeping.MAX_CARRIED, {"id": _L(40)})}
+PAYLOADS["keeper.carried"] = {"at": _T, "complete": _B, "part": _I, "parts": _I, "sessions": ("list", keeping.MAX_CARRIED, {"id": _L(40)})}
 PAYLOADS["account.usage"] = {"engine": ("one", sources.USAGE_ENGINES), "account": _L(20), "label": _L(40), "state": ("one", sources.STATES),
                              "until": _T, "used_pct": _I, "window": _L(40), "resets_at": _T, "as_of": _T,
                              # How much of the window went to scheduled jobs and to coding (estimates).
@@ -919,8 +1167,14 @@ PAYLOADS["release.published"] = {"repo": _L(100), "repo_id": _I, "kind": ("one",
 # page made in it with its version. Never the call's words or a page's content.
 PAYLOADS[calls.ITEM_TYPE] = {"identity": _L(80), "type": ("one", calls.ITEM_TYPES), "title": _L(120), "owner": _L(80), "due": _L(60),
                              "outward": _B, "state": ("one", calls.STATES), "ref": _L(120), "url": _U, "rule": _L(60)}
+# Who of the founders missed the call (by name, never an address): each is told once that its page is the recap.
+PAYLOADS[calls.MISSED] = {"record": _L(200), "whom": ("lines", calls.MAX_MISSED, 64)}
 PAYLOADS[calls.PAGE_MADE] = PAYLOADS[calls.PAGE_UPDATED] = {"name": _L(80), "title": _L(120), "key": _L(200), "version": _I, "sha256": _L(64),
                                                             "previous_sha256": _L(64), "kind": _L(20), "url": _U, "page_id": _L(30)}
+# The words an item was said in (class sensitive: emptied by the clock after
+# the company's sensitive_days, calls.expire_quotes), read only by the
+# company's desk and the ghost whose work came from that call.
+PAYLOADS[calls.QUOTE_TYPE] = {"identity": _L(80), "line": _I, "speaker": _L(80), "quote": _X(calls.MAX_QUOTE)}
 # What wakes the system (sessions/wakes.py): a trigger's definition, as the
 # engine has it (agentlib/wakes.py), and one firing only the tick can see.
 PAYLOADS["wake.defined"] = {"trigger": _L(40), "name": _L(80), "listens_for": _L(240), "starts": _L(240), "where": _L(200),
@@ -928,8 +1182,12 @@ PAYLOADS["wake.defined"] = {"trigger": _L(40), "name": _L(80), "listens_for": _L
 PAYLOADS["wake.fired"] = {"trigger": _L(40), "at": _T, "by": _L(20), "run_id": _I, "ref": _L(140)}
 # One tick's fleet reading (docs/sessions.md, "The fleet"): whether it went
 # through, its ready tickets and starts, the work slots, and its runs on each
-# runner set with the set's size where the shift doctor read it. Counts only.
+# runner set with the set's size where the shift doctor read it. Counts, and tickets by number.
 PAYLOADS[sources.FLEET_TICK] = {"run_id": _I, "at": _T, "ok": _B, "act": ("one", sources.FLEET_ACTS), "started": _I, "ready": _I,
+                                # One sentence while the merge-share guard slows the system's own tickets.
+                                "self_starts": _L(400),
+                                # The stopped tickets the Lead may move now, `repo#issue` (sessions/rounds.py).
+                                "lead_may": ("lines", sources.MAX_LEAD_MAY, 120),
                                 "slots": ("object", {"in_use": _I, "capacity": _I}),
                                 "runners": ("list", sources.MAX_FLEET_RUNNERS, {"set": ("one", sources.FLEET_SETS), "label": _L(80), "running": _I,
                                                                                 "queued": _I, "max": _I, "max_as_of": _T})}
@@ -952,7 +1210,14 @@ PAYLOADS[sources.ACTED_TYPE] = {"source": _L(31), "delivery": _L(128), "subject"
                                 "repo": _L(100), "after": _I,
                                 # A direct act (broker/directacts.py): its verb, what came of it and why.
                                 "verb": ("one", ("rollback_revision", "restart_service", "run_job", "run_scheduler_job", "snooze_alert")),
-                                "result": ("one", ("done", "refused", "failed", "skipped")), "reason": _L(120)}
+                                "result": ("one", ("done", "refused", "failed", "skipped")), "reason": _L(120),
+                                # What a money act or an escalation is about, for its fixed words (outbound.event_line,
+                                # ticket 522): a provider's balance, quota or budget (provider, product, threshold in
+                                # percent), the GitHub allowance (calls left, when it returns), a shift doctor's
+                                # finding (its check, since when) or a lab alarm (its name, severity, since when).
+                                "alert": ("one", ("balance", "quota", "budget", "allowance", "finding", "alarm")), "provider": _L(60),
+                                "product": _L(60), "threshold": _I, "remaining": _I, "resets_at": _T, "check": _L(40), "alarm": _L(80),
+                                "severity": ("one", outbound.ALARM_SEVERITIES + ("block",)), "since": _T}
 FEEDBACK_TARGETS =("session", "schedule", "ghost")
 MAX_FEEDBACK_CHARS, MAX_DIRECTION_CHARS = 500, 2000
 # A scheduled job's window of the owners' feedback (POST /v1/schedule/feedback):
@@ -967,10 +1232,29 @@ ORDER_DOMAIN = b"org.bromigos.sessions.order:v1\n"
 # since each is signed over its own fixed prefix and checked against it.
 DESK_GRANT_DOMAIN = b"bromigos-desk-grant.v1\0"
 DESK_GRANT_AUDIENCE = "desk-viewer"
-DESK_GRANT_SECONDS = 300
+DESK_GRANT_SECONDS = 300                 # a wheel grant: used once, within five minutes
+DESK_VIEW_GRANT_SECONDS = 12 * 3600      # a view grant: a link to watch, opened again until it expires (docs/desk.md)
 DESK_GRANT_KINDS = ("view", "wheel")
 # How long a member's ask for an order waits for an owner.
 ORDER_ASK_SECONDS = 86400
+# The tick's read of the choices to carry out (`/v1/choices`), at most this
+# many bytes as compact JSON: the broker passes it on as it is, and a tick from
+# before 26 December 2026 reads at most 32768 (scripts/agentlib/brokerclient.py
+# MAX_ANSWER_BYTES; now MAX_LIST_BYTES of scripts/tickets_tick.py). It stays:
+# the store serves every company's tick, and what is left over comes next.
+TICK_CHOICES_BYTES = 30000
+# One choice's entry on that page, its signed record and signature included,
+# is at most this many bytes: a choice whose entry would be larger is refused
+# when it is given and nothing of it is kept (`choice_too_large`), so the
+# page's first entry always fits beside the envelope and the keys (at most
+# TICK_KEYS_BYTES: the current key and the one before it) and no page is
+# ever one the tick cannot read. A valid order's largest entry is about
+# 7,000 bytes (sessions/tests/test_signed_order_delivery.py, ALargestOrder).
+TICK_CHOICE_BYTES = 24000
+TICK_KEYS_BYTES = 400
+# The line a choice's card shows when it was kept too large for any page
+# (a choice kept before TICK_CHOICE_BYTES held): nothing was carried out.
+TOO_LARGE_LINE = "Not carried out by the tick: it was too long to read. Give it again with a shorter reason."
 # The tick's read of its ghosts' settled questions (docs/how-it-works.md, "A
 # parked run"): a parked run's archive is kept 14 days, so a day more is enough.
 SETTLED_DAYS = 15
@@ -984,6 +1268,8 @@ SCHEDULE_PREVIEW = ("object", {
     "model_tier": ("one", overview.TIERS), "ghost_role": _L(40), "because": ("one", ("asked", "feedback")),
     "pr": ("object", {"repo": _L(100), "number": _I, "url": _U}),
 })
+# The most own names a founder question carries (business.yml `own_names`).
+MAX_OWN_NAMES = 100
 # A request's own fields, on request.opened and request.revised. `detail`
 # is class sensitive: it is kept on the request (cleared after the tenant's
 # sensitive_days) and never in the event, whose class is `work`.
@@ -998,7 +1284,19 @@ REQUEST_FIELDS = {
     "checked": _L(300), "pick_why": _L(200),
     # What the card asks someone to look at (docs/sessions.md, "What to look at"): pictures, clips and pages, each with
     # the option it shows; drawn inside the card, above its choices.
-    "look": ("list", 6, {"kind": ("one", ("picture", "clip", "page")), "key": _L(200), "page": _L(40), "caption": _L(120), "option": _L(24)}),
+    # A palette's swatches and a diff's files and lines: a theme's colours as data, the diff as a stored file.
+    "look": ("list", 6, {"kind": ("one", LOOK_KINDS), "key": _L(200), "page": _L(40), "caption": _L(120), "option": _L(24),
+                         "swatches": ("list", LOOK_SWATCHES, {"hex": _L(7), "name": _L(40)}),
+                         "files": ("list", LOOK_DIFF_FILES, {"path": _L(200), "lines": _L(40)})}),
+    # A founder question (docs/lead.md, "Questions for the founders"): the lead's alone. `multi`: the
+    # options are not exclusive, so an answer may choose several; `ticket`: the tracker item it is about, one
+    # question per item (the session `lead:<hash of the item>` is its stable key).
+    "multi": _B,
+    "ticket": ("object", {"tracker": ("one", ("plane", "linear")), "item": _L(80), "ref": _L(30), "url": _U, "title": _L(200)}),
+    # ... and the business's own names (its products, plans and features, business.yml `own_names`), which the
+    # name screen keeps whole in the question's words ("Studio Max" is a plan, not a person). Used for the
+    # screen and never kept.
+    "own_names": ("lines", MAX_OWN_NAMES, 60),
 }
 for _kind in ("request.opened", "request.revised"):
     PAYLOADS[_kind].update(REQUEST_FIELDS)
@@ -1135,6 +1433,37 @@ class Tenant:
     # https://host): the app opens it with a desk grant (docs/sessions.md,
     # "VECTOR's desk in the app"). "" when the company has none.
     desk_view: str = ""
+    # How many live pages the company's ghosts may keep (`ghost_pages_max`, docs/pages.md "Ghosts and pages").
+    ghost_pages_max: int = pages.MAX_GHOST_PAGES
+    # VECTOR's seat (a member's `seat: vector`, or `seat: coordinator`, its
+    # name before 2026-12-12; docs/sessions.md "VECTOR's seat"): members who
+    # may also run a job now and accept or decline an intake proposal.
+    # Nothing else an owner may: no members, billing, secrets, pausing a job
+    # or founder-only items.
+    coordinators: tuple = ()
+    # VECTOR's rounds here (rounds.py): `off`, `watch` (it looks and writes down what it would ask) or `on`.
+    rounds: str = "off"
+    # The founder this company's morning brief is for (`brief_to`, an owner's
+    # sub; docs/sessions.md, "The founder's brief"): the one person who reads
+    # it. "" when the company designates none, and then no brief is kept.
+    brief_to: str = ""
+    # The one person whose builders these are (`builders: {owner_sub}`, an owner's sub; docs/sessions.md,
+    # "Whose builders"): only they, or the system on their behalf, starts, steers, stops or queues one. "" when
+    # the company has no such setting, and then nobody does: every write and the host's take are refused.
+    builders_owner: str = ""
+    # Whether the owner's VECTOR may ask for one with the owner's delegated token, for a message the BRODEC bridge vouched
+    # came from one of the owner's verified devices (`builders.delegation`; docs/sessions.md, "From a verified device"):
+    # `verified_device` (the default) or `never`.
+    builders_delegation: str = "verified_device"
+    # How many builders the owner's own ghost may start in an hour (`builders.ghost_starts_per_hour`; docs/sessions.md,
+    # "From the owner's ghost"): 20 when left out; 0 turns that path off.
+    builders_ghost_per_hour: int = ghostowner.PER_HOUR
+    # Whether a person's own ghost, signed in on their computer, may act as them beyond builders (`ghost_owner_acts`;
+    # docs/sessions.md, "The owner's ghost acts as them"): off unless the configuration says true.
+    ghost_owner_acts: bool = False
+    # Whether founders are reminded of their own items from calls (`remind_founders`; docs/sessions.md, "The founders' own items"):
+    # off unless the configuration says true, since an app from before the notice kind `due` shows nothing of it.
+    remind_founders: bool = False
 
     def names_of(self, sub: str | None) -> tuple:
         return next((names for who, names in self.tracker_names if who == sub), ()) if sub else ()
@@ -1147,6 +1476,10 @@ class Writer:
     token_file: str
     tenants: tuple
     subs: tuple = ()
+
+
+# The store writing one card it had read itself (`_card_now`): checked as the tick's own events are.
+_CARD_WRITER = Writer(name="store", profile="relay", token_file="", tenants=())
 
 
 @dataclass(frozen=True)
@@ -1173,9 +1506,11 @@ class Config:
     jwks_max_stale_seconds: int = 86400
     jwks_refetch_seconds: int = 30
     readers: tuple = ()
-    # The ghosts a session may wear: the public identity index's ids
-    # (agents ghosts/public-index.json). Anything else is `unknown_ghost`.
+    # The ghosts a session may wear: the cast's ids, and during the move the
+    # old roster ids it maps (agents ghosts/cast.json). Anything else is `unknown_ghost`.
     ghost_ids: frozenset = frozenset()
+    # The lab forge's web address, for a builder's pull request there (builders.py `say_pr`); "", and it has no link.
+    forge_web: str = ""
     # The ed25519 key that signs resolutions (PEM, PKCS#8), and the public
     # key it replaced while a rotation lasts.
     resolution_key_file: str = ""
@@ -1190,6 +1525,10 @@ class Config:
     # The agent-media bucket the store streams edition items from, with the
     # read-only user's keys; None, and items are unavailable (503).
     media: objstore.Bucket | None = None
+    # A person's own sessions' full history (history.py): the bucket it is kept in, and the most of it, compressed.
+    history_session_bytes: int = history.DEFAULT_SESSION_BYTES
+    history_account_bytes: int = history.DEFAULT_ACCOUNT_BYTES
+    history: objstore.Bucket | None = None
     # Where published editions are served (the public R2 host); "", and
     # publishing is not enabled.
     publish_base: str = ""
@@ -1201,9 +1540,162 @@ class Config:
     # code cannot read the words (an OpenAI-shaped endpoint, the lab's
     # gateway); None, and the box asks the person instead.
     parse_model: object = None
-    # The lab's trace store's collector (otelspans.py, the related change): the log
+    # The lab's trace store's collector (otelspans.py): the log
     # sent as OpenTelemetry spans, no content; "", and nothing is sent.
     traces_endpoint: str = ""
+    # The model gateway for a person's own computers (owndevices.py; docs/sessions.md, "Your own computers"):
+    # its address, the key's file and the accounts that may have it. None, and nobody is given it.
+    own_gateway: owndevices.OwnGateway | None = None
+    # The merge queue's line (mergeline.py; docs/sessions.md, "The merge line"): read from the queue, one company's.
+    merge_line: mergeline.Reader | None = None
+    # The lab's weekly readings for How we're improving (labweeks.py): its Prometheus, read at most hourly. None: not read.
+    lab_weeks: labweeks.Reader | None = None
+    # The lab's runner pools now, for the fleet row (labpools.py): jobs running and waiting for a machine. None: not read.
+    lab_pools: labpools.Reader | None = None
+    # The companies whose owners may let each other's lead ask for a fact (leadquestions.py; docs/lead-questions.md). (): off.
+    lead_questions: tuple = ()
+
+
+# VECTOR's seat (owner's decision 2026-12-12): VECTOR's own account, the one
+# agent above the companies. Any session that holds the shared account's sign-in
+# writes with it (Claude Code, `ghost setup coordinator`, a timer), so its acts
+# are a session's: `by: coordinator`, and "A session using VECTOR's account".
+# `by: vector` is VECTOR itself: its own key, which nothing else holds
+# (rounds.py; docs/sessions.md, "VECTOR's rounds"). Records from 12 to 22
+# December 2026 say `by: vector` for the shared account too.
+SEAT_NAMES = ("vector", "coordinator")
+BY_VECTOR = "vector"
+BY_SEAT = "coordinator"
+SEAT_WORDS = builders_mod.SEAT_WORDS
+BY_KINDS = (BY_VECTOR, BY_SEAT)
+# Who asked VECTOR, for this request only (`Session-Asked-By`, checked in _route).
+_ASKED = contextvars.ContextVar("asked_by", default=None)
+
+
+def coordinator_seat(tenant: Tenant, sub: str | None, role: str | None) -> bool:
+    """VECTOR's seat: a member the configuration names `seat: vector` (or
+    `coordinator`), never an owner or a viewer (docs/sessions.md)."""
+    return role == "member" and bool(sub) and sub in tenant.coordinators
+
+
+vector_seat = coordinator_seat
+GHOST_WORDS = ", by their ghost"       # after a person's name, on what their own ghost did as them
+
+
+def vector_by() -> dict:
+    """How an act of VECTOR's shared account is recorded: `by: coordinator`, and who it says asked
+    when a person's request started it (`asked_by`, their account id, and
+    `asked_by_name`, their name in words; never an address)."""
+    asked = _ASKED.get()
+    return {"by": BY_SEAT, **({"asked_by": asked["sub"], "asked_by_name": asked["name"]} if asked else {})}
+
+
+def delegated_by(name: str | None) -> dict:
+    """How a person's act is recorded when their own VECTOR did it for them, by
+    delegation (docs/sessions.md, "A person's VECTOR (delegation)"): `via:
+    vector` and their name in words (`for_name`); nothing for their own act."""
+    via = _VIA.get()
+    return {"via": via, **({"for_name": name[:80]} if isinstance(name, str) and name else {})} if via else {}
+
+
+def via_words(via: str | None, name: str | None) -> str | None:
+    """ "VECTOR for <name>": a person's act done through their VECTOR. None for their own."""
+    if via not in DELEGATES:
+        return None
+    return f"{DELEGATES[via]} for {name}" if isinstance(name, str) and name else f"{DELEGATES[via]} for a person"
+
+
+def by_words(detail: dict | None) -> str | None:
+    """The record's `by` in the words every screen shows: "A session using
+    VECTOR's account" (and who it says asked), "VECTOR" for VECTOR itself,
+    "VECTOR for <name>" (a person's delegation). None: a person's own act."""
+    detail = detail if isinstance(detail, dict) else {}
+    if detail.get("via") is not None:
+        return via_words(detail.get("via"), detail.get("for_name"))
+    who = {BY_SEAT: SEAT_WORDS, BY_VECTOR: "VECTOR"}.get(detail.get("by"))
+    name = detail.get("asked_by_name")
+    return f"{who}, asked by {name}" if who and isinstance(name, str) and name else who
+
+
+# What VECTOR's account never does, whatever role a company gives it (docs/sessions.md,
+# "Reserved acts stay the person's"): money, arming, funds, legal, secrets, and sending as a
+# person. The store refuses them with `403 needs_person` and the one step the person takes.
+NEEDS_PERSON = {
+    "send": ("sending as a person is the person's: VECTOR prepares it, the founder sends it",
+             "the founder sends it: `bromigos mail sends --company <company>`, or the mailbox in BRODEC"),
+    "export": ("a founder's export is written with their own sign-in",
+               "the founder runs `bromigos import claude-export <zip> --company <company>`"),
+    "switch": ("the owners' switches and budgets are the owners'",
+               "an owner switches it in the app's settings, signed in as themselves"),
+    "reserved": ("a reserved request (money, arming, funds, legal, secrets, sending as a person) is the person's",
+                 "the person answers it in BRODEC's Needs you, or `bromigos ghosts answer <Q-n> --choice <id>`"),
+    "outside": ("inviting someone outside the company is sending as the person: VECTOR prepares it, the person sends it",
+                "the person invites them from the page in the app, signed in as themselves"),
+    "yes": ("a yes for what goes outside the company is the person's own, never VECTOR's",
+            "the person answers the card in BRODEC's Needs you, or `bromigos ghosts answer <Q-n> --choice <id>`, signed in as themselves"),
+    "grant": ("a link to watch or drive VECTOR's desk is a sign-in of the person's own, a secret",
+              "the person opens the desk in the app, signed in as themselves"),
+}
+# What a person's own VECTOR, by delegation, never changes even where the person's role could (orchestrator design
+# 2026-12-12, "Company configuration is never VECTOR's to change"): the company's agent configuration, its jobs (the
+# control repository), its channels' settings and its look. A change there is an ask to the company's own agent.
+NEEDS_PERSON["facts"] = ("which facts another company's lead may ask for is an owner's own word, never VECTOR's",
+                         "an owner says it signed in as themselves: `bromigos ghosts facts allow <company> <facts>`")
+NEEDS_PERSON["config"] = ("a company's agent configuration, jobs, channel settings, members and repositories are never VECTOR's to change",
+                          "the person asks the company's own agent in their own words, or changes it in the app signed in as themselves")
+
+# Nor does it start, steer, stop or queue a builder, or report as the builder host: a builder uses the owner's models, gateway
+# and lab, and a delegated token proves that the owner's VECTOR asked, not that the owner did (docs/sessions.md, "Whose builders").
+NEEDS_PERSON["builders"] = ("only the owner asks for a builder: a delegated token proves that the owner's VECTOR asked, not that the owner did",
+                            "the owner asks for it, signed in")
+NEEDS_PERSON_SAY = {"builders": "Not done: only you yourself can do this with a builder, signed in as you. Your VECTOR can't do it for you."}
+
+
+def delegate_refusal(method: str, rest: list) -> str | None:
+    """The reserved act a person's VECTOR's request is (a key of NEEDS_PERSON), or None: every one VECTOR's seat
+    is refused (vector_refusal), and the company's configuration besides."""
+    kind = vector_refusal(method, rest)
+    if kind is not None or method not in ("POST", "PUT"):
+        return kind
+    if rest[:1] == ["builders"]:
+        return "builders"
+    if (len(rest) == 3 and rest[0] == "schedules" and rest[2] in schedact.ROUTES) or rest == ["schedules", "add"]:
+        return "config"
+    if len(rest) == 3 and rest[0] == "lines" and rest[2] in ("members", "lead", "audience"):
+        return "config"
+    if rest == ["icon"] or (len(rest) == 5 and rest[0] == "lines" and rest[2] == "changes" and rest[4] == "undo"):
+        return "config"
+    return None
+
+
+def vector_refusal(method: str, rest: list) -> str | None:
+    """The kind of reserved act a request to a company's routes is (a key of
+    NEEDS_PERSON), or None. A reserved request's answer is checked apart: its
+    category is the request's."""
+    if method not in ("POST", "PUT"):
+        return None
+    if rest[:1] == ["mail"] and rest[1:] in (["send"], ["decide"], ["undo"]):
+        return "send"
+    if rest[:2] == ["imports", "claude"]:
+        return "export"
+    if rest in (["notify", "company"], ["people", "policy"], ["page-shares", "policy"]):
+        return "switch"
+    if len(rest) == 2 and rest[0] == "learning" and rest[1] not in ("override", "lessons"):
+        return "switch"
+    if len(rest) == 3 and rest[0] == "page-shares" and rest[2] == "invite":
+        return "outside"
+    if rest == ["desk", "grant"]:
+        return "grant"
+    if rest == ["lead-questions"]:
+        return "facts"
+    if rest == ["yeses"]:
+        return "yes"          # given; taking one back only holds more, and is any owner's
+    return None
+
+
+def needs_person(kind: str) -> tuple:
+    words, step = NEEDS_PERSON[kind]
+    return 403, {**error("needs_person", words), "step": step, **({"say": NEEDS_PERSON_SAY[kind]} if kind in NEEDS_PERSON_SAY else {})}
 
 
 def parse_config(text: str) -> Config:
@@ -1221,7 +1713,8 @@ def parse_config(text: str) -> Config:
         raise ConfigError("the configuration is not one JSON object") from error
     known = {"tenants", "writers", "issuer", "jwks_url", "scope", "answer_scope", "leeway_seconds", "jwks_ttl_seconds", "jwks_max_stale_seconds",
              "jwks_refetch_seconds", "readers", "ghost_ids", "resolution_key_file", "resolution_previous_public_file", "send_scope", "share_scope",
-             "introspect", "media", "publish", "parse_model", "notify", "traces"}
+             "introspect", "media", "history", "publish", "parse_model", "notify", "traces", "own_gateway", "merge_line", "lab_weeks", "lab_pools", "lead_questions",
+             "forge_web"}
     extra = sorted(set(data) - known)
     if extra:
         raise ConfigError(f"unknown key(s) in the configuration: {', '.join(extra)}")
@@ -1232,8 +1725,9 @@ def parse_config(text: str) -> Config:
     for slug, entry in raw.items():
         if not isinstance(slug, str) or not _NAME_RE.fullmatch(slug):
             raise ConfigError("a tenant's slug has an unexpected shape")
-        if not isinstance(entry, dict) or set(entry) - {"members", "retention", "name", "color", "emoji_max", "desk_view"}:
-            raise ConfigError(f"`tenants.{slug}` may have `members`, `retention`, `name`, `color`, `emoji_max` and `desk_view` only")
+        if not isinstance(entry, dict) or set(entry) - {"members", "retention", "name", "color", "emoji_max", "desk_view", "ghost_pages_max", "brief_to", "builders", "rounds", "ghost_owner_acts", "remind_founders"}:
+            raise ConfigError(f"`tenants.{slug}` may have `members`, `retention`, `name`, `color`, `emoji_max`, `desk_view`, `ghost_pages_max`, "
+                              "`brief_to`, `builders`, `rounds`, `ghost_owner_acts` and `remind_founders` only")
         desk_view = entry.get("desk_view", "")
         if desk_view != "" and (not isinstance(desk_view, str) or not re.fullmatch(r"https://[a-z0-9]([a-z0-9.-]{0,198}[a-z0-9])?(:[0-9]{1,5})?", desk_view)):
             raise ConfigError(f"`tenants.{slug}.desk_view` is https://host[:port], nothing after it")
@@ -1243,11 +1737,16 @@ def parse_config(text: str) -> Config:
         color = entry.get("color", len(tenants) % 8)
         if isinstance(color, bool) or not isinstance(color, int) or not 0 <= color <= 7:
             raise ConfigError(f"`tenants.{slug}.color` is a whole number from 0 to 7")
-        members, names = [], []
+        members, names, coordinators = [], [], []
         for member in entry.get("members", []):
-            if (not isinstance(member, dict) or not {"sub", "role"} <= set(member) or set(member) - {"sub", "role", "tracker_names"}
+            if (not isinstance(member, dict) or not {"sub", "role"} <= set(member) or set(member) - {"sub", "role", "tracker_names", "seat"}
                     or not isinstance(member["sub"], str) or not _SUB_RE.fullmatch(member["sub"]) or member["role"] not in ("owner", "member", "viewer")):
-                raise ConfigError(f"a member of `{slug}` is not {{sub, role: owner|member|viewer, tracker_names?}}")
+                raise ConfigError(f"a member of `{slug}` is not {{sub, role: owner|member|viewer, tracker_names?, seat?}}")
+            if "seat" in member:
+                # A seat is a member's narrow role, never an owner's or a viewer's.
+                if member["seat"] not in SEAT_NAMES or member["role"] != "member":
+                    raise ConfigError(f"a member of `{slug}` has `seat: vector` (or `coordinator`) only, and only with `role: member`")
+                coordinators.append(member["sub"])
             members.append((member["sub"], member["role"]))
             said = member.get("tracker_names", [])
             if (not isinstance(said, list) or len(said) > 5 or len(set(map(str, said))) != len(said)
@@ -1267,7 +1766,39 @@ def parse_config(text: str) -> Config:
         emoji_max = entry.get("emoji_max", emoji_mod.MAX_DEFAULT)
         if isinstance(emoji_max, bool) or not isinstance(emoji_max, int) or not 1 <= emoji_max <= 5000:
             raise ConfigError(f"`tenants.{slug}.emoji_max` is a whole number from 1 to 5000")
-        tenants[slug] = Tenant(slug, ids.tenant_id(slug), tuple(members), retention, name, color, tuple(names), emoji_max, desk_view)
+        # How many live pages the company's ghosts may keep (docs/pages.md, "Ghosts and pages").
+        ghost_pages_max = entry.get("ghost_pages_max", pages.MAX_GHOST_PAGES)
+        if isinstance(ghost_pages_max, bool) or not isinstance(ghost_pages_max, int) or not 1 <= ghost_pages_max <= 5000:
+            raise ConfigError(f"`tenants.{slug}.ghost_pages_max` is a whole number from 1 to 5000")
+        # The founder the company's morning brief is for: one of its own owners, by sub (docs/sessions.md, "The founder's brief").
+        brief_to = entry.get("brief_to", "")
+        if brief_to != "" and (not isinstance(brief_to, str) or (brief_to, "owner") not in members):
+            raise ConfigError(f"`tenants.{slug}.brief_to` names one owner of `{slug}`, by sub")
+        # Whose builders (docs/sessions.md, "Whose builders"): one of its own owners, by sub. Absent, the company has none.
+        builders_owner, builders_delegation, builders_ghost = "", builders_mod.DELEGATION[0], ghostowner.PER_HOUR
+        if "builders" in entry:
+            said = entry["builders"]
+            ghost_cap = said.get("ghost_starts_per_hour", ghostowner.PER_HOUR) if isinstance(said, dict) else None
+            if (not isinstance(said, dict) or "owner_sub" not in said or set(said) - {"owner_sub", "delegation", "ghost_starts_per_hour"}
+                    or not isinstance(said["owner_sub"], str)
+                    or (said["owner_sub"], "owner") not in members or said.get("delegation", builders_mod.DELEGATION[0]) not in builders_mod.DELEGATION
+                    or not isinstance(ghost_cap, int) or isinstance(ghost_cap, bool) or not 0 <= ghost_cap <= ghostowner.PER_HOUR_MAX):
+                raise ConfigError(f"`tenants.{slug}.builders` is {{owner_sub, delegation?, ghost_starts_per_hour?}}: one owner of `{slug}` by sub, "
+                                  f"`verified_device` (the default) or `never`, and 0 to {ghostowner.PER_HOUR_MAX} starts an hour from the owner's "
+                                  f"ghost ({ghostowner.PER_HOUR} by default); leave it out for no builders")
+            builders_owner = said["owner_sub"]
+            builders_delegation = said.get("delegation", builders_mod.DELEGATION[0])
+            builders_ghost = ghost_cap
+        if entry.get("rounds", rounds.MODES[0]) not in rounds.MODES:
+            raise ConfigError(f"`tenants.{slug}.rounds` is off, watch or on")
+        if not isinstance(entry.get("ghost_owner_acts", False), bool):
+            raise ConfigError(f"`tenants.{slug}.ghost_owner_acts` is true or false (the default)")
+        if not isinstance(entry.get("remind_founders", False), bool):
+            raise ConfigError(f"`tenants.{slug}.remind_founders` is true or false (the default)")
+        tenants[slug] = Tenant(slug, ids.tenant_id(slug), tuple(members), retention, name, color, tuple(names), emoji_max, desk_view, ghost_pages_max,
+                               coordinators=tuple(coordinators), brief_to=brief_to, builders_owner=builders_owner,
+                               builders_delegation=builders_delegation, builders_ghost_per_hour=builders_ghost, rounds=entry.get("rounds", rounds.MODES[0]),
+                               ghost_owner_acts=entry.get("ghost_owner_acts", False), remind_founders=entry.get("remind_founders", False))
     writers = []
     raw = data.get("writers")
     if not isinstance(raw, dict):
@@ -1299,8 +1830,8 @@ def parse_config(text: str) -> Config:
             raise ConfigError(f"`writers.{name}.profile` is one of: {', '.join(WRITER_PROFILES)}")
         path = path_of(entry["token_file"], f"writers.{name}.token_file")
         names = tenants_of(entry["tenants"], f"writers.{name}.tenants")
-        if entry["profile"] == "lead" and len(names) != 1:
-            raise ConfigError(f"`writers.{name}`: a lead writes for exactly one tenant")
+        if entry["profile"] in ("lead", "rounds") and len(names) != 1:
+            raise ConfigError(f"`writers.{name}`: a lead, and VECTOR's rounds, write for exactly one tenant")
         subs = subs_of(entry["subs"], names, f"writers.{name}.subs") if bridge or bound_lead else ()
         if bound_lead and (len(subs) != 1 or (subs[0], "owner") not in tenants[names[0]].members):
             raise ConfigError(f"`writers.{name}.subs`: coordination names exactly one owner of its tenant")
@@ -1356,18 +1887,27 @@ def parse_config(text: str) -> Config:
                 raise ConfigError("`introspect.url` must be an https address")
             settings["introspect_url"] = raw["url"]
         settings["introspect_key_file"] = path_of(raw["key_file"], "introspect.key_file")
-    if "media" in data:
-        raw = data["media"]
-        if not isinstance(raw, dict) or set(raw) != {"endpoint", "bucket", "region", "access_key_file", "secret_key_file"}:
-            raise ConfigError("`media` has exactly: endpoint, bucket, region, access_key_file, secret_key_file")
+    for kind in ("media", "history"):
+        if kind not in data:
+            continue
+        raw = data[kind]
+        limits = {"max_session_bytes": "history_session_bytes", "max_account_bytes": "history_account_bytes"} if kind == "history" else {}
+        if not isinstance(raw, dict) or set(raw) - set(limits) != {"endpoint", "bucket", "region", "access_key_file", "secret_key_file"}:
+            raise ConfigError(f"`{kind}` has exactly: endpoint, bucket, region, access_key_file, secret_key_file"
+                              + (" (and max_session_bytes, max_account_bytes)" if limits else ""))
         if not isinstance(raw["endpoint"], str) or not re.fullmatch(r"https?://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?", raw["endpoint"]):
-            raise ConfigError("`media.endpoint` is http(s)://host[:port]")
+            raise ConfigError(f"`{kind}.endpoint` is http(s)://host[:port]")
         if not isinstance(raw["bucket"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", raw["bucket"]):
-            raise ConfigError("`media.bucket` is a bucket name")
+            raise ConfigError(f"`{kind}.bucket` is a bucket name")
         if not isinstance(raw["region"], str) or not re.fullmatch(r"[a-z0-9-]{1,40}", raw["region"]):
-            raise ConfigError("`media.region` is a region name")
-        settings["media"] = objstore.Bucket(raw["endpoint"], raw["bucket"], raw["region"], path_of(raw["access_key_file"], "media.access_key_file"),
-                                            path_of(raw["secret_key_file"], "media.secret_key_file"))
+            raise ConfigError(f"`{kind}.region` is a region name")
+        settings[kind] = objstore.Bucket(raw["endpoint"], raw["bucket"], raw["region"], path_of(raw["access_key_file"], f"{kind}.access_key_file"),
+                                         path_of(raw["secret_key_file"], f"{kind}.secret_key_file"))
+        for key, name in limits.items():
+            if key in raw:
+                if isinstance(raw[key], bool) or not isinstance(raw[key], int) or not 1024 <= raw[key] <= 2 ** 50:
+                    raise ConfigError(f"`history.{key}` is a whole number of bytes")
+                settings[name] = raw[key]
     if "publish" in data:
         raw = data["publish"]
         if (not isinstance(raw, dict) or set(raw) != {"public_base"} or not isinstance(raw["public_base"], str)
@@ -1388,6 +1928,10 @@ def parse_config(text: str) -> Config:
                 or not isinstance(raw["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}", raw["model"])):
             raise ConfigError("`parse_model` has exactly: url (the chat completions address), model, key_file")
         settings["parse_model"] = schedpreview.ModelSettings(raw["url"], raw["model"], path_of(raw["key_file"], "parse_model.key_file"))
+    if "forge_web" in data:
+        if not isinstance(data["forge_web"], str) or not _LIVE_FORGE_RE.fullmatch(data["forge_web"]):
+            raise ConfigError("`forge_web` is the lab forge's https://host[:port], nothing after it")
+        settings["forge_web"] = data["forge_web"]
     if "traces" in data:
         # The lab's trace store's collector (otelspans.py): the log as spans, no content.
         raw = data["traces"]
@@ -1395,6 +1939,33 @@ def parse_config(text: str) -> Config:
                 or not re.fullmatch(r"https?://[a-z0-9.-]{1,200}(:[0-9]{1,5})?", raw["endpoint"])):
             raise ConfigError("`traces` has exactly `endpoint`, the collector's http://host:port (OTLP over HTTP)")
         settings["traces_endpoint"] = raw["endpoint"]
+    if "merge_line" in data:
+        try:
+            settings["merge_line"] = mergeline.Reader(**mergeline.check_config(data["merge_line"]))
+        except ValueError as bad:
+            raise ConfigError(str(bad)) from None
+    if "lead_questions" in data:
+        try:
+            settings["lead_questions"] = leadquestions.check_config(data["lead_questions"])
+        except ValueError as bad:
+            raise ConfigError(str(bad)) from None
+        if not set(settings["lead_questions"]) <= set(data.get("tenants") or {}):
+            raise ConfigError("`lead_questions` names a company this store does not have")
+    if "lab_weeks" in data:
+        try:
+            settings["lab_weeks"] = labweeks.Reader(**labweeks.check_config(data["lab_weeks"]))
+        except ValueError as bad:
+            raise ConfigError(str(bad)) from None
+    if "lab_pools" in data:
+        try:
+            settings["lab_pools"] = labpools.Reader(**labpools.check_config(data["lab_pools"]))
+        except ValueError as bad:
+            raise ConfigError(str(bad)) from None
+    if "own_gateway" in data:
+        try:
+            settings["own_gateway"] = owndevices.gateway_of(data["own_gateway"], path_of, _SUB_RE)
+        except owndevices.Bad as bad:
+            raise ConfigError(str(bad)) from None
     return Config(tenants=tenants, writers=tuple(writers), readers=tuple(readers), ghost_ids=frozenset(ghost_ids), **settings)
 
 
@@ -1415,7 +1986,7 @@ class NoKey(Exception):
 
 class Signer:
     """Signs resolutions with the store's ed25519 key (Vault
-    `fleet/arc/sessions` field `resolution_key`, mounted as a file). The
+    `fleet/sessions` field `resolution_key`, mounted as a file). The
     file is read when it changes, so a rotated key counts without a
     restart. The signature is over
     "org.bromigos.sessions.resolution:v1\n" + canonical(R); anyone checks it
@@ -1477,13 +2048,27 @@ class Signer:
 
 def desk_grant(signer, tenant: str, kind: str, sub: str, role: str, now: int) -> dict:
     """A grant for the desk viewer: who (sub, role), which company, view or
-    wheel, for DESK_GRANT_SECONDS, once (its nonce). `grant` is its exact
+    wheel. A wheel grant for DESK_GRANT_SECONDS, once (its nonce, which the
+    viewer keeps); a view grant, a link to watch, for DESK_VIEW_GRANT_SECONDS,
+    opened again until it expires. `grant` is its exact
     bytes (canonical JSON, base64url), `sig` is over DESK_GRANT_DOMAIN and
     those bytes, under the store's key as /v1/keys lists it."""
     body = {"v": 1, "aud": DESK_GRANT_AUDIENCE, "tenant": tenant, "kind": kind, "sub": sub, "role": role, "iat": now,
-            "exp": now + DESK_GRANT_SECONDS, "nonce": secrets.token_hex(16)}
+            "exp": now + (DESK_GRANT_SECONDS if kind == "wheel" else DESK_VIEW_GRANT_SECONDS), "nonce": secrets.token_hex(16)}
     return {"grant": base64.urlsafe_b64encode(canonical(body)).decode("ascii").rstrip("="), "sig": signer.sign(body, domain=DESK_GRANT_DOMAIN),
             "expires_at": iso(datetime.fromtimestamp(body["exp"], timezone.utc))}
+
+
+def _compact_size(value) -> int:
+    """Bytes of `value` as the broker writes an answer: compact JSON, ASCII."""
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=True))
+
+
+def signed_order(record, sig) -> dict:
+    """An order's signed record and signature as the store kept them on its
+    row (`record`, `sig`), for the run's and the tick's reads; {} for a
+    choice that is not an order, or an order kept before migration 053."""
+    return {"record": record, "sig": sig} if record is not None and sig else {}
 
 
 def verify_resolution(resolution: dict, sig: str, public_keys: list, domain: bytes = RESOLUTION_DOMAIN) -> bool:
@@ -1771,6 +2356,34 @@ class Introspector:
             raise Refused("pat_inactive")
         return dict(claims)
 
+    def delegated(self, token: str, claims: dict, jkt: str) -> None:
+        """A delegation's access token (a DELEGATES client's) is checked live
+        at every call, never cached: the person's `bromigos vector disconnect`
+        or Settings revokes it at Hydra, and the very next call is refused.
+        Refused when it is no longer live (or delegation is off here);
+        Unavailable when the account system can't be asked: never a pass."""
+        if not self.config.introspect_key_file:
+            raise Refused("delegation_off")
+        key = read_token(self.config.introspect_key_file)
+        if key is None:
+            raise Unavailable("introspection_unavailable")
+        try:
+            answer = self._fetch(self.config.introspect_url, key.decode("ascii"), token)
+        except Exception as error:  # noqa: BLE001  (a broken call is unavailable, never a pass)
+            self._log(event="introspect", result="failed", reason=type(error).__name__, kind="delegation")
+            raise Unavailable("introspection_unavailable") from None
+        cnf = answer.get("cnf")
+        live_jkt = cnf.get("jkt") if isinstance(cnf, dict) else None
+        # Which check failed, in the log (never the token): the person and the caller only see
+        # delegation_ended (2026-12-14: the owner's refusal could not be told apart from the outside).
+        why = ("inactive" if answer.get("active") is not True else "type" if answer.get("token_type") != "access_token"
+               else "sub" if answer.get("sub") != claims.get("sub") else "client" if answer.get("client_id") != claims.get("client_id")
+               else "jkt" if live_jkt is not None and live_jkt != jkt else None)
+        if why:
+            self._log(event="introspect", result="refused", kind="delegation", why=why, sub=claims.get("sub"),
+                      client_id=claims.get("client_id"))
+            raise Refused("delegation_revoked")
+
 
 def scopes_of(claims: dict) -> frozenset:
     scopes = claims.get("scp")
@@ -1781,10 +2394,296 @@ def scopes_of(claims: dict) -> frozenset:
     return frozenset()
 
 
+# ------------------------------------------- a person's delegation (DPoP)
+
+# A person's own VECTOR acts with that person's own membership, by delegation
+# from their Bromigos account (docs/sessions.md, "A person's VECTOR
+# (delegation)"): the OAuth client's id, and how its acts are named. Fixed
+# here, never configuration, so a token of these clients is never taken
+# unbound or unchecked.
+DELEGATES = {"vector": "VECTOR"}
+DPOP_ALGS = ("ES256",)
+DPOP_MAX_LEEWAY = 60
+DPOP_JTI_SECONDS = 300
+MAX_DPOP_JTIS = 100000
+MAX_DPOP_CHARS = 4096
+_DPOP_JWT_RE = re.compile(r"DPoP ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+_JKT_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_COORD_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+# Through whom this request acts (`vector`: the person's VECTOR), for this request only (set in ReaderPort.handle).
+_VIA = contextvars.ContextVar("via", default=None)
+# The message a delegated builder ask names (`Vector-Evidence`), checked by the store against the bridge's vouch.
+_VOUCH = contextvars.ContextVar("vouch", default=None)
+# The signed act of a person's own ghost this request carries out (ghostowner.py `act_evidence`), or None: what the
+# records made on the way keep of it.
+_BY_GHOST = contextvars.ContextVar("by_ghost", default=None)
+
+
+def jwk_thumbprint(jwk: dict) -> str:
+    """RFC 7638: the SHA-256 of an EC key's required members, in order, no
+    spaces; base64url without padding."""
+    canonical = json.dumps({"crv": jwk["crv"], "kty": jwk["kty"], "x": jwk["x"], "y": jwk["y"]}, separators=(",", ":"), sort_keys=True)
+    return base64.urlsafe_b64encode(hashlib.sha256(canonical.encode("ascii")).digest()).decode("ascii").rstrip("=")
+
+
+def cnf_jkt(claims: dict) -> str | None:
+    """The key a token is bound to (`cnf.jkt`, RFC 9449 section 6), or None
+    for a bearer token. A `cnf` that says anything else is refused."""
+    if "cnf" not in claims:
+        return None
+    cnf = claims["cnf"]
+    if not isinstance(cnf, dict) or set(cnf) != {"jkt"} or not isinstance(cnf["jkt"], str) or not _JKT_RE.fullmatch(cnf["jkt"]):
+        raise Refused("bad_cnf")
+    return cnf["jkt"]
+
+
+class DpopReplay:
+    """The proofs' ids seen in the last five minutes, per key: a proof is used
+    once. Per process and bounded; full, the oldest half goes."""
+
+    def __init__(self, seconds: float = DPOP_JTI_SECONDS, limit: int = MAX_DPOP_JTIS, clock=time.monotonic):
+        self._seconds, self._limit, self._clock = seconds, limit, clock
+        self._lock = threading.Lock()
+        self._seen: dict = {}
+
+    def first_use(self, jkt: str, jti: str) -> bool:
+        now = self._clock()
+        key = hashlib.sha256(f"{jkt}\n{jti}".encode()).digest()
+        with self._lock:
+            until = self._seen.get(key)
+            if until is not None and until > now:
+                return False
+            if len(self._seen) >= self._limit:
+                self._seen = {k: v for k, v in self._seen.items() if v > now}
+                if len(self._seen) >= self._limit:
+                    oldest = sorted(self._seen.items(), key=lambda kv: kv[1])[: self._limit // 2]
+                    for k, _v in oldest:
+                        del self._seen[k]
+            self._seen[key] = now + self._seconds
+            return True
+
+
+def _origin(scheme: str, netloc: str) -> str:
+    """host[:port], lower case, the scheme's default port left out."""
+    host, default = netloc.lower(), ":443" if scheme == "https" else ":80"
+    return host[: -len(default)] if host.endswith(default) else host
+
+
+def verify_dpop(proof: str, token: str, method: str, path: str, host: str | None, jkt: str, config: Config, now: float,
+                replay: DpopReplay) -> None:
+    """A DPoP proof (RFC 9449 section 4.3) for this request and this token,
+    signed by the key the token is bound to; else Refused. Nothing in the
+    proof is believed before its signature has checked."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    if not isinstance(proof, str) or not 1 <= len(proof) <= MAX_DPOP_CHARS:
+        raise Refused("dpop_missing" if not proof else "dpop_malformed")
+    try:
+        head_part, body_part, signature_part = proof.split(".")
+        header = json_object(_b64url(head_part))
+        signature = _b64url(signature_part)
+    except ValueError:
+        raise Refused("dpop_malformed") from None
+    if header.get("typ") != "dpop+jwt" or "crit" in header:
+        raise Refused("dpop_malformed")
+    if header.get("alg") not in DPOP_ALGS:
+        raise Refused("dpop_alg_not_allowed")
+    jwk = header.get("jwk")
+    if (not isinstance(jwk, dict) or "d" in jwk or jwk.get("kty") != "EC" or jwk.get("crv") != "P-256"
+            or not isinstance(jwk.get("x"), str) or not isinstance(jwk.get("y"), str)
+            or not _COORD_RE.fullmatch(jwk["x"]) or not _COORD_RE.fullmatch(jwk["y"])):
+        raise Refused("dpop_bad_key")
+    if not hmac.compare_digest(jwk_thumbprint(jwk), jkt):
+        raise Refused("dpop_wrong_key")
+    try:
+        x, y = int.from_bytes(_b64url(jwk["x"]), "big"), int.from_bytes(_b64url(jwk["y"]), "big")
+        key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    except ValueError:
+        raise Refused("dpop_bad_key") from None
+    if len(signature) != 64:
+        raise Refused("dpop_bad_signature")
+    r, s = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+    try:
+        key.verify(encode_dss_signature(r, s), f"{head_part}.{body_part}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise Refused("dpop_bad_signature") from None
+    try:
+        claims = json_object(_b64url(body_part))
+    except ValueError:
+        raise Refused("dpop_malformed") from None
+    jti, htm, htu, iat, ath = (claims.get(k) for k in ("jti", "htm", "htu", "iat", "ath"))
+    if not isinstance(jti, str) or not 1 <= len(jti) <= 128:
+        raise Refused("dpop_malformed")
+    if htm != method:
+        raise Refused("dpop_wrong_method")
+    if not isinstance(htu, str) or len(htu) > 2048:
+        raise Refused("dpop_wrong_uri")
+    target = urllib.parse.urlsplit(htu)
+    if target.scheme not in ("http", "https") or target.path != path or (host and _origin(target.scheme, target.netloc) != _origin(target.scheme, host)):
+        raise Refused("dpop_wrong_uri")
+    leeway = min(max(config.leeway_seconds, 5), DPOP_MAX_LEEWAY)
+    if not isinstance(iat, (int, float)) or isinstance(iat, bool) or not math.isfinite(iat) or abs(now - iat) > leeway:
+        raise Refused("dpop_stale")
+    expected = base64.urlsafe_b64encode(hashlib.sha256(token.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    if not isinstance(ath, str) or not hmac.compare_digest(ath, expected):
+        raise Refused("dpop_wrong_token")
+    if not replay.first_use(jkt, jti):
+        raise Refused("dpop_replayed")
+
+
 # ----------------------------------------------------------------- database
+
+class _TooLarge(Exception):
+    """A choice's entry on the tick's page would be over TICK_CHOICE_BYTES: nothing of it is kept."""
+
 
 class Busy(Exception):
     """No database connection could be had in time."""
+
+
+class FairGate:
+    """At most `size` holders at once, store-wide, each admitted in the order
+    it asked (first come, first served, whatever the company): a burst queues
+    instead of running side by side. Busy past the wait, and that place in
+    the queue is given up."""
+
+    def __init__(self, size: int, most_waiting: int | None = None):
+        import collections
+
+        self.size = size
+        self.most_waiting = most_waiting
+        self._held = 0
+        self._queue = collections.deque()
+        self._cond = threading.Condition()
+        self.most = 0       # the most ever held at once (for the tests and the log)
+
+    @contextlib.contextmanager
+    def turn(self, wait: float):
+        ticket = object()
+        deadline = time.monotonic() + wait
+        with self._cond:
+            if self.most_waiting is not None and len(self._queue) >= self.most_waiting:
+                raise Busy()                 # the line is full: answered at once, no connection held in it
+            self._queue.append(ticket)
+            try:
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise Busy()         # past its wait, even with room now: the asker has given up
+                    if self._queue[0] is ticket and self._held < self.size:
+                        break
+                    self._cond.wait(left)
+            except BaseException:
+                with contextlib.suppress(ValueError):
+                    self._queue.remove(ticket)
+                self._cond.notify_all()
+                raise
+            self._queue.popleft()
+            self._held += 1
+            self.most = max(self.most, self._held)
+            self._cond.notify_all()          # the next in line may be admitted too
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._held -= 1
+                self._cond.notify_all()
+
+    def waiting(self) -> int:
+        with self._cond:
+            return len(self._queue)
+
+
+class Shared:
+    """The same question asked again while it is being answered is worked out once more, not once for each asker: all
+    who came meanwhile get that one answer. Never the one already running, which may have read the database before
+    they asked: someone who has just answered a card must not be shown it again. So a question has at most one run
+    and one waiting for it. `gate` bounds how many different ones run at once.
+
+    An answer that `keeps` is given again for `keep` seconds from when its work began, until something `changed`."""
+
+    class Run:
+        def __init__(self):
+            self.done = threading.Event()
+            self.answer = None
+            self.failed: BaseException | None = None
+
+    def __init__(self, gate: FairGate, keep: float = 0.0, keeps=lambda answer: True, clock=time.monotonic):
+        self.gate, self.keep, self.keeps, self.clock = gate, keep, keeps, clock
+        self._lock = threading.Lock()
+        self._runs: dict = {}       # question -> [the one running, the one after it or None]
+        self._kept: dict = {}       # question -> (when its work began, the answer)
+        self._changes = 0
+
+    def changed(self) -> None:
+        """Something changed: no answer begun before now is given again."""
+        with self._lock:
+            self._changes += 1
+            self._kept.clear()
+
+    def _recent(self, key):
+        """The answer kept for this question, if it is young enough; every older one is let go (under the lock)."""
+        now = self.clock()
+        for old in [k for k, (began, _answer) in self._kept.items() if now - began >= self.keep]:
+            del self._kept[old]
+        return self._kept.get(key)
+
+    def get(self, key, work, wait: float):
+        """`work()`'s answer, begun after this call or `keep` seconds before it at most; Busy past `wait`."""
+        deadline = time.monotonic() + wait
+        with self._lock:
+            kept = self._recent(key)
+            if kept is not None:
+                return kept[1]
+            runs = self._runs.get(key)
+            before = runs[0] if runs else None
+            mine = runs is None or runs[1] is None
+            run = self.Run() if mine else runs[1]
+            if runs is None:
+                self._runs[key] = [run, None]
+            elif mine:
+                runs[1] = run
+        if not mine:
+            # The one whose run it is waits as long before it starts, and then works: this one gets its answer or its failure.
+            if not run.done.wait(wait + OVERVIEW_WORK_SECONDS):
+                raise Busy()
+            if run.failed is not None:
+                raise Busy() from run.failed
+            return run.answer
+        if before is not None and not before.done.wait(wait):
+            with self._lock:
+                if not before.done.is_set():
+                    self._runs[key][1] = None
+                    run.failed = Busy()
+                    run.done.set()
+                    raise run.failed
+        try:
+            with self.gate.turn(deadline - time.monotonic()):
+                with self._lock:
+                    began, changes = self.clock(), self._changes
+                run.answer = work()
+            with self._lock:
+                if self.keep and changes == self._changes and self.keeps(run.answer):
+                    self._kept[key] = (began, run.answer)
+            return run.answer
+        except BaseException as error:
+            run.failed = error
+            raise
+        finally:
+            with self._lock:
+                after = self._runs[key][1]
+                if after is None:
+                    del self._runs[key]
+                else:
+                    self._runs[key] = [after, None]
+                run.done.set()
+
+
+class PoolFull(Busy):
+    """Every pooled connection was in use for the whole wait."""
 
 
 class _Undo(Exception):
@@ -1799,24 +2698,38 @@ class _Undo(Exception):
 class Pool:
     """A few Postgres connections, made when needed, handed out one at a
     time, autocommit (every use is one explicit transaction). A connection
-    that broke, or that is left inside a transaction, is closed, not kept."""
+    that broke, or that is left inside a transaction, is closed, not kept.
+    Once closed, it opens none and keeps none: a stream still running after
+    its server stopped is answered Busy and ends, instead of opening a
+    connection nobody closes (2026-12-12: one kept a test database in use)."""
 
-    def __init__(self, connect, size: int = POOL_SIZE):
+    def __init__(self, connect, size: int = POOL_SIZE, alone=None):
         self._connect = connect
+        # A connection outside the pool, for the readiness probe alone.
+        self._alone = alone or connect
         self._slots = threading.BoundedSemaphore(size)
         self._idle: list = []
         self._lock = threading.Lock()
+        self._closed = False
+
+    def connect_alone(self):
+        """A connection of its own, outside the pool: the caller closes it."""
+        return self._alone()
 
     @contextlib.contextmanager
-    def connection(self):
+    def connection(self, wait: float = POOL_WAIT_SECONDS):
         import psycopg
         from psycopg import pq
 
-        if not self._slots.acquire(timeout=POOL_WAIT_SECONDS):
+        if self._closed:
             raise Busy()
+        if not self._slots.acquire(timeout=wait):
+            raise PoolFull()
         conn = None
         try:
             with self._lock:
+                if self._closed:
+                    raise Busy()
                 conn = self._idle.pop() if self._idle else None
             if conn is None:
                 try:
@@ -1833,28 +2746,32 @@ class Pool:
                 raise
         finally:
             if conn is not None:
-                if conn.closed or conn.info.transaction_status != pq.TransactionStatus.IDLE:
+                with self._lock:
+                    keep = not self._closed and not conn.closed and conn.info.transaction_status == pq.TransactionStatus.IDLE
+                    if keep:
+                        self._idle.append(conn)
+                if not keep:
                     with contextlib.suppress(Exception):
                         conn.close()
-                else:
-                    with self._lock:
-                        self._idle.append(conn)
             self._slots.release()
 
     def close(self) -> None:
+        """Closes the idle connections; one in use is closed when it comes
+        back, and none is opened after."""
         with self._lock:
+            self._closed = True
             idle, self._idle = self._idle, []
         for conn in idle:
             with contextlib.suppress(Exception):
                 conn.close()
 
 
-def connect_factory(conninfo: str):
+def connect_factory(conninfo: str, connect_seconds: int = 5, statement_ms: int = STATEMENT_TIMEOUT_MS, name: str = "session-store"):
     def connect():
         import psycopg
 
-        return psycopg.connect(conninfo, autocommit=True, connect_timeout=5, application_name="session-store",
-                               options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}")
+        return psycopg.connect(conninfo, autocommit=True, connect_timeout=connect_seconds, application_name=name,
+                               options=f"-c statement_timeout={statement_ms}")
     return connect
 
 
@@ -1900,6 +2817,20 @@ def migrate(conn, directory: str = MIGRATIONS, log=log_line) -> int:
     return version
 
 
+def keep_search_index(connect, stop, log=log_line, first: float = 900, again: float = 300, failed: float = 3600, make=transcripts.make_index) -> None:
+    """Until the transcript search's index is there (transcripts.make_index), then no more. Not right after a start, when every
+    screen and every run reads anew: `first` seconds later, then every `again` until a quiet moment; an hour after a failure."""
+    wait = first
+    while not stop.wait(wait):
+        wait = again
+        try:
+            if make(connect, log):
+                return
+        except Exception as error:  # noqa: BLE001
+            wait = failed
+            log(event="transcript_search", result="index_failed", reason=type(error).__name__)
+
+
 def check_roles(conn) -> None:
     row = conn.execute("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sessions_app' AND NOT rolbypassrls AND NOT rolsuper), "
                        "CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sessions_app') "
@@ -1911,10 +2842,11 @@ def check_roles(conn) -> None:
         raise RuntimeError("the store's login role must not be a superuser or bypass row-level security")
 
 
-def seed(conn, config: Config, log=log_line) -> None:
+def seed(conn, config: Config, log=log_line, store=None) -> None:
     """The configured tenants and their members, as the owner. A member who
     is no longer configured is removed; a tenant who is not is left alone
-    (offboarding is a step of its own)."""
+    (offboarding is a step of its own). With the store, someone made a
+    member is asked about to the owners first (audience_review.py)."""
     from psycopg.types.json import Jsonb
 
     with conn.transaction():
@@ -1922,6 +2854,13 @@ def seed(conn, config: Config, log=log_line) -> None:
             conn.execute("INSERT INTO tenant (id, slug, retention) VALUES (%s, %s, %s) ON CONFLICT (id) DO UPDATE SET retention = EXCLUDED.retention",
                          (tenant.id, tenant.slug, Jsonb(tenant.retention)))
             subs = [sub for sub, _ in tenant.members]
+            # Someone who becomes a member is held from the members' page sources until an owner
+            # decides (docs/pages.md, "When someone joins"): asked here, in this transaction.
+            if store is not None:
+                before = dict(conn.execute("SELECT sub, role FROM member WHERE tenant_id = %s", (tenant.id,)).fetchall())
+                asked = audience_review.ask(store, conn, tenant, before, tenant.members, datetime.now(timezone.utc).replace(microsecond=0))
+                if asked:
+                    log(event="audience_review", result="asked", tenant=tenant.slug, requests=[short for _sub, short in asked])
             conn.execute("DELETE FROM member WHERE tenant_id = %s AND NOT (sub = ANY(%s))", (tenant.id, subs))
             # A person who left takes their personal state along: read
             # places, presence, preferences and notices.
@@ -2256,7 +3195,7 @@ def check_event(raw, tenant: Tenant, writer: Writer) -> Append:
         scheme, _, rest = anchor.partition(":")
         if adapter == "brodecd" and (scheme != "brodec" or key.split("/")[1] != rest.split("/", 1)[1]):
             raise Invalid("device_key_names_another_session")
-        if adapter == "interactive" and (scheme not in ("claude", "codex") or "/".join(key.split("/")[:3]) != f"{scheme}/{rest}"):
+        if adapter == "interactive" and (scheme not in ENGINES or "/".join(key.split("/")[:3]) != f"{scheme}/{rest}"):
             raise Invalid("device_key_names_another_session")
         if not session.get("share_titles") and (any(session.get(k) is not None for k in _TASK_TEXT_SESSION)
                                                 or any(payload.get(k) is not None for k in _TASK_TEXT_PAYLOAD)):
@@ -2298,6 +3237,20 @@ def check_event(raw, tenant: Tenant, writer: Writer) -> Append:
         "parent_seq": parent_seq, "class": cls, "payload": payload, "evidence": evidence,
     })).hexdigest()
     return event
+
+
+def _given_title(event: Append) -> str | None:
+    """The title a run's `ticket.given` names (its payload's, up to 500
+    characters), as a session's title: one line of at most 120 characters,
+    cut at a word where it can be; None for any other event or none given."""
+    title = event.payload.get("title") if event.type == "ticket.given" else None
+    if not isinstance(title, str):
+        return None
+    text = " ".join(redact(_CONTROL_RE.sub("", title)).split())
+    if len(text) > 120:
+        cut = text[:119].rsplit(" ", 1)[0] if " " in text[:119] else text[:119]
+        text = cut.rstrip() + "…"
+    return text or None
 
 
 def _goals_unchanged(conn, tenant_id: str, session_id: str, payload: dict) -> bool:
@@ -2388,12 +3341,34 @@ def _request_payload(kind: str, payload: dict) -> None:
             raise Invalid("request_recommendation_not_an_option")
     if payload.get("look") is not None:
         _look(payload["look"], payload.get("options"))
+    if payload.get("ticket") is not None:
+        ticket = payload["ticket"]
+        if (ticket.get("tracker") is None or not isinstance(ticket.get("item"), str) or not TICKET_ITEM_RE.fullmatch(ticket["item"])
+                or not isinstance(ticket.get("ref"), str) or not TICKET_REF_RE.fullmatch(ticket["ref"])):
+            raise Invalid("request_ticket_not_valid")
     if kind == "request.opened":
         payload["eligible"] = reserved_check(payload["category"], payload["options"], payload.get("eligible"))
 
 
+# A founder question's tracker item: its id in the tracker (a uuid in Plane and Linear) and its number (`ENG-12`).
+TICKET_ITEM_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TICKET_REF_RE = re.compile(r"[A-Z0-9]{1,12}-[1-9][0-9]{0,8}")
+# A founder question left this long without an answer shows once in the founders' brief (docs/lead.md).
+FOUNDER_QUESTION_STALE_DAYS = 3
+# A founder question open: asked (it names its tracker item), not answered, not expired. One condition for the
+# lead's read (`founder_questions`, which it posts on the items) and the tick's count (`founder_questions_open`).
+FOUNDER_QUESTIONS_OPEN = "r.tenant_id = %s AND r.state = 'open' AND r.ticket IS NOT NULL AND r.expires_at > %s"
+
+
 LOOK_PICTURE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}/[0-9]{1,15}-[0-9]{1,3}/[a-z0-9][a-z0-9_-]{0,63}\.(?:png|jpg|jpeg|webp|gif)")
 LOOK_CLIP_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}/[0-9]{1,15}-[0-9]{1,3}/[a-z0-9][a-z0-9_-]{0,63}\.(?:mp4|webm)")
+# A diff the run stored (`git diff > changes.diff`, then `media upload`): plain text, served as text, never run.
+LOOK_DIFF_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}/[0-9]{1,15}-[0-9]{1,3}/[a-z0-9][a-z0-9_-]{0,63}\.(?:diff|patch)")
+LOOK_FILE_RES = {"picture": LOOK_PICTURE_RE, "clip": LOOK_CLIP_RE, "diff": LOOK_DIFF_RE}
+# A palette's swatch: a colour as `#rrggbb`. A changed file's path in a repository, and the lines in question (`12-40`, `7`, `3,9-11`).
+LOOK_HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
+LOOK_PATH_RE = re.compile(r"(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/@+-]{1,200}")
+LOOK_LINES_RE = re.compile(r"[1-9][0-9]{0,6}(?:-[1-9][0-9]{0,6})?(?:,[1-9][0-9]{0,6}(?:-[1-9][0-9]{0,6})?){0,5}")
 
 
 def _own_look(tenant, look: list) -> list:
@@ -2401,25 +3376,40 @@ def _own_look(tenant, look: list) -> list:
     for item in look:
         if item.get("key") and item["key"].split("/", 1)[0] != tenant.slug:
             raise _Refusal("request_look_not_this_companys_file")
-    return [{k: item[k] for k in ("kind", "key", "page", "caption", "option") if item.get(k) is not None} for item in look]
+    return [{k: item[k] for k in ("kind", "key", "page", "caption", "option", "swatches", "files") if item.get(k) is not None} for item in look]
 
 
 def _look(look, options) -> None:
-    """A request's look items (docs/sessions.md, "What to look at"): a picture or a clip by its stored file's key, or a
-    page by its id; never a web address. An item's option is one of the request's options (on a revision without
-    options, the store checks it against the request's own)."""
+    """A request's look items (docs/sessions.md, "What to look at"): a picture, a clip or a diff by its stored file's key,
+    a page by its id, or a palette by its swatches (`#rrggbb`); never a web address. An item's option is one of the
+    request's options (on a revision without options, the store checks it against the request's own)."""
     if not isinstance(look, list) or not 1 <= len(look) <= 6:
         raise Invalid("request_look_not_valid")
     ids_ = {o["id"] for o in options} if options else None
     for item in look:
         kind = item.get("kind")
+        if kind != "palette" and item.get("swatches") is not None:
+            raise Invalid("request_look_swatches_are_a_palettes")
+        if kind != "diff" and item.get("files") is not None:
+            raise Invalid("request_look_files_are_a_diffs")
         if kind == "page":
             if not isinstance(item.get("page"), str) or not pages.PAGE_ID_RE.fullmatch(item["page"]) or item.get("key") is not None:
                 raise Invalid("request_look_page_not_valid")
-        elif kind in ("picture", "clip"):
-            pattern = LOOK_PICTURE_RE if kind == "picture" else LOOK_CLIP_RE
-            if not isinstance(item.get("key"), str) or not pattern.fullmatch(item["key"]) or item.get("page") is not None:
+        elif kind in LOOK_FILE_RES:
+            if not isinstance(item.get("key"), str) or not LOOK_FILE_RES[kind].fullmatch(item["key"]) or item.get("page") is not None:
                 raise Invalid(f"request_look_{kind}_not_a_stored_file")
+            if kind == "diff":
+                files = item.get("files")
+                if files is not None and (not isinstance(files, list) or not 1 <= len(files) <= LOOK_DIFF_FILES or not all(
+                        isinstance(f, dict) and isinstance(f.get("path"), str) and LOOK_PATH_RE.fullmatch(f["path"])
+                        and (f.get("lines") is None or (isinstance(f["lines"], str) and LOOK_LINES_RE.fullmatch(f["lines"]))) for f in files)):
+                    raise Invalid("request_look_diff_files_not_valid")
+        elif kind == "palette":
+            swatches = item.get("swatches")
+            if item.get("key") is not None or item.get("page") is not None or not isinstance(swatches, list) \
+                    or not 1 <= len(swatches) <= LOOK_SWATCHES or not all(isinstance(w, dict) and isinstance(w.get("hex"), str)
+                                                                          and LOOK_HEX_RE.fullmatch(w["hex"]) for w in swatches):
+                raise Invalid("request_look_palette_not_valid")
         else:
             raise Invalid("request_look_kind_not_known")
         if item.get("option") is not None and ids_ is not None and item["option"] not in ids_:
@@ -2463,6 +3453,12 @@ def anchor_ref(anchor: str) -> tuple | None:
     return None
 
 
+def wheel_anchor(parent_id: str, epoch: int) -> str:
+    """The anchor of the session a take of the wheel opens: the ghost's
+    session and the lease's epoch, so each take is its own child, once."""
+    return f"wheel:{parent_id}/{epoch}"
+
+
 # ------------------------------------------------------------------- the store
 
 _SESSION_COLUMNS = ("s.id, s.kind, s.short_id, s.snapshot, s.last_seq, s.ghost, s.capabilities, s.endpoint, s.parent_session_id, s.opened_at, "
@@ -2477,8 +3473,9 @@ class Notifier:
     again; meanwhile every stream still looks at the database at least
     every heartbeat, so nothing waits for a notification forever."""
 
-    def __init__(self, connect, log=log_line):
-        self._connect, self._log = connect, log
+    def __init__(self, connect, log=log_line, changed=lambda: None):
+        """`changed`: called for each thing written, before anyone it wakes can ask again (the screens' kept answers go)."""
+        self._connect, self._log, self._changed = connect, log, changed
         self._lock = threading.Lock()
         self._waiting: dict = {}
         self.stop = threading.Event()
@@ -2508,6 +3505,8 @@ class Notifier:
     def wake(self, payload: str, channel: str = "ses_events") -> None:
         tenant_id, _, rest = payload.partition(":")
         session_id = rest.partition(":")[0]
+        if channel != transcripts.NOTIFY_CHANNEL:      # no screen shows a transcript, and it is many lines a second
+            self._changed()
         with self._lock:
             flags = list(self._waiting.get((channel, tenant_id, session_id), ())) + list(self._waiting.get((channel, tenant_id, self.ANY), ()))
         for flag in flags:
@@ -2524,6 +3523,7 @@ class Notifier:
             try:
                 for channel in self.CHANNELS:
                     conn.execute(f"LISTEN {channel}")
+                self._changed()                        # what was written while it did not listen
                 self._log(event="listen", result="listening")
                 while not self.stop.is_set():
                     for note in conn.notifies(timeout=2.0):
@@ -2546,6 +3546,21 @@ class _Refusal(Exception):
 
 
 
+def _screen_question(payload: dict, clean) -> None:
+    """A founder question's free text, screened in place: the question, its
+    scope, why, what was checked, the pick's reason, each option's label and
+    effect, and the item's title."""
+    for key in ("question", "scope", "why", "checked", "pick_why"):
+        if isinstance(payload.get(key), str):
+            payload[key] = clean(payload[key])
+    for option in payload.get("options") or []:
+        for key in ("label", "effect"):
+            if isinstance(option, dict) and isinstance(option.get(key), str):
+                option[key] = clean(option[key])
+    if isinstance(payload["ticket"].get("title"), str):
+        payload["ticket"]["title"] = clean(payload["ticket"]["title"])
+
+
 def category_of(conn, tenant, request_id: str) -> str | None:
     row = conn.execute("SELECT category FROM request WHERE tenant_id = %s AND id = %s", (tenant.id, request_id)).fetchone()
     return row[0] if row else None
@@ -2559,10 +3574,25 @@ class Store:
         self.after_commit = lambda tenant_id: None
         # The wheel's live terminals, in memory only (wheels.py).
         self.wheels = wheels.Wheels()
+        # The coordinator's seat's reads waiting for the company's broker (seatqueue.py): in memory only.
+        self.seat_reads = seatqueue.SeatReads()
+        self.builder_hosts = builders_mod.HostsHeard()
+        self._cards_read, self._card_lock = {}, threading.Lock()     # when a card was read by itself (`_card_turn`)
+        # VECTOR's seat's tracker writes waiting for the company's broker (seattracker.py): in memory only.
+        self.seat_writes = seatqueue.SeatReads(prefix=seattracker.WRITE_ID_PREFIX)
         # Whether the edition publisher counts when shared pages are opened
         # (its last report and when, in memory: a restart says "days" until
         # its next run). docs/pages.md, "Sharing".
         self.opened_counting = (False, None)
+        # Each company's live runs and jobs, in memory only (docs/sessions.md, "Live checks").
+        self.live_checks = LiveChecks()
+        # Each company's turns for the brokers' bulk reads (bulk_read).
+        self._bulk: dict[str, threading.BoundedSemaphore] = {}
+        self._bulk_lock = threading.Lock()
+        # Whole-ledger page reads, store-wide and in order (ledger_read_turn).
+        self.ledger_gate = FairGate(LEDGER_READS_AT_ONCE, LEDGER_QUEUE_MOST)
+        # The Command Center's screens, each question once at a time (Shared), on both ports together.
+        self.screens = Shared(FairGate(OVERVIEW_AT_ONCE, OVERVIEW_QUEUE_MOST), OVERVIEW_KEEP_SECONDS, keeps=lambda answer: answer[0] == 200)
 
     # -- writing -------------------------------------------------------------
     def append(self, tenant: Tenant, writer: Writer, raw_events: list, anchor: str | None = None, opener: str | None = None) -> list:
@@ -2570,7 +3600,12 @@ class Store:
         `anchor`: the one session a `ghost` writer may write to, as the
         account broker set it (Session-Anchor). `opener`: a `device`
         writer's account (slice 2b)."""
+        import psycopg
+
         receipts, notes = [], []
+        # A tick's events that ran out of the database's time before (aside.py): nearly always none.
+        held = self._on_aside(tenant, lambda conn: aside.waiting(conn, tenant.id)) if writer.profile == "relay" else []
+        slow, again = 0, False
         for index, raw in enumerate(raw_events):
             try:
                 event = check_event(raw, tenant, writer)
@@ -2586,10 +3621,24 @@ class Store:
                     raise Invalid("anchor_not_for_this_grant")
                 if writer.profile == "ghost" and event.actor["kind"] != "ghost":
                     raise Invalid("actor_not_for_this_writer")
+                if event.type == "ghost.assigned" and isinstance(event.payload.get("id"), str):
+                    # An old roster id becomes the cast's ghost for it (ghosts/cast.json `legacy`), so nothing new is written as one.
+                    event.payload["id"] = cast_id(event.payload["id"])
                 if event.type == "ghost.assigned" and event.payload.get("id") not in self.config.ghost_ids:
                     raise Invalid("unknown_ghost")
                 if event.type in ("request.opened", "request.revised") and event.payload.get("schedule") is not None and writer.profile != "lead":
                     raise Invalid("schedule_draft_is_the_leads")
+                if (event.type in ("request.opened", "request.revised") and writer.profile != "lead"
+                        and (event.payload.get("ticket") is not None or event.payload.get("multi") is not None
+                             or event.payload.get("own_names") is not None)):
+                    raise Invalid("founder_question_is_the_leads")
+                if event.type in ("request.opened", "request.revised") and isinstance(event.payload.get("ticket"), dict):
+                    # A founder question carries a tracker item's words: names
+                    # are taken out as on a page (docs/pages.md, "Names are
+                    # not kept"), so no customer's name reaches Needs you.
+                    _screen_question(event.payload, pages.cleaner(self, tenant, redact, self.config.ghost_ids, event.payload.get("own_names") or ()))
+                if event.type in ("request.opened", "request.revised"):
+                    event.payload.pop("own_names", None)
                 if event.type in CATALOG_TYPES:
                     reason = overview.check_payload(event.type, event.payload, event.anchor, event.key, self.config.ghost_ids)
                     if reason:
@@ -2630,13 +3679,38 @@ class Store:
                 self.log(event="append", decision="refused", reason=invalid.reason, writer=writer.name, tenant=tenant.slug, index=index)
                 receipts.append({"status": "refused", "reason": invalid.reason})
                 continue
+            key = event.key         # as it was sent: a return to a state gets a key of its own (`_append_in`)
+            says_now = event.adapter in CHAINED_ADAPTERS
+            behind = aside.ahead(held, event, key, says_now, datetime.now(timezone.utc)) if held else None
+            if behind is not None and not says_now and self._on_aside(tenant, lambda conn, event=event, key=key: aside.stored(conn, tenant.id, event, key)):
+                behind = None
+            if behind == "tried":
+                again = True               # it goes in after the one ahead of it in its session, with the next try of this batch
+                continue
             try:
-                receipt = self._append_one(tenant, event)
+                if behind is not None:
+                    if self._set_aside(tenant, event, key, raw, tried=False, held=held) == "full":
+                        again = True
+                        continue
+                    receipt = {"status": "refused", "reason": aside.REASON}
+                else:
+                    receipt = self._append_one(tenant, event)
+                    if held and receipt["status"] not in ("conflict", "refused") and aside.ends(held, event, key, says_now):
+                        self._no_longer_aside(tenant, event, key, held)
             except Busy:
                 raise
             except Exception as error:  # noqa: BLE001
-                import psycopg
-
+                if isinstance(error, psycopg.errors.QueryCanceled) and writer.profile == "relay":
+                    # This event's own statement ran out of time; the ones behind it may well not.
+                    slow += 1
+                    if self._set_aside(tenant, event, key, raw, tried=True, held=held) == "aside":
+                        receipts.append({"status": "refused", "reason": aside.REASON})
+                    else:
+                        again = True
+                    if slow >= aside.SLOW_A_BATCH and index + 1 < len(raw_events):
+                        again = True
+                        break
+                    continue
                 if isinstance(error, psycopg.OperationalError):
                     raise Busy() from error
                 if not isinstance(error, psycopg.Error):
@@ -2650,6 +3724,11 @@ class Store:
                 self._open_page_session(tenant, event.payload)
             if receipt["status"] == "appended" and event.type == "ghost.report" and writer.profile == "ghost":
                 notes.append(event)
+        if again:
+            # What got through stays; the sender sends the batch again, and the third try of an event sets it aside.
+            if any(r["status"] == "appended" for r in receipts):
+                self.after_commit(tenant.id)
+            raise Busy()
         self._seen(tenant, raw_events, receipts)
         if any(r["status"] == "appended" for r in receipts):
             self.after_commit(tenant.id)
@@ -2683,6 +3762,78 @@ class Store:
                              "last_event_at = CASE WHEN %s THEN now() ELSE source_seen.last_event_at END",
                              (tenant.id, adapter, adapter in added, adapter in added))
 
+    def _on_aside(self, tenant: Tenant, work, first=None):
+        """`work(conn)` in a transaction of its own as the company, with what `first(conn)` read of the store's own before that; the
+        database away or too slow for it is Busy, as for an event."""
+        import psycopg
+
+        try:
+            with self.pool.connection() as conn, conn.transaction():
+                own = first(conn) if first else None
+                as_tenant(conn, tenant.id)
+                return {**work(conn), **own} if own else work(conn)
+        except psycopg.OperationalError as error:
+            raise Busy() from error
+
+    def _set_aside(self, tenant: Tenant, event: Append, key: str, raw: dict, tried: bool, held: list) -> str:
+        """Note that this event ran out of time, or that it waits for one that did (aside.py `note`): `tried`, `aside` or `full`.
+        `held` is what waits, for the rest of the batch. One log line for each new thing."""
+        now = datetime.now(timezone.utc)
+        days = {**DEFAULT_RETENTION, **tenant.retention}[f"{event.cls}_days"]
+        row = self._on_aside(tenant, lambda conn: aside.note(conn, tenant.id, event, key, _kept_words(raw), now, now + timedelta(days=days), tried,
+                                                             event.adapter in CHAINED_ADAPTERS))
+        state = row.state if row is not None else "full"
+        new = row is not None and row.place not in {r.place for r in held}
+        if row is not None:
+            held[:] = sorted([r for r in held if r.place != row.place] + [row], key=lambda r: r.place)
+        if tried or new or state == "full":
+            self.log(event="append", decision="too_slow" if tried else "waits_for_a_slow_one", state=state, tenant=tenant.slug, adapter=event.adapter, key=key,
+                     type=event.type)
+        return state
+
+    def _no_longer_aside(self, tenant: Tenant, event: Append, key: str, held: list) -> None:
+        self._on_aside(tenant, lambda conn: aside.passed(conn, tenant.id, event, key, event.adapter in CHAINED_ADAPTERS))
+        held[:] = self._on_aside(tenant, lambda conn: aside.waiting(conn, tenant.id))
+        self.log(event="append", decision="no_longer_aside", tenant=tenant.slug, adapter=event.adapter, key=key, type=event.type)
+
+    def try_aside_again(self, tenant: Tenant) -> int:
+        """The events set aside, each once an hour, as the tick's writer sent them and in the order they came. How many the
+        store took. A pass ends at the second that runs out of time again."""
+        writer = next((w for w in self.config.writers if w.profile == "relay" and tenant.slug in w.tenants), None)
+        if writer is None:
+            return 0
+        now = datetime.now(timezone.utc)
+        self._on_aside(tenant, lambda conn: aside.lapse(conn, tenant.id, now))
+        took = slow = 0
+        tried: set = set()
+        while slow < aside.SLOW_A_BATCH:
+            row = aside.due(self._on_aside(tenant, lambda conn: aside.waiting(conn, tenant.id)), tried, now)
+            raw = self._on_aside(tenant, lambda conn, row=row: aside.words(conn, tenant.id, row)) if row is not None else None
+            if row is None:
+                break
+            tried.add(row.place)
+            if raw is None:
+                continue            # the tick's own run got it in meanwhile
+            try:
+                receipt = self.append(tenant, writer, [raw])[0]
+            except Busy:
+                break               # not set aside yet and out of time again, or the database is away: another pass
+            if receipt.get("reason") == aside.REASON:
+                slow += 1
+            elif receipt["status"] in ("conflict", "refused"):
+                why = str(receipt.get("reason") or receipt["status"])
+                self._on_aside(tenant, lambda conn, row=row, why=why: aside.refused(conn, tenant.id, row, why, now))
+            else:
+                took += 1
+        if tried:
+            self.log(event="aside", decision="tried_again", tenant=tenant.slug, count=len(tried), stored=took)
+        return took
+
+    def read_aside(self, tenant: Tenant) -> dict:
+        now = datetime.now(timezone.utc)
+        return self._on_aside(tenant, lambda conn: aside.read(conn, tenant.id, iso, now),
+                              first=lambda conn: {"search_index_missing_since": iso(transcripts.index_missing_since(conn))})
+
     def _append_one(self, tenant: Tenant, event: Append) -> dict:
         try:
             return self._append_in(tenant, event)
@@ -2690,11 +3841,15 @@ class Store:
             return {"status": "refused", "reason": refusal.reason}
 
     def _append_in(self, tenant: Tenant, event: Append) -> dict:
+        import psycopg
         from psycopg.types.json import Jsonb
 
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            row = conn.execute("SELECT retention, next_short, last_tenant_seq, next_request FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,)).fetchone()
+            try:
+                row = conn.execute("SELECT retention, next_short, last_tenant_seq, next_request FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,)).fetchone()
+            except psycopg.errors.QueryCanceled as error:
+                raise Busy() from error     # another writer held the company's turn all that time: nothing this event did
             if row is None:
                 return {"status": "refused", "reason": "tenant_not_seeded"}
             retention, next_short, tenant_seq, next_request = {**DEFAULT_RETENTION, **(row[0] or {})}, row[1], row[2], row[3]
@@ -2742,7 +3897,7 @@ class Store:
                 # The catalogue the store already holds is not written again, whatever the pass.
                 found = conn.execute("SELECT last_seq FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, event.session_id)).fetchone()
                 return {"status": "unchanged", "session_id": event.session_id, "seq": found[0] if found else None}
-            if event.type in DOCUMENT_TYPES and documents_mod.unchanged(conn, tenant.id, event.payload):
+            if event.type in DOCUMENT_TYPES and documents_mod.unchanged(conn, tenant.id, event.payload, event.type):
                 # Every file the store already holds as it is: the reporter reads an overlapping window.
                 found = conn.execute("SELECT last_seq FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, event.session_id)).fetchone()
                 return {"status": "unchanged", "session_id": event.session_id, "seq": found[0] if found else None}
@@ -2755,22 +3910,24 @@ class Store:
                 # the tick sends goals.md every tick, keyed by its words and
                 # the day, and the event's time is part of its digest, so a
                 # later tick's same words were refused as other content
-                # (2026-12-03, exampleco) (docs/sessions.md, "Goals").
+                # (2026-12-03, northwind) (docs/sessions.md, "Goals").
                 found = conn.execute("SELECT last_seq FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, event.session_id)).fetchone()
                 return {"status": "unchanged", "session_id": event.session_id, "seq": found[0] if found else None}
             seen = conn.execute("SELECT session_id, seq, event_id, digest FROM event WHERE tenant_id = %s AND source_adapter = %s AND source_key = %s",
                                 (tenant.id, event.adapter, event.key)).fetchone()
-            base, hops = event.key, 0
+            base = event.key
             # Goals changed back to an earlier day's words are the latest again: a new event, keyed after the one before.
-            while seen is not None and event.adapter in ("feed", "catalog", "tracker", "accounts", "release", "wakes", "goals") and seen[3] != event.digest and hops < 100:
+            if seen is not None and event.adapter in CHAINED_ADAPTERS and seen[3] != event.digest:
                 # The feed's key names a state (lane, phrase, who moves
                 # next), and a session can come back to a state it was in
                 # before (the snapshot says otherwise, checked above): each
-                # return is a new event, keyed after the one before it.
-                event.key = f"{base}#{seen[1]}"
-                seen = conn.execute("SELECT session_id, seq, event_id, digest FROM event WHERE tenant_id = %s AND source_adapter = %s AND source_key = %s",
-                                    (tenant.id, event.adapter, event.key)).fetchone()
-                hops += 1
+                # return is a new event, keyed after the one before it
+                # (`<key>#<seq of the one before>`).
+                seen = conn.execute(CHAIN_SQL, {"tenant": tenant.id, "adapter": event.adapter, "key": base, "digest": event.digest}).fetchone()
+                if seen[3] != event.digest:
+                    event.key, seen = f"{base}#{seen[1]}", None
+                else:
+                    event.key = seen[4]
             if event.key != base:
                 event.event_id = ids.event_id(tenant.id, event.adapter, event.key)
             if seen is not None:
@@ -2790,6 +3947,9 @@ class Store:
             now = datetime.now(timezone.utc)
             session = conn.execute("SELECT last_seq, snapshot, closed_at, kind, opened_by FROM session WHERE tenant_id = %s AND id = %s FOR UPDATE",
                                    (tenant.id, event.session_id)).fetchone()
+            # The run's own ticket names its title: when it is the first the store hears of a task,
+            # the session opens with it, never as "A ghost's task, GS-n"; an untitled one takes it, a titled one keeps its own.
+            given_title = None if event.title else _given_title(event)
             if session is None:
                 origin = event.origin or {"assistant": "vector", "schedule": "schedule", "tracker": "tracker", "calendar": "calendar",
                                           "accounts": "accounts", "release": "release", "connections": "connections", "call": "call", "keeper": "keeper", "wakes": "wakes",
@@ -2797,19 +3957,21 @@ class Store:
                     event.kind, "lead" if event.anchor.startswith("lead:") else "owner")
                 conn.execute("INSERT INTO work (tenant_id, id, title, origin, goal_quote, acceptance_ref, origin_ref) VALUES (%s, %s, %s, %s, %s, %s, %s) "
                              "ON CONFLICT (tenant_id, id) DO NOTHING",
-                             (tenant.id, event.work_id, event.title or "", origin, event.goal_quote, event.acceptance_ref, event.origin_ref))
-                conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at, opened_by, audience) "
-                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                             (tenant.id, event.work_id, event.title or given_title or "", origin, event.goal_quote, event.acceptance_ref, event.origin_ref))
+                standing = standing_ghost(event.kind)
+                conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at, opened_by, audience, ghost) "
+                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                              (tenant.id, event.session_id, event.work_id, event.kind, event.anchor, next_short, Jsonb(event.capabilities or {}),
                               event.occurred_at, event.occurred_at, event.opener,
                               # The documents index's events name a founder's own account's files: owners alone (docs/sessions.md, "Documents").
                               # And a mailbox's: a founder's own mail, owners alone (docs/sessions.md, "The mailbox").
                               # And an owners-only job's page session, opened after the catalog named it (docs/pages.md, "A job's own page").
                               "owners" if event.kind in (documents_mod.KIND, mailbox_mod.KIND)
-                              or overview.owners_page_anchor(conn, tenant.id, event.anchor) else "members"))
+                              or overview.owners_page_anchor(conn, tenant.id, event.anchor) else "members",
+                              Jsonb(standing) if standing else None))
                 next_short += 1
                 tenant_seq += 1
-                opened = {"kind": event.kind, "title": event.title, "origin": origin, "anchor": event.anchor}
+                opened = {"kind": event.kind, "title": event.title or given_title, "origin": origin, "anchor": event.anchor}
                 opened_key = f"open/{event.session_id}"
                 self._insert_event(conn, tenant, event.session_id, 1, tenant_seq, "session.opened", event.occurred_at, {"kind": "system", "id": "store"},
                                    None, None, "store", opened_key, None, "index", retention, opened, [],
@@ -2864,7 +4026,8 @@ class Store:
             if event.type in ("pr.merged", "pr.closed") and closed_at is None:
                 updates.append("closed_at = %s")
                 values.append(event.occurred_at)
-            if event.type == "attempt.started" and closed_at is not None:
+            if event.type == "attempt.started" and closed_at is not None and event.occurred_at >= closed_at:
+                # Work goes on after the end. A start from before it, heard of late, opens nothing again.
                 updates.append("closed_at = NULL")
             conn.execute(f"UPDATE session SET {', '.join(updates)} WHERE tenant_id = %s AND id = %s", (*values, tenant.id, event.session_id))
             if event.type in attention.FACT_TYPES:
@@ -2873,6 +4036,9 @@ class Store:
             if event.title:
                 conn.execute("UPDATE work SET title = %s WHERE tenant_id = %s AND id = (SELECT work_id FROM session WHERE tenant_id = %s AND id = %s) "
                              "AND title IS DISTINCT FROM %s", (event.title, tenant.id, tenant.id, event.session_id, event.title))
+            elif given_title:
+                conn.execute("UPDATE work SET title = %s WHERE tenant_id = %s AND id = (SELECT work_id FROM session WHERE tenant_id = %s AND id = %s) "
+                             "AND COALESCE(title, '') = ''", (given_title, tenant.id, tenant.id, event.session_id))
             if event.origin_ref:
                 self._origin_ref(conn, tenant, event)
             if event.goal_quote or event.acceptance_ref:
@@ -2957,13 +4123,14 @@ class Store:
             conn.execute(
                 "INSERT INTO request (tenant_id, id, short_id, session_id, attempt_id, requester, source_adapter, version, category, question, detail, scope, "
                 "cost, audience, options, recommendation, why, eligible, expires_at, continue_work, opened_seq, created_at, updated_at, schedule, checked, pick_why, "
-                "look) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "look, multi, ticket) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (tenant.id, request_id, short, event.session_id, attempt_id, Jsonb(event.actor), event.adapter, payload["category"], payload["question"],
                  payload.get("detail"), payload.get("scope"), Jsonb(payload["cost"]) if payload.get("cost") else None,
                  Jsonb(payload["audience"]) if payload.get("audience") else None, Jsonb(payload["options"]), payload.get("recommendation"), payload.get("why"),
                  Jsonb(payload["eligible"]), expires, bool(payload.get("continue")), seq, now, now,
                  Jsonb(payload["schedule"]) if payload.get("schedule") else None, payload.get("checked"), payload.get("pick_why"),
-                 Jsonb(_own_look(tenant, payload["look"])) if payload.get("look") else None))
+                 Jsonb(_own_look(tenant, payload["look"])) if payload.get("look") else None, bool(payload.get("multi")),
+                 Jsonb(payload["ticket"]) if payload.get("ticket") else None))
             return {"payload": stored, "next_request": short + 1, "receipt": {"request_id": request_id, "short_id": f"Q-{short}"}}
         if kind in ("request.revised", "request.withdrawn"):
             row = conn.execute("SELECT session_id, source_adapter, state, short_id, version, category, options, eligible, created_at, question, "
@@ -2991,9 +4158,11 @@ class Store:
                                 ("pick_why", "pick_why")):
                 if key in payload:
                     sets[column] = payload[key]
-            for key in ("cost", "audience", "schedule"):
+            for key in ("cost", "audience", "schedule", "ticket"):
                 if key in payload:
                     sets[key] = Jsonb(payload[key]) if payload[key] else None
+            if "multi" in payload:
+                sets["multi"] = bool(payload["multi"])
             if "look" in payload:
                 look = payload["look"] or None
                 if look and any(item.get("option") is not None and item["option"] not in {o["id"] for o in options} for item in look):
@@ -3003,7 +4172,9 @@ class Store:
                 sets["continue_work"] = bool(payload["continue"])
             if payload.get("expires_at") is not None:
                 expires = parse_time(payload["expires_at"])
-                if expires is None or not now < expires <= row[8] + timedelta(seconds=MAX_REQUEST_SECONDS + 60):
+                # A revision's expiry by the same rule as a new request's: at most MAX_REQUEST_SECONDS from now
+                # (a revised question is a fresh one to its founder), even once the first expiry has passed.
+                if expires is None or not now < expires <= now + timedelta(seconds=MAX_REQUEST_SECONDS + 60):
                     raise _Refusal("request_expiry_not_valid")
                 sets["expires_at"] = expires
             version = row[4] + 1
@@ -3028,7 +4199,7 @@ class Store:
         if kind in CONNECTION_TYPES:
             return {"payload": connection_feed.apply(conn, tenant.id, event.session_id, seq, payload, now, Jsonb)}
         if kind in DOCUMENT_TYPES:
-            return {"payload": documents_mod.apply(conn, tenant.id, event.session_id, seq, payload, now)}
+            return {"payload": documents_mod.apply(conn, tenant.id, event.session_id, seq, payload, now, kind)}
         return {}
 
     def _register(self, conn, tenant: Tenant, event: Append, now: datetime) -> dict:
@@ -3107,6 +4278,9 @@ class Store:
         from psycopg.types.json import Jsonb
 
         expires = now + timedelta(days=retention.get(f"{cls}_days", DEFAULT_RETENTION[f"{cls}_days"]))
+        if (via := _VIA.get()) is not None and isinstance(actor, dict) and actor.get("kind") == "person":
+            # A person's act through their own VECTOR (docs/sessions.md, "A person's VECTOR (delegation)"): every event says so.
+            actor = {**actor, "via": via}
         conn.execute("INSERT INTO event (event_id, seq, tenant_seq, type, occurred_at, recorded_at, actor, attempt_id, parent_seq, source_adapter, "
                      "source_key, source_url, class, expires_at, payload, evidence, tenant_id, session_id, digest) "
                      "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
@@ -3124,8 +4298,10 @@ class Store:
         ended = parse_time(a.get("ended_at")) if a.get("ended_at") else (event.occurred_at if event.type in ("attempt.finished", "attempt.cancelled") else None)
         outcome = a.get("outcome") or ("cancelled" if event.type == "attempt.cancelled" else None)
         if exists is None:
-            previous = conn.execute("SELECT id FROM attempt WHERE tenant_id = %s AND session_id = %s ORDER BY created_at DESC, id DESC LIMIT 1",
-                                    (tenant.id, event.session_id)).fetchone()
+            # The last that began before it: a start may be heard of after a later one's.
+            previous = conn.execute("SELECT id FROM attempt WHERE tenant_id = %s AND session_id = %s "
+                                    "AND COALESCE(started_at, ended_at, '-infinity') <= %s ORDER BY COALESCE(started_at, ended_at, created_at) DESC, id DESC LIMIT 1",
+                                    (tenant.id, event.session_id, started or ended or event.occurred_at)).fetchone()
             conn.execute("INSERT INTO attempt (tenant_id, id, session_id, native, mode, engine, model, account, revision, started_at, ended_at, outcome, "
                          "limits, used, previous_attempt_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                          (tenant.id, a["id"], event.session_id, a["native"], a.get("mode"), a.get("engine"), a.get("model"), a.get("account"),
@@ -3183,7 +4359,7 @@ class Store:
     @staticmethod
     def _session_row(tenant: Tenant, row) -> dict:
         capabilities = row[6] or {}
-        waits_for, mover = _waits(row[1], row[3] or {})
+        waits_for, mover = _waits(row[1], row[3] or {}, waitwords.lead_words(tenant.slug))
         # A waiting card's question, who it waits on, the recommended answer and when it closes
         # (docs/sessions.md, "The question a card asks"): only on a card that waits, else no key,
         # so a screen still reads the snapshot's own `held`.
@@ -3195,16 +4371,30 @@ class Store:
             "capabilities_summary": {name: (entry or {}).get("state") for name, entry in capabilities.items()},
             # docs/sessions.md, "Purpose" and "Cards": the goal, the state and
             # the stage the facts allow; and, when it asks a choice, the card.
-            "purpose": attention.public(row[18]), "card": attention.card_for_session(row[3], row[18]),
+            "purpose": attention.public(row[18], waitwords.lead_words(tenant.slug)),
+            "card": attention.card_for_session(row[3], row[18], waitwords.lead_words(tenant.slug)),
             # Whether it is a card on the Board at all (work toward a result, never a job's or
             # VECTOR's standing session), and what it waits for and who moves it next
             # (docs/sessions.md, "Command Center": waitwords.py).
             "on_board": row[1] in attention.PURPOSE_KINDS,
             "waits_for": waits_for, "mover": mover, **({"held": held} if held else {}),
+            # A person's own session: which program it runs in (docs/sessions.md, "Your own sessions"),
+            # from its anchor, so a screen can say "ghost" or "Claude Code" with no detail read.
+            **({"engine": row[12].partition(":")[0]} if row[1] in ("interactive", "machine_job") and row[12]
+               and row[12].partition(":")[0] in OWN_ENGINES else {}),
         }
 
-    def sessions(self, tenant: Tenant, lane=None, kind=None, q=None, updated_after=None, limit=50, cursor=None, role=None) -> dict:
+    def sessions(self, tenant: Tenant, lane=None, kind=None, q=None, updated_after=None, limit=50, cursor=None, role=None, only=None,
+                 sub=None) -> dict:
         where, values = ["s.tenant_id = %s"], [tenant.id]
+        # A person's own ghost session (`ghost:` anchor) is listed only to the account that opened it,
+        # owners included (docs/sessions.md, "Your own sessions"; control#5855). No account, none of them.
+        where.append("(COALESCE(s.anchor, '') NOT LIKE 'ghost:%%' OR s.opened_by = %s)")
+        values.append(sub)
+        if only is not None:
+            # Just these sessions' rows, in the list's shape (a screen re-reading the cards a change named).
+            where.append("s.id = ANY(%s)")
+            values.append(list(only))
         if not overview.owner_sees(role):
             # An owners-only job's session is listed for owners alone (docs/schedules.md, "Owners only").
             where.append("s.audience = 'members'")
@@ -3242,6 +4432,8 @@ class Store:
             seen = conn.execute("SELECT adapter, last_ok_at, last_event_at FROM source_seen WHERE tenant_id = %s ORDER BY adapter", (tenant.id,)).fetchall()
             # Which model writes and reviews each (docs/sessions.md, "Which model").
             models = waitwords.models_of(conn, tenant.id, [row[0] for row in rows[:limit]])
+            # Named sessions only (whoever follows a few asks for them by id): is each one's work over (docs/sessions.md, "What is over").
+            over = tracker.overs(conn, tenant.id, {row[0]: row[3] or {} for row in rows[:limit]}) if only is not None else None
         sources = []
         for adapter, last_ok, last_event in seen:
             interval = STALE_AFTER_SECONDS.get(adapter)
@@ -3253,7 +4445,7 @@ class Store:
         if more and rows:
             last = rows[-1]
             next_cursor = base64.urlsafe_b64encode(json.dumps([last[11].isoformat(), last[0]]).encode()).decode().rstrip("=")
-        listed = [{**self._session_row(tenant, row), **(models.get(row[0]) or {})} for row in rows]
+        listed = [{**self._session_row(tenant, row), **(models.get(row[0]) or {}), **({"over": over.get(row[0])} if over is not None else {})} for row in rows]
         # Cards waiting on the same person for the same decision, as one group with a count (this page's).
         return {"schema": SCHEMA, "sessions": listed, "next": next_cursor, "sources": sources, "held_groups": questions.groups(listed)}
 
@@ -3299,6 +4491,60 @@ class Store:
         return {"schema": SCHEMA, "call": {"date": date, "label": label, "company": tenant.slug, "session_id": call_session}, "items": items,
                 "work": work, "said": said, "pages": made}
 
+    MEMORY_CALLS = 3     # the newest calls the desk reads when it names none
+
+    def call_memory(self, tenant: Tenant, session_id: str, as_: str, date: str | None) -> tuple:
+        """What earlier calls decided and asked, what came of each ask, their
+        words while kept, and the pages made in them (calls.memory). VECTOR's
+        desk reads any call of its company (no date: the last MEMORY_CALLS
+        of the company, this one included once it has items); a ghost only the call its own work came from
+        (`work.origin_ref`), never another."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if as_ == "ghost":
+                row = conn.execute("SELECT w.origin_ref FROM session s JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
+                                   "WHERE s.tenant_id = %s AND s.id = %s", (tenant.id, session_id)).fetchone()
+                ref = row[0] if row else None
+                own = ref.split("/")[1] if isinstance(ref, str) and ref.startswith("meeting/") else None
+                if own is None:
+                    return 404, error("not_found", "this work did not come from a founders' call")
+                if date is not None and date != own:
+                    return 403, error("forbidden", "a ghost reads only the call its own work came from")
+                dates, mine = [own], ref
+            else:
+                if date is not None:
+                    dates = [date]
+                else:
+                    rows = conn.execute("SELECT substr(anchor, 6) FROM session WHERE tenant_id = %s AND kind = 'call' AND anchor LIKE 'call:%%' "
+                                        "ORDER BY anchor DESC LIMIT %s", (tenant.id, self.MEMORY_CALLS)).fetchall()
+                    dates = [r[0] for r in rows]
+                mine = None
+            out = []
+            for day in dates:
+                call_session = ids.session_id(tenant.id, f"{calls.ANCHOR_PREFIX}{day}")
+                said, made, quoted = calls.items(conn, tenant.id, call_session), calls.pages(conn, tenant.id, call_session), calls.quotes(conn, tenant.id, call_session)
+                work = {}
+                for item in said:
+                    identity = item.get("identity")
+                    found = conn.execute("SELECT s.id FROM session s JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
+                                         "WHERE s.tenant_id = %s AND w.origin_ref = %s ORDER BY s.opened_at, s.id LIMIT 1", (tenant.id, identity)).fetchone()
+                    session = found[0] if found else pages._session_of_ref(conn, tenant.id, item.get("ref"))
+                    if not session:
+                        continue
+                    snap = conn.execute("SELECT snapshot, short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session)).fetchone()
+                    pr = conn.execute("SELECT type, payload FROM event WHERE tenant_id = %s AND session_id = %s AND type IN ('pr.opened', 'pr.merged', 'pr.closed') "
+                                      "ORDER BY seq DESC LIMIT 1", (tenant.id, session)).fetchone()
+                    pull = ({"state": {"pr.opened": "open", "pr.merged": "merged", "pr.closed": "closed"}[pr[0]], "display": pr[1].get("display"),
+                             "url": pr[1].get("url")} if pr else None)
+                    work[identity] = ((snap[0] or {}) if snap else None, snap[1] if snap else None, pull)
+                read = calls.memory(day, said, quoted, made, work)
+                if mine is not None:
+                    # A ghost's own ask first, marked: the words it is working from.
+                    read["asks"].sort(key=lambda a: a["identity"] != mine)
+                    read["yours"] = mine
+                out.append(read)
+        return 200, {"schema": SCHEMA, "calls": out}
+
     def session(self, tenant: Tenant, session_id: str) -> dict | None:
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
@@ -3307,19 +4553,25 @@ class Store:
             if row is None:
                 return None
             attempts = conn.execute("SELECT id, native, mode, engine, model, account, revision, started_at, ended_at, outcome, limits, used, "
-                                    "previous_attempt_id FROM attempt WHERE tenant_id = %s AND session_id = %s ORDER BY created_at, id",
+                                    "previous_attempt_id FROM attempt WHERE tenant_id = %s AND session_id = %s "
+                                    "ORDER BY COALESCE(started_at, ended_at, created_at), created_at, id",
                                     (tenant.id, session_id)).fetchall()
             attempt_ids = [a[0] for a in attempts]
             refs = conn.execute("SELECT provider, native_kind, native_id, entity_type, entity_id, confidence, display, url FROM provider_ref "
                                 "WHERE tenant_id = %s AND entity_id = ANY(%s) ORDER BY created_at, provider, native_kind, native_id",
                                 (tenant.id, [session_id, row[13], *attempt_ids])).fetchall()
+            # The child lookup: the sessions this one is the parent of (a take of its wheel opens one), oldest first.
+            children = conn.execute("SELECT id, short_id, kind, opened_at, closed_at FROM session WHERE tenant_id = %s AND parent_session_id = %s "
+                                    "ORDER BY opened_at, short_id", (tenant.id, session_id)).fetchall()
             said = transcripts.state_of(conn, tenant.id, session_id, datetime.now(timezone.utc), self._transcript_days(conn, tenant))
+            over = tracker.overs(conn, tenant.id, {session_id: row[3] or {}})[session_id]
             # The way back to the pages its ticket was made from (docs/pages.md, "Links").
             made_from = pages.pages_of_session(conn, tenant.id, [r[6] for r in refs if r[0] in ("github", "plane") and r[6]]
                                                + [r[2] for r in refs if r[0] == "plane" and r[1] == "ref"])
         out = self._session_row(tenant, row)
         out.update({
             "schema": SCHEMA, "anchor": row[12], "endpoint": row[7], "parent_session_id": row[8], "capabilities": row[6] or {},
+            "children": [{"session_id": c[0], "short_id": f"GS-{c[1]}", "kind": c[2], "opened_at": iso(c[3]), "closed_at": iso(c[4])} for c in children],
             "work": {"work_id": row[13], "title": row[14], "origin": row[15], "goal_quote": row[16], "acceptance_ref": row[17], "origin_ref": row[19]},
             "attempts": [{"attempt_id": a[0], "native": a[1], "mode": a[2], "engine": a[3], "model": a[4], "account": a[5], "revision": a[6],
                           "started_at": iso(a[7]), "ended_at": iso(a[8]), "outcome": a[9], "limits": a[10], "used": a[11], "previous_attempt_id": a[12]}
@@ -3328,6 +4580,7 @@ class Store:
                                "display": r[6], "url": r[7]} for r in refs],
             # Where its transcript stands (docs/sessions.md, "Transcripts"): counts and words, never a line.
             "transcript": said,
+            "over": over,
             "pages": made_from,
         })
         return out
@@ -3335,50 +4588,56 @@ class Store:
     def resolve(self, tenant: Tenant, ref: str) -> str | None:
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
+            return self._resolve_in(conn, tenant, ref)
 
-            def by_ref(provider, kinds, value, display=False):
-                column = "lower(display) = lower(%s)" if display else "native_id = %s"
-                row = conn.execute(f"SELECT entity_type, entity_id FROM provider_ref WHERE tenant_id = %s AND provider = %s AND native_kind = ANY(%s) "
-                                   f"AND {column} ORDER BY created_at DESC LIMIT 1", (tenant.id, provider, list(kinds), value)).fetchone()
-                if row is None:
-                    return None
-                if row[0] == "session":
-                    return row[1]
-                if row[0] == "attempt":
-                    found = conn.execute("SELECT session_id FROM attempt WHERE tenant_id = %s AND id = %s", (tenant.id, row[1])).fetchone()
-                    return found[0] if found else None
-                found = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND work_id = %s ORDER BY opened_at, id LIMIT 1",
-                                     (tenant.id, row[1])).fetchone()
+    @staticmethod
+    def _resolve_in(conn, tenant: Tenant, ref: str) -> str | None:
+        """The session a reference names, in this tenant (`ses_…`, `GS-n`,
+        `org/repo#n`, `plane:ABC-12`, `brodec:<job>`, `lead:<id>`), or None."""
+
+        def by_ref(provider, kinds, value, display=False):
+            column = "lower(display) = lower(%s)" if display else "native_id = %s"
+            row = conn.execute(f"SELECT entity_type, entity_id FROM provider_ref WHERE tenant_id = %s AND provider = %s AND native_kind = ANY(%s) "
+                               f"AND {column} ORDER BY created_at DESC LIMIT 1", (tenant.id, provider, list(kinds), value)).fetchone()
+            if row is None:
+                return None
+            if row[0] == "session":
+                return row[1]
+            if row[0] == "attempt":
+                found = conn.execute("SELECT session_id FROM attempt WHERE tenant_id = %s AND id = %s", (tenant.id, row[1])).fetchone()
                 return found[0] if found else None
+            found = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND work_id = %s ORDER BY opened_at, id LIMIT 1",
+                                 (tenant.id, row[1])).fetchone()
+            return found[0] if found else None
 
-            if ids.ID_RE.fullmatch(ref) and ref.startswith("ses_"):
-                row = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, ref)).fetchone()
-                return row[0] if row else None
-            short = _SHORT_RE.fullmatch(ref)
-            if short:
-                row = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND short_id = %s", (tenant.id, int(short.group(1)))).fetchone()
-                return row[0] if row else None
-            if _REPO_REF_RE.fullmatch(ref):
-                return by_ref("github", ("issue",), ref, display=True) or by_ref("github", ("pr",), ref, display=True)
-            match = _PLANE_REF_RE.fullmatch(ref)
-            if match:
-                return by_ref("plane", ("ref",), match.group(1)) or by_ref("plane", ("item",), match.group(1), display=True)
-            if ref.startswith("plane:"):
-                return by_ref("plane", ("item",), ref[6:])
-            match = _BRODEC_REF_RE.fullmatch(ref)
-            if match:
-                return by_ref("brodec", ("job",), match.group(1))
-            match = _LEAD_REF_RE.fullmatch(ref)
-            if match:
-                return by_ref("lead", ("request", "intake", "ref"), match.group(1))
+        if ids.ID_RE.fullmatch(ref) and ref.startswith("ses_"):
+            row = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, ref)).fetchone()
+            return row[0] if row else None
+        short = _SHORT_RE.fullmatch(ref)
+        if short:
+            row = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND short_id = %s", (tenant.id, int(short.group(1)))).fetchone()
+            return row[0] if row else None
+        if _REPO_REF_RE.fullmatch(ref):
+            return by_ref("github", ("issue",), ref, display=True) or by_ref("github", ("pr",), ref, display=True)
+        match = _PLANE_REF_RE.fullmatch(ref)
+        if match:
+            return by_ref("plane", ("ref",), match.group(1)) or by_ref("plane", ("item",), match.group(1), display=True)
+        if ref.startswith("plane:"):
+            return by_ref("plane", ("item",), ref[6:])
+        match = _BRODEC_REF_RE.fullmatch(ref)
+        if match:
+            return by_ref("brodec", ("job",), match.group(1))
+        match = _LEAD_REF_RE.fullmatch(ref)
+        if match:
+            return by_ref("lead", ("request", "intake", "ref"), match.group(1))
         return None
 
     @staticmethod
     def _event(row) -> dict:
-        return {"event_id": row[0], "session_id": row[16], "seq": row[1], "tenant_seq": row[2], "type": row[3], "occurred_at": iso(row[4]),
+        return legacy_event({"event_id": row[0], "session_id": row[16], "seq": row[1], "tenant_seq": row[2], "type": row[3], "occurred_at": iso(row[4]),
                 "recorded_at": iso(row[5]), "actor": row[6], "attempt_id": row[7], "parent_seq": row[8],
                 "source": {"adapter": row[9], "key": row[10], "url": row[11]}, "class": row[12], "expires_at": iso(row[13]), "payload": row[14],
-                "evidence": row[15]}
+                "evidence": row[15]})
 
     def events(self, tenant: Tenant, session_id: str, after: int, limit: int) -> dict | None:
         with self.pool.connection() as conn, conn.transaction():
@@ -3726,7 +4985,7 @@ class Store:
     _REQ_COLUMNS = ("r.id, r.short_id, r.session_id, s.short_id, r.category, r.question, r.detail, r.scope, r.cost, r.audience, r.options, "
                     "r.recommendation, r.why, r.eligible, r.expires_at, r.continue_work, r.state, r.version, r.resolution, r.resolution_sig, r.requester, "
                     "r.created_at, r.updated_at, r.attempt_id, s.anchor, s.ghost, r.schedule, r.checked, r.pick_why, r.order_kind, "
-                    "(SELECT c.id FROM choice c WHERE c.tenant_id = r.tenant_id AND c.request_id = r.id), r.look")
+                    "(SELECT c.id FROM choice c WHERE c.tenant_id = r.tenant_id AND c.request_id = r.id), r.look, r.multi, r.ticket")
 
     def look_items(self, tenant: Tenant, look: list, role: str | None) -> list:
         """A card's look items as a surface draws them: a picture or a clip with its stored file's id once the store has
@@ -3746,7 +5005,12 @@ class Store:
                 title = titles.get(item["page"])
                 readable = title is not None and pages.may_read(title[1], role)
                 entry.update(page_id=item["page"] if readable else None, title=title[0] if readable else None, ready=readable)
+            elif item["kind"] == "palette":
+                # Its colours are the card's own data: nothing to fetch, drawn as swatches.
+                entry.update(swatches=[{"hex": w["hex"].lower(), "name": w.get("name")} for w in item.get("swatches") or ()], ready=True)
             else:
+                if item["kind"] == "diff":
+                    entry["files"] = [{"path": f["path"], "lines": f.get("lines")} for f in item.get("files") or ()]
                 art = found.get(item["key"])
                 entry.update(name=item["key"].rsplit("/", 1)[1], artifact_id=art, url=f"/v1/t/{tenant.slug}/renders/{art}" if art else None,
                              ready=art is not None)
@@ -3776,11 +5040,109 @@ class Store:
                 # A member's ask for an order: which, and the order an owner's yes placed.
                 "order": {"kind": row[29], "order_id": row[30]} if row[29] else None,
             })
+            if row[4] == "direction" and (text := self.drafted_lines(tenant, row[24])) is not None:
+                # Its pull request is on the forge, where the lead has no link to: the card holds the lines themselves.
+                out["detail"] = text if detail else None
+                if isinstance(out["schedule"], dict) and isinstance(out["schedule"].get("pr"), dict):
+                    out["schedule"] = {**out["schedule"], "pr": {k: v for k, v in out["schedule"]["pr"].items() if k != "url"}}
             # What it asks someone to look at, drawn inside the card (docs/sessions.md, "What to look at").
             out["look"] = self.look_items(tenant, row[31], role) if row[31] else []
+            # A founder question (docs/lead.md, "Questions for the founders"): several choices may be
+            # chosen when `multi`, a free-text "Other" is the note, and the tracker item it is about.
+            out["multi"], out["ticket"] = bool(row[32]), row[33]
             # The one shape every card that asks the owner something has.
-            out["card"] = attention.card_for_request(out)
+            out["card"] = attention.card_for_request(out, waitwords.lead_words(tenant.slug))
         return out
+
+    def drafted_lines(self, tenant: Tenant, anchor: str | None) -> str | None:
+        """What the card in this session shows of a job or the goals VECTOR drafted on the forge (ownerdraft.py), or None."""
+        if not (anchor or "").startswith("lead:"):
+            return None
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return ownerdraft.shown(conn, tenant.id, anchor)
+
+    def request_category(self, tenant: Tenant, ref: str) -> str | None:
+        """A request's category, by its id or short id; None when there is none."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = self._find_request(conn, tenant, ref)
+        return None if row is None else row[4]
+
+    def yes_request(self, tenant: Tenant, ref: str) -> bool:
+        """Whether this is the broker's own request for a yes to an outward act (yeses.py): a person's alone to answer."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = self._find_request(conn, tenant, ref)
+            return row is not None and yeses.is_yes_request(conn, tenant.id, row[0])
+
+    def lead_facts_keep(self, tenant: Tenant, facts: dict, read_at: datetime) -> bool:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return leadquestions.keep_sheet(conn, tenant.id, facts, read_at, datetime.now(timezone.utc))
+
+    def lead_facts_switch(self, tenant: Tenant, company: str, facts: list, was: list, sub: str) -> str:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return leadquestions.switch(conn, tenant.id, company, facts, was, sub)
+
+    def lead_questions_listed(self, tenant: Tenant, page: int = 1) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return leadquestions.listed(conn, tenant.id, [c for c in self.config.lead_questions if c != tenant.slug], lambda sub: self.person_name(tenant, sub), page)
+
+    def lead_question(self, tenant: Tenant, asked: dict) -> tuple:
+        """One company's lead asks another's (docs/lead-questions.md, "Two records, in order"): each step a transaction of one
+        company's own. No transaction sees both, and nothing of the asking side but its name, the facts and a random id leaves it."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            state, row = leadquestions.ask(conn, tenant.id, asked, lambda sub: any(sub in t.coordinators for t in self.config.tenants.values()))
+        if row is None:
+            return {"conflict": (409, error("conflict", "this key was used for another question")), "no_origin": (404, error("not_found", "no such message or card")),
+                    "too_many": (429, error("too_many", "too many questions today"))}[state]
+        if row[3] != "asked":
+            return leadquestions.answer(row)
+        other = self.config.tenants.get(row[1]) if row[1] in self.config.lead_questions else None
+        given = ("not_open", None, None)
+        if other is not None:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, other.id)
+                given = leadquestions.give(conn, other.id, row[0], tenant.slug, list(row[2]))
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return leadquestions.answer(leadquestions.end(conn, tenant.id, row[0], *given))
+
+    def yes_standing(self, tenant: Tenant, what: str, by: str, task: str) -> dict | None:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.standing(conn, tenant.id, what, by, task, datetime.now(timezone.utc))
+
+    def yes_give(self, tenant: Tenant, sub: str, data) -> tuple:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.give(conn, tenant.id, data, sub, datetime.now(timezone.utc).replace(microsecond=0))
+
+    def yes_take_back(self, tenant: Tenant, sub: str, yes_id: str) -> tuple:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.take_back(conn, tenant.id, yes_id, sub, datetime.now(timezone.utc).replace(microsecond=0))
+
+    def yes_used(self, tenant: Tenant, data) -> tuple:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.used(conn, tenant.id, data, datetime.now(timezone.utc).replace(microsecond=0))
+
+    def yes_of(self, tenant: Tenant, by: str) -> list:
+        """What this job or the mail keeper does outside, for its own card."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.of(conn, tenant.id, by, datetime.now(timezone.utc))
+
+    def yes_list(self, tenant: Tenant) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return yeses.listed(conn, tenant.id, datetime.now(timezone.utc), lambda sub: self.person_name(tenant, sub),
+                                lambda ghost: ghost_name(ghost, tenant=tenant))
 
     def _find_request(self, conn, tenant: Tenant, ref: str, lock: bool = False):
         short = re.fullmatch(r"Q-([1-9][0-9]{0,15})", ref or "")
@@ -3852,7 +5214,8 @@ class Store:
         return tenant_seq
 
     def answer(self, tenant: Tenant, ref: str, sub: str, role: str | None, version: int, choice: str, note: str | None, answer_key: str,
-               device: str | None, via: str, relayed_by: str | None = None, evidence: dict | None = None, as_lead: bool = False) -> tuple:
+               device: str | None, via: str, relayed_by: str | None = None, evidence: dict | None = None, as_lead: bool = False,
+               choices: list | None = None) -> tuple:
         """One answer: (HTTP status, body). The first answer wins: the
         request's row is updated only where it is still open at this
         version, under the tenant's row lock that every append takes too.
@@ -3877,6 +5240,9 @@ class Store:
                                  **({"order_id": row[30]} if row[29] else {})}
                 if not as_lead and not self.eligible_me(row[13], sub, role):
                     return 403, error("not_eligible", "this request is not yours to answer")
+                if as_lead and row[33] is not None:
+                    # A founder question (docs/lead.md, "Questions for the founders") is the founders' to answer, never VECTOR's.
+                    return 403, {**error("founder_question_is_the_founders", "a founder question is answered by a founder"), "who": "an owner"}
                 # An owner overrules VECTOR's own decision from the card (docs/sessions.md, "The lead
                 # answers"): once, only a decision VECTOR made (not an answer from the record), to another option.
                 overrule = (state == "answered" and not as_lead and role == "owner" and (row[18] or {}).get("role") == "lead"
@@ -3897,7 +5263,32 @@ class Store:
                     return 400, error("bad_request", "no such option")
                 if row[4] in RESERVED and option.get("kind") == "choose":
                     return 409, error("forbidden", "a reserved request has no approving option")
+                # Several choices (docs/lead.md, "Questions for the founders"): only on a request whose options are not
+                # exclusive (`multi`), never by the lead, each an option once, the first being `choice`, and never a
+                # decline beside anything else. Kept in the request's order, so the same choices sign the same.
+                picked = None
+                if choices is not None and choices != [choice]:
+                    ids_ = [o.get("id") for o in options]
+                    chosen = [o for o in options if o.get("id") in set(choices)]
+                    if (not row[32] or as_lead or choices[0] != choice or len(set(choices)) != len(choices) or len(chosen) != len(choices)
+                            or (len(chosen) > 1 and any(o.get("kind") == "decline" for o in chosen))
+                            or (row[4] in RESERVED and any(o.get("kind") == "choose" for o in chosen))):
+                        return 400, error("bad_request", "those choices cannot go together")
+                    picked = sorted(choices, key=ids_.index)
                 order_kind = row[29]
+                asks_yes = yeses.is_yes_request(conn, tenant.id, request_id)
+                if asks_yes and (as_lead or role != "owner" or relayed_by):
+                    # A yes for what goes outside the company is an owner's own, signed in as himself (docs/security.md).
+                    return 403, error("not_eligible", "only an owner answers a request to act outside the company")
+                drafted = ownerdraft.own_answer(conn, tenant.id, row[24])
+                if drafted and (as_lead or role != "owner" or relayed_by or _VIA.get() is not None):
+                    # The forge's lane lands the drafted job or goals on this yes, so it is an owner's own, signed in as themselves
+                    # (docs/security.md, "What an owner chose"): never VECTOR's, in their name either, and never one passed on.
+                    return needs_person("config")
+                review = audience_review.is_review(conn, tenant.id, request_id)
+                if review and (as_lead or role != "owner"):
+                    # Who may see the company's numbers is an owner's own answer, never the lead's (docs/pages.md, "When someone joins").
+                    return 403, error("not_eligible", "only an owner answers who may see the company's numbers")
                 if order_kind and (as_lead or role != "owner"):
                     # A member's ask for an order: an owner's own answer, never the
                     # lead's (whatever its learning says) and never anyone else's.
@@ -3908,6 +5299,8 @@ class Store:
                               "event": {"session_id": session_id, "seq": seq}}
                 if relayed_by:
                     resolution["relayed_by"] = relayed_by
+                if picked is not None:
+                    resolution["choices"] = picked
                 try:
                     sig = self.signer.sign(resolution)
                 except NoKey:
@@ -3926,13 +5319,22 @@ class Store:
                     self._learn_owner_answer(conn, tenant, request_id, choice, note, sub, now)
                 payload = {"request_id": request_id, "short_id": f"Q-{short}", "version": current, "choice": choice, "option_kind": option["kind"],
                            "note": note, "via": via, "resolution": resolution, "sig": sig}
+                if picked is not None:
+                    payload["choices"] = picked
                 if evidence:
                     payload["evidence"] = evidence
                 if overrule:
                     payload["overrules"] = {"choice": (row[18] or {}).get("choice"), "by": "VECTOR"}
-                self._store_event(conn, tenant, session_id, seq, "request.answered", f"answer/{request_id}" + ("/overrule" if overrule else ""), payload, now)
+                self._store_event(conn, tenant, session_id, seq, "request.answered", f"answer/{request_id}" + ("/overrule" if overrule else ""), payload, now,
+                                  # Said in their name only here, past that refusal: what `ownerdraft.said` goes by.
+                                  actor={"kind": "person", "id": sub[:80]} if drafted else None)
                 conn.execute("INSERT INTO answer_key (tenant_id, request_id, answer_key, sub) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                              (tenant.id, request_id, answer_key, sub))
+                if review and not overrule:
+                    audience_review.decide(conn, tenant.id, request_id, choice, sub, now)
+                if asks_yes:
+                    # One that lasts is kept here, with the answer it came from (yeses.py).
+                    yeses.answered(conn, tenant.id, request_id, row[7], row[24], choice, sub, now)
                 placed = None
                 if order_kind and option["kind"] == "choose":
                     # An owner's yes to a member's ask is that owner's order, in this
@@ -3968,8 +5370,8 @@ class Store:
             as_tenant(conn, tenant.id)
             rows = conn.execute("SELECT e.tenant_seq, e.payload, r.short_id, r.session_id, s.anchor, r.category, r.continue_work, r.id, r.options, "
                                 "s.short_id, (SELECT p.display FROM provider_ref p WHERE p.tenant_id = s.tenant_id AND p.entity_type = 'session' "
-                                "AND p.entity_id = s.id AND p.provider = 'github' AND p.native_kind = 'issue' ORDER BY p.created_at LIMIT 1) FROM event e "
-                                "JOIN request r ON r.tenant_id = e.tenant_id AND r.id = e.payload->>'request_id' "
+                                "AND p.entity_id = s.id AND p.provider = 'github' AND p.native_kind = 'issue' ORDER BY p.created_at LIMIT 1), r.ticket "
+                                "FROM event e JOIN request r ON r.tenant_id = e.tenant_id AND r.id = e.payload->>'request_id' "
                                 "JOIN session s ON s.tenant_id = r.tenant_id AND s.id = r.session_id "
                                 "WHERE e.tenant_id = %s AND e.type = 'request.answered' AND e.tenant_seq > %s ORDER BY e.tenant_seq LIMIT %s",
                                 (tenant.id, after, limit)).fetchall()
@@ -3981,7 +5383,115 @@ class Store:
                 "request": {"request_id": r[7], "short_id": f"Q-{r[2]}", "session_id": r[3], "short_session": f"GS-{r[9]}", "anchor": r[4],
                             "issue": r[10], "category": r[5], "continue": r[6], "choice_label": label(r[8], r[1].get("choice"))}}
                for r in rows]
+        for entry, r in zip(out, rows):
+            if r[11]:
+                # A founder question (docs/lead.md, "Questions for the founders"): the item it is about, every choice
+                # with its label and kind, and who answered in words ("Nick"), so the lead can say it on the ticket.
+                picked = (r[1].get("resolution") or {}).get("choices") or [r[1].get("choice")]
+                entry["request"].update(ticket=r[11], choices=[{"id": c, "label": label(r[8], c),
+                                                                "kind": next((o.get("kind") for o in r[8] or [] if o.get("id") == c), None)} for c in picked],
+                                        answered_name=self.display_name(tenant, (r[1].get("resolution") or {}).get("answered_by") or ""))
         return {"schema": SCHEMA, "resolutions": out, "next": out[-1]["tenant_seq"] if out else after}
+
+    def founder_questions(self, tenant: Tenant, now: datetime | None = None) -> dict:
+        """The founder questions still open (docs/lead.md, "Questions for the founders"), oldest first: what the
+        next call's brief lists (ticket 543 reads it). Each with its ticket, its choices' labels, how many days it
+        has waited, and `stale` once it has waited FOUNDER_QUESTION_STALE_DAYS; `show_in_brief` marks the stale
+        ones no brief has shown yet, which a brief shows once and then reports (`founder_questions_shown`)."""
+        now = now or datetime.now(timezone.utc)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            rows = conn.execute("SELECT r.id, r.short_id, r.question, r.options, r.recommendation, r.ticket, r.created_at, r.expires_at, r.multi, "
+                                "r.brief_shown_at, r.category, r.checked, r.version FROM request r WHERE " + FOUNDER_QUESTIONS_OPEN +
+                                " ORDER BY r.created_at, r.id LIMIT 200", (tenant.id, now)).fetchall()
+        out = []
+        for r in rows:
+            days = max(0, int((now - r[6]).total_seconds() // 86400))
+            stale = days >= FOUNDER_QUESTION_STALE_DAYS
+            out.append({"request_id": r[0], "short_id": f"Q-{r[1]}", "question": r[2], "category": r[10], "reserved": r[10] in RESERVED,
+                        "options": [{"id": o.get("id"), "label": o.get("label")} for o in r[3] or []], "recommendation": r[4], "multi": bool(r[8]),
+                        "ticket": r[5], "asked_at": iso(r[6]), "expires_at": iso(r[7]), "days": days, "stale": stale,
+                        "show_in_brief": stale and r[9] is None, "shown_in_brief_at": iso(r[9]) if r[9] else None,
+                        # Where the question's figures came from (docs/lead.md, "Figures in a question"), for its comment.
+                        "checked": r[11],
+                        # Its revision: the lead's post of a question asked again is the newer one (docs/lead.md, "Asking again").
+                        "version": r[12]})
+        return {"schema": SCHEMA, "questions": out, "stale_days": FOUNDER_QUESTION_STALE_DAYS}
+
+    def founder_questions_open(self, tenant: Tenant, now: datetime | None = None) -> dict:
+        """How many founder questions are open: asked and not yet answered, by the same condition the lead
+        reads them by (`founder_questions`, which it posts on their tracker items), for the tick's line on them
+        (through the broker's relay; docs/lead.md, "Questions for the founders"). A count, never a word."""
+        now = now or datetime.now(timezone.utc)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            (count,) = conn.execute("SELECT count(*) FROM request r WHERE " + FOUNDER_QUESTIONS_OPEN, (tenant.id, now)).fetchone()
+        return {"schema": SCHEMA, "open": int(count)}
+
+    def founder_questions_shown(self, tenant: Tenant, request_ids: list, now: datetime | None = None) -> dict:
+        """A brief showed these stale founder questions: each is marked once, so the next brief does not show
+        it again. Only an open founder question that has waited FOUNDER_QUESTION_STALE_DAYS is marked."""
+        now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            marked = conn.execute("UPDATE request SET brief_shown_at = %s WHERE tenant_id = %s AND id = ANY(%s) AND ticket IS NOT NULL "
+                                  "AND state = 'open' AND brief_shown_at IS NULL AND created_at <= %s RETURNING id",
+                                  (now, tenant.id, list(request_ids), now - timedelta(days=FOUNDER_QUESTION_STALE_DAYS))).fetchall()
+        return {"schema": SCHEMA, "marked": sorted(r[0] for r in marked)}
+
+    def run_words(self, tenant: Tenant, session_id: str, who: tuple, asked: tuple) -> dict:
+        now = datetime.now(timezone.utc)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if asked[0] == "open":
+                repo, ticket, facts, powers, took_up = asked[1:]
+                # Whether its work is the owners' alone the store knows itself; a session it doesn't have is a no.
+                audience = conn.execute("SELECT audience FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+                facts = {**facts, "open": facts.get("open") is True and audience is not None and audience[0] != "owners"}
+                return runwords.open_attempt(conn, tenant.id, who, session_id, repo, ticket, facts, powers, took_up, now)
+            if asked[0] == "power":
+                return {"power": runwords.power(conn, tenant.id, who, now)}
+            return {"closed": runwords.close(conn, tenant.id, who, asked[1], now), "why": asked[1]}
+
+    def _words_at_the_inbox(self, conn, tenant: Tenant, run: str | None, person: bool, notes: list) -> tuple:
+        """(the notes this attempt may have, those it may not), its words
+        cleared as they ask, in the transaction that reads them: before it is
+        given any."""
+        who = runwords.attempt_of(run)
+        if who is None or not (person or notes):
+            return notes, []
+        wrote = dict(conn.execute("SELECT id, from_run FROM message WHERE tenant_id = %s AND id = ANY(%s)", (tenant.id, [n["message_id"] for n in notes])).fetchall())
+        refused, cleared = runwords.arriving(conn, tenant.id, who, person, [(n["message_id"], n["from"]["kind"], runwords.attempt_of(wrote.get(n["message_id"])),
+                                                                            n["from"]["session_id"]) for n in notes], datetime.now(timezone.utc))
+        if cleared or refused:
+            self.log(event="run_words", decision="inbox", tenant=tenant.slug, run=run, cleared=cleared, refused=len(refused))
+        return [n for n in notes if n["message_id"] not in refused], [n for n in notes if n["message_id"] in refused]
+
+    NOT_FOR_THIS_RUN = "holds_earlier_runs_lines"
+
+    def _not_for_this_run(self, tenant: Tenant, notes: list) -> None:
+        """A note a run may not have doesn't wait for one that never comes:
+        it is `refused` with its reason, which both conversations show, and
+        its writer's says so too. After the words' own transaction, whose
+        locks come after the company's here; missed, the next look does it."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            for note in notes:
+                if conn.execute("UPDATE message SET state = 'refused', reason = %s, updated_at = %s WHERE tenant_id = %s AND id = %s "
+                                "AND state IN ('queued', 'delivered') RETURNING 1", (self.NOT_FOR_THIS_RUN, now, tenant.id, note["message_id"])).fetchone() is None:
+                    continue
+                payload = {"message_id": note["message_id"], "state": "refused", "reason": self.NOT_FOR_THIS_RUN, "by": "store"}
+                self._message_event(conn, tenant, note["to_session"], "message.state", f"message/{note['message_id']}/refused", payload, now)
+                if note["from"]["session_id"]:
+                    self._message_event(conn, tenant, note["from"]["session_id"], "message.state", f"message/{note['message_id']}/refused/out", payload, now)
+        self.after_commit(tenant.id)
+
+    def _words_end(self, conn, tenant: Tenant, run: str | None, why: str) -> None:
+        who = runwords.attempt_of(run)
+        if who is not None and runwords.close(conn, tenant.id, who, why, datetime.now(timezone.utc)):
+            self.log(event="run_words", decision="close", tenant=tenant.slug, run=run, why=why)
 
     def ghost_inbox(self, tenant: Tenant, session_id: str, after: int, limit: int = 50, run: str | None = None) -> dict:
         """What a ghost reads through its grant: the answers to, and the
@@ -3994,11 +5504,62 @@ class Store:
             # Slice 2b: the notes queued for this session (until the ghost's
             # hook says it put them into a turn).
             notes = self.ghost_notes(conn, tenant, session_id, datetime.now(timezone.utc), run)
+            notes, refused = self._words_at_the_inbox(conn, tenant, run, any(r[2].get("note") for r in rows), notes)
+        if refused:
+            self._not_for_this_run(tenant, refused)
         out = [{"tenant_seq": r[0], "state": "answered" if r[1] == "request.answered" else (r[2].get("note") if r[1] == "request.noted" else "expired"),
                 "request_id": r[2].get("request_id"),
                 "short_id": r[2].get("short_id"), "version": r[2].get("version"), "choice": r[2].get("choice"), "option_kind": r[2].get("option_kind"),
                 "note": r[2].get("note"), "resolution": r[2].get("resolution"), "sig": r[2].get("sig")} for r in rows]
         return {"schema": SCHEMA, "resolutions": out, "next": out[-1]["tenant_seq"] if out else after, "notes": notes}
+
+    GHOST_SIGNALS = 20   # the newest people's reactions a ghost's inbox carries
+    GHOST_EMOJI = 300    # the custom emoji names its first read carries
+
+    def ghost_reactions(self, tenant: Tenant, session_id: str, after: int) -> dict:
+        """What a ghost's inbox adds once, when it answers (not on each second
+        of its wait): people's reactions on what the ghost said as `signals`,
+        and on the first read (`after` 0) the company's live custom emoji
+        names as `emoji`, for `:name:` in its own words (docs/sessions.md,
+        "Reactions")."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            out = {"signals": self._ghost_signals(conn, tenant, session_id)}
+            if after == 0:
+                out["emoji"] = [r[0] for r in conn.execute("SELECT name FROM emoji WHERE tenant_id = %s AND removed_at IS NULL ORDER BY name LIMIT %s",
+                                                           (tenant.id, self.GHOST_EMOJI)).fetchall()]
+        return out
+
+    def _ghost_signals(self, conn, tenant: Tenant, session_id: str) -> list:
+        """People's reactions on what this session's ghost said (its posts and
+        its answers) and on its work thread's messages, newest first, each read
+        as a signal (`reaction_signal`). Only people's: an agent never hears
+        another agent's reaction, so agents cannot loop on reactions. A read
+        writes nothing and starts nothing."""
+        row = conn.execute("SELECT ghost->>'id' FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+        ghost = row[0] if row and isinstance(row[0], str) and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", row[0]) else None
+        rows = conn.execute(
+            "SELECT r.item_kind, r.item_id, r.emoji, r.by_id, r.created_at FROM reaction r WHERE r.tenant_id = %s AND r.by_kind = 'person' AND ("
+            " (r.item_kind = 'thread' AND r.session_id = %s)"
+            " OR (r.item_kind = 'post' AND %s::text IS NOT NULL AND EXISTS (SELECT 1 FROM line_post p WHERE p.tenant_id = r.tenant_id AND p.id = r.item_id"
+            "     AND p.by_kind = 'ghost' AND p.by_id = %s))"
+            " OR (r.item_kind = 'answer' AND %s::text IS NOT NULL AND EXISTS (SELECT 1 FROM direction_answer a WHERE a.tenant_id = r.tenant_id"
+            "     AND a.direction_id || '/' || a.answer_key = r.item_id AND a.by_kind = 'ghost' AND a.by_id = %s)))"
+            " ORDER BY r.created_at DESC, r.item_id, r.emoji LIMIT %s",
+            (tenant.id, session_id, ghost, ghost, ghost, ghost, self.GHOST_SIGNALS)).fetchall()
+        return [{"item": {"kind": kind, "id": ref}, "emoji": code, "signal": reaction_signal(code), "by": self._author(tenant, "person", by_id),
+                 "at": iso(at)} for kind, ref, code, by_id, at in rows]
+
+    # Every read of a ghost's inbox asks this, so it goes by an index of its own (`message_refused`, migration 124).
+    UNDELIVERED = ("SELECT m.id, m.number, s.short_id FROM message m JOIN session s ON s.tenant_id = m.tenant_id AND s.id = m.to_session "
+                   "WHERE m.tenant_id = %s AND m.from_session = %s AND m.from_run = %s AND m.state = 'refused' AND m.reason = %s ORDER BY m.number LIMIT 20")
+
+    def undelivered(self, tenant: Tenant, session_id: str, run: str) -> list:
+        """This run's own notes that could not be given (`_not_for_this_run`): its hook says each once."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            rows = conn.execute(self.UNDELIVERED, (tenant.id, session_id, run, self.NOT_FOR_THIS_RUN)).fetchall()
+        return [{"message_id": r[0], "number": r[1], "to_short": f"GS-{r[2]}"} for r in rows]
 
     # -- people: read place, presence, preferences, notices --------------------
 
@@ -4068,6 +5629,13 @@ class Store:
                 person["presence"] = {"state": "away"}
             people.append(person)
         return {"schema": SCHEMA, "company": tenant.slug, "show_times": show_times, "people": people}
+
+    def founder_items(self, tenant: Tenant, viewer: str | None, now: datetime) -> dict:
+        """The founders' own items from calls (founderitems.py), each owner by handle and name."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            found = founderitems.page(conn, tenant, viewer, now, lambda sub: {"person_id": person_ref(tenant.id, sub), "name": self.person_name(tenant, sub)})
+        return {"schema": SCHEMA, **found}
 
     def person_ref_of(self, tenant: Tenant, sub: str | None) -> str | None:
         return person_ref(tenant.id, sub) if sub else None
@@ -4177,7 +5745,7 @@ class Store:
         found = found[:limit]
         return {"schema": SCHEMA, "notices": found, "next": found[-1]["notice_seq"] if found else after}
 
-    def inbox(self, tenant: Tenant, sub: str, role: str) -> dict:
+    def inbox(self, tenant: Tenant, sub: str, role: str, briefs: bool = True) -> dict:
         """What needs this person: the open requests they may answer, and the
         sessions with a result they have not read."""
         open_requests = [r for r in self.requests(tenant, "open", limit=200, sub=sub, role=role)["requests"] if r["eligible_me"]]
@@ -4193,7 +5761,99 @@ class Store:
                 if row is not None:
                     unread.append({"session_id": live["session_id"], "short_id": f"GS-{row[0]}", "title": row[1], "ghost": row[2], "last_seq": row[3],
                                    "seen_seq": row[4] or 0, "because": live["because"]})
-        return {"schema": SCHEMA, "requests": open_requests, "unread": unread}
+        return {"schema": SCHEMA, "requests": open_requests, "unread": unread, "briefs": self.briefs_for(tenant, sub, INBOX_BRIEFS) if briefs else []}
+
+    # -- the founder's brief (docs/sessions.md, "The founder's brief") ------------
+    #
+    # The lead's morning brief for the one owner the company designates
+    # (`brief_to`), kept for that person alone. No event, notice or page of
+    # it: every read below names the reader's own sub, so another owner, a
+    # member, a viewer or a service reader never finds one.
+
+    _BRIEF_COLUMNS = "id, day, title, counts, links, lines, created_at"
+
+    @staticmethod
+    def _brief(row) -> dict:
+        return {"brief_id": row[0], "day": row[1].isoformat(), "title": row[2], "counts": row[3], "links": row[4], "lines": row[5],
+                "posted_at": iso(row[6])}
+
+    def post_brief(self, tenant: Tenant, brief: dict, writer: str, now: datetime) -> tuple:
+        """Keep the lead's brief (check_brief's) for the company's designated
+        founder: `posted`, the same again `duplicate`, another brief under
+        the key or for a day that has one `409`, one under the key or for the
+        day kept for a former designee `409 recipient_changed`, never
+        `duplicate`, and the key of a brief the clock has deleted `409
+        brief_expired`. The key is checked first, against every key ever
+        posted (founder_brief_key), so another brief for the day never hides
+        what this key was."""
+        from psycopg.types.json import Jsonb
+
+        if not tenant.brief_to:
+            return 409, error("no_recipient", "this company designates no founder for its brief (brief_to)")
+        body = {k: brief[k] for k in ("day", "title", "counts", "links", "lines")}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        found = brief_id(tenant, brief["key"])
+        changed = error("recipient_changed", "a brief under this key or for that day was kept for a founder the company "
+                                             "no longer designates (brief_to)")
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            posted = conn.execute("SELECT brief_id, recipient_sub, digest FROM founder_brief_key WHERE tenant_id = %s AND brief_key = %s",
+                                  (tenant.id, brief["key"])).fetchone()
+            if posted is not None:
+                if posted[1] != tenant.brief_to:
+                    # Kept for a founder the company no longer designates: today's
+                    # cannot read it, so it is never acknowledged as delivered.
+                    return 409, changed
+                if posted[2] != digest:
+                    return 409, error("conflict", "this key was used for another brief")
+                if conn.execute("SELECT 1 FROM founder_brief WHERE tenant_id = %s AND id = %s", (tenant.id, posted[0])).fetchone() is None:
+                    # Deleted after sensitive_days: never kept again, never called delivered.
+                    return 409, error("brief_expired", "the brief under this key was deleted after the company's sensitive_days")
+                return 200, {"schema": SCHEMA, "status": "duplicate", "brief_id": posted[0]}
+            that_day = conn.execute("SELECT recipient_sub FROM founder_brief WHERE tenant_id = %s AND day = %s",
+                                    (tenant.id, brief["day"])).fetchone()
+            if that_day is not None:
+                if that_day[0] != tenant.brief_to:
+                    return 409, changed
+                return 409, error("already_posted", "this company's brief for that day is posted already")
+            pages_named = sorted({link["page_id"] for link in brief["links"] if link["kind"] == "page"})
+            if pages_named:
+                live = {r[0] for r in conn.execute("SELECT id FROM page WHERE tenant_id = %s AND id = ANY(%s) AND deleted_at IS NULL",
+                                                   (tenant.id, pages_named)).fetchall()}
+                if live != set(pages_named):
+                    return 409, error("unknown_page", "a link names a page this company does not have")
+            conn.execute("INSERT INTO founder_brief (tenant_id, id, brief_key, recipient_sub, day, title, counts, links, lines, digest, writer, created_at) "
+                         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                         (tenant.id, found, brief["key"], tenant.brief_to, brief["day"], brief["title"], Jsonb(brief["counts"]), Jsonb(brief["links"]),
+                          Jsonb(brief["lines"]), digest, writer, now))
+            conn.execute("INSERT INTO founder_brief_key (tenant_id, brief_key, brief_id, recipient_sub, digest, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
+                         (tenant.id, brief["key"], found, tenant.brief_to, digest, now))
+        self.log(event="brief", decision="posted", tenant=tenant.slug, counts=len(brief["counts"]), links=len(brief["links"]))
+        return 200, {"schema": SCHEMA, "status": "posted", "brief_id": found}
+
+    def briefs_for(self, tenant: Tenant, sub: str, limit: int) -> list:
+        """The briefs kept for this person, newest day first: only ever their own,
+        and only while the company still designates them (`brief_to`): a
+        former designee reads none, old or new."""
+        if not tenant.brief_to or tenant.brief_to != sub:
+            return []
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            rows = conn.execute(f"SELECT {self._BRIEF_COLUMNS} FROM founder_brief WHERE tenant_id = %s AND recipient_sub = %s ORDER BY day DESC LIMIT %s",
+                                (tenant.id, sub, limit)).fetchall()
+        return [self._brief(r) for r in rows]
+
+    def brief_of(self, tenant: Tenant, sub: str, found: str) -> dict | None:
+        """One brief, when it was kept for this person and the company still
+        designates them; None for anyone else."""
+        if not tenant.brief_to or tenant.brief_to != sub:
+            return None
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute(f"SELECT {self._BRIEF_COLUMNS} FROM founder_brief WHERE tenant_id = %s AND id = %s AND recipient_sub = %s",
+                               (tenant.id, found, sub)).fetchone()
+        return self._brief(row) if row else None
 
     def people_extras(self, tenant: Tenant, session_ids: list, sub: str | None) -> tuple[dict, dict]:
         """({session: open request count}, {session: the caller's seen_seq})."""
@@ -4219,14 +5879,26 @@ class Store:
                     "m.expires_at, m.bound_generation, m.state, m.reason, m.created_at, m.updated_at, fs.short_id, fs.ghost, ts.short_id, "
                     "m.delivered_to, m.reply, m.ack")
 
-    def _session_by_ref(self, conn, tenant: Tenant, ref: str, lock: bool = False):
+    def _session_by_ref(self, conn, tenant: Tenant, ref: str, lock: bool = False, tickets: bool = False):
         """(id, short_id, kind, opened_by, ghost) of a session named by
-        `ses_…` or `GS-n` in this tenant, or None."""
+        `ses_…` or `GS-n` in this tenant, or None. With `tickets`, also a
+        ticket or pull request (`org/repo#n`, `plane:ABC-12` or a bare
+        `ABC-12`): the work's open session, the ghost working it now, else
+        its newest (docs/sessions.md, "Ghost-to-ghost messages")."""
         short = _SHORT_RE.fullmatch(ref or "")
         if short:
             where, value = "short_id = %s", int(short.group(1))
         elif isinstance(ref, str) and ids.ID_RE.fullmatch(ref) and ref.startswith("ses_"):
             where, value = "id = %s", ref
+        elif tickets and isinstance(ref, str) and (_REPO_REF_RE.fullmatch(ref) or _PLANE_REF_RE.fullmatch(ref) or _TICKET_REF_RE.fullmatch(ref)):
+            found = self._resolve_in(conn, tenant, ref if not _TICKET_REF_RE.fullmatch(ref) else f"plane:{ref}")
+            if found is None:
+                return None
+            # The work's session a ghost is on now: an open one of the same work, the newest.
+            row = conn.execute("SELECT s.id FROM session s JOIN session f ON f.tenant_id = s.tenant_id AND f.work_id = s.work_id "
+                               "WHERE s.tenant_id = %s AND f.id = %s AND s.kind = 'fleet_task' ORDER BY (s.closed_at IS NULL) DESC, s.updated_at DESC, s.id "
+                               "LIMIT 1", (tenant.id, found)).fetchone()
+            where, value = "id = %s", row[0] if row else found
         else:
             return None
         return conn.execute(f"SELECT id, short_id, kind, opened_by, ghost FROM session WHERE tenant_id = %s AND {where}" + (" FOR UPDATE" if lock else ""),
@@ -4276,12 +5948,25 @@ class Store:
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             number = conn.execute("SELECT next_message FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,)).fetchone()[0]
-            to = self._session_by_ref(conn, tenant, to_ref)
+            # A ghost may name the other work by its ticket or pull request (docs/sessions.md, "Ghost-to-ghost messages").
+            to = self._session_by_ref(conn, tenant, to_ref, tickets=sender["kind"] == "ghost")
             if to is None:
                 return NOT_FOUND
             if sender.get("session_id") == to[0]:
                 return 400, error("bad_request", "a session does not message itself")
-            waits = sender["kind"] == "person" and to[2] == "fleet_task" and sender.get("session_id") is None
+            # A question, or a note, to work no ghost is on: to the ghost on the part that fits, else a question is
+            # the lead's (docs/sessions.md, "A question is answered"). `asked`: the work it named.
+            asked, holder = to, None
+            if sender["kind"] == "ghost" and sender.get("session_id") and to[2] == "fleet_task" and not data["reply_to"]:
+                closed, snapshot = conn.execute("SELECT closed_at, snapshot FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, to[0])).fetchone()
+                holder = "ghost"
+                if asks.unread((*to, closed, snapshot)):
+                    part = asks.best_part(conn, tenant.id, to[0], sender["session_id"], data["text"])
+                    to, holder = (part[:5], "ghost") if part else (to, "lead")
+                holder = holder if data["kind"] == "ask" else None
+            # A person's note to a ghost's work, and a ghost's to another ghost's work, wait for its next run.
+            waits = to[2] == "fleet_task" and ((sender["kind"] == "person" and sender.get("session_id") is None) or sender["kind"] == "ghost"
+                                              or (sender["kind"] == "vector" and bool(sender.get("waits"))))
             if data["expires_in"] is None:
                 data = {**data, "expires_in": MAX_WAITING_NOTE_SECONDS if waits else DEFAULT_MESSAGE_SECONDS}
             elif data["expires_in"] > MAX_MESSAGE_SECONDS and not waits:
@@ -4292,7 +5977,7 @@ class Store:
                     return 409, {**error("not_enabled", "steering is not turned on for this session"),
                                  "say": "Steering isn't turned on for this ghost's work. Send a note instead: the ghost reads it as information."}
             message_id = ids.message_id(tenant.id, sender["party"], data["key"])
-            digest = hashlib.sha256(canonical({"to": to[0], "kind": data["kind"], "text": data["text"], "reply_to": data["reply_to"],
+            digest = hashlib.sha256(canonical({"to": asked[0], "kind": data["kind"], "text": data["text"], "reply_to": data["reply_to"],
                                                "refs": data["refs"], "expires_in": data["expires_in"]})).hexdigest()
             found = conn.execute("SELECT state, digest, number, reason FROM message WHERE tenant_id = %s AND id = %s", (tenant.id, message_id)).fetchone()
             if found is not None:
@@ -4327,36 +6012,161 @@ class Store:
             bound = registration[6] if registration else None
             expires = now + timedelta(seconds=data["expires_in"])
             conn.execute("INSERT INTO message (tenant_id, id, number, from_session, from_actor, to_session, kind, text, refs, reply_to, thread_root, hop, "
-                         "pair_key, expires_at, bound_generation, digest, state, reason, created_at, updated_at) "
-                         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                         (tenant.id, message_id, number, sender.get("session_id"), Jsonb(sender["actor"]), to[0], data["kind"], data["text"],
-                          Jsonb(data["refs"]), data["reply_to"], thread_root, hop, pair_key, expires, bound, digest, state, reason, now, now))
+                         "pair_key, expires_at, bound_generation, digest, state, reason, created_at, updated_at, from_run) "
+                         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                         (tenant.id, message_id, number, sender.get("session_id"),
+                          Jsonb({**sender["actor"], **({"via": _VIA.get()} if _VIA.get() and sender["kind"] == "person" else {})}), to[0], data["kind"], data["text"],
+                          Jsonb(data["refs"]), data["reply_to"], thread_root, hop, pair_key, expires, bound, digest, state, reason, now, now, sender.get("run")))
             conn.execute("UPDATE tenant SET next_message = %s WHERE id = %s", (number + 1, tenant.id))
-            from_short = None
+            from_short, from_ghost, from_kind = None, None, None
             if sender.get("session_id"):
-                row = conn.execute("SELECT short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, sender["session_id"])).fetchone()
-                from_short = f"GS-{row[0]}" if row else None
-            self._message_event(conn, tenant, to[0], "message.sent", f"message/{message_id}", {
-                "message_id": message_id, "number": number, "kind": data["kind"], "from_session": sender.get("session_id"), "from_short": from_short,
-                "from_actor": sender["actor"], "to_session": to[0], "hop": hop, "thread_root": thread_root, "reply_to": data["reply_to"],
-                "refs": data["refs"], "expires_at": iso(expires), "state": state, "reason": reason, "bound_generation": bound,
-            }, now, actor=sender["actor"])
-            # A reply from the session a message went to answers it.
-            if parent is not None and parent[4] in ("queued", "delivered", "read") and sender.get("session_id") == parent[1]:
+                row = conn.execute("SELECT short_id, ghost->>'id', kind FROM session WHERE tenant_id = %s AND id = %s",
+                                   (tenant.id, sender["session_id"])).fetchone()
+                from_short, from_ghost, from_kind = (f"GS-{row[0]}", row[1], row[2]) if row else (None, None, None)
+            # Both ghosts named (docs/sessions.md, "Ghost-to-ghost messages"): who wrote it and to whom, by the sessions' own ghosts.
+            sent = {"message_id": message_id, "number": number, "kind": data["kind"], "from_session": sender.get("session_id"), "from_short": from_short,
+                    "from_actor": sender["actor"], "to_session": to[0], "hop": hop, "thread_root": thread_root, "reply_to": data["reply_to"],
+                    "refs": data["refs"], "expires_at": iso(expires), "state": state, "reason": reason, "bound_generation": bound,
+                    "to_short": f"GS-{to[1]}", "to_ghost": (to[4] or {}).get("id"), "to_kind": to[2],
+                    **({"asked_short": f"GS-{asked[1]}"} if asked[0] != to[0] else {}), **({"holder": holder} if holder else {})}
+            if holder and state != "refused":
+                asks.keep(conn, tenant.id, message_id, sender["session_id"], asked[0], holder, now)
+            if sender.get("session_id"):
+                sent.update(from_ghost=from_ghost, from_kind=from_kind)
+                # Both works by title and link, so a conversation names them as the channel does, never by a number.
+                for end, session_id, kind in (("from_work", sender["session_id"], from_kind), ("to_work", to[0], to[2])):
+                    work = channelwork.work_of(conn, tenant.id, session_id) if kind == "fleet_task" else None
+                    if work:
+                        sent[end] = {"title": work["title"], "url": work["link"]["href"]}
+            if sender.get("via"):
+                # Relayed by the BRODEC bridge from the owner's watch (control#2594).
+                sent.update(via=sender["via"], relayed_by=sender.get("relayed_by"))
+                if sender.get("evidence"):
+                    sent["evidence"] = sender["evidence"]
+            self._message_event(conn, tenant, to[0], "message.sent", f"message/{message_id}", sent, now, actor=sender["actor"])
+            if sender["kind"] == "ghost" and sender.get("session_id"):
+                # The sender's own session keeps what it said, and to whom: its conversation shows both sides.
+                self._message_event(conn, tenant, sender["session_id"], "message.sent", f"message/{message_id}/out", {**sent, "out": True}, now,
+                                    actor=sender["actor"])
+            if sender["kind"] == "person" and to[2] == "fleet_task":
+                # The coordinator's word to the ghost that asked answers what the coordinator holds of it.
+                for answered, went_to in asks.settle(conn, tenant.id, to[0]):
+                    self._message_event(conn, tenant, went_to, "message.state", f"message/{answered}/answered",
+                                        {"message_id": answered, "state": "answered", "reason": None, "by": "store"}, now)
+            # A reply from the session a message went to answers it; so does the lead's, for one it holds.
+            if parent is not None and parent[4] in ("queued", "delivered", "read", "held") and (
+                    sender["kind"] == "vector" or (sender.get("session_id") == parent[1] and parent[4] != "held")):
                 conn.execute("UPDATE message SET state = 'answered', updated_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, data["reply_to"]))
                 self._message_event(conn, tenant, parent[1], "message.state", f"message/{data['reply_to']}/answered",
                                     {"message_id": data["reply_to"], "state": "answered", "reason": None, "by": "store"}, now)
             delivery = self._delivery(conn, tenant, to, now) if waits else None
+            if delivery and holder:
+                delivery = {**delivery, "holder": holder, "say": self._ask_words(tenant, asked, to, holder, delivery["when"])}
             screened = list(screened) if sender["kind"] == "person" else []
             if screened:
-                # A key or token pasted in: kept without it, and the poster told to rotate it (the related change).
+                # A key or token pasted in: kept without it, and the poster told to rotate it.
                 insert_notice(conn, tenant, sender["actor"]["id"], f"secret-pasted:{message_id}", to[0], None, "show", "digest", "card", None,
                               rotate_words(screened), f"/c/{tenant.slug}/s/{to[0]}", 0)
         self.log(event="message", decision=state, reason=reason or "ok", tenant=tenant.slug, sender=sender["kind"], hop=hop)
         self.after_commit(tenant.id)
+        if sender["kind"] == "ghost" and sender.get("session_id") and state != "refused":
+            # Ghost to ghost, in the open: the message in the receiver's ticket thread (docs/sessions.md, "Ghost-to-ghost messages").
+            self.message_post(tenant, sent, data["text"], asked[0])
         return 200, {"schema": SCHEMA, "status": "sent", "message_id": message_id, "number": number, "state": state, "reason": reason,
                      "expires_at": iso(expires), **({"delivery": delivery} if delivery else {}),
                      **({"screened": screened, "say": rotate_words(screened)} if screened else {})}
+
+    @staticmethod
+    def _ask_words(tenant: Tenant, asked, to, holder: str, when: str) -> str:
+        """What the ghost that asked is told: who has its question, and to go
+        on. Under 300 characters: the broker cuts it there."""
+        if holder == "lead":
+            who = f"No ghost is on GS-{asked[1]}, so VECTOR has your question and answers it here."
+        else:
+            who = (f"GS-{asked[1]} is split into parts: " if asked[0] != to[0] else "") + (
+                f"{ghost_name((to[4] or {}).get('id'), tenant=tenant)} on GS-{to[1]} has your question and reads it {'now' if when == 'now' else 'at its next run'}.")
+        return who + " Do not wait: go on with what it does not block. Unanswered after an hour, it is the coordinator's."
+
+    def lead_asks(self, tenant: Tenant, limit: int) -> dict:
+        """The lead's read: the questions no ghost can answer (asks.py), oldest first."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {"schema": SCHEMA, "asks": asks.for_lead(conn, tenant.id, limit)}
+
+    def lead_ask_answer(self, tenant: Tenant, data) -> tuple:
+        """The lead's word on one of them: `answer` (its words go to the ghost
+        that asked and into the thread) or `cannot` (the coordinator's now).
+        Information, as any note is: it starts and approves nothing."""
+        if not isinstance(data, dict) or set(data) != {"schema", "message_id", "kind", "text"} or data["schema"] != SCHEMA or data["kind"] not in ("answer", "cannot") \
+                or not isinstance(data["message_id"], str) or not _MSG_ID_RE.fullmatch(data["message_id"]) or not isinstance(data["text"], str):
+            return BAD_REQUEST
+        try:
+            text = _clean_text(data["text"], 800, "text")
+        except Invalid:
+            return BAD_REQUEST
+        if not text:
+            return BAD_REQUEST
+        message_id = data["message_id"]
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute("SELECT a.holder, a.from_session, a.asked_session, m.state FROM ghost_ask a JOIN message m ON m.tenant_id = a.tenant_id "
+                               "AND m.id = a.message_id WHERE a.tenant_id = %s AND a.message_id = %s", (tenant.id, message_id)).fetchone()
+        if row is None:
+            return NOT_FOUND
+        if row[3] not in asks.OPEN or row[0] != "lead":
+            return 409, {**error("conflict", "this question is answered, or no longer the lead's"), "holder": row[0], "state": row[3]}
+        if data["kind"] == "cannot":
+            self.ask_to_coordinator(tenant, message_id, text)
+            return 200, {"schema": SCHEMA, "status": "passed_on", "holder": "coordinator"}
+        status, answer = self.send_message(tenant, self._VECTOR_SENDER, row[1], {"key": f"ask/{message_id}", "kind": "note", "text": text, "reply_to": message_id,
+                                                                                 "refs": [], "expires_in": None})
+        if status != 200:
+            return status, answer
+        self.ask_post(tenant, row[1], row[2], f"ans-{message_id}", text)
+        self.log(event="ghost_ask", decision="answered", by="lead", tenant=tenant.slug)
+        return 200, {"schema": SCHEMA, "status": "answered"}
+
+    _VECTOR_SENDER = {"party": "vector", "session_id": None, "actor": {"kind": "lead", "id": "vector"}, "kind": "vector", "waits": True}
+
+    def ask_to_coordinator(self, tenant: Tenant, message_id: str, why: str) -> bool:
+        """A question nobody answered: the coordinator's, and its asker is told so."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            moved = asks.pass_on(conn, tenant.id, message_id, now)
+        if moved is None:
+            return False
+        text = f"Your question is with the coordinator now: {why} Go on with what it does not block, and say in your receipt what still waits on it."
+        self.send_message(tenant, self._VECTOR_SENDER, moved[0], {"key": f"ask-held/{message_id}", "kind": "note", "text": text, "reply_to": None, "refs": [],
+                                                                  "expires_in": None})
+        self.ask_post(tenant, moved[0], moved[1], f"held-{message_id}", text)
+        self.log(event="ghost_ask", decision="passed_on", to="coordinator", tenant=tenant.slug)
+        return True
+
+    def ask_post(self, tenant: Tenant, asker: str, asked: str, key: str, text: str) -> None:
+        """VECTOR's word on a question, in the thread the question stands in
+        (the asked work's), to the ghost that asked. Display only."""
+        from psycopg.types.json import Jsonb
+
+        try:
+            who, where = channelwork.session_thread(self, tenant, asker), channelwork.session_thread(self, tenant, asked)
+            if where is None:
+                return
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                row = conn.execute("SELECT anchor FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, asked)).fetchone()
+            anchor, ghost = str(row[0] or ""), who[0] if who else None
+            if not channelwork.ANCHOR_RE.fullmatch(anchor):
+                return
+            mention = f"@{ghost_name(ghost, tenant=tenant)} " if ghost else ""
+            about = channelwork.work_named(self, tenant, asker)
+            post = {"key": "ask-" + hashlib.sha256(key.encode()).hexdigest()[:40], "by": {"kind": "vector"}, "kind": "message", "thread": where[1], "line": None,
+                    "item": anchor.split(":", 1)[1] if anchor.startswith("plane:") else None, "anchor": anchor,
+                    "text": _words(f"{mention}{' '.join(text.split())}" + (f" (about {about['title']})" if about else ""), MAX_POST_CHARS),
+                    "to": {"kind": "ghost", "ghost": ghost} if ghost else None, "links": [about["link"]] if about else [], "renders": [], "ticket": None, "pr": None, "diff": None}
+            channelwork.post(self, tenant, post, datetime.now(timezone.utc).replace(microsecond=0), ids, Jsonb, lines)
+        except Exception as failure:  # noqa: BLE001  (a display: never the answer's failure)
+            self.log(event="ask_post", decision="failed", tenant=tenant.slug, reason=type(failure).__name__)
 
     def _delivery(self, conn, tenant: Tenant, to, now: datetime) -> dict:
         """When a person's note to a ghost's work will be read, in the words a
@@ -4649,6 +6459,21 @@ class Store:
         self.after_commit(tenant.id)
         return 200, {"schema": SCHEMA, "message_id": message_id, "state": state, "status": "applied"}
 
+    # -- a person's own sessions' full history (history.py) -------------------------
+
+    @contextlib.contextmanager
+    def _tenant_scope(self, tenant_id: str):
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant_id)
+            yield conn
+
+    def histories(self) -> history.History | None:
+        """None while the lab has no bucket for them."""
+        config = self.config
+        if config.history is None:
+            return None
+        return history.History(self._tenant_scope, config.history, config.history_session_bytes, config.history_account_bytes, log_line)
+
     # -- transcripts ---------------------------------------------------------------
 
     def transcript_append(self, tenant: Tenant, session_id: str, run: str, lines: list) -> tuple:
@@ -4661,19 +6486,65 @@ class Store:
             if conn.execute("SELECT 1 FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone() is None:
                 return 409, error("no_session_yet", "the session is not open yet; send the same lines again in a little while")
             answer = transcripts.append(conn, tenant.id, session_id, run, lines, now)
+            if answer["status"] == "trimmed" or any(line["kind"] == "trimmed" for line in lines):
+                self._words_end(conn, tenant, run, "gap")
         return 200, {"schema": SCHEMA, **answer}
+
+    def own_transcript_append(self, tenant: Tenant, sub: str, session_id: str, run: str, lines: list) -> tuple:
+        """A person's own ghost session's batch: the session must be one this
+        account opened (its registration went up first through own/append);
+        anyone else's, or none, is 404, the same answer either way."""
+        now = datetime.now(timezone.utc)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute("SELECT opened_by, anchor FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+            if row is None or row[0] != sub or not str(row[1]).startswith("ghost:"):
+                return 404, error("not_found", "no session of yours with that anchor: register it first (own/append)")
+            answer = transcripts.append(conn, tenant.id, session_id, run, lines, now)
+        return 200, {"schema": SCHEMA, **answer}
+
+    def handoff_keys(self, tenant: Tenant) -> list:
+        """The machines that may hand a ghost session to this company's fleet (owndevices.py)."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return [{**row, "added_at": iso(row["added_at"])} for row in owndevices.live(conn, tenant.id)]
+
+    def ghost_owner_keys(self, tenant: Tenant, sub: str) -> list:
+        """This account's own ghost's computer keys in this company (ghostowner.py)."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return [{**row, "added_at": iso(row["added_at"]), "used_at": iso(row["used_at"]) if row["used_at"] else None}
+                    for row in ghostowner.live(conn, tenant.id, sub)]
+
+    def ghost_owner_key_change(self, tenant: Tenant, sub: str, wanted: dict) -> str:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return ghostowner.change(conn, tenant.id, sub, wanted, datetime.now(timezone.utc).replace(microsecond=0))
+
+    def handoff_key_change(self, tenant: Tenant, sub: str, wanted: dict) -> str:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return owndevices.change(conn, tenant.id, sub, wanted, datetime.now(timezone.utc).replace(microsecond=0))
 
     def _transcript_days(self, conn, tenant: Tenant) -> int:
         row = conn.execute("SELECT retention FROM tenant WHERE id = %s", (tenant.id,)).fetchone()
         return {**DEFAULT_RETENTION, **((row[0] if row else None) or {})}["transcript_days"]
 
-    def transcript(self, tenant: Tenant, session_id: str, after: int, limit: int, body: bool) -> dict | None:
+    def search_transcripts(self, tenant: Tenant, q: str, role, sub: str | None, limit: int) -> dict:
+        """The sessions whose kept transcript holds the words, as `role` may read them (transcripts.search)."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return transcripts.search(conn, tenant.id, q, role, sub, limit)
+
+    def transcript(self, tenant: Tenant, session_id: str, after: int, limit: int, body: bool, sub: str | None = None) -> dict | None:
         """A page of a session's transcript and where it stands; None for a
-        session that is not there."""
+        session that is not there. A person's own session (an interactive
+        one) is read only by the account that opened it: None for anyone else."""
         now = datetime.now(timezone.utc)
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            if conn.execute("SELECT 1 FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone() is None:
+            row = conn.execute("SELECT kind, opened_by FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+            if row is None or (row[0] == "interactive" and row[1] is not None and row[1] != sub):
                 return None
             lines = transcripts.page(conn, tenant.id, session_id, after, limit, body)
             state = transcripts.state_of(conn, tenant.id, session_id, now, self._transcript_days(conn, tenant))
@@ -5114,8 +6985,10 @@ class Store:
         work_id = ids.work_id(tenant.id, anchor)
         conn.execute("INSERT INTO work (tenant_id, id, title, origin) VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id, id) DO NOTHING",
                      (tenant.id, work_id, title, origin))
-        conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at) "
-                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", (tenant.id, session_id, work_id, kind, anchor, short, Jsonb({}), now, now))
+        standing = standing_ghost(kind)
+        conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at, ghost) "
+                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", (tenant.id, session_id, work_id, kind, anchor, short, Jsonb({}), now, now,
+                                                                       Jsonb(standing) if standing else None))
         opened = {"kind": kind, "title": title, "origin": origin, "anchor": anchor}
         key = f"open/{session_id}"
         self._insert_event(conn, tenant, session_id, 1, tenant_seq, "session.opened", now, {"kind": "system", "id": "store"}, None, None, "store", key, None,
@@ -5245,17 +7118,23 @@ class Store:
             return 403, error("forbidden", "a message to a channel is the owners' and members'" if target else "direction is the owners'")
         now = datetime.now(timezone.utc).replace(microsecond=0)
         text, links, to = data["text"], list(data.get("links") or []), data.get("to")
+        carry = data.get("carry_to") if target else None
+        if carry:
+            # The answer leaves this company (docs/sessions.md, "Carrying a fact between companies"): its agent is told so.
+            other = self.config.tenants[carry["company"]]
+            note = carry_note(self.person_name(tenant, sub), other.name or other.slug)
+            text = text[: MAX_DIRECTION_CHARS - len(note)] + note
         direction_id = ids.direction_id(tenant.id, sub, data["key"])
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
-            before = conn.execute("SELECT id, created_at, text_sha256 FROM direction WHERE tenant_id = %s AND sub = %s AND direction_key = %s",
+            before = conn.execute("SELECT id, created_at, text_sha256, receipt FROM direction WHERE tenant_id = %s AND sub = %s AND direction_key = %s",
                                   (tenant.id, sub, data["key"])).fetchone()
             if before is not None:
                 if before[2] != digest:
                     return 409, error("conflict", "this key was used for other words")
-                return 202, {"schema": SCHEMA, "status": "duplicate", "direction_id": before[0], "at": iso(before[1])}
+                return 202, {"schema": SCHEMA, "status": "duplicate", "direction_id": before[0], "at": iso(before[1]), **whose_message(before[3])}
             if target and target["kind"] in ("line", "company"):
                 found = self._channel(conn, tenant, role, target, now)
                 if found is None:
@@ -5266,9 +7145,27 @@ class Store:
             seq = self._next_seq(conn, tenant, session_id)
             receipt = {"v": 1, "tenant": tenant.slug, "direction_id": direction_id, "given_by": sub, "role": role, "via": surface,
                        "voice": bool(data.get("voice")), "text_sha256": digest, "given_at": iso(now), "event": {"session_id": session_id, "seq": seq}}
+            if _VIA.get():
+                # The person's own words, carried by their VECTOR (docs/sessions.md, "A person's VECTOR (delegation)"):
+                # signed into the receipt, "VECTOR for <person>". The receipt's `via` names the surface, as before.
+                receipt["through"] = _VIA.get()
+                named = _VOUCH.get() if target and role == "owner" else None
+                vouch = builders_mod.vouch_of(conn, tenant.id, sub, named) if named else None
+                if vouch is not None and vouch[0] >= now - builders_mod.RELAY_OLDEST:
+                    # It comes from a message this owner sent from a verified device, as the bridge vouched: signed too, so the
+                    # lead knows where what it proposes comes from (never that it needs no look). Which message stays out of the record.
+                    receipt["owners_message"] = True
+            if _BY_GHOST.get():
+                receipt["by_ghost"] = _BY_GHOST.get()       # their own words, brought by their ghost (docs/sessions.md, "The owner's ghost acts as them")
             if target:
                 receipt.update(target={"kind": target["kind"], "ref": target["ref"]}, to=to,
                                links_sha256=hashlib.sha256("\n".join(links).encode("utf-8")).hexdigest())
+            if data.get("own_words") and not carry:
+                # The person wrote all of it. A message the store words itself (a page's comment or hand-over, a schedule: it may
+                # hold a title someone else wrote) never says so, and only one that does can order a ticket.
+                receipt["own_words"] = True
+            if carry:
+                receipt["carry_to"] = {"company": carry["company"], "target": dict(carry["target"])}
             try:
                 sig = self.signer.sign(receipt, DIRECTION_DOMAIN)
             except NoKey:
@@ -5288,14 +7185,65 @@ class Store:
                           Jsonb(links) if links else None, role))
             screened = list(data.get("screened") or ())
             if screened:
-                # A key or token pasted in: kept without it, and the poster told to rotate it (the related change).
+                # A key or token pasted in: kept without it, and the poster told to rotate it.
                 insert_notice(conn, tenant, sub, f"secret-pasted:{direction_id}", session_id, None, "show", "digest", "card", None,
                               rotate_words(screened), f"/c/{tenant.slug}/s/{session_id}", tenant_seq)
         self.log(event="direction", decision="queued", tenant=tenant.slug, surface=surface, chars=len(text), target=(target or {}).get("kind"),
                  screened=len(screened))
         self.after_commit(tenant.id)
-        answer = {"schema": SCHEMA, "status": "queued", "direction_id": direction_id, "at": iso(now)}
+        if target and to and target["kind"] in ("line", "company"):
+            # A message that names a ghost reaches that ghost's work (docs/sessions.md, "Messages in a channel"): a note it reads
+            # between its steps or at its next run, which says how to answer here.
+            self.direction_to_ghost(tenant, sub, direction_id, to, text, links)
+        answer = {"schema": SCHEMA, "status": "queued", "direction_id": direction_id, "at": iso(now),
+                  **whose_message(receipt)}
         return 202, ({**answer, "screened": screened, "say": rotate_words(screened)} if screened else answer)
+
+    def direction_to_ghost(self, tenant: Tenant, sub: str, direction_id: str, ghost: str, text: str, links: list) -> str | None:
+        """A channel message that names a ghost (`to`), handed to that
+        ghost's work as a person's note, so the ghost reads it and answers it
+        in the channel (`channel_answer`, the direction's id). Which work:
+        the ticket or pull request a link or the words name (`org/repo#12`,
+        `ticket 12`, `GS-12`), when that ghost is on it; else the ghost's
+        newest open work. Returns the session it went to, or
+        None (no open work of that ghost: the lead still reads the message).
+        Display and delivery only: a note never starts work."""
+        try:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                session_id = None
+                refs = []
+                for link in links or []:
+                    found = re.search(r"github\.com/([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})/(?:issues|pull)/([1-9][0-9]{0,8})", str(link))
+                    plane = re.search(r"/browse/([A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,8})/?", str(link))
+                    refs.append(f"{found.group(1)}#{found.group(2)}" if found else (f"plane:{plane.group(1)}" if plane else None))
+                # A ticket the words name ("org/repo#12", "ticket 12"), after the links.
+                refs += [m.group(0) for m in re.finditer(r"\b[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}\b", text or "")][:3]
+                refs += [m.group(0) if m.group(0).startswith("GS-") else f"plane:{m.group(0)}"
+                         for m in re.finditer(r"\b[A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,8}\b", text or "")][:3]
+                for ref in refs:
+                    row = self._session_by_ref(conn, tenant, ref, tickets=True) if ref else None
+                    if row is not None and row[2] == "fleet_task" and cast_id((row[4] or {}).get("id")) == cast_id(ghost):
+                        session_id = row[0]
+                        break
+                if session_id is None:
+                    row = conn.execute("SELECT id FROM session WHERE tenant_id = %s AND kind = 'fleet_task' AND closed_at IS NULL AND ghost->>'id' = %s "
+                                       "ORDER BY updated_at DESC, id LIMIT 1", (tenant.id, ghost)).fetchone()
+                    session_id = row[0] if row else None
+            if session_id is None:
+                return None
+            who = self.person_name(tenant, sub) or "A founder"
+            words = (f"{who} wrote to you in the company's channel (message {direction_id}): {' '.join(str(text or '').split())[:1500]} "
+                     f"Answer there with channel_answer (id {direction_id}), saying what you did or will do.")
+            status, _answer = self.send_message(tenant, {"party": f"person:{sub}", "session_id": None, "actor": {"kind": "person", "id": sub[:80]},
+                                                         "kind": "person"}, session_id,
+                                                {"key": hashlib.sha256(f"direction-note|{direction_id}".encode()).hexdigest()[:32], "kind": "note", "text": words[:2000], "reply_to": None,
+                                                 "refs": [], "expires_in": None})
+            self.log(event="direction_to_ghost", decision="sent" if status == 200 else "refused", tenant=tenant.slug, status=status)
+            return session_id if status == 200 else None
+        except Exception as failure:  # noqa: BLE001  (the message is kept and the lead reads it, whatever happens here)
+            self.log(event="direction_to_ghost", decision="failed", tenant=tenant.slug, reason=type(failure).__name__)
+            return None
 
     # -- messages in a channel (docs/sessions.md, "Messages in a channel") --
 
@@ -5415,17 +7363,17 @@ class Store:
                     return NOT_FOUND
             cut = " AND created_at < %s" if before else ""
             values = (tenant.id, kind, ref) + ((before,) if before else ()) + (limit + 1,)
-            given = conn.execute("SELECT id, sub, text, links, to_ghost, state, outcome, created_at FROM direction "
+            given = conn.execute("SELECT id, sub, text, links, to_ghost, state, outcome, created_at, receipt->>'through' FROM direction "
                                  f"WHERE tenant_id = %s AND target_kind = %s AND target_ref = %s{cut} ORDER BY created_at DESC LIMIT %s", values).fetchall()
             posts = ([] if kind == "goal" else conn.execute(
-                "SELECT id, by_kind, by_id, text, attachments, reply_to, created_at, work_kind, thread_key, to_kind, to_ghost, links, work FROM line_post "
+                "SELECT id, by_kind, by_id, text, attachments, reply_to, created_at, work_kind, thread_key, to_kind, to_ghost, links, work, via, carried FROM line_post "
                 f"WHERE tenant_id = %s AND target_kind = %s AND target_ref = %s AND state = 'posted'{cut} ORDER BY created_at DESC LIMIT %s",
                 values).fetchall())
             answers = {}
             if given:
                 for row in conn.execute("SELECT direction_id, by_kind, by_id, text, did, created_at, answer_key FROM direction_answer "
                                         "WHERE tenant_id = %s AND direction_id = ANY(%s) ORDER BY created_at", (tenant.id, [g[0] for g in given])).fetchall():
-                    answers.setdefault(row[0], []).append({"id": f"{row[0]}/{row[6]}", "author": self._author(tenant, row[1], row[2]), "text": row[3],
+                    answers.setdefault(row[0], []).append({"id": f"{row[0]}/{row[6]}", "author": self._author(tenant, row[1], row[2]), "text": legacy_text(row[3]),
                                                            "did": row[4], "at": iso(row[5])})
             pages_seen = {}
             items = []
@@ -5436,17 +7384,22 @@ class Store:
                 for a in found:
                     a["reactions"] = reacted["answer"].get(a["id"], [])
             for g in given:
-                items.append({"id": g[0], "kind": "message", "author": {"kind": "person", "name": self.person_name(tenant, g[1])},
-                              "to": {"kind": "ghost", "name": ghost_name(g[4])} if g[4] else None, "text": g[2], "links": list(g[3] or []),
+                items.append({"id": g[0], "kind": "message", "author": self._person_author(tenant, g[1], g[8]),
+                              "to": {"kind": "ghost", "name": ghost_name(g[4], tenant=tenant)} if g[4] else None, "text": legacy_text(g[2]), "links": list(g[3] or []),
                               "attachments": [], "at": iso(g[7]), "state": g[5], "outcome": g[6], "answers": answers.get(g[0], []),
                               "reactions": reacted["message"].get(g[0], [])})
             for p in posts:
-                item = {"id": p[0], "kind": "post", "author": self._author(tenant, p[1], p[2]), "to": None, "text": p[3], "links": [],
+                item = {"id": p[0], "kind": "post", "author": self._person_author(tenant, p[2], p[13]) if p[1] == "person" else self._author(tenant, p[1], p[2]),
+                        "to": None, "text": legacy_text(p[3]), "links": [],
                         "attachments": [self._attached(conn, tenant, role, a, pages_seen) for a in (p[4] or [])],
                         "reply_to": p[5], "at": iso(p[6]), "answers": [], "reactions": reacted["post"].get(p[0], [])}
+                if isinstance(p[14], dict) and isinstance(p[14].get("from"), str):
+                    # A fact carried from another company (docs/sessions.md, "Carrying a fact between companies"): information, from whom in words.
+                    item["carried"] = {"from": p[14]["from"]}
                 if p[7]:
                     # A work post (docs/sessions.md, "Work in the channels"): its kind, thread, links, ticket, pull request, renders.
-                    item.update(channelwork.read_extra(tenant.slug, p[11], p[12], p[7], p[8], p[9], ghost_name(p[10]) if p[10] else None, p[5], p[0]))
+                    item.update(channelwork.read_extra(tenant.slug, p[11], p[12], p[7], p[8], p[9], ghost_name(p[10], tenant=tenant) if p[10] else None, p[5], p[0],
+                                                       role))
                 items.append(item)
             # The company's own emoji these items use, in words (`:name:`) and reactions (`mark:name`): an image to draw, or its name if removed.
             texts = [i.get("text") for i in items] + [a.get("text") for i in items for a in i.get("answers") or []]
@@ -5468,13 +7421,16 @@ class Store:
         objectives = (row[0] or {}).get("objectives") if row and isinstance(row[0], dict) else None
         return [{k: o.get(k) for k in ("id", "text", "check", "north_star")} for o in objectives or [] if isinstance(o, dict) and o.get("id")]
 
-    def session_ghost(self, tenant: Tenant, session_id: str) -> str | None:
-        """The ghost on a session (its `ghost.assigned`), by roster id."""
+    def _session_ghost_name(self, tenant, session_id: str) -> str:
+        """The ghost on a session, by name ("Builder · Max"); a session with none reads as its kind's ghost, logged."""
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            row = conn.execute("SELECT ghost FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
-        found = (row[0] or {}).get("id") if row and isinstance(row[0], dict) else None
-        return found if isinstance(found, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", found) else None
+            row = conn.execute("SELECT ghost, kind FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+        ghost = (row[0] or {}).get("id") if row and isinstance(row[0], dict) else None
+        if not ghost:
+            ghost = kind_ghost(row[1] if row else "fleet_task")
+            log_line(event="ghost_unnamed", where="page author", session=session_id, kind=row[1] if row else None)
+        return ghost_name(ghost, "coder", tenant)
 
     def _schedule_title(self, tenant: Tenant, schedule_id: str) -> str:
         """A scheduled job's name, as its catalog record says it, else its id in words."""
@@ -5491,11 +7447,23 @@ class Store:
                                "WHERE s.tenant_id = %s AND s.id = %s", (tenant.id, ids.session_id(tenant.id, anchor))).fetchone()
         return row[0] if row and row[0] else "A scheduled job"
 
+    @staticmethod
+    def through(by: dict) -> dict:
+        """A person's `by` as it is kept: with `via` when their own VECTOR acted for them, this request
+        (docs/sessions.md, "A person's VECTOR (delegation)"). Anyone else's as it is."""
+        via = _VIA.get()
+        return {**by, "via": via} if via and isinstance(by, dict) and by.get("kind") == "person" else by
+
+    def _person_author(self, tenant: Tenant, sub: str, via: str | None) -> dict:
+        """A person as an item's author; through their own VECTOR, also `via` and "VECTOR for <name>" (`words`)."""
+        name = self.person_name(tenant, sub)
+        return {"kind": "person", "name": name, **({"via": via, "words": via_words(via, name)} if via in DELEGATES else {})}
+
     def _author(self, tenant: Tenant, by_kind: str, by_id: str) -> dict:
         if by_kind == "vector":
             return {"kind": "vector", "name": "VECTOR"}
         if by_kind == "ghost":
-            return {"kind": "ghost", "name": ghost_name(by_id)}
+            return {"kind": "ghost", "name": ghost_name(by_id, tenant=tenant)}
         if by_kind == "job":
             return {"kind": "job", "name": self._job_title(tenant, by_id) if ":" in by_id else self._schedule_title(tenant, by_id)}
         return {"kind": "person", "name": self.person_name(tenant, by_id)}
@@ -5505,7 +7473,7 @@ class Store:
     _SHARED_OF_LINK = {"page": "page", "call": "call", "ticket": "ticket", "tracker": "ticket", "pr": "pull_request"}
 
     def line_shared(self, tenant: Tenant, role: str | None, line: str, kind: str | None, limit: int) -> tuple:
-        """What was shared in a line's channel (docs/sessions.md, "A channel's shared items"; the related change): the pages
+        """What was shared in a line's channel (docs/sessions.md, "A channel's shared items"): the pages
         posted there, the tickets, pull requests, calls and pages its work posts link, and the addresses people's
         messages carry; each once (its latest), by whom in names, when, and what opens it; the newest first. The
         reader's own access: an owners' line for owners, an owners' page never to a member."""
@@ -5528,7 +7496,7 @@ class Store:
             for p in conn.execute("SELECT by_kind, by_id, attachments, links, created_at FROM line_post WHERE tenant_id = %s AND target_kind = 'line' "
                                   "AND target_ref = %s AND state = 'posted' ORDER BY created_at DESC LIMIT 500", (tenant.id, line)).fetchall():
                 rows.append(("post", p))
-            for g in conn.execute("SELECT sub, links, created_at FROM direction WHERE tenant_id = %s AND target_kind = 'line' AND target_ref = %s "
+            for g in conn.execute("SELECT sub, links, receipt->>'through', created_at FROM direction WHERE tenant_id = %s AND target_kind = 'line' AND target_ref = %s "
                                   "ORDER BY created_at DESC LIMIT 500", (tenant.id, line)).fetchall():
                 rows.append(("message", g))
             rows.sort(key=lambda r: r[1][-1], reverse=True)
@@ -5541,7 +7509,7 @@ class Store:
                         if shown.get("kind") == "page" and not shown.get("hidden"):
                             add("page", shown["title"], by, at, {"page_id": shown["page_id"]}, shown["page_id"])
                     for link in links or []:
-                        if not isinstance(link, dict) or not isinstance(link.get("href"), str):
+                        if not isinstance(link, dict) or not isinstance(link.get("href"), str) or not channelwork.shown_to(link, role):
                             continue
                         item_kind = self._SHARED_OF_LINK.get(link.get("kind"))
                         page = re.search(r"pg_[0-9a-hjkmnp-tv-z]{26}", link["href"]) if item_kind == "page" else None
@@ -5553,8 +7521,8 @@ class Store:
                         elif item_kind:
                             add(item_kind, link.get("title"), by, at, {"href": link["href"]}, link["href"])
                 else:
-                    sub, links, at = row
-                    by = {"kind": "person", "name": self.person_name(tenant, sub)}
+                    sub, links, through, at = row
+                    by = self._person_author(tenant, sub, through)
                     for href in links or []:
                         if isinstance(href, str) and href.startswith("https://"):
                             add("link", urllib.parse.urlsplit(href).netloc + urllib.parse.urlsplit(href).path.rstrip("/"), by, at, {"href": href}, href)
@@ -5564,7 +7532,12 @@ class Store:
 
     def _attached(self, conn, tenant: Tenant, role: str | None, attachment: dict, seen: dict) -> dict:
         """A page attached to a post, as the reader may see it: its title and
-        version, or hidden when it is gone or not theirs to open."""
+        version, or hidden when it is gone or not theirs to open. A link into
+        the app, and a job post's picture, as they were kept."""
+        if isinstance(attachment, dict) and attachment.get("kind") == "picture":
+            # A job post's picture (a design pick's option): its path in the control repository and the option it shows.
+            checked = _job_picture(attachment)
+            return {**checked, "option": checked.get("option")} if checked else {"kind": "picture", "hidden": True}
         if isinstance(attachment, dict) and attachment.get("kind") == "link":
             # A link into the app (a job's digest, its run): never an address outside it.
             href = attachment.get("href")
@@ -5616,6 +7589,11 @@ class Store:
                 if row[0] != "members":
                     return 403, error("forbidden", "a post carries only pages the company's members may open")
                 attached.append({"kind": "page", "page": a["page"]})
+            for picture in data.get("pictures") or []:
+                # Only the tick's job posts carry pictures (check_job_posts): a design pick's option set (control#6185).
+                checked = _job_picture(picture)
+                if checked is not None:
+                    attached.append(checked)
             session_id = self._channel(conn, tenant, "member", target, now)
             if session_id is None:
                 return 404, error("not_found", "no such line")
@@ -5650,7 +7628,8 @@ class Store:
                     attachments.append({"kind": "page", "page": row[0]})
             status, answer = self.post_to_channel(tenant, {"kind": "job", "id": post["schedule"]},
                                                   {"key": post["key"], "target": {"kind": "company", "ref": "jobs"}, "text": post["text"],
-                                                   "attachments": attachments, "links": post.get("links") or [], "unless_same": True})
+                                                   "attachments": attachments, "links": post.get("links") or [], "unless_same": True,
+                                                   "pictures": post.get("pictures") or []})
             results.append({"key": post["key"], "result": answer.get("status") if status == 200 else "failed"})
         return {"schema": SCHEMA, "results": results}
 
@@ -5700,6 +7679,62 @@ class Store:
             channelwork.post(self, tenant, post, datetime.now(timezone.utc).replace(microsecond=0), ids, Jsonb, lines)
         except Exception as failure:  # noqa: BLE001  (a display: never the append's failure)
             self.log(event="note_post", decision="failed", tenant=tenant.slug, reason=type(failure).__name__)
+
+    def message_post(self, tenant: Tenant, sent: dict, text: str, asked: str | None = None) -> None:
+        """A ghost's message to another ghost's work (`send`) as a post in the
+        receiver's ticket thread, written as the sender and addressed to the
+        receiver ("@Tester · Tess …"); a reply goes to the thread of the work
+        it answers, so the founders read both sides where the work is. Work no
+        ghost is on yet (not started, or split into parts) gets the post too,
+        addressed to no one and saying so: nobody else would see that question
+        (2026-12-17: two asks to a split ticket showed nowhere). Only from a
+        fleet session that wears a ghost to a fleet session. `asked`: the work
+        the ghost named, when the message went to a part of it. Display only:
+        anything that goes wrong is a log line, never the send's."""
+        from psycopg.types.json import Jsonb
+
+        try:
+            if sent.get("to_kind") != "fleet_task" or sent.get("from_kind") != "fleet_task":
+                return
+            sender = channelwork.session_author(self, tenant, sent["from_session"])
+            receiver = channelwork.session_thread(self, tenant, sent["to_session"])
+            if sender is None or receiver is None:
+                return
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                row = conn.execute("SELECT anchor FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, sent["to_session"])).fetchone()
+            anchor = str(row[0]) if row and row[0] else ""
+            if not channelwork.ANCHOR_RE.fullmatch(anchor):
+                return
+            other, to_lead = receiver[0] is not None and receiver[0] != sender[0], sent.get("holder") == "lead"
+            # Each work by its title, never its number, with its link (a title no one gave reads as its thread).
+            named = {}
+            for what, session_id, thread in (("from", sent["from_session"], sender[1]), ("to", sent["to_session"], receiver[1]),
+                                             *((("asked", asked, ""),) if asked and asked != sent["to_session"] else ())):
+                named[what] = channelwork.work_named(self, tenant, session_id) or {"title": thread or "another ticket", "link": None}
+            said = " ".join(str(text or "").split())[:600]
+            notes = []
+            if receiver[0] == sender[0] and not to_lead and sender[1] != receiver[1]:
+                # The same ghost on both tickets (most are the Builder's): told apart by the work each is on.
+                name = ghost_name(sender[0], tenant=tenant).rsplit(" \u00b7 ", 1)[-1]
+                verb = "answers" if sent.get("reply_to") else "asks" if sent.get("kind") == "ask" else "tells"
+                said = f"{name}, on {named['from']['title']}, {verb} {name}, on {named['to']['title']}: {said}"
+            else:
+                said = (f"@{ghost_name(receiver[0], tenant=tenant)} " if other and not to_lead else "") + said
+                notes += [f"from {named['from']['title']}"] if sender[1] != receiver[1] else []
+            notes += [f"asked of {named['asked']['title']}, which is split into parts"] if "asked" in named else []
+            if receiver[0] is None or to_lead:
+                notes.append(f"no ghost is on {named['to']['title']} now" + (": VECTOR answers here" if to_lead else ""))
+            words = _words(said + (f" ({'; '.join(notes)})" if notes else ""), MAX_POST_CHARS)
+            if not words:
+                return
+            post = {"key": "msg-" + hashlib.sha256(str(sent["message_id"]).encode()).hexdigest()[:40], "by": {"kind": "ghost", "ghost": sender[0]},
+                    "kind": "message", "thread": receiver[1], "line": None, "item": anchor.split(":", 1)[1] if anchor.startswith("plane:") else None,
+                    "anchor": anchor, "text": words, "to": {"kind": "vector"} if to_lead else {"kind": "ghost", "ghost": receiver[0]} if other else None,
+                    "links": [n["link"] for n in named.values() if n["link"] and n["title"] in words], "renders": [], "ticket": None, "pr": None, "diff": None}
+            channelwork.post(self, tenant, post, datetime.now(timezone.utc).replace(microsecond=0), ids, Jsonb, lines)
+        except Exception as failure:  # noqa: BLE001  (a display: never the send's failure)
+            self.log(event="message_post", decision="failed", tenant=tenant.slug, reason=type(failure).__name__)
 
     def put_edges(self, tenant: Tenant, data: dict) -> dict:
         """The tick's pass of the cards' edges (sessions/channelwork.py)."""
@@ -5779,10 +7814,89 @@ class Store:
             status, answer = mailbox_mod.decision_done(conn, tenant.id, decision_id, data.get("result"), data.get("why"), datetime.now(timezone.utc))
         return status, {"schema": SCHEMA, **answer}
 
+    def mail_send(self, tenant: Tenant, sub: str, data) -> tuple:
+        """An owner's Send or Not now on one of the mail keeper's asks
+        (docs/sessions.md, "The mailbox"; docs/mail.md, "Sending"): kept
+        until the broker carries it out."""
+        if not isinstance(data, dict) or set(data) - {"schema", "ask_id", "draft", "choice"}:
+            return BAD_REQUEST
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer = mailbox_mod.answer_send(conn, tenant.id, data.get("ask_id"), data.get("draft"), data.get("choice"), sub,
+                                                     datetime.now(timezone.utc))
+        return status, {"schema": SCHEMA, **answer}
+
+    def mail_asks(self, tenant: Tenant) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {"schema": SCHEMA, "asks": mailbox_mod.open_asks(conn, tenant.id)}
+
+    def mail_sends(self, tenant: Tenant) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {"schema": SCHEMA, "sends": mailbox_mod.sends(conn, tenant.id)}
+
+    def mail_send_done(self, tenant: Tenant, send_id: str, data) -> tuple:
+        if not isinstance(data, dict) or set(data) - {"schema", "result", "why"}:
+            return BAD_REQUEST
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer = mailbox_mod.send_done(conn, tenant.id, send_id, data.get("result"), data.get("why"), datetime.now(timezone.utc))
+        return status, {"schema": SCHEMA, **answer}
+
     def mail_view(self, tenant: Tenant) -> dict:
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             return mailbox_mod.view(conn, tenant.id)
+
+    # ---------------------------------------------------------- a Claude Team export
+
+    def claude_offer(self, tenant: Tenant, sub: str, data) -> tuple:
+        """One conversation or the artifacts list of a founder's Claude Team
+        export (claudeimports.py): kept once per version until the broker
+        writes it as a company document."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer = claudeimports.offer(conn, tenant.id, data, sub, datetime.now(timezone.utc))
+            if status == 200:
+                answer.update(claudeimports.view(conn, tenant.id))
+        return status, {"schema": SCHEMA, **answer}
+
+    def claude_whose(self, tenant: Tenant, sub: str) -> tuple:
+        """Whose conversations this owner may bring in (the addresses they
+        connected for the company), the company's own domains, and counts."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return 200, {"schema": SCHEMA, "addresses": claudeimports.own_addresses(conn, tenant.id, sub),
+                         "own_domains": claudeimports.own_domains(conn, tenant.id), **claudeimports.view(conn, tenant.id)}
+
+    def claude_check(self, tenant: Tenant, data) -> tuple:
+        """The company's calls a dry run's conversations would be matched to
+        (the calendar the store keeps, calendar_feed.py), nothing kept."""
+        spans = claudeimports.check_spans(data)
+        if spans is None:
+            return 400, error("bad_request", "{conversations: [{key, name, first, last}]}, at most 5000")
+        moments = [t for _k, _n, first, last in spans for t in (first, last) if t is not None]
+        calls = []
+        if moments:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                for item in calendar_feed.calendar_items(conn, tenant, min(moments) - timedelta(days=1), max(moments) + timedelta(days=1), ("call",)):
+                    start, end = parse_time(item.get("at")), parse_time(item.get("end"))
+                    if start is not None and end is not None:
+                        calls.append({"title": item.get("title") or "", "start": start, "end": end})
+        return 200, {"schema": SCHEMA, "calls": claudeimports.match_calls(spans, sorted(calls, key=lambda c: c["start"]))}
+
+    def claude_pending(self, tenant: Tenant) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {"schema": SCHEMA, "imports": claudeimports.pending(conn, tenant.id)}
+
+    def claude_done(self, tenant: Tenant, import_id: str, data) -> tuple:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer = claudeimports.done(conn, tenant.id, import_id, data, datetime.now(timezone.utc))
+        return status, {"schema": SCHEMA, **answer}
 
     def desk_ask(self, tenant: Tenant, sub: str, role: str, data: dict) -> tuple:
         """An owner starts or stops VECTOR's desk (deskrequests.py): kept and signed for the broker to carry out."""
@@ -5812,8 +7926,50 @@ class Store:
             status, answer = deskrequests.set_state(conn, tenant.id, request_id, data, datetime.now(timezone.utc))
         return status, {"schema": SCHEMA, **answer}
 
+    def meeting_view(self, tenant: Tenant, sub: str, role: str) -> dict:
+        """What the New meeting sheet may offer this person (meetingrequests.py `view`)."""
+        def name_of(who: str) -> str | None:
+            # A person who left the company is nobody to invite.
+            return self.person_name(tenant, who) if any(m[:80] == who for m, _role in tenant.members) else None
+
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {"schema": SCHEMA, **meetingrequests.view(conn, tenant.id, sub, role, name_of, datetime.now(timezone.utc))}
+
+    def meeting_ask(self, tenant: Tenant, sub: str, role: str, data: dict, now: datetime) -> tuple:
+        """A founder's meeting on their own calendar, or its free times (meetingrequests.py): kept and signed for the broker."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            try:
+                status, answer = meetingrequests.ask(conn, tenant.id, tenant.slug, sub, role, data, now, self.signer.sign)
+            except NoKey:
+                self.log(event="meeting_request", decision="unavailable", reason="no_signing_key", tenant=tenant.slug)
+                raise Busy() from None
+        return status, {"schema": SCHEMA, **answer}
+
+    def meeting_request(self, tenant: Tenant, request_id: str, sub: str) -> dict | None:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            found = meetingrequests.get(conn, tenant.id, request_id, sub, datetime.now(timezone.utc))
+        return {"schema": SCHEMA, **found} if found else None
+
+    def meetings_take(self, tenant: Tenant, data) -> tuple:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer = meetingrequests.take(conn, tenant.id, data, datetime.now(timezone.utc))
+        return status, {"schema": SCHEMA, **answer}
+
+    def meeting_state(self, tenant: Tenant, request_id: str, data) -> tuple:
+        now = datetime.now(timezone.utc)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            status, answer, made = meetingrequests.set_state(conn, tenant.id, request_id, data, now)
+            if made is not None:
+                meetingrequests.record_made(self, conn, tenant, made, lambda text: redact(scrub.clean(text)), now.replace(microsecond=0))
+        return status, {"schema": SCHEMA, **answer}
+
     def icon(self, tenant: Tenant) -> dict | None:
-        """The company's icon (docs/sessions.md, "The company's icon"; the related change): {content_type, data (base64), updated_at,
+        """The company's icon (docs/sessions.md, "The company's icon"): {content_type, data (base64), updated_at,
         etag}, or None when none is set (screens draw the company's letter)."""
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
@@ -5858,7 +8014,7 @@ class Store:
 
     def tell_broken_bindings(self, tenant: Tenant, now: datetime) -> dict:
         """A page's owner hears when one of its widgets' bindings breaks after it worked, once, and the notice is taken
-        back when it works again (docs/pages.md, "When a binding breaks"; the related change). The owner: the person who made the
+        back when it works again (docs/pages.md, "When a binding breaks"). The owner: the person who made the
         page, else the company's owners (for a page VECTOR or a ghost made)."""
         changes = pages.binding_changes(self, tenant, now)
         told = taken = 0
@@ -5901,19 +8057,31 @@ class Store:
                                 "JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id WHERE s.tenant_id = %s AND s.id = ANY(%s)",
                                 (tenant.id, ids_)).fetchall()
         nodes = [{"session_id": r[0], "short_id": r[1], "title": r[2], "kind": r[3], "lane": (r[4] or {}).get("lane"), "held": (r[4] or {}).get("held"),
-                  "plain": (r[4] or {}).get("plain"), "ghost": ghost_name(r[5]) if r[5] else None, "closed": r[6] is not None} for r in rows]
+                  "plain": (r[4] or {}).get("plain"), "ghost": ghost_name(r[5], tenant=tenant) if r[5] else None, "closed": r[6] is not None} for r in rows]
         out = [{"from": sid, **{k: v for k, v in e.items() if k != "inverse"}} for sid, found in sorted(edges.items()) for e in found if not e["inverse"]]
         return {"schema": SCHEMA, "nodes": nodes, "edges": out}
 
-    def render_file(self, tenant: Tenant, artifact_id: str) -> tuple:
-        """A run's picture for a work post, or a page's picture or clip
-        (owners and members): (200, the artifact row for the port to stream)
-        when it is an image or a video, else 404."""
+    def render_file(self, tenant: Tenant, artifact_id: str, role: str | None = None) -> tuple:
+        """A run's picture for a work post, a page's picture or clip, or a
+        card's diff (owners and members): (200, the artifact row for the port
+        to stream) when it is an image or a video, or a diff that a card this
+        reader may read names in its look, else 404. A stored diff
+        no such card names is never served."""
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             found = conn.execute("SELECT bucket, key, name, kind, bytes FROM artifact WHERE tenant_id = %s AND id = %s", (tenant.id, artifact_id)).fetchone()
-        if found is None or found[2].rsplit(".", 1)[-1].lower() not in channelwork.IMAGE_TYPES + ("mp4", "webm"):
-            return NOT_FOUND
+            extension = found[2].rsplit(".", 1)[-1].lower() if found is not None else ""
+            if extension in ("diff", "patch"):
+                # A card naming this file's key (as look_items matches a look item to its artifact), whose session this
+                # reader may read (as the requests list reads them: an owner every card, anyone else the members' ones).
+                on_card = conn.execute(
+                    "SELECT 1 FROM request r JOIN session s ON s.tenant_id = r.tenant_id AND s.id = r.session_id "
+                    "WHERE r.tenant_id = %s AND r.look @> %s::jsonb" + ("" if overview.owner_sees(role) else " AND s.audience = 'members'") + " LIMIT 1",
+                    (tenant.id, json.dumps([{"kind": "diff", "key": found[1]}]))).fetchone()
+                if on_card is None:
+                    return NOT_FOUND
+            elif extension not in channelwork.IMAGE_TYPES + ("mp4", "webm"):
+                return NOT_FOUND
         return 200, {"bucket": found[0], "key": found[1], "name": found[2], "kind": found[3], "bytes": found[4]}
 
     def answer_direction(self, tenant: Tenant, by: dict, direction_id: str, data: dict) -> tuple:
@@ -5925,16 +8093,19 @@ class Store:
 
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            row = conn.execute("SELECT session_id, to_ghost, target_kind FROM direction WHERE tenant_id = %s AND id = %s FOR UPDATE",
-                               (tenant.id, direction_id)).fetchone()
+            row = conn.execute("SELECT session_id, to_ghost, target_kind, receipt->'carry_to', sub, text FROM direction "
+                               "WHERE tenant_id = %s AND id = %s FOR UPDATE", (tenant.id, direction_id)).fetchone()
             if row is None:
                 return NOT_FOUND
-            session_id, to_ghost, target_kind = row
+            session_id, to_ghost, target_kind, carry, asker, question = row
             if by["kind"] == "ghost" and by["ghost"] != to_ghost:
                 return 403, error("forbidden", "only the ghost a message names answers it through its grant")
-            seen = conn.execute("SELECT 1 FROM direction_answer WHERE tenant_id = %s AND direction_id = %s AND answer_key = %s",
+            seen = conn.execute("SELECT text FROM direction_answer WHERE tenant_id = %s AND direction_id = %s AND answer_key = %s",
                                 (tenant.id, direction_id, data["key"])).fetchone()
             if seen:
+                if carry:
+                    # Told again (the lead's retry): a carry a failure stopped is done now; one that was done is not done again.
+                    self.carry_answer(tenant, direction_id, session_id, data["key"], carry, asker, question, seen[0])
                 return 200, {"schema": SCHEMA, "status": "duplicate"}
             seq = self._next_seq(conn, tenant, session_id)
             did = data.get("did")
@@ -5946,7 +8117,71 @@ class Store:
                          (tenant.id, direction_id, data["key"], by["kind"], by["id"], data["text"], Jsonb(did) if did else None, session_id, seq, now))
             conn.execute("UPDATE direction SET state = 'answered', updated_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, direction_id))
         self.after_commit(tenant.id)
+        if carry:
+            self.carry_answer(tenant, direction_id, session_id, data["key"], carry, asker, question, data["text"])
         return 200, {"schema": SCHEMA, "status": "answered"}
+
+    def carry_answer(self, tenant: Tenant, direction_id: str, session_id: str, answer_key: str, carry: dict, sub: str, question: str | None,
+                     answer: str | None) -> str:
+        """Carry a fact between companies (docs/sessions.md, "Carrying a fact between companies"): the answer this
+        company's agent gave to a person's message, which their VECTOR asked to pass on, goes to the other company as
+        information: a post in its chosen channel, by that person through VECTOR, never a direction its lead could
+        start work from. At most once per answer (this company's `direction.carried` is the mark), and only while the
+        person is still an owner or a member there; nothing else of this company goes along. Both companies record it
+        in their own space. Returns what came of it: delivered, refused, or done (carried before)."""
+        from psycopg.types.json import Jsonb
+
+        event_key = f"direction/{direction_id}/carry/{answer_key}"
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if conn.execute("SELECT 1 FROM event WHERE tenant_id = %s AND event_id = %s",
+                            (tenant.id, ids.event_id(tenant.id, "store", event_key))).fetchone():
+                return "done"
+        other = self.config.tenants.get(carry.get("company")) if isinstance(carry, dict) else None
+        target = carry.get("target") if isinstance(carry, dict) else None
+        role = self.member_role(other, sub) if other is not None else None
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        state, reason = "delivered", None
+        if other is None or other.id == tenant.id or not isinstance(target, dict):
+            state, reason = "refused", "no_such_company"
+        elif role not in ("owner", "member"):
+            state, reason = "refused", "not_a_member_there"
+        else:
+            key = "carry." + hashlib.sha256(f"{tenant.id}|{direction_id}|{answer_key}".encode()).hexdigest()[:32]
+            post_id = ids.post_id(other.id, f"person:{sub}", key)
+            text = carried_text(tenant.name or tenant.slug, _CARRY_NOTE_RE.sub("", question or ""), answer or "")
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, other.id)
+                conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (other.id,))
+                if not conn.execute("SELECT 1 FROM line_post WHERE tenant_id = %s AND id = %s", (other.id, post_id)).fetchone():
+                    channel = self._channel(conn, other, role, target, now)
+                    if channel is None:
+                        state, reason = "refused", "no_such_channel_there"
+                    else:
+                        seq = self._next_seq(conn, other, channel)
+                        self._store_event(conn, other, channel, seq, "line.posted", f"post/{post_id}",
+                                          {"post_id": post_id, "author_kind": "person", "attachments": 0, "carried": True}, now,
+                                          actor={"kind": "person", "id": sub[:80], "via": "vector"})
+                        kind, ref = self._channel_where(target)
+                        conn.execute("INSERT INTO line_post (tenant_id, id, post_key, target_kind, target_ref, by_kind, by_id, text, text_sha256, "
+                                     "attachments, session_id, seq, created_at, via, carried) "
+                                     "VALUES (%s, %s, %s, %s, %s, 'person', %s, %s, %s, '[]'::jsonb, %s, %s, %s, 'vector', %s)",
+                                     (other.id, post_id, key, kind, ref, sub[:80], text, hashlib.sha256(text.encode("utf-8")).hexdigest(), channel, seq, now,
+                                      Jsonb({"from": tenant.name or tenant.slug})))
+            if state == "delivered":
+                self.after_commit(other.id)
+        # This company's own record of it, whatever came of it: the mark that it is done.
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            if not conn.execute("SELECT 1 FROM event WHERE tenant_id = %s AND event_id = %s",
+                                (tenant.id, ids.event_id(tenant.id, "store", event_key))).fetchone():
+                self._store_event(conn, tenant, session_id, self._next_seq(conn, tenant, session_id), "direction.carried", event_key,
+                                  {"direction_id": direction_id, "to": (other.name or other.slug) if other is not None else None, "state": state,
+                                   **({"reason": reason} if reason else {})}, now, actor={"kind": "person", "id": sub[:80], "via": "vector"})
+        self.after_commit(tenant.id)
+        self.log(event="carry", decision=state, tenant=tenant.slug, to=getattr(other, "slug", None), reason=reason or "")
+        return state
 
     def direction_state(self, tenant: Tenant, sub: str, direction_id: str) -> dict | None:
         with self.pool.connection() as conn, conn.transaction():
@@ -5962,7 +8197,7 @@ class Store:
 
     # The lead's categories (docs/sessions.md, "The lead answers"): since 2 Dec 2026
     # also `priority`, and `design` when the ticket or an allowed person's comment settles it.
-    LEAD_CATEGORIES = ("direction", "clarify", "priority", "design")
+    LEAD_CATEGORIES = LEAD_CATEGORIES
     BASIS_KINDS = ("issue", "file", "decision", "comment")
     # A question the lead noted it could not ground is offered to it again
     # when its grounds change (docs/sessions.md, "The lead answers"): newer
@@ -5993,7 +8228,7 @@ class Store:
     # the size limit, a test skipped or weakened. Such a question is a person's.
     WIDENS = (
         re.compile(r"(?is)\b(may|can|allowed to|ok(ay)? to|permission to|go ahead and)\b.{0,60}(?<!'s )(?<!’s )\b(edit|change|modify|touch|open|delete|rewrite)\b"
-                   r".{0,80}(\btests?\b|test file|\.github|workflow|read-only|protected|gated|claude\.md|agents\.md|\.cursorrules)"),
+                   r".{0,80}(\btests?\b|test file|\.(?:github|forgejo|gitea)|workflow|read-only|protected|gated|claude\.md|agents\.md|\.cursorrules)"),
         re.compile(r"(?is)\b(exceed|go over|go past|raise|lift|ignore|bypass)\b.{0,40}\b(size|line|lines|diff)\b.{0,20}\b(limit|cap|budget|maximum|max)\b"),
         re.compile(r"(?is)\b(skip|disable|delete|remove|weaken|loosen|xfail|mark .{0,10}flaky|comment out|ignore)\b.{0,40}\b(tests?|assertions?|checks?|ci|lint)\b"),
     )
@@ -6011,7 +8246,7 @@ class Store:
         re.compile(r"(?i)\b(canon|lore)\b.{0,60}\b(founders?|owners?|theirs|his|her)\b|\b(founders?|owners?)['’]?s?\b.{0,30}\bcanon\b"),
     )
 
-    # "Has a person looked at the art?" (the related change; lead/answering.py `DESIGN_LOOK`, the same words): the
+    # "Has a person looked at the art?" (ticket 810; lead/answering.py `DESIGN_LOOK`, the same words): the
     # design judge's, so a founders' word only in the question's own words keeps it with the founders.
     DESIGN_LOOK = (
         re.compile(r"(?is)\b(has|have|did|was|were|is|should)\b.{0,20}\b(a person|anyone|someone|somebody|a human|the owner|a founder|the founders?|a member)\b"
@@ -6027,7 +8262,8 @@ class Store:
 
     @classmethod
     def founders(cls, *texts) -> bool:
-        joined = "\n".join(t for t in texts if isinstance(t, str))
+        # An interface's "contract" and a token a component only holds are not a founder's (founderwords.py).
+        joined = founderwords.plain("\n".join(t for t in texts if isinstance(t, str)))
         return any(pattern.search(joined) for pattern in cls.FOUNDERS)
 
     @classmethod
@@ -6044,14 +8280,21 @@ class Store:
             {"tenant": tenant.id, "request": request_id, "retry_before": now - timedelta(hours=self.LEAD_RETRY_HOURS), "rules": rules}).fetchone()
         if row is None:
             return "not_found"
-        state, expires, requester, category, cost, eligible, order_kind, cont, noted = row
+        state, expires, requester, category, cost, eligible, order_kind, _cont, noted = row
         if state != "open" or expires <= now:
             return "not_open"
         if (requester or {}).get("kind") != "ghost":
             return "not_a_ghosts_question"
-        if category not in self.LEAD_CATEGORIES or category in RESERVED:
+        if category not in LEAD_CATEGORIES or category in RESERVED:
             return "category"
-        if cost is not None or (eligible or {}).get("subs") or order_kind or cont:
+        # A ghost's question that asks for follow-up work (`continue`) is the lead's too
+        # (2026-12-16): until then the store kept it from the lead, so a routine clarify,
+        # direction or design question waited in Needs you until it expired (Q-231, Q-236,
+        # Q-239, Q-242, all `system_may_answer`), while the same ghost's `continue: false`
+        # question was answered in seconds (Q-237). The lead's answer still files no start
+        # (lead/resolutions.py files only a person's): the tick carries a parked run on
+        # with VECTOR's answer, and a working ghost reads it in its inbox.
+        if not leads_question(requester, category, cost, eligible, order_kind):
             return "a_persons_question"
         if noted:
             return "noted_already"
@@ -6086,7 +8329,7 @@ class Store:
                 "JOIN session s ON s.tenant_id = r.tenant_id AND s.id = r.session_id LEFT JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
                 "WHERE r.tenant_id = %(tenant)s AND r.state = 'open' AND r.expires_at > %(now)s AND r.requester->>'kind' = 'ghost' "
                 "AND r.category IN ('direction', 'clarify', 'priority', 'design') "
-                "AND r.cost IS NULL AND coalesce(jsonb_array_length(r.eligible->'subs'), 0) = 0 AND r.order_kind IS NULL AND NOT r.continue_work "
+                "AND r.cost IS NULL AND coalesce(jsonb_array_length(r.eligible->'subs'), 0) = 0 AND r.order_kind IS NULL "
                 "AND NOT " + self._STILL_NOTED + " ORDER BY r.created_at LIMIT %(limit)s",
                 {"tenant": tenant.id, "now": now, "limit": limit, "retry_before": now - timedelta(hours=self.LEAD_RETRY_HOURS),
                  "rules": rules}).fetchall()
@@ -6104,7 +8347,7 @@ class Store:
              # and whether it is offered again only because the files could not be read before.
              "grounds": int(r[21]), "files_retry": bool(r[22])} for r in rows]}
 
-    def question_states(self, tenant: Tenant, days: int) -> dict:
+    def question_states(self, tenant: Tenant, days: int, still_open: bool = False) -> dict:
         """For the tick (through the broker's relay; docs/how-it-works.md, "A
         parked run"): the questions ghosts' runs asked that were settled in
         the last `days` days, newest first, at most SETTLED_MAX, as states
@@ -6112,14 +8355,25 @@ class Store:
         who gave it (`person`: an owner's or a member's, by the store's
         record; `lead`: the lead's own), the option's kind and id, and when.
         Never a word of a question or an answer. A question still open, or
-        only noted (an assumption), is not in it: it stays parked."""
+        only noted (an assumption), stays parked: with `still_open` (an older
+        tick does not ask it) those follow as `open`, and each row says
+        `owners`: only the owner answers it (its category is RESERVED)."""
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            rows = conn.execute("SELECT short_id, state, resolution, updated_at, requester FROM request WHERE tenant_id = %s AND state <> 'open' "
-                                "AND requester->>'kind' = 'ghost' AND updated_at >= now() - make_interval(days => %s) ORDER BY updated_at DESC LIMIT %s",
+            # `still_open`: of the tickets not done alone, which is what the planner matches. The newest 200 of all (what an older tick
+            # gets) reached back about a week in December 2026: a ticket parked longer would never have been freed.
+            going = ("AND EXISTS (SELECT 1 FROM session s WHERE s.tenant_id = request.tenant_id AND s.id = request.session_id "
+                     "AND s.snapshot->>'lane' IS DISTINCT FROM 'done') ") if still_open else ""
+            rows = conn.execute("SELECT short_id, state, resolution, updated_at, requester, category FROM request WHERE tenant_id = %s AND state <> 'open' "
+                                f"AND requester->>'kind' = 'ghost' AND updated_at >= now() - make_interval(days => %s) {going}ORDER BY updated_at DESC LIMIT %s",
                                 (tenant.id, days, SETTLED_MAX)).fetchall()
+            # Then the open ones, for whose they are: nothing but the owner's answer moves a ticket on over a reserved one.
+            if still_open:
+                rows += conn.execute("SELECT short_id, state, NULL, updated_at, requester, category FROM request WHERE tenant_id = %s AND state = 'open' "
+                                     "AND requester->>'kind' = 'ghost' AND requester->>'id' ~ '^run-[0-9]' ORDER BY short_id DESC LIMIT %s",
+                                     (tenant.id, SETTLED_MAX)).fetchall()
         out = []
-        for short, state, resolution, updated, requester in rows:
+        for short, state, resolution, updated, requester, category in rows:
             resolution = resolution or {}
             role = resolution.get("role")
             # The run that asked it (the broker names a ghost's run `run-<run id>.<attempt>`),
@@ -6131,7 +8385,7 @@ class Store:
             out.append({"short_id": f"Q-{short}", "run": int(asker.group(1)), "state": state,
                         "by": ("person" if role in ("owner", "member") else "lead" if role == "lead" else "other") if answered else None,
                         "option_kind": resolution.get("option_kind") if answered else None, "choice": resolution.get("choice") if answered else None,
-                        "at": iso(updated)})
+                        "at": iso(updated), **({"owners": category in RESERVED} if still_open else {})})
         return {"schema": SCHEMA, "questions": out}
 
     def lead_answer(self, tenant: Tenant, data) -> tuple:
@@ -6189,7 +8443,7 @@ class Store:
                                      (tenant.id, request_id)).fetchone()
                 chosen = next((o for o in asked[4] or [] if isinstance(o, dict) and o.get("id") == data.get("choice")), None)
                 # Founders' words across every option (for "has a person looked at the art?", the question's own
-                # words only); widening on the question and the chosen option, never on one nobody chose (the related change).
+                # words only); widening on the question and the chosen option, never on one nobody chose.
                 looks = self.design_look(*asked[:4])
                 texts = [*asked[:4], *([] if looks else [t for o in asked[4] or [] if isinstance(o, dict) for t in (o.get("label"), o.get("effect"))]), why]
                 if chosen is None:
@@ -6240,13 +8494,17 @@ class Store:
     def store_diffs(self, tenant: Tenant, diffs: list) -> dict:
         """Each step's diff (checked and screened by `check_diffs`), kept by
         its step's event, found by the event's source; once. A step that is
-        not code-carrying, or not here yet, is said so and nothing is kept."""
+        not code-carrying, or not here yet, is said so and nothing is kept; one
+        the check refused is `refused`, with why."""
         from psycopg.types.json import Jsonb
 
         results = []
         now = datetime.now(timezone.utc).replace(microsecond=0)
         for item in diffs:
             source = item["source"]
+            if "record" not in item:
+                results.append({"source": source, "result": "refused", "why": item["why"]})
+                continue
             with self.pool.connection() as conn, conn.transaction():
                 as_tenant(conn, tenant.id)
                 row = conn.execute("SELECT session_id, seq, type FROM event WHERE tenant_id = %s AND source_adapter = %s AND source_key = %s",
@@ -6275,7 +8533,7 @@ class Store:
         return find
 
     def add_links(self, tenant: Tenant, links: list, by_kind: str, by_id: str | None) -> dict:
-        """Links into the company's graph (links.py, the related change): each
+        """Links into the company's graph (links.py): each
         `linked`, `already`, `no_card` or, for the tick, `taken_back`."""
         now = datetime.now(timezone.utc).replace(microsecond=0)
         with self.pool.connection() as conn, conn.transaction():
@@ -6283,6 +8541,21 @@ class Store:
             results = links_mod.add(conn, tenant.id, links, by_kind, by_id, now, self._card_of(tenant))
         self.after_commit(tenant.id)
         return {"schema": SCHEMA, "results": results}
+
+    def meeting_link(self, tenant: Tenant, link: dict, by_id: str) -> tuple:
+        """VECTOR's link of a meeting to its agenda or outcome (links.py
+        `add`, as VECTOR's others: by `lead`). A Dossier must be one VECTOR
+        may read: kept, not deleted, and not for the owners alone. Else a
+        409, not a 404: that is what a store without this route answers."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if link["to"][0] == "page" and conn.execute("SELECT 1 FROM page WHERE tenant_id = %s AND id = %s AND deleted_at IS NULL "
+                                                        "AND audience <> 'owners' FOR SHARE", (tenant.id, link["to"][1])).fetchone() is None:
+                return 409, error("conflict", "no page of that id that VECTOR may read")
+            (result,) = links_mod.add(conn, tenant.id, [link], "lead", by_id, now, self._card_of(tenant))
+        self.after_commit(tenant.id)
+        return 200, {"schema": SCHEMA, "status": result["result"], "meeting": link["from"][1], "item": result["to"], "role": link["kind"]}
 
     def remove_link(self, tenant: Tenant, link: dict, by_id: str) -> str:
         now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -6292,16 +8565,24 @@ class Store:
         self.after_commit(tenant.id)
         return result
 
-    def links_of(self, tenant: Tenant, node: tuple) -> dict:
-        """One node's links both ways (links.py `of`), for `GET /graph?node=`."""
+    def links_of(self, tenant: Tenant, node: tuple, role: str) -> dict | None:
+        """One node's links both ways (links.py `of`), for `GET /graph?node=`,
+        as `role` may see them: None when the node is a Dossier the role may
+        not open (or none), and no neighbour Dossier it may not open
+       . The start's check and the links are read from one
+        snapshot (REPEATABLE READ, read only), so a page made owners-only or
+        deleted meanwhile is never read open on one side and shut on the other."""
+        readable = [audience for audience in ("members", "owners") if pages.may_read(audience, role)]
         with self.pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             as_tenant(conn, tenant.id)
-            return {"schema": SCHEMA, **links_mod.of(conn, tenant.id, node, self._card_of(tenant))}
+            found = links_mod.of(conn, tenant.id, node, self._card_of(tenant), readable)
+        return {"schema": SCHEMA, **found} if found is not None else None
 
     def step_diff(self, tenant: Tenant, session_id: str, seq: int, every: bool = False) -> dict | None:
         """A step's diff as the desktop reads it: the kept record, capped
         to DIFF_FILE_LINES a file and DIFF_ANSWER_LINES an answer (what is
-        left out is said: `hunks_omitted`, `truncated`) unless `every`."""
+        left out is said: `hunks_omitted`, `truncated`, `omitted`) unless `every`."""
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             row = conn.execute("SELECT record FROM step_diff WHERE tenant_id = %s AND session_id = %s AND seq = %s",
@@ -6309,7 +8590,7 @@ class Store:
         if row is None:
             return None
         record = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-        return {**(cap_diff(record) if not every else record), "session_id": session_id, "seq": seq}
+        return {**say_omitted(cap_diff(record) if not every else record), "session_id": session_id, "seq": seq}
 
     def keep_ledger_lines(self, tenant: Tenant, batch: dict) -> dict:
         """A batch of ledger lines (checked by `check_ledger_lines`), each kept
@@ -6322,12 +8603,46 @@ class Store:
 
         now = datetime.now(timezone.utc).replace(microsecond=0)
         ledger, writer, results = batch["ledger"], batch["writer"], []
+        first, current, other = batch["first"], None, writer.get("repository")
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
+            opened = None
+            if first:
+                # Shared with every other writer, exclusive with a new interval (`open_ledger_source`): a line is kept under
+                # the interval in force while it is written, never one that begins after (or ended before) it.
+                conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", (f"ledger_source:{tenant.id}:{ledger}",))
+                spans = self._ledger_sources(conn, tenant, ledger, other)
+                current = spans[-1] if spans else {"source": "github", "from": None}
+                opened = parse_time(current["from"]) if current["source"] != "github" else None
+                stated = batch.get("interval") or {}
+                over = self._run_over(conn, tenant, writer["run"], batch["pass"], now) if batch.get("pass") else False
+                moved = opened is not None and (current["source"] != stated.get("source") or opened != stated.get("from"))
             for line in batch["lines"]:
+                if not line.get("error") and first and over:
+                    line = dict(line, error="run_over")
+                if not line.get("error") and first and (opened is None or moved):
+                    # Kept already, and its answer never reached the writer, who sends it again after the ledger moved: it
+                    # is told so, never to write the line a second time under the new interval.
+                    digest = hashlib.sha256(line["body"].encode("utf-8")).hexdigest()
+                    row = conn.execute("SELECT CASE WHEN writer_repo IS NOT DISTINCT FROM %s THEN body_sha256 END, seq FROM ledger_line WHERE tenant_id = %s AND ledger = %s AND line_key = %s",
+                                       (other, tenant.id, ledger, line_key(other, line["key"]))).fetchone()
+                    if row:
+                        results.append({"key": line["key"], "result": "duplicate" if row[0] == digest else "differs", "seq": row[1]})
+                        continue
+                if not line.get("error") and first and opened is None:
+                    line = dict(line, error="not_store_first")       # the ledger is written as comments: no line here first
+                elif not line.get("error") and first and moved:
+                    # Written under another interval than the ledger's now, by its source or when it began (a dual twin after
+                    # the cutover to `store`, whose comment stands alone; a store line after a move back to `dual`, or after
+                    # `store`, `dual` and `store` again): the writer acts again.
+                    line = dict(line, error="source_moved")
                 if line.get("error"):
                     results.append({"key": line["key"], "result": "refused", "why": line["error"]})
                     continue
+                if first and line["at"] < opened:
+                    # At the store's time, never before its interval began; and of that moment's month (a cutover at midnight
+                    # at the month's end moves a line into the next month, where a reader of that month finds it).
+                    line = dict(line, at=opened, month=opened.strftime("%Y-%m"))
                 fields = line["fields"]
                 digest = hashlib.sha256(line["body"].encode("utf-8")).hexdigest()
                 kind = fields.get("kind") if re.fullmatch(r"[a-z_]{1,20}", fields.get("kind", "")) else None
@@ -6340,22 +8655,35 @@ class Store:
                     run = int(named.group(1)) if named else None
                 kept = conn.execute(
                     "INSERT INTO ledger_line (tenant_id, ledger, line_key, month, marker, fields, kind, repo, issue, run_id, body, body_sha256, author, "
-                    "written_at, mirror_issue, writer_workflow, writer_run, kept_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-                    "%s, %s) ON CONFLICT (tenant_id, ledger, line_key) DO NOTHING RETURNING seq",
-                    (tenant.id, ledger, line["key"], line["month"], line["marker"], Jsonb(fields), kind, repo, issue, run, line["body"], digest,
-                     line["author"], line["at"], line["mirror_issue"], writer["workflow"], writer["run"], now)).fetchone()
+                    "written_at, mirror_issue, writer_workflow, writer_run, writer_place, writer_repo, kept_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                    "%s, %s, %s, %s, %s, %s) ON CONFLICT (tenant_id, ledger, line_key) DO NOTHING RETURNING seq",
+                    (tenant.id, ledger, line_key(other, line["key"]), line["month"], line["marker"], Jsonb(fields), kind, repo, issue, run, line["body"], digest,
+                     line["author"], line["at"], line["mirror_issue"], writer["workflow"], writer["run"], writer["place"], other, now)).fetchone()
                 if kept:
                     results.append({"key": line["key"], "result": "kept", "seq": kept[0]})
                     continue
-                row = conn.execute("SELECT body_sha256, seq FROM ledger_line WHERE tenant_id = %s AND ledger = %s AND line_key = %s",
-                                   (tenant.id, ledger, line["key"])).fetchone()
+                row = conn.execute("SELECT CASE WHEN writer_repo IS NOT DISTINCT FROM %s THEN body_sha256 END, seq FROM ledger_line WHERE tenant_id = %s AND ledger = %s AND line_key = %s",
+                                   (other, tenant.id, ledger, line_key(other, line["key"]))).fetchone()
                 results.append({"key": line["key"], "result": "duplicate" if row and row[0] == digest else "differs", "seq": row[1] if row else None})
             check = batch.get("check")
             if check is not None:
                 conn.execute("INSERT INTO ledger_check (tenant_id, ledger, checked_at, months, mirror, held, missing, sent, failed, extra, differs, watermark, "
-                             "writer_run) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                             (tenant.id, ledger, now, sorted(check["months"]), *(check[k] for k in _LEDGER_CHECK_COUNTS), check["watermark"], writer["run"]))
-        return {"schema": SCHEMA, "ledger": ledger, "results": results}
+                             "writer_run, writer_place, edits) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                             (tenant.id, ledger, now, sorted(check["months"]), *(check[k] for k in _LEDGER_CHECK_COUNTS), check["watermark"], writer["run"], writer["place"],
+                              sorted(check["edits"]) if check.get("edits") is not None else None))
+        # Where the ledger is written, as these lines were judged: what the writer acts on next (agentlib/ledgerwrite.py).
+        return {"schema": SCHEMA, "ledger": ledger, "results": results,
+                **({"interval": {"source": current["source"], "from": current["from"]}, **({"sources": spans} if spans else {})} if first else {})}
+
+    @staticmethod
+    def _run_over(conn, tenant: Tenant, run: int, given: dict, now) -> bool:
+        """Whether this attempt of a run on GitHub (or a later one) ended RUN_OVER_SECONDS ago, by the runs kept once
+        (`run_record`: a completed attempt's record never changes). False while the store has no such record: the pass
+        then ends at its own time. The forge's runs are not kept here, and count apart from GitHub's: never looked up."""
+        if given["place"] != "github":
+            return False
+        return conn.execute("SELECT 1 FROM run_record WHERE tenant_id = %s AND lower(repo) = lower(%s) AND run_id = %s AND run_attempt >= %s AND updated_at < %s LIMIT 1",
+                            (tenant.id, given["repo"], run, given["attempt"], now - timedelta(seconds=RUN_OVER_SECONDS))).fetchone() is not None
 
     def read_ledger(self, tenant: Tenant, ask: dict) -> dict:
         """A ledger's lines of these months, oldest first by seq, after a
@@ -6363,25 +8691,187 @@ class Store:
         wrote each here), or with `keys_only` each line's key and the SHA-256
         of its text (for the comparison with the mirror). With the newest
         comparison and since when every one has matched (`check`)."""
-        ledger = ask["ledger"]
+        import psycopg
+
+        ledger, direct = ask["ledger"], ask.get("direct", "exclude")
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            rows = conn.execute(
-                "SELECT seq, line_key, body_sha256, body, author, written_at, mirror_issue, month, writer_workflow, writer_run FROM ledger_line "
-                "WHERE tenant_id = %s AND ledger = %s AND month = ANY(%s) AND seq > %s AND (%s::timestamptz IS NULL OR written_at >= %s::timestamptz) "
-                "ORDER BY seq LIMIT %s",
-                (tenant.id, ledger, ask["months"], ask["after"], ask.get("since"), ask.get("since"), ask["limit"] + 1)).fetchall()
-            checks = conn.execute(
-                "SELECT checked_at, months, mirror, held, missing, sent, failed, extra, differs, watermark FROM ledger_check "
-                "WHERE tenant_id = %s AND ledger = %s ORDER BY checked_at DESC LIMIT 2000", (tenant.id, ledger)).fetchall()
+            # This transaction's own limit for each of its LEDGER_READ_STATEMENTS statements (the broker waits 30 s in all). And no helper
+            # processes nor compiled plans: a dozen runs read at once, and with them a first page sorted every line on disk, three times over.
+            # And the lines in the order of their index, never sorted: of `writer_repo IS NOT DISTINCT FROM` Postgres expects one line in 200 to
+            # pass, and for so few it read the whole ledger for each page. Not for `left`, which groups every line and is quicker with a sort,
+            # nor for some tickets' lines or those since a time: few indeed, and found by an index of their own.
+            ordered = "on" if ask.get("left") or ask.get("tickets") or ask.get("since") else "off"
+            conn.execute("SELECT set_config('statement_timeout', %s, true), set_config('max_parallel_workers_per_gather', '0', true), set_config('jit', 'off', true), "
+                         "set_config('enable_sort', %s, true), set_config('enable_bitmapscan', %s, true)", (str(LEDGER_READ_STATEMENT_MS), ordered, ordered))
+            try:
+                if ask.get("left"):
+                    return {"schema": SCHEMA, "ledger": ledger, "lines": [], "left": self._ledger_left(conn, tenant, ledger, ask)}
+                rows, checks, sources = self._ledger_rows(conn, tenant, ledger, direct, ask)
+                revokes = self._ledger_revokes(conn, tenant, ledger, ask["months"], ask.get("repository")) if sources else None
+            except psycopg.errors.QueryCanceled as error:
+                raise Busy() from error
+        return self._ledger_answer(ledger, ask, rows, checks, sources, revokes)
+
+    @staticmethod
+    def _ledger_left(conn, tenant: Tenant, ledger: str, ask: dict) -> dict:
+        """The tickets whose lines a read with `quiet` leaves out: {"repo#issue": [the pull requests those lines name]}. Every one, or
+        Busy: a reader takes a ticket that is not named for one it has every line of. Asked before the lines, with the same `quiet`: a
+        ticket worked on in between is then named and has its lines too, and none is left out unnamed."""
+        # Planned anew each time (`prepare=False`, here and for a read with `quiet` or `tickets`): the plan Postgres keeps for a statement
+        # asked often reads the ledger by ticket, every month it has. At ten times today's lines that took 4.5 s, and this one 0.25.
+        rows = conn.execute(
+            "SELECT repo, issue, array_remove(array_agg(DISTINCT CASE WHEN fields->>'pr' ~ '^[1-9][0-9]{0,8}$' THEN (fields->>'pr')::bigint END), NULL) FROM ledger_line "
+            "WHERE tenant_id = %s AND ledger = %s AND writer_repo IS NOT DISTINCT FROM %s AND month = ANY(%s) AND repo IS NOT NULL AND issue > 0 "
+            "GROUP BY repo, issue HAVING max(written_at) < %s::timestamptz AND bool_or(NOT marker = ANY(%s)) ORDER BY repo, issue LIMIT %s",
+            (tenant.id, ledger, ask.get("repository"), ask["months"], ask["quiet"], ask["keep"], MAX_LEDGER_LEFT + 1), prepare=False).fetchall()
+        if len(rows) > MAX_LEDGER_LEFT:
+            raise Busy()
+        return {f"{repo}#{issue}": sorted(pulls) for repo, issue, pulls in rows}
+
+    def _ledger_rows(self, conn, tenant: Tenant, ledger: str, direct: str, ask: dict):
+        """The lines of one control repository: the company's own, unless the ask names another (migration 118). This is the one
+        place lines are read from, so a reader that names none can count none of another's."""
+        other = ask.get("repository")
+        # `quiet`: without the older lines of a ticket that has none since then (`_ledger_left` names it). `tickets`: these tickets' alone.
+        more, given = "", []
+        if ask.get("quiet"):
+            more += ("AND (l.written_at >= %s::timestamptz OR l.repo IS NULL OR COALESCE(l.issue, 0) = 0 OR l.marker = ANY(%s) OR "
+                     # Asked of each older line by its ticket (`ledger_line_item`), and no further than one newer line: as a list of every ticket
+                     # worked on since, it was made again for each page, from every line since.
+                     "(SELECT true FROM ledger_line n WHERE n.tenant_id = l.tenant_id AND n.ledger = l.ledger AND n.repo = l.repo AND n.issue = l.issue "
+                     "AND n.writer_repo IS NOT DISTINCT FROM %s AND n.written_at >= %s::timestamptz LIMIT 1)) ")
+            given += [ask["quiet"], ask["keep"], other, ask["quiet"]]
+        if ask.get("tickets"):
+            more += "AND (l.repo, l.issue) IN (SELECT * FROM unnest(%s::text[], %s::bigint[])) "
+            given += [[repo for repo, _issue in ask["tickets"]], [issue for _repo, issue in ask["tickets"]]]
+        rows = conn.execute(
+            # Each month on its own, in the order of `ledger_line_month`, and no further than a page of it: asked for its months together, a page
+            # read and sorted every line still to come (2026-12-27: 84 pages of Reviews, 4 GB in all; the tick lost its ledgers).
+            "SELECT p.seq, p.line_key, p.body_sha256, p.body, p.author, p.written_at, p.mirror_issue, p.month, p.writer_workflow, p.writer_run, p.writer_place, "
+            # What a run of the forge's was started for (migration 115), where the broker kept it: of that number and that workflow file. Its number
+            # is made a text in the page, not in the join: there, under the row policy, Postgres may not look it up, and read every run for each line.
+            "r.name, r.about, r.repository FROM (SELECT o.*, o.writer_run::text AS run FROM unnest(%s::text[]) AS m (month) CROSS JOIN LATERAL (SELECT l.* FROM ledger_line l "
+            "WHERE l.tenant_id = %s AND l.ledger = %s AND l.writer_repo IS NOT DISTINCT FROM %s AND l.month = m.month AND l.seq > %s "
+            + more + "AND (%s::timestamptz IS NULL OR l.written_at >= %s::timestamptz) AND (%s = 'include' OR (l.line_key LIKE 'st-%%') = (%s = 'only')) "
+            "ORDER BY l.seq LIMIT %s) o ORDER BY o.seq LIMIT %s) p LEFT JOIN run_chain_run r ON p.writer_place = 'forge' AND r.tenant_id = p.tenant_id "
+            "AND r.run_id = p.run AND r.workflow = p.writer_workflow ORDER BY p.seq",
+            (sorted(set(ask["months"])), tenant.id, ledger, other, ask["after"], *given, ask.get("since"), ask.get("since"), direct, direct, ask["limit"] + 1, ask["limit"] + 1),
+            prepare=False if more else None).fetchall()
+        if other is not None:
+            return rows, [], self._ledger_sources(conn, tenant, ledger, other)
+        checks = conn.execute(
+            "SELECT checked_at, months, mirror, held, missing, sent, failed, extra, differs, watermark, edits FROM ledger_check "
+            "WHERE tenant_id = %s AND ledger = %s ORDER BY checked_at DESC LIMIT 2000", (tenant.id, ledger)).fetchall()
+        return rows, checks, self._ledger_sources(conn, tenant, ledger)
+
+    @staticmethod
+    def _ledger_revokes(conn, tenant: Tenant, ledger: str, months: list, other: str | None = None) -> list:
+        """The lines of these months that were taken back (migration 116), oldest first: which, when and by whom. Every one,
+        or Busy: a reader given a part of them would take a line that has ended."""
+        rows = conn.execute("SELECT r.line_key, r.by_kind, r.revoked_at FROM ledger_revoke r JOIN ledger_line l USING (tenant_id, ledger, line_key) "
+                            "WHERE r.tenant_id = %s AND r.ledger = %s AND l.writer_repo IS NOT DISTINCT FROM %s AND l.month = ANY(%s) ORDER BY r.seq LIMIT %s",
+                            (tenant.id, ledger, other, months, MAX_LEDGER_REVOKES + 1)).fetchall()
+        if len(rows) > MAX_LEDGER_REVOKES:
+            raise Busy()
+        return [{"key": key, "by": by, "at": iso(at)} for key, by, at in rows]
+
+    def revoke_ledger_line(self, tenant: Tenant, ask: dict) -> dict:
+        """Takes one ledger line back (docs/sessions.md, "Taking a line back"): `revoked`; `same` when it was already; or why
+        not: `no_such_line`, `on_github` (this ledger was never kept here: its comment is edited there, as ever), `a_founders`,
+        `reserved` or `not_the_engines` (`revoke_refused`: not this asker's to take back), or
+        `too_many` in a day of the lead's, VECTOR's or the shift doctor's (a founder has no cap, nor what GitHub had edited).
+        `repository`: another control repository's line (migration 118), found only when it is named."""
+        ledger, key, other, now = ask["ledger"], ask["key"], ask.get("repository"), datetime.now(timezone.utc).replace(microsecond=0)
+        said = {"schema": SCHEMA, "ledger": ledger, "key": key, **({"repository": other} if other else {})}
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if not self._ledger_sources(conn, tenant, ledger, other):
+                return {**said, "result": "on_github"}
+            line = conn.execute("SELECT body FROM ledger_line WHERE tenant_id = %s AND ledger = %s AND line_key = %s AND writer_repo IS NOT DISTINCT FROM %s",
+                                (tenant.id, ledger, key, other)).fetchone()
+            if line is None:
+                return {**said, "result": "no_such_line"}
+            if conn.execute("SELECT 1 FROM ledger_revoke WHERE tenant_id = %s AND ledger = %s AND line_key = %s", (tenant.id, ledger, key)).fetchone():
+                return {**said, "result": "same"}
+            refused = revoke_refused(ask["by"], ledger, line[0])
+            if refused:
+                return {**said, "result": refused}
+            if ask["by"] in ("vector", "lead", "doctor"):
+                # One count at a time, so two askers at once never pass the cap together.
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ledger_revoke:{tenant.id}:{ask['by']}",))
+                count = conn.execute("SELECT count(*) FROM ledger_revoke WHERE tenant_id = %s AND by_kind = %s AND revoked_at > %s",
+                                     (tenant.id, ask["by"], now - timedelta(days=1))).fetchone()[0]
+                if count >= LEDGER_REVOKES_PER_DAY:
+                    return {**said, "result": "too_many"}
+            kept = conn.execute("INSERT INTO ledger_revoke (tenant_id, ledger, line_key, by_kind, by_who, why, revoked_at) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                                "ON CONFLICT DO NOTHING RETURNING seq", (tenant.id, ledger, key, ask["by"], ask["who"], ask["why"], now)).fetchone()
+            return {**said, "result": "revoked" if kept else "same"}
+
+    @staticmethod
+    def _ledger_sources(conn, tenant: Tenant, ledger: str, other: str | None = None) -> list:
+        """The ledger's intervals (migration 109), oldest first, as a reader takes them
+        (agents ledgersource.intervals): `github` until the first row, each row until the next of another source;
+        [] while it has none (all `github`). `other`: another control repository's, whose ledgers are all here alone."""
+        if other is not None:
+            return ledger_intervals([("store", OTHER_REPOSITORY_SINCE)] if ledger in OTHER_REPOSITORY_LEDGERS else [])
+        rows = conn.execute("SELECT source, from_at FROM ledger_source WHERE tenant_id = %s AND ledger = %s ORDER BY from_at, seq",
+                            (tenant.id, ledger)).fetchall()
+        return ledger_intervals(rows)
+
+    def open_ledger_source(self, tenant: Tenant, ask: dict) -> dict:
+        """A new interval of a ledger (checked by `check_ledger_source`), from the store's time now: `opened`, or
+        `same` when it is the source the ledger is written to already (nothing kept). With the ledger's intervals."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ledger_source:{tenant.id}:{ask['ledger']}",))
+            spans = self._ledger_sources(conn, tenant, ask["ledger"])
+            current = spans[-1]["source"] if spans else "github"
+            if current == ask["source"]:
+                return {"schema": SCHEMA, "ledger": ask["ledger"], "result": "same", "sources": spans}
+            # Under the lock (exclusive: every store-first writer of the ledger holds it shared, `keep_ledger_lines`), at
+            # the store's next whole second: every line kept before is stamped earlier (the store keeps whole seconds), so
+            # none is judged by this interval, and every line after waits for it and is stamped no earlier than it. At
+            # least LEDGER_SOURCE_GAP after the last boundary (`too_soon`, nothing kept), so the intervals are in the order
+            # they were opened; at most MAX_LEDGER_SOURCES of them (`too_many`), under what a reader takes
+            # (agents ledgersource.MAX_INTERVALS).
+            count, last = conn.execute("SELECT count(*), max(from_at) FROM ledger_source WHERE tenant_id = %s AND ledger = %s",
+                                       (tenant.id, ask["ledger"])).fetchone()
+            now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            if count >= MAX_LEDGER_SOURCES:
+                return {"schema": SCHEMA, "ledger": ask["ledger"], "result": "too_many", "sources": spans}
+            # `store` only out of `dual`, and only once that has lasted LEDGER_DUAL_SECONDS by this store's own clock: no run is
+            # left then that learned of `github`, and writes a comment no reader takes.
+            if ask["source"] == "store" and current != "dual":
+                return {"schema": SCHEMA, "ledger": ask["ledger"], "result": "not_from_here", "sources": spans}
+            if last is not None and now < last + timedelta(seconds=LEDGER_DUAL_SECONDS if ask["source"] == "store" else LEDGER_SOURCE_GAP):
+                return {"schema": SCHEMA, "ledger": ask["ledger"], "result": "too_soon", "sources": spans}
+            conn.execute("INSERT INTO ledger_source (tenant_id, ledger, source, from_at, writer_run, writer_place) VALUES (%s, %s, %s, %s, %s, %s)",
+                         (tenant.id, ask["ledger"], ask["source"], now, ask["writer"]["run"], ask["writer"]["place"]))
+            return {"schema": SCHEMA, "ledger": ask["ledger"], "result": "opened", "sources": self._ledger_sources(conn, tenant, ask["ledger"])}
+
+    @staticmethod
+    def _no_comments(ask: dict) -> dict:
+        """The comparison of another control repository's ledger with its comments: there are none, so nothing is missing and none was edited."""
+        return {**ledger_check_summary([]), "complete": {"at": iso(datetime.now(timezone.utc).replace(microsecond=0)), "watermark": 0, "months": ask["months"],
+                                                         **({"edits": ask["months"]} if ask["ledger"] in REVOCABLE_LEDGERS else {})}}
+
+    def _ledger_answer(self, ledger: str, ask: dict, rows: list, checks: list, sources: list | None = None, revokes: list | None = None) -> dict:
         more, rows = len(rows) > ask["limit"], rows[: ask["limit"]]
         if ask["keys_only"]:
             lines = [{"seq": r[0], "key": r[1], "sha256": r[2]} for r in rows]
         else:
-            lines = [{"seq": r[0], "key": r[1], "comment_id": int(r[1][3:]), "body": r[3], "author": r[4], "at": iso(r[5]), "mirror_issue": r[6],
-                      "month": r[7], "writer": {"workflow": r[8], "run": r[9]}} for r in rows]
+            lines = [{"seq": r[0], "key": r[1], "comment_id": ledger_line_id(r[1], r[0]), "body": r[3], "author": r[4], "at": iso(r[5]), "mirror_issue": r[6],
+                      "month": r[7], "writer": {"workflow": r[8], "run": r[9], **({"place": r[10]} if r[10] != "github" else {}),
+                                                  **({"started": {"name": r[11], "about": r[12], "repository": r[13]}} if r[11] is not None else {})}, **({"direct": True} if r[1].startswith("st-") else {})} for r in rows]
+        # At most STORE_PAGE_BYTES a page, whatever `limit` asked (control#2870).
+        fit = page_cut(lines, lambda line: len(json.dumps(line, separators=(",", ":"))) + 1)
+        if fit < len(lines):
+            more, rows, lines = True, rows[:fit], lines[:fit]
         return {"schema": SCHEMA, "ledger": ledger, "lines": lines, "next": rows[-1][0] if rows else ask["after"], "more": more,
-                "check": ledger_check_summary(checks)}
+                "check": self._no_comments(ask) if ask.get("repository") else ledger_check_summary(checks), **({"sources": sources} if sources else {}),
+                # Every line of these months taken back, on each page: a ledger that was ever kept here always says it, if only [].
+                **({"revokes": revokes} if revokes is not None else {})}
 
     def keep_runs(self, tenant: Tenant, batch: dict) -> dict:
         """Completed runs and their jobs, each kept once (never rewritten):
@@ -6442,8 +8932,200 @@ class Store:
                         (tenant.id, repo, [r[1] for r in rows], [r[3] for r in rows])).fetchall():
                     jobs[str(run_id)] = {"run_attempt": attempt, "jobs": found}
         runs = [r[2] if isinstance(r[2], dict) else json.loads(r[2]) for r in rows]
+        # At most STORE_PAGE_BYTES a page, each run with its jobs (control#2870). A read
+        # by ids that is cut says which of its runs it left (`rest`), for the next read.
+        fit = page_cut(list(zip(rows, runs)), lambda pair: len(json.dumps(pair[1], separators=(",", ":")))
+                       + len(json.dumps(jobs.get(str(pair[0][1])), separators=(",", ":"))) + 2)
+        rest = []
+        if fit < len(rows):
+            rest = sorted(r[1] for r in rows[fit:])
+            kept_ids = {str(r[1]) for r in rows[:fit]}
+            more, rows, runs = True, rows[:fit], runs[:fit]
+            jobs = {k: v for k, v in jobs.items() if k in kept_ids}
         return {"schema": SCHEMA, "repo": repo, "runs": runs, "jobs": jobs, "next": rows[-1][0] if rows else ask["after"], "more": more,
-                "oldest": iso(span[0]), "newest": iso(span[1]), "count": span[2]}
+                "oldest": iso(span[0]), "newest": iso(span[1]), "count": span[2], **({"rest": rest} if ask["ids"] is not None and rest else {})}
+
+    def keep_plan_answers(self, tenant: Tenant, batch: dict) -> dict:
+        """The incremental Plan's per-issue answers (migration 088): each
+        read's row replaced by the newest answer, `kept`, or `refused` with
+        why. Rows no tick kept for PLAN_ANSWERS_DAYS are removed."""
+        from psycopg.types.json import Jsonb
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        results = []
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            for item in batch["answers"]:
+                if item.get("error"):
+                    results.append({"result": "refused", "why": item["error"]})
+                    continue
+                conn.execute("INSERT INTO plan_answer (tenant_id, repo, number, key, updated_at, sha256, answer, kept_at) "
+                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (tenant_id, repo, number, key) DO UPDATE SET "
+                             "updated_at = EXCLUDED.updated_at, sha256 = EXCLUDED.sha256, answer = EXCLUDED.answer, kept_at = EXCLUDED.kept_at",
+                             (tenant.id, item["repo"], item["number"], item["key"], parse_time(item["updated_at"]), item["sha256"],
+                              Jsonb(item["answer"]), now))
+                results.append({"result": "kept"})
+            gone = conn.execute("DELETE FROM plan_answer WHERE tenant_id = %s AND kept_at < %s",
+                                (tenant.id, now - timedelta(days=PLAN_ANSWERS_DAYS))).rowcount
+        return {"schema": SCHEMA, "results": results, "removed": gone}
+
+    def read_plan_answers(self, tenant: Tenant, ask: dict) -> dict:
+        """The kept answers after a seq, in seq order, at most `limit` and
+        PLAN_ANSWERS_READ_BYTES of answers a page, one larger than that alone
+        on its own (the broker relays up to 4 MiB of this read): with `next` and `more` to page on."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            rows = conn.execute("SELECT seq, repo, number, key, updated_at, sha256, answer FROM plan_answer WHERE tenant_id = %s AND seq > %s "
+                                "ORDER BY seq LIMIT %s", (tenant.id, ask["after"], ask["limit"] + 1)).fetchall()
+        out, size, more, last = [], 0, len(rows) > ask["limit"], ask["after"]
+        for seq, repo, number, key, updated_at, sha256, answer in rows[: ask["limit"]]:
+            found = answer if not isinstance(answer, str) else json.loads(answer)
+            size += len(json.dumps(found, separators=(",", ":")))
+            if out and size > PLAN_ANSWERS_READ_BYTES:
+                more = True
+                break
+            out.append({"repo": repo, "number": number, "key": key, "updated_at": iso(updated_at), "sha256": sha256, "answer": found})
+            last = seq
+        return {"schema": SCHEMA, "answers": out, "next": last, "more": more}
+
+    def keep_tick_input(self, tenant: Tenant, given: dict) -> dict:
+        """What a tick of the forge hands its session run (migration 117):
+        one row a run, a later attempt's in place of an earlier one's.
+        `kept`, or `older` when a later attempt's is there. Rows older than
+        TICK_INPUT_HOURS are removed."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            kept = conn.execute("INSERT INTO tick_input (tenant_id, side, run, attempt, sha256, body, kept_at) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                                "ON CONFLICT (tenant_id, side, run) DO UPDATE SET attempt = EXCLUDED.attempt, sha256 = EXCLUDED.sha256, body = EXCLUDED.body, "
+                                "kept_at = EXCLUDED.kept_at WHERE tick_input.attempt <= EXCLUDED.attempt",
+                                (tenant.id, given["side"], given["run"], given["attempt"], given["sha256"], given["body"], now)).rowcount
+            gone = conn.execute("DELETE FROM tick_input WHERE tenant_id = %s AND kept_at < %s", (tenant.id, now - timedelta(hours=TICK_INPUT_HOURS))).rowcount
+        return {"schema": SCHEMA, "result": "kept" if kept else "older", "removed": gone}
+
+    def read_tick_input(self, tenant: Tenant, ask: dict) -> dict:
+        """With no `run`: the runs of `side` that handed something over in
+        the last day, the newest MAX_TICK_INPUTS, oldest first. With one: its
+        file from byte `from` on, at most TICK_INPUT_PART bytes (the broker
+        relays at most 1 MB), with the whole size and hash; `missing` when
+        it kept none."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            since = datetime.now(timezone.utc) - timedelta(hours=TICK_INPUT_HOURS)
+            if ask["run"] is None:
+                rows = conn.execute("SELECT run, attempt, kept_at, octet_length(body) FROM tick_input WHERE tenant_id = %s AND side = %s AND kept_at >= %s "
+                                    "ORDER BY run DESC LIMIT %s", (tenant.id, ask["side"], since, MAX_TICK_INPUTS)).fetchall()
+                return {"schema": SCHEMA, "side": ask["side"], "runs": [{"run": r[0], "attempt": r[1], "kept_at": iso(r[2]), "bytes": r[3]} for r in reversed(rows)]}
+            row = conn.execute("SELECT attempt, sha256, octet_length(body), substring(body FROM %s FOR %s), kept_at FROM tick_input WHERE tenant_id = %s AND side = %s "
+                               "AND run = %s AND kept_at >= %s", (ask["from"] + 1, TICK_INPUT_PART, tenant.id, ask["side"], ask["run"], since)).fetchone()
+        if row is None:
+            return {"schema": SCHEMA, "side": ask["side"], "run": ask["run"], "missing": True}
+        return {"schema": SCHEMA, "side": ask["side"], "run": ask["run"], "attempt": row[0], "sha256": row[1], "bytes": row[2], "from": ask["from"],
+                "gz": base64.b64encode(bytes(row[3])).decode("ascii"), "kept_at": iso(row[4])}
+
+    def read_pull_request_events(self, tenant: Tenant, ask: dict) -> dict:
+        """The bus's `pull_request.*` events of the engine's own branches
+        (docs/sessions.md, "Pull requests from the bus"): those after a
+        tenant_seq, in order, each with its repository and number, its
+        branch, state, merged and head sha. At most PR_EVENTS_WINDOW events
+        of any kind are looked at a read, so a read is bounded however far
+        behind its cursor is; `more` says there is more after `next`. With no
+        cursor (`after` 0) the read starts at the first bus event since
+        `since` (by occurred_at)."""
+        rows, after, window, head, full = self._bus_rows(tenant, ask, ("pull\\_request.%",))
+        if rows is None:
+            return {"schema": SCHEMA, "events": [], "next": head, "more": False}
+        events = []
+        for seq, payload in rows:
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+            facts = {f.get("name"): f.get("value") for f in payload.get("facts") or [] if isinstance(f, dict)}
+            repo, _, number = str(payload.get("subject") or "").rpartition("#")
+            if not _PR_HEAD_RE.fullmatch(str(facts.get("head") or "")) or not number.isdigit() or not repo:
+                continue
+            events.append({"seq": seq, "repo": repo, "number": int(number), "type": payload.get("type"), "at": payload.get("at"),
+                           "head": facts["head"], "state": facts.get("state"), "merged": facts.get("merged") == "true", "sha": facts.get("sha")})
+        nxt = rows[-1][0] if full else min(window, head)
+        return {"schema": SCHEMA, "events": events, "next": max(nxt, after), "more": nxt < head}
+
+    def read_lab_pull_events(self, tenant: Tenant, ask: dict) -> dict:
+        """The lab forge's pull request events (docs/sessions.md, "Lab pull
+        requests from the bus"): the `forge` source's `pull_request.*`,
+        `review.*` and `comment.*` events (agents broker/forgehooks.py), after
+        a tenant_seq, in order, each with the GitHub repository its working
+        copy is of, the lab PR's number, its branch, state, short commit and
+        Plane item. Identities only: the bus never kept a word of them.
+        Bounded as read_pull_request_events is."""
+        rows, after, window, head, full = self._bus_rows(tenant, ask, ("pull\\_request.%", "review.%", "comment.%"))
+        if rows is None:
+            return {"schema": SCHEMA, "events": [], "next": head, "more": False}
+        events = []
+        for seq, payload in rows:
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+            if payload.get("source") != "forge" or not _LAB_SUBJECT_RE.fullmatch(str(payload.get("subject") or "")):
+                continue
+            facts = {f.get("name"): f.get("value") for f in payload.get("facts") or [] if isinstance(f, dict)}
+            repo, number = str(facts.get("repo") or ""), str(facts.get("pr") or "")
+            if payload["subject"].split("/")[1] != f"{repo.split('/')[0]}-work":
+                continue            # a pull request of a repository that lives on the forge is no lab PR of a working copy
+            if not _CHECK_REPO_RE.fullmatch(repo) or not number.isdigit():
+                continue
+            branch = str(facts.get("branch") or "")
+            events.append({"seq": seq, "repo": repo, "number": int(number), "type": payload.get("type"), "at": payload.get("at"),
+                           "branch": branch if _PR_HEAD_RE.fullmatch(branch) else None, "state": facts.get("state"),
+                           "sha": facts.get("sha"), "item": facts.get("item"),
+                           "sender": facts.get("sender") if facts.get("sender") in ("ghost", "engine", "person") else None})
+        nxt = rows[-1][0] if full else min(window, head)
+        return {"schema": SCHEMA, "events": events, "next": max(nxt, after), "more": nxt < head}
+
+    def _bus_rows(self, tenant: Tenant, ask: dict, likes: tuple):
+        """The bus's events whose type is LIKE one of `likes`, after
+        ask["after"] (or from ask["since"] with no cursor), at most
+        PR_EVENTS_WINDOW events of any kind looked at and ask["limit"] + 1
+        given: (rows, after, window, head, full); rows None when there is no
+        event since `since` at all."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            after = ask["after"]
+            if after == 0:
+                first = conn.execute("SELECT tenant_seq FROM event WHERE tenant_id = %s AND type = %s AND occurred_at >= %s ORDER BY occurred_at LIMIT 1",
+                                     (tenant.id, sources.EVENT_TYPE, ask["since"])).fetchone()
+                head = conn.execute("SELECT max(tenant_seq) FROM event WHERE tenant_id = %s", (tenant.id,)).fetchone()[0] or 0
+                if first is None:
+                    return None, 0, 0, head, False
+                after = first[0] - 1
+            window = after + PR_EVENTS_WINDOW
+            rows = conn.execute("SELECT tenant_seq, payload FROM event WHERE tenant_id = %s AND tenant_seq > %s AND tenant_seq <= %s AND type = %s "
+                                "AND payload->>'type' LIKE ANY(%s) ORDER BY tenant_seq LIMIT %s",
+                                (tenant.id, after, window, sources.EVENT_TYPE, list(likes), ask["limit"] + 1)).fetchall()
+            head = conn.execute("SELECT max(tenant_seq) FROM event WHERE tenant_id = %s", (tenant.id,)).fetchone()[0] or 0
+        full = len(rows) > ask["limit"]
+        return rows[: ask["limit"]], after, window, head, full
+
+    def read_check_events(self, tenant: Tenant, ask: dict) -> dict:
+        """The bus's check events (`check_suite.*`, `check_run.*`,
+        `workflow_run.*`) that name their commit (docs/sessions.md, "Checks
+        from the bus"): after a tenant_seq, in order, each with its
+        repository, the commit's first 7 characters, its pull request
+        number when it has one, its engine branch when it is one, and its
+        conclusion. Bounded as read_pull_request_events is."""
+        rows, after, window, head, full = self._bus_rows(tenant, ask, ("check\\_suite.%", "check\\_run.%", "workflow\\_run.%"))
+        if rows is None:
+            return {"schema": SCHEMA, "events": [], "next": head, "more": False}
+        events = []
+        for seq, payload in rows:
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+            facts = {f.get("name"): f.get("value") for f in payload.get("facts") or [] if isinstance(f, dict)}
+            sha = str(facts.get("sha") or "")
+            subject = str(payload.get("subject") or "")
+            repo, mark, rest = subject.rpartition("#") if "#" in subject else subject.rpartition("@") if "@" in subject else (subject, "", "")
+            if not _CHECK_SHA_RE.fullmatch(sha) or not _CHECK_REPO_RE.fullmatch(repo or ""):
+                continue
+            branch = str(facts.get("head") or "")
+            events.append({"seq": seq, "repo": repo, "type": payload.get("type"), "at": payload.get("at"), "sha": sha,
+                           "number": int(rest) if mark == "#" and rest.isdigit() else None, "head": branch if _PR_HEAD_RE.fullmatch(branch) else None,
+                           "conclusion": facts.get("conclusion")})
+        nxt = rows[-1][0] if full else min(window, head)
+        return {"schema": SCHEMA, "events": events, "next": max(nxt, after), "more": nxt < head}
 
     def ticket_given(self, tenant: Tenant, session_id: str) -> dict | None:
         """The newest ticket text the session's ghost was given, or None."""
@@ -6478,9 +9160,18 @@ class Store:
             names = lines.modules(conn, tenant.id) if any(r[6] == "line" for r in rows) else {}
         # A message to a channel says where it went (`where`: the line's name, General, or the goal), to whom, its links and who sent it in words
         # (docs/sessions.md, "Messages in a channel").
+        role = lambda receipt: receipt.get("role") if isinstance(receipt, dict) else None  # noqa: E731
         out = [{"tenant_seq": r[0], "direction_id": r[1], "text": r[2] or None, "receipt": r[3], "sig": r[4], "state": r[5],
                 **({"target": {"kind": r[6], "ref": r[7]}, "where": (names.get(r[7]) or r[7]) if r[6] == "line" else "General" if r[6] == "company" else r[7],
-                    "to": r[8], "links": list(r[9] or []), "from": self.person_name(tenant, r[10])} if r[6] else {})}
+                    "to": r[8], "links": list(r[9] or []), "from": self.person_name(tenant, r[10]),
+                    # VECTOR's seat sent it: by its account, never by what the text says (docs/lead.md, "Who proposed it").
+                    **({"from_seat": True} if coordinator_seat(tenant, r[10], role(r[3])) else {}),
+                    # Carried by the person's own VECTOR: "VECTOR for <name>" (docs/sessions.md, "A person's VECTOR (delegation)").
+                    **({"via": r[3]["through"], "from_words": via_words(r[3]["through"], self.person_name(tenant, r[10]))}
+                       if isinstance(r[3], dict) and r[3].get("through") else {})} if r[6] else {}),
+                # "Take these first": what it says of when tickets go, read here alone and only for an owner or VECTOR's seat, in a message
+                # they wrote whole (docs/sessions.md, "Said in a channel"). Anyone else's words change no order, so they are the lead's models' to read.
+                **({"order": said} if role(r[3]) and r[3].get("own_words") is True and (role(r[3]) == "owner" or coordinator_seat(tenant, r[10], role(r[3]))) and (said := seattracker.said_order(r[2])) else {})}
                for r in rows]
         return {"schema": SCHEMA, "directions": out, "next": out[-1]["tenant_seq"] if out else after}
 
@@ -6526,31 +9217,54 @@ class Store:
         return self._queue_choice(tenant, sub, data["key"], kind, brief, surface, find, None, {}, by_lead=by_lead, measure=not by_lead)
 
     def make_item_choice(self, tenant: Tenant, sub: str, role: str | None, ref: str, data: dict, surface: str) -> tuple:
-        """Accept or decline a proposal waiting in the tracker's intake, by
-        its ref (docs/sessions.md, "Choices"): only an owner's, only while
-        it waits there, a reason only with a decline. The choice lands in
-        the item's tracker session; the tick carries it out."""
-        if role != "owner":
-            return 403, error("forbidden", "a choice is the owners'")
+        """Accept or decline a card that waits for a decision, by its ref
+        (docs/sessions.md, "Choices"), with a reason if there is one: a
+        proposal in the tracker's intake, or an open item not started yet on
+        the lead's or the coordinator's lane (triage files those as ordinary
+        items; until 2026-12-17 only the intake's were offered, so nobody
+        could decide the others here). An item labelled the owner's is his
+        alone. An accept of a closed item takes it back (docs/lead.md,
+        "Taking a closed ticket back"). Only an owner's choice, or VECTOR's seat's, recorded `by:
+        vector`. The choice lands in the item's tracker session; the tick
+        carries it out. A refusal says why."""
+        seat = coordinator_seat(tenant, sub, role)
+        if role != "owner" and not seat:
+            return 403, {**error("forbidden", "a choice is the owners'"), "who": "an owner"}
+        if seat and (refused := self._seat_refusal(tenant, "item", ref)):
+            return refused
         kind, reason = data["choice"], data.get("reason")
-        if kind not in ("accept", "decline") or (reason and kind != "decline"):
+        if kind not in ("accept", "decline"):
             return BAD_REQUEST
+        refusal: list = []
+        by = vector_by() if seat else {}
+        detail = dict(by)                       # `find` adds `reopen` for a closed item, before the choice is kept
 
         def find(conn):
-            row = conn.execute("SELECT session_id, record->>'intake' FROM tracker_entry WHERE tenant_id = %s AND what = 'item' AND removed_at IS NULL "
+            row = conn.execute("SELECT session_id, record FROM tracker_entry WHERE tenant_id = %s AND what = 'item' AND removed_at IS NULL "
                                "AND record->>'ref' = %s ORDER BY updated_at DESC LIMIT 1", (tenant.id, ref)).fetchone()
             if row is None:
                 return None, None
-            return row[0], row[1] == "pending"
-        return self._queue_choice(tenant, sub, data["key"], kind, reason, surface, find, ref, {"ref": ref})
+            why = tracker.undecidable(row[1] or {}, seat, kind)
+            if kind == "accept" and tracker.closed_card(row[1] or {}):
+                detail["reopen"] = True
+            if why:
+                refusal.append({**error("choice_not_offered", why), **({"who": "an owner"} if seat and tracker.owners_label(row[1] or {}) else {})})
+            return row[0], not why
+        answer = self._queue_choice(tenant, sub, data["key"], kind, reason, surface, find, ref, {"ref": ref, **by}, detail=detail)
+        return (409, refusal[0]) if refusal and answer[0] == 409 and answer[1]["error"]["code"] == "choice_not_offered" else answer
 
     def make_job_choice(self, tenant: Tenant, sub: str, role: str | None, job_id: str, kind: str, data: dict, surface: str) -> tuple:
         """Run a scheduled job now, or pause or resume it (docs/sessions.md,
         "Choices"): only an owner's; run only an enabled job that is not
         running; pause only an enabled one, resume only a paused one. The
-        choice lands in the job's standing session; the tick carries it out."""
-        if role != "owner":
+        choice lands in the job's standing session; the tick carries it out.
+        The coordinator's seat may run one now (never pause or resume it),
+        recorded `by: coordinator`."""
+        seat = coordinator_seat(tenant, sub, role) and kind == "run_again"
+        if role != "owner" and not seat:
             return 403, error("forbidden", "a choice is the owners'")
+        if seat and (refused := self._seat_refusal(tenant, "job", job_id)):
+            return refused
 
         def find(conn):
             row = conn.execute("SELECT session_id, enabled, last_run FROM schedule WHERE tenant_id = %s AND id = %s AND removed_at IS NULL",
@@ -6559,7 +9273,1013 @@ class Store:
                 return None, None
             running = (row[2] or {}).get("result") == "running"
             return row[0], {"run_again": row[1] and not running, "pause_job": row[1], "resume_job": not row[1]}[kind]
-        return self._queue_choice(tenant, sub, data["key"], kind, data.get("reason"), surface, find, job_id, {"schedule_id": job_id})
+        by = vector_by() if seat else {}
+        return self._queue_choice(tenant, sub, data["key"], kind, data.get("reason"), surface, find, job_id, {"schedule_id": job_id, **by},
+                                  detail=by or None)
+
+    def _seat_refusal(self, tenant: Tenant, what: str, target: str) -> tuple | None:
+        """What stays the founders' even from the coordinator's seat: an
+        owners-only job, an item in an owners-only session, an item a founder
+        question is open on. None: the seat may choose."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if what == "job":
+                row = conn.execute("SELECT definition->>'audience' FROM schedule WHERE tenant_id = %s AND id = %s AND removed_at IS NULL",
+                                   (tenant.id, target)).fetchone()
+                if row and row[0] == "owners":
+                    return 403, error("forbidden", "an owners-only job is the owners' to run")
+                return None
+            if conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND state = 'open' AND ticket->>'ref' = %s LIMIT 1",
+                            (tenant.id, target)).fetchone():
+                return 403, {**error("forbidden", "a founder question is open on this item: the founders decide it"), "who": "an owner"}
+            if conn.execute("SELECT 1 FROM tracker_entry t JOIN session s ON s.tenant_id = t.tenant_id AND s.id = t.session_id "
+                            "WHERE t.tenant_id = %s AND t.what = 'item' AND t.removed_at IS NULL AND t.record->>'ref' = %s AND s.audience = 'owners' LIMIT 1",
+                            (tenant.id, target)).fetchone():
+                return 403, {**error("forbidden", "an owners-only item is the owners' to decide"), "who": "an owner"}
+        return None
+
+    def close_card(self, tenant: Tenant, sub: str, role: str | None, ref: str, data: dict, surface: str) -> tuple:
+        """Close a card (docs/sessions.md, "Closing a card"): a ghost's ticket
+        (`GS-<n>` or its `ses_` id: its GitHub issue) or a tracker item
+        (`PROJECT-<n>`: through Plane or Linear), as done or not planned,
+        with the person's one-line reason, which the tick posts with the
+        close. An owner's, or the coordinator's seat's (recorded `by:
+        coordinator`); never on a card that is running, already closed or
+        still waiting in the tracker's intake, and from the seat never on a
+        founder's card (an owners-only one, one a founder question is open
+        on, a stop or a proposal that is the owner's; a tracker item's
+        `needs-owner` label alone is the lead's hand-off, not a question, so
+        it does not hold one back). A tracker item in progress closes when no
+        run is going for it (`_item_run`). Kept as a choice for
+        the tick, which carries it out; nothing here acts on it."""
+        seat = coordinator_seat(tenant, sub, role)
+        if role != "owner" and not seat:
+            return 403, error("forbidden", "closing a card is the owners' and VECTOR's")
+        kind, reason = CLOSE_KINDS[data["outcome"]], data["reason"]
+        by = vector_by() if seat else {}
+        refused: list = []
+
+        def find_session(conn):
+            short = CARD_SESSION_RE.fullmatch(ref)
+            row = conn.execute("SELECT id, kind, closed_at, snapshot, audience FROM session WHERE tenant_id = %s AND "
+                               + ("short_id = %s" if short else "id = %s"), (tenant.id, int(short.group(1)) if short else ref)).fetchone()
+            if row is None:
+                return None, None
+            session_id, kind_of, closed_at, snap, audience = row[0], row[1], row[2], row[3] or {}, row[4]
+            lane = snap.get("lane")
+            issue = conn.execute("SELECT 1 FROM provider_ref WHERE tenant_id = %s AND entity_id = %s AND provider = 'github' AND native_kind = 'issue' "
+                                 "LIMIT 1", (tenant.id, session_id)).fetchone()
+            if kind_of != "fleet_task" or issue is None:
+                refused.append((409, error("not_closable", "this card has no ticket to close")))
+            elif closed_at is not None or lane == "done":
+                refused.append((409, error("closed", "this card is closed already")))
+            elif lane == "working":
+                refused.append((409, error("running", "a ghost is working on it: stop it first")))
+            elif seat and (held := self._founders_card(conn, tenant, session_id, audience, snap)):
+                refused.append((403, error("forbidden", held)))
+            return session_id, not refused
+
+        detail = dict(by)
+
+        def find_item(conn):
+            row = conn.execute("SELECT t.session_id, t.tracker, t.native_id, t.record, s.audience FROM tracker_entry t JOIN session s "
+                               "ON s.tenant_id = t.tenant_id AND s.id = t.session_id WHERE t.tenant_id = %s AND t.what = 'item' "
+                               "AND t.removed_at IS NULL AND t.record->>'ref' = %s ORDER BY t.updated_at DESC LIMIT 1", (tenant.id, ref)).fetchone()
+            if row is None:
+                return None, None
+            record = row[3] or {}
+            # Which tracker carries the close out, and its own id of the item (Linear's updates name it so).
+            detail.update(tracker=row[1], item=row[2])
+            if record.get("group") in ("completed", "cancelled"):
+                refused.append((409, error("closed", "this item is closed already")))
+            elif record.get("intake") not in (None, "accepted"):
+                refused.append((409, error("in_intake", "this item still waits in the tracker's intake: accept or decline it instead")))
+            elif record.get("group") == "started" and (going := self._item_run(conn, tenant, row[1], row[2], ref, seat)):
+                refused.append(going)
+            elif seat and row[4] == "owners":
+                refused.append((403, error("forbidden", "an owners-only item is the owners' to close")))
+            elif seat and conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND state = 'open' AND ticket->>'ref' = %s LIMIT 1",
+                                       (tenant.id, ref)).fetchone():
+                refused.append((403, error("forbidden", "a founder question is open on this item: the founders decide it")))
+            return row[0], not refused
+
+        if ref.startswith("ses_") or CARD_SESSION_RE.fullmatch(ref):
+            answer = self._queue_choice(tenant, sub, data["key"], kind, reason, surface, find_session, None,
+                                        {**({} if ref.startswith("ses_") else {"ref": ref}), **by},
+                                        detail=detail or None)
+        else:
+            answer = self._queue_choice(tenant, sub, data["key"], kind, reason, surface, find_item, ref, {"ref": ref, **by}, detail=detail)
+        if refused and answer[1].get("status") != "duplicate":
+            return refused[0]
+        return answer
+
+    @staticmethod
+    def _founders_card(conn, tenant: Tenant, session_id: str, audience: str, snap: dict) -> str | None:
+        """Why a ghost's card is the founders' to close, never VECTOR's seat's; None: the seat may."""
+        if audience == "owners":
+            return "an owners-only card is the owners' to close"
+        if snap.get("lane") in ("needs_you", "proposed") and snap.get("owner_level") is not False:
+            return "this card waits for the founders: they decide it"
+        if conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND session_id = %s AND state = 'open' LIMIT 1", (tenant.id, session_id)).fetchone():
+            return "a founder question is open on this card: the founders decide it"
+        return None
+
+    def _item_run(self, conn, tenant: Tenant, tracker_kind: str, item: str, ref: str, seat: bool) -> tuple | None:
+        """Why a tracker item in progress can't be closed now (docs/sessions.md, "Closing a card"), or None: no run is going
+        for it. Its cards are the ghosts' tickets filed from it, every one of them (a second filing has a card of its own, and
+        only the first keeps the item's ref). A run is going when a card is in lane `working`, when one started that its card
+        does not show yet, or when a builder has it open. With no card, one without a state, or states older than
+        ITEM_RUN_FEED, the store can't tell, and says that. From the seat, a card of it that waits for the founders holds it too."""
+        now = datetime.now(timezone.utc)
+        cards = conn.execute(
+            "SELECT s.id, s.short_id, s.closed_at, s.snapshot, s.audience FROM session s WHERE s.tenant_id = %(tenant)s AND s.kind = 'fleet_task' AND s.id IN ("
+            "SELECT entity_id FROM provider_ref WHERE tenant_id = %(tenant)s AND provider = %(tracker)s AND native_kind = 'ref' AND native_id = %(ref)s "
+            "AND entity_type = 'session' UNION SELECT session_id FROM event WHERE tenant_id = %(tenant)s AND type = 'ticket.filed' "
+            "AND payload->>'source' = %(tracker)s AND payload->>'item' = %(item)s) ORDER BY s.short_id DESC",
+            {"tenant": tenant.id, "tracker": tracker_kind, "ref": ref, "item": item}).fetchall()
+        for session_id, short, closed_at, snap, _audience in cards:
+            snap = snap or {}
+            if closed_at is None and snap.get("lane") == "working":
+                return 409, error("running", f"a ghost is working on it (GS-{short}): stop it first")
+            began = self._unshown_start(conn, tenant, session_id, snap, now)
+            if began:
+                return 409, error("running", f"a run started on it at {iso(began)} (GS-{short}), and its card doesn't show yet how it goes: try again after the next tick")
+        builder = conn.execute(
+            "SELECT b.id, b.state, s.short_id FROM builder b LEFT JOIN session s ON s.tenant_id = b.tenant_id AND s.id = b.session_id "
+            "WHERE b.tenant_id = %s AND b.ended_at IS NULL AND ((b.card = %s AND COALESCE(b.tracker, %s) = %s) OR b.card_session = ANY(%s)) "
+            "ORDER BY b.asked_at DESC LIMIT 1", (tenant.id, ref, tracker_kind, tracker_kind, [c[0] for c in cards])).fetchone()
+        if builder is not None:
+            name = f"GS-{builder[2]}" if builder[2] else builder[0]
+            return 409, error("running", f"a builder has it open ({name}: {builders_mod.PHRASE[builder[1]]}): stop it first")
+        unknown = "can't tell whether a run is going for this item: "
+        if not cards:
+            return 409, error("running", unknown + "it is in progress, and no ghost's card here belongs to it")
+        open_cards = [c for c in cards if c[2] is None and (c[3] or {}).get("lane") != "done"]
+        for _id, short, _closed, snap, _audience in open_cards:
+            if not (snap or {}).get("lane"):
+                return 409, error("running", unknown + f"its card GS-{short} says no state yet")
+        heard = conn.execute("SELECT last_ok_at FROM source_seen WHERE tenant_id = %s AND adapter = 'feed'", (tenant.id,)).fetchone()
+        if heard is None or heard[0] is None or heard[0] < now - ITEM_RUN_FEED:
+            return 409, error("running", unknown + ("the cards' states were last heard at " + iso(heard[0]) if heard and heard[0] else "the cards' states were never heard"))
+        for session_id, _short, _closed, snap, audience in open_cards if seat else ():
+            held = self._founders_card(conn, tenant, session_id, audience, snap)
+            if held:
+                return 403, error("forbidden", held)
+        return None
+
+    @staticmethod
+    def _unshown_start(conn, tenant: Tenant, session_id: str, snap: dict, now: datetime) -> datetime | None:
+        """When a run started that this card does not show yet, or None: a start of the last hour (ITEM_RUN_START) that is
+        newer than the card's state, with no end or cancel after it. The tick tells its starts up to half an hour late, and
+        writes its line in the Runs ledger before it starts the run (`_started_ghost` says which lines count): both are read."""
+        started, ended = conn.execute("SELECT max(started_at), max(ended_at) FROM attempt WHERE tenant_id = %s AND session_id = %s",
+                                      (tenant.id, session_id)).fetchone()
+        for display, in conn.execute("SELECT display FROM provider_ref WHERE tenant_id = %s AND entity_id = %s AND provider = 'github' AND native_kind = 'issue'",
+                                     (tenant.id, session_id)).fetchall():
+            if not isinstance(display, str) or not _REPO_REF_RE.fullmatch(display):
+                continue
+            repo, issue = display.split("/", 1)[1].rsplit("#", 1)
+            line = conn.execute(
+                "SELECT kind, written_at FROM ledger_line l WHERE tenant_id = %s AND ledger = 'runs' AND repo = %s AND issue = %s "
+                "AND kind IN ('start', 'handover', 'cancel') AND marker = 'agent-run' AND line_key LIKE 'st-%%' AND writer_workflow = 'tick.yml' "
+                "AND writer_repo IS NOT DISTINCT FROM %s AND NOT EXISTS (SELECT 1 FROM ledger_revoke r WHERE r.tenant_id = l.tenant_id "
+                "AND r.ledger = l.ledger AND r.line_key = l.line_key) ORDER BY seq DESC LIMIT 1", (tenant.id, repo, int(issue), None)).fetchone()
+            if line is not None and line[0] == "cancel":
+                ended = max(ended or line[1], line[1])
+            elif line is not None:
+                started = max(started or line[1], line[1])
+        shown = parse_time(snap.get("updated_at")) if snap.get("updated_at") else None
+        if started is None or started < now - ITEM_RUN_START or (ended and ended >= started) or (shown and shown > started):
+            return None
+        return started
+
+    def seat_tracker_target(self, tenant: Tenant, asked: dict, owner: bool = False) -> tuple:
+        """Where VECTOR's seat's tracker write goes (seattracker.py; docs/sessions.md,
+        "The seat's tracker writes"): (None, {tracker, project, item?, ref?})
+        or (refusal, None). An item by its ref, from the store's tracker
+        entries: never an owners-only one or one a founder question is open
+        on, unless an `owner` asks, whose they are. A new item into the
+        project named, which must be one of the company's tracker projects, or
+        the company's only one."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            if asked["op"] == "file":
+                projects = conn.execute("SELECT tracker, project FROM tracker_project WHERE tenant_id = %s ORDER BY tracker, project",
+                                        (tenant.id,)).fetchall()
+                if "project" in asked:
+                    found = [p for p in projects if p[1] == asked["project"]]
+                    if not found:
+                        return (404, error("not_found", "no such project in this company's tracker: "
+                                                        + (", ".join(p[1] for p in projects) or "none is synced yet"))), None
+                elif len(projects) == 1:
+                    found = projects
+                else:
+                    return (409, error("project_needed", "name the project: "
+                                                         + (", ".join(p[1] for p in projects) or "this company has no tracker project synced"))), None
+                return None, {"tracker": found[0][0], "project": found[0][1]}
+            row = conn.execute("SELECT t.tracker, t.project, t.native_id, s.audience FROM tracker_entry t JOIN session s "
+                               "ON s.tenant_id = t.tenant_id AND s.id = t.session_id WHERE t.tenant_id = %s AND t.what = 'item' "
+                               "AND t.removed_at IS NULL AND t.record->>'ref' = %s ORDER BY t.updated_at DESC LIMIT 1",
+                               (tenant.id, asked["ref"])).fetchone()
+            if row is None:
+                return NOT_FOUND, None
+            if row[3] == "owners" and not owner:
+                return (403, error("forbidden", "an owners-only item is the owners' to change")), None
+            if not owner and conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND state = 'open' AND ticket->>'ref' = %s LIMIT 1",
+                            (tenant.id, asked["ref"])).fetchone():
+                return (403, error("forbidden", "a founder question is open on this item: the founders decide it")), None
+            return None, {"tracker": row[0], "project": row[1], "item": row[2], "ref": asked["ref"]}
+
+    def ticket_repos(self, tenant: Tenant) -> set:
+        """The `repo:` labels the company's tickets wear, open or closed: where its work is."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            return {row[0] for row in conn.execute("SELECT DISTINCT label FROM tracker_entry, jsonb_array_elements_text(record->'labels') AS label "
+                                                   "WHERE tenant_id = %s AND what = 'item' AND jsonb_typeof(record->'labels') = 'array' "
+                                                   "AND label LIKE 'repo:%%' LIMIT 500", (tenant.id,)).fetchall()}
+
+    def accept_filed(self, tenant: Tenant, sub: str, key: str, ref: str, target: dict) -> tuple:
+        """The seat's yes to the item `ref` it filed this moment with `accept` (docs/lead.md, "Accepted when it is filed"): the choice
+        a yes on its card would be (`make_item_choice`), kept in the project's tracker session, as the item has no card before the
+        next pass. One that has a card by now (the same filing sent again) is held to what a card offers."""
+        by = vector_by()
+
+        def find(conn):
+            row = conn.execute("SELECT session_id, record FROM tracker_entry WHERE tenant_id = %s AND what = 'item' AND removed_at IS NULL "
+                               "AND record->>'ref' = %s ORDER BY updated_at DESC LIMIT 1", (tenant.id, ref)).fetchone()
+            if row is not None:
+                item = row[1] or {}
+                waits = tracker.undecidable(item, True, "accept") == "" or tracker.lane_of(item) == ""     # no lane yet: nobody read it
+                return row[0], waits and item.get("group") not in ("completed", "cancelled", "started") and not tracker.owners_label(item)
+            row = conn.execute("SELECT session_id FROM tracker_project WHERE tenant_id = %s AND tracker = %s AND project = %s",
+                               (tenant.id, target["tracker"], target["project"])).fetchone()
+            return (row[0], True) if row else (None, None)
+        return self._queue_choice(tenant, sub, key, "accept", None, "cli", find, ref, {"ref": ref, **by}, detail={**by, "filed": True})
+
+    def ghost_act(self, tenant: Tenant, proof: dict, asked: dict) -> tuple:
+        """(refusal, None), or (None, the person's role here now) once their own ghost's signed act is checked and kept
+        (ghostowner.py; docs/sessions.md, "The owner's ghost acts as them"). What it is on must be no founders' card."""
+        person = proof["payload"]["sub"]
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute("SELECT role FROM member WHERE tenant_id = %s AND sub = %s", (tenant.id, person)).fetchone()
+            if row is None or row[0] not in ("owner", "member") or person in tenant.coordinators:
+                return ghostowner.ACT_NO_KEY, None
+            if asked["op"] == "order":
+                # The person named GS-12, and that is what ghost signed; the route names the session.
+                found = conn.execute("SELECT short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, asked["target"])).fetchone()
+                if found is None:
+                    return NOT_FOUND, None
+                asked = {**asked, "target": f"GS-{found[0]}"}
+            # One at a time for a person, so the hour's count and a signature's one use hold when two come at once.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"ghost_owner_act:{tenant.id}:{person}",))
+            refusal, again = ghostowner.check_act(conn, tenant.id, tenant.slug, proof, asked)
+            if refusal is None and asked["op"] != "say":
+                refusal = self._ghost_card_refusal(conn, tenant, asked["target"])
+            if refusal is None and not again:
+                refusal = ghostowner.record_act(conn, tenant.id, proof, datetime.now(timezone.utc))
+            return (refusal, None) if refusal is not None else (None, row[0])
+
+    def _ghost_card_refusal(self, conn, tenant: Tenant, ref: str) -> tuple | None:
+        """A card no ghost acts on in a person's name: a founders' (as for a builder, `_builder_card`), in reserved words, or
+        one that could not be read as an open card at all."""
+        # VECTOR's or a member's ask to stop, pause or resume it waits for just this person's word, and never holds that word up.
+        card, refusal = self._builder_card(conn, tenant, ref, order_asks=False)
+        if refusal is not None:
+            code = refusal[1]["error"]["code"]
+            return ghostowner.act_card_reserved(refusal[1]["error"]["message"]) if code == "reserved" else ghostowner.act_no_card(refusal[0], code)
+        return ghostowner.act_card_reserved("its title is about a reserved matter") if ghostowner.reserved_act(card["title"]) else None
+
+    def ghost_act_answered(self, tenant: Tenant, jti: str, status: int) -> None:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            ghostowner.act_answered(conn, tenant.id, jti, status)
+
+    def order_ticket(self, tenant: Tenant, sub: str, ref: str, asked: dict, by_ghost: bool = False) -> tuple:
+        """An owner's word on when a ticket goes, made by the company's broker at once (docs/sessions.md, "This first, not
+        now"): (what happened, why, for the log; the answer). `asked`: `seattracker.check_order`'s. The caller has checked
+        that `sub` is an owner's account and that they asked it."""
+        refusal, target = self.seat_tracker_target(tenant, {"op": "order", "ref": ref}, owner=True)
+        if refusal is not None:
+            return "refused", str(refusal[0]), refusal
+        if not self.seat_writes.reading(tenant.id):
+            return "refused", "no_writer", (503, error("no_writer", "the company's broker is not taking tracker changes now: try again in a minute"))
+        who = self.display_name(tenant, sub)
+        who = who[:1].upper() + who[1:60] + (GHOST_WORDS if by_ghost or _BY_GHOST.get() else "")
+        write_id = self.seat_writes.ask(tenant.id, "order", {**asked, **target, "who": who})
+        if write_id is None:
+            return "refused", "too_many", (429, error("too_many", f"{seatqueue.MAX_OPEN} changes already wait for this company: send again when they are done"))
+        result = self.seat_writes.wait(write_id)
+        if result is None:
+            return "failed", "no_answer", (504, error("no_answer", "the company's broker did not answer in time: the same key again is the same change"))
+        decision, why = "done" if result["status"] == "ok" else result["status"], result.get("why", "ok")[:60]
+        if result["status"] == "refused":
+            return decision, why, (422, error("refused", result["why"]))
+        if result["status"] == "failed":
+            return decision, why, (502, error("tracker", result["why"]))
+        return decision, why, (200, {"schema": SCHEMA, "ref": ref, "order": asked["order"], "data": result["data"]})
+
+    def direction_order(self, tenant: Tenant, direction_id: str, ref: str) -> tuple:
+        """The lead carries out an owner's "take these first" (docs/sessions.md, "Said in a channel"): (what happened, why,
+        the answer). The store decides whose word it is, never the lead: the message's own signed receipt says an owner of
+        this company sent it, themselves (nothing a VECTOR carried, nothing the store worded for them), and its own words say when this ticket goes
+        (`seattracker.said_order`), read here again."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute("SELECT sub, receipt, text, created_at FROM direction WHERE tenant_id = %s AND id = %s", (tenant.id, direction_id)).fetchone()
+        if row is None:
+            return "refused", "404", NOT_FOUND
+        sub, receipt, text, at = row
+        if receipt.get("role") != "owner" or receipt.get("own_words") is not True or receipt.get("through") or self.member_role(tenant, sub) != "owner":
+            return "refused", "not_an_owner", (403, error("not_an_owner", "an owner says what goes first, in their own message"))
+        said = seattracker.said_order(text)
+        if said is None or ref not in said["refs"][:seattracker.MAX_SAID] or at < datetime.now(timezone.utc) - ORDER_BY_MESSAGE:
+            return "refused", "not_in_message", (409, error("not_in_message", "that message does not say when this ticket goes, or is over a day old"))
+        if receipt.get("by_ghost"):
+            # Their ghost brought the message: no founders' card, as when ghost says "this first" itself.
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                refusal = self._ghost_card_refusal(conn, tenant, ref)
+            if refusal is not None:
+                return "refused", "reserved", refusal
+        order = said["order"]
+        key = hashlib.sha256(f"{direction_id}/{ref}/{order}".encode()).hexdigest()[:32]
+        return self.order_ticket(tenant, sub, ref, {"key": key, "order": order, "reason": ""}, by_ghost=bool(receipt.get("by_ghost")))
+
+    def seat_ticket(self, tenant: Tenant, ref: str) -> tuple:
+        """The item VECTOR's seat reads whole (docs/sessions.md, "The seat's
+        reads"): (None, its place in the tracker, what the store's list says
+        of it and how old that list is) or (refusal, None). Never an
+        owners-only item, and never one the list does not hold: the store
+        cannot say whose it is."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            lists = overview.tracker.projects_of(conn, tenant)
+            row = conn.execute("SELECT t.tracker, t.project, t.native_id, t.record, s.audience FROM tracker_entry t JOIN session s "
+                               "ON s.tenant_id = t.tenant_id AND s.id = t.session_id WHERE t.tenant_id = %s AND t.what = 'item' "
+                               "AND t.removed_at IS NULL AND t.record->>'ref' = %s ORDER BY t.updated_at DESC LIMIT 1", (tenant.id, ref)).fetchone()
+        if row is None:
+            return (404, error("not_found", f"{ref} is not in the company's ticket list: no such item, or closed too long ago for it")), None
+        if row[4] == "owners":
+            return (403, error("forbidden", "an owners-only item is the owners' to read")), None
+        record = row[3] if isinstance(row[3], dict) else {}
+        age = next((p for p in lists if p["tracker"] == row[0] and p["project"] == row[1]), {})
+        return None, {"tracker": row[0], "project": row[1], "item": row[2], "ref": ref,
+                      **{k: record.get(k) for k in ("title", "state", "url")},
+                      "list": {k: age.get(k) for k in ("synced_at", "age_minutes", "age", "stale")}}
+
+    # ---------------------------------------------------------- VECTOR's builders
+
+    _BUILDER_ACTOR = {"vector": {"kind": "system", "id": "vector-account"}, "lead": {"kind": "lead", "id": "lead"},
+                      "doctor": {"kind": "system", "id": "shift-doctor"}, "host": {"kind": "vector", "id": "builder-host"}}
+    _BUILDER_RESERVED_LABELS = ("needs-owner", "needs-founder")
+
+    @staticmethod
+    def _builder_owner(conn, tenant: Tenant) -> str | None:
+        """Whose builders the company's are: the configured sub, while the store's own members list still has
+        them as an owner. None for nobody's: then no builder is asked for, handed out or reported."""
+        sub = tenant.builders_owner
+        if not sub:
+            return None
+        row = conn.execute("SELECT role FROM member WHERE tenant_id = %s AND sub = %s", (tenant.id, sub)).fetchone()
+        return sub if row is not None and row[0] == "owner" else None
+
+    @staticmethod
+    def _builder_origin(conn, tenant: Tenant, owner: str, session_id: str | None) -> str | None:
+        """Who a card is provably from: `owner`, `system`, or None (another person, an outsider, or not recorded).
+        Read only from what one trusted writer alone can write, never from `work.origin`, a label or a title:
+        `work.origin` says `owner` for any issue a person opened, and for a session sent with no origin.
+
+        `owner`: the ticket the lead filed for a request (anchor `lead:<id>`), when every intake the lead recorded
+        in it is a direction the store itself keeps under the owner's account. The owner's chat with VECTOR (`owner_verified`)
+        proves nothing here: only the lead says whose words those were.
+        `system`: a GitHub issue the catalog says a doctor job filed (a `kind: doctor` schedule's run: findings
+        its checks made from the system's own readings; or a CI doctor's, `builders.FINDING_JOBS`). Other jobs file what calls, feedback and other people
+        asked for, so theirs prove nothing. A tracker item records no filer here: never provable."""
+        row = conn.execute("SELECT anchor, kind FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone() if session_id else None
+        if row is None or row[1] != "fleet_task":
+            return None
+        anchor = str(row[0] or "")
+        if anchor.startswith("lead:"):
+            intakes = conn.execute("SELECT source_key, payload->>'ref', payload->>'provenance' FROM event WHERE tenant_id = %s AND session_id = %s "
+                                   "AND type = 'intake.received' AND source_adapter = 'lead'", (tenant.id, session_id)).fetchall()
+
+            def theirs(key, ref, provenance) -> bool:
+                # `intake/again/<intake id>/<n>`: the same message, read again after waiting for a plan (docs/lead.md,
+                # "One reading is not two"); its payload keeps the direction's ref.
+                if (provenance != "owner_direction" or not ref or not ref.startswith("direction:")
+                        or not (key == f"intake/{ref}" or re.fullmatch(r"intake/again/[0-9a-f]{32}/[1-9][0-9]{0,3}", key or ""))):
+                    return False
+                said = conn.execute("SELECT sub FROM direction WHERE tenant_id = %s AND id = %s", (tenant.id, ref[10:])).fetchone()
+                return said is not None and said[0] == owner
+            return "owner" if intakes and all(theirs(*i) for i in intakes) else None
+        if anchor.startswith("github:"):
+            issue = conn.execute("SELECT url FROM provider_ref WHERE tenant_id = %s AND provider = 'github' AND native_kind = 'issue' AND native_id = %s "
+                                 "AND entity_id = %s", (tenant.id, anchor[7:], session_id)).fetchone()
+            if issue is not None and issue[0] and conn.execute(
+                    "SELECT 1 FROM schedule_run r JOIN schedule j ON j.tenant_id = r.tenant_id AND j.id = r.schedule_id WHERE r.tenant_id = %s "
+                    "AND (j.definition->>'kind' = 'doctor' OR j.id = ANY(%s)) AND r.detail->'filed' @> %s::jsonb LIMIT 1",
+                    (tenant.id, list(builders_mod.FINDING_JOBS), json.dumps([{"kind": "ticket", "url": issue[0]}]))).fetchone():
+                return "system"
+        return None
+
+    def _builder_theirs(self, conn, tenant: Tenant, owner: str, by: str, asker: str | None, op: str, card_session: str | None, row, pr: str | None = None) -> bool:
+        """May this ask be carried out? A named asker: only the owner. Nobody named: only the system's own writers
+        (`by` the lead or the doctor, never VECTOR's seat), only for a card provably the owner's or the system's own, or a
+        builder the owner asked for; and they queue only the pull request that builder itself opened."""
+        if asker is not None:
+            return asker == owner
+        if by not in builders_mod.SYSTEM_BY:
+            return False
+        if op == "start":
+            return self._builder_origin(conn, tenant, owner, card_session) is not None
+        if row is None or (op == "queue_pr" and (not pr or row[12] != pr)):
+            return False
+        return row[15] == owner or self._builder_origin(conn, tenant, owner, row[20]) is not None
+
+    def _builder_card(self, conn, tenant: Tenant, ref: str, order_asks: bool = True) -> tuple:
+        """The card a builder is asked for: ({card, title, url, labels, repo, session_id, work_id}, None)
+        or (None, refusal). A tracker item by its ref (`ABC-12`, `plane:ABC-12`), else a ghost's card
+        (`GS-n`, `ses_…`, `org/repo#n`). Never a founders' card: owners-only, a founder question open on
+        it, waiting on the founders, labelled needs-owner or needs-founder, or in the founders' words. `order_asks` False:
+        an ask to stop, pause or resume its work is no such question."""
+        reserved = lambda why: (None, (403, {**error("reserved", why), "say": f"No builder for {ref}: {why}."}))  # noqa: E731
+        bare = ref.split(":", 1)[1] if ref.startswith(("plane:", "linear:")) else ref
+        # `GS-12` has a tracker ref's shape too: it is the store's own number of a ghost's card, never an item's.
+        item = bool(CARD_ITEM_RE.fullmatch(bare)) and not CARD_SESSION_RE.fullmatch(ref)
+        if item:
+            # `plane:ABC-12` or `linear:ABC-12` names the tracker: never another one's item of that number.
+            named = ref.split(":", 1)[0] if ref != bare else None
+            row = conn.execute("SELECT t.record, s.audience, t.tracker FROM tracker_entry t JOIN session s ON s.tenant_id = t.tenant_id AND s.id = t.session_id "
+                               "WHERE t.tenant_id = %s AND t.what = 'item' AND t.removed_at IS NULL AND t.record->>'ref' = %s "
+                               "AND (%s::text IS NULL OR t.tracker = %s) ORDER BY t.updated_at DESC LIMIT 1", (tenant.id, bare, named, named)).fetchone()
+            if row is not None:
+                record = row[0] or {}
+                labels = [str(x) for x in record.get("labels") or [] if isinstance(x, str)]
+                title = str(record.get("title") or bare)[:300]
+                if record.get("group") in ("completed", "cancelled") or record.get("intake") in ("declined", "duplicate"):
+                    return None, (409, {**error("closed", "this item is closed"), "say": f"{bare} is closed: no builder for it."})
+                if tracker.lane_of(record) == "moved":
+                    return None, (409, {**error("closed", "this proposal moved to another item"), "say": f"{bare} moved to another ticket: ask for a builder on that one."})
+                if row[1] == "owners":
+                    return reserved("it is an owners-only item")
+                if set(labels) & set(self._BUILDER_RESERVED_LABELS):
+                    return reserved("it waits for the founders (needs-owner)")
+                if record.get("intake") == "pending" and tracker.owner_level(record):
+                    return reserved("it waits in the intake for an owner to accept or decline it")
+                if conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND state = 'open' AND ticket->>'ref' = %s LIMIT 1", (tenant.id, bare)).fetchone():
+                    return reserved("a founder question is open on it")
+                if builders_mod.reserved_words(title):
+                    return reserved("it is a reserved matter (money, arming, funds, legal terms, secrets or sending as a person)")
+                url = record.get("url") if isinstance(record.get("url"), str) and len(record["url"]) <= 300 else None
+                return {"card": bare, "title": title, "url": url, "labels": labels, "repo": builders_mod.repo_of(labels),
+                        "session_id": None, "work_id": None, "tracker": row[2]}, None
+        session_id = self._resolve_in(conn, tenant, f"plane:{ref}" if item and ref == bare else ref)
+        row = conn.execute("SELECT s.id, s.kind, s.closed_at, s.snapshot, s.audience, s.work_id, s.short_id, w.title, w.goal_quote FROM session s "
+                           "JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id WHERE s.tenant_id = %s AND s.id = %s",
+                           (tenant.id, session_id)).fetchone() if session_id else None
+        if row is None:
+            return None, builders_mod.no_such_card(ref)
+        session_id, kind, closed_at, snap, audience, work_id, short, title, goal = row[0], row[1], row[2], row[3] or {}, row[4], row[5], row[6], row[7], row[8]
+        if kind != "fleet_task":
+            return None, (404, {**error("not_found", "not a card with work on it"), "say": f"{ref} isn't a ticket a builder can take."})
+        if closed_at is not None or snap.get("lane") == "done":
+            return None, (409, {**error("closed", "this card is closed"), "say": f"GS-{short} is closed: no builder for it."})
+        if audience == "owners":
+            return reserved("it is an owners-only card")
+        if snap.get("lane") in ("needs_you", "proposed") and snap.get("owner_level") is not False:
+            return reserved("it waits for the founders")
+        if conn.execute("SELECT 1 FROM request WHERE tenant_id = %s AND session_id = %s AND state = 'open' AND (%s OR order_kind IS NULL) LIMIT 1",
+                        (tenant.id, session_id, order_asks)).fetchone():
+            return reserved("a founder question is open on it")
+        title = str(title or f"GS-{short}")[:300]
+        if builders_mod.reserved_words(title):
+            return reserved("it is a reserved matter (money, arming, funds, legal terms, secrets or sending as a person)")
+        issue = conn.execute("SELECT display, url FROM provider_ref WHERE tenant_id = %s AND entity_id = %s AND provider = 'github' AND native_kind = 'issue' "
+                             "ORDER BY created_at DESC LIMIT 1", (tenant.id, session_id)).fetchone()
+        repo = (overview.repos_of(conn, tenant.id, [session_id]) or {}).get(session_id)
+        if not repo and issue and isinstance(issue[0], str) and _REPO_REF_RE.fullmatch(issue[0]):
+            repo = issue[0].split("#", 1)[0].split("/", 1)[1]
+        url = issue[1] if issue and isinstance(issue[1], str) and len(issue[1]) <= 300 else None
+        return {"card": f"GS-{short}", "title": title, "url": url, "labels": [], "repo": repo, "session_id": session_id, "work_id": work_id,
+                "goal": goal}, None
+
+    def _builder_session(self, conn, tenant: Tenant, builder_id: str, title: str, work_id: str | None, now: datetime) -> str:
+        """The builder's own session (kind `machine_job`, anchor `builder:<id>`), on the card's work
+        when the card has one, else on a work of its own; opened by the store."""
+        from psycopg.types.json import Jsonb
+
+        anchor = f"builder:{builder_id}"
+        session_id = ids.session_id(tenant.id, anchor)
+        row = conn.execute("SELECT retention, next_short, last_tenant_seq FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,)).fetchone()
+        retention, short, tenant_seq = {**DEFAULT_RETENTION, **(row[0] or {})}, row[1], row[2] + 1
+        if work_id is None:
+            work_id = ids.work_id(tenant.id, anchor)
+            conn.execute("INSERT INTO work (tenant_id, id, title, origin) VALUES (%s, %s, %s, 'machine') ON CONFLICT (tenant_id, id) DO NOTHING",
+                         (tenant.id, work_id, f"Builder: {title}"[:200]))
+        snapshot = {"lane": "working", "phrase": builders_mod.PHRASE["asked"], "plain": builders_mod.PHRASE["asked"], "builder": builder_id,
+                    "updated_at": iso(now)}
+        conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at, snapshot) "
+                     "VALUES (%s, %s, %s, 'machine_job', %s, %s, %s, %s, %s, %s)",
+                     (tenant.id, session_id, work_id, anchor, short, Jsonb({}), now, now, Jsonb(snapshot)))
+        opened = {"kind": "machine_job", "title": f"Builder: {title}"[:200], "origin": "machine", "anchor": anchor}
+        key = f"open/{session_id}"
+        self._insert_event(conn, tenant, session_id, 1, tenant_seq, "session.opened", now, {"kind": "system", "id": "store"}, None, None, "store", key, None,
+                           "index", retention, opened, [], hashlib.sha256(canonical(opened)).hexdigest(), ids.event_id(tenant.id, "store", key), now)
+        conn.execute("UPDATE tenant SET next_short = %s, last_tenant_seq = %s WHERE id = %s", (short + 1, tenant_seq, tenant.id))
+        return session_id
+
+    def _builder_event(self, conn, tenant: Tenant, session_id: str, kind: str, key: str, payload: dict, actor: dict, now: datetime) -> None:
+        if conn.execute("SELECT 1 FROM event WHERE event_id = %s", (ids.event_id(tenant.id, "store", key),)).fetchone():
+            return
+        self._store_event(conn, tenant, session_id, self._next_seq(conn, tenant, session_id), kind, key, payload, now, actor)
+
+    def _builder_moved(self, conn, tenant: Tenant, builder_id: str, before, fields: dict, actor: dict, now: datetime) -> None:
+        """A builder's state changed: the row, and its session's `state.changed` (and `pr.opened` for a new pull request)."""
+        from psycopg.types.json import Jsonb
+
+        builders_mod.update(conn, tenant.id, builder_id, fields, now)
+        after = builders_mod.one(conn, tenant.id, builder_id)
+        session_id, state, line = after[13], after[6], after[7]
+        if before is None or before[6] != state or (fields.get("line") and fields.get("line") != before[7]):
+            words = line or builders_mod.PHRASE[state]
+            lane = builders_mod.LANE[state]
+            self._builder_event(conn, tenant, session_id, "state.changed", f"builder/{builder_id}/state/{state}/{hashlib.sha256((words or '').encode()).hexdigest()[:12]}",
+                                {"lane": lane, "phrase": builders_mod.PHRASE[state]}, actor, now)
+            snapshot = {"lane": lane, "phrase": builders_mod.PHRASE[state], "plain": words, "builder": builder_id, "updated_at": iso(now)}
+            conn.execute("UPDATE session SET snapshot = %s" + (", closed_at = COALESCE(closed_at, %s)" if state in builders_mod.ENDED else "")
+                         + " WHERE tenant_id = %s AND id = %s",
+                         (Jsonb(snapshot), *((now,) if state in builders_mod.ENDED else ()), tenant.id, session_id))
+        if after[12] and (before is None or before[12] != after[12]):
+            self._builder_event(conn, tenant, session_id, "pr.opened", f"builder/{builder_id}/pr/{after[12]}", {"display": after[12],
+                                **({"branch": after[11]} if after[11] else {})}, actor, now)
+
+    def builder_ask(self, tenant: Tenant, sub: str | None, role: str | None, by: str, asked: dict) -> tuple:
+        """`_builder_asked`; and when the card it names is one the store has not heard of, that card is read from Plane
+        now, once, and the ask is looked at again whole: "file it and start a builder" is one breath, and the next pass
+        may be minutes away (or an hour, with GitHub's allowance used up). Nothing found: the refusal as it was; Plane
+        not asked or not heard: a refusal that says so, never that there is no such card. A start the owner's Lead decided
+        on somebody else's message (ghostowner.py) waits for the ticket's description, read live, outside the transaction."""
+        answer = self._builder_asked_read(tenant, sub, role, by, asked)
+        if asked["op"] == "start" and answer == builders_mod.no_such_card(asked["card"]):
+            looked = self._card_now(tenant, asked["card"])
+            if looked == "kept":
+                answer = self._builder_asked_read(tenant, sub, role, by, asked)
+            elif looked == "not_looked_up":
+                answer = builders_mod.card_not_looked_up(asked["card"])
+        return answer
+
+    def _builder_asked_read(self, tenant: Tenant, sub: str | None, role: str | None, by: str, asked: dict) -> tuple:
+        answer = self._builder_asked(tenant, sub, role, by, asked)
+        if answer is ghostowner.READ_FIRST:
+            asked["ticket_text"] = self._ticket_text(tenant, asked["ticket_card"])
+            answer = self._builder_asked(tenant, sub, role, by, asked)
+        return answer
+
+    def _own_matter(self, tenant: Tenant, where: str, own: tuple) -> tuple:
+        """The refusal; the log says which kind of matter stopped a start, never the words, so the lists can be sharpened by what they stop."""
+        self.log(event="lead_start_stopped", decision=own[0], reason=where, tenant=tenant.slug)
+        return ghostowner.own_matter_refusal(where, *own)
+
+    def _ticket_text(self, tenant: Tenant, card: dict) -> tuple:
+        """(a tracker item's description, whether that is all of it), read live through the company's broker as the
+        seat's own read is, and kept nowhere. (None, False) when it can't be read now, or for a ghost's card, whose
+        issue the store doesn't read. As often as `_card_now`, and as long."""
+        reads, why, text, whole = self.seat_reads, None, None, False
+        refusal, ticket = self.seat_ticket(tenant, card["card"]) if card.get("tracker") else (True, None)
+        if refusal is not None or ticket["tracker"] != card["tracker"]:
+            why = "not_an_item"
+        elif not self._card_turn(tenant.id):
+            why = "too_many"
+        elif not reads.reading(tenant.id):
+            why = "no_reader"
+        else:
+            read_id = reads.ask(tenant.id, "ticket", {k: ticket[k] for k in ("tracker", "project", "item", "ref")})
+            result = reads.wait(read_id, seatqueue.CARD_SECONDS) if read_id is not None else None
+            said = result["data"].get("text") if result is not None and result["status"] == "ok" else None
+            if result is None:
+                why = "too_many" if read_id is None else "no_answer"
+            elif not isinstance(said, str) or len(said) > seatqueue.MAX_TICKET_CHARS:
+                why = result["status"] if result["status"] != "ok" else "bad_answer"
+            else:
+                # Cleaned as `_ticket_answer` cleans it: a refusal says back the words that stopped the start.
+                text = audience_screen.EMAIL_RE.sub(audience_screen.TAKEN["email"], redact(scrub.clean(said)))
+                whole = result["data"].get("truncated") is False
+        self.log(event="ticket_read_for_start", decision="read" if whole else "not_whole", reason=why or "ok", tenant=tenant.slug)
+        return text, whole
+
+    def _card_now(self, tenant: Tenant, card: str) -> str:
+        """One card of the company's Plane that no pass has named yet, read through its broker (seatqueue.py `card`)
+        and kept as a pass would keep it. Only of a project the store holds already: so its audience is known, and
+        no other project of the tracker comes in this way. At most CARDS_A_MINUTE for a company, whoever asks and
+        whatever number they name. `kept`; `none`: no such card here; `not_looked_up`: that can't be told now."""
+        named, _, ref = card.rpartition(":")
+        if named not in ("", "plane") or not CARD_ITEM_RE.fullmatch(ref) or CARD_SESSION_RE.fullmatch(card):
+            return "none"
+        project = ref.rpartition("-")[0]
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            known = conn.execute("SELECT 1 FROM tracker_project WHERE tenant_id = %s AND tracker = 'plane' AND project = %s", (tenant.id, project)).fetchone()
+        reads, why, outcome = self.seat_reads, None, "not_looked_up"
+        if known is None:
+            why, outcome = "not_a_project_here", "none"
+        elif not self._card_turn(tenant.id):
+            why = "too_many"
+        elif not reads.reading(tenant.id):
+            why = "no_reader"
+        else:
+            read_id = reads.ask(tenant.id, "card", {"ref": ref})
+            result = reads.wait(read_id, seatqueue.CARD_SECONDS) if read_id is not None else None
+            if result is None:
+                why = "too_many" if read_id is None else "no_answer"
+            elif result["status"] != "ok":
+                why = result["status"]
+            else:
+                event = tracker.card_event(project, ref, result["data"].get("item"), self.config.ghost_ids.__contains__, datetime.now(timezone.utc))
+                receipt = self.append(tenant, _CARD_WRITER, [event])[0] if event is not None else {}
+                outcome = "none"
+                if receipt.get("status") in ("appended", "unchanged", "duplicate"):      # the last two: a pass was faster
+                    outcome = "kept"
+                else:
+                    why = "not_found" if event is None else str(receipt.get("reason") or receipt.get("status"))[:60]
+        self.log(event="card_read", decision=outcome, reason=why or "ok", tenant=tenant.slug)
+        return outcome
+
+    def _card_turn(self, tenant_id: str) -> bool:
+        """May one more card be read for this company now? A made-up number costs Plane a read each time it is asked for."""
+        now = time.monotonic()
+        with self._card_lock:
+            taken = [at for at in self._cards_read.get(tenant_id, ()) if now - at < 60]
+            self._cards_read[tenant_id] = taken + [now] if len(taken) < seatqueue.CARDS_A_MINUTE else taken
+            return len(taken) < seatqueue.CARDS_A_MINUTE
+
+    def _builder_asked(self, tenant: Tenant, sub: str | None, role: str | None, by: str, asked: dict) -> tuple:
+        """One ask of VECTOR's builders (builders.py): a start on a card, a steer or a stop of a builder, or a
+        pull request to put into review and the merge queue. Kept for the builder host; nothing runs here.
+        The time keeps its microseconds: the host takes asks in the order they came, a steer before the stop
+        sent a moment after it. `sub` is the person who asked (the owner, or whom VECTOR's seat names),
+        never the seat; None only for the lead's own ask, which brings no words (docs/sessions.md, "Whose builders")."""
+        now = datetime.now(timezone.utc)
+        actor = self._BUILDER_ACTOR.get(by) or {"kind": "person", "id": str(sub)[:80]}
+        digest = builders_mod.key_hash(by, sub or by, asked["key"])
+        used_elsewhere = bool(asked.get("vouch")) and self._vouch_used_elsewhere(tenant, sub, asked["vouch"])
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            owner = self._builder_owner(conn, tenant)
+            if owner is None:
+                return builders_mod.NOT_ENABLED
+            if sub is None and by not in builders_mod.SYSTEM_BY:
+                return builders_mod.ASKER_NOT_NAMED
+            if sub is not None and sub != owner:
+                return builders_mod.NOT_THE_OWNER
+            if sub is None and (asked["op"] == "steer" or asked.get("text") or asked.get("why")):
+                return builders_mod.NOT_THE_LEADS_WORDS
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            if asked.get("ghost") is not None:
+                # The owner's own ghost (ghostowner.py): its key, live and his; the call exactly this ask, in its time,
+                # once. The same call again is the ask it made.
+                if tenant.builders_ghost_per_hour == 0:
+                    return ghostowner.OFF
+                refusal = ghostowner.check(conn, tenant.id, tenant.slug, asked["ghost"], asked, owner)
+                if refusal is not None:
+                    return refusal
+                asked["ghost_evidence"] = ghostowner.evidence(asked["ghost"])
+                now = datetime.now(timezone.utc)      # after every lock: the time this ask is taken
+                prior = ghostowner.used(conn, tenant.id, asked["ghost"]["payload"]["jti"])
+                if prior is not None:
+                    if prior[1] != asked["op"]:
+                        return ghostowner.USED
+                    again = builders_mod.ask_row(conn, tenant.id, prior[0])
+                    return 202, {"schema": SCHEMA, "status": "duplicate", "ask_id": prior[0], "builder_id": again[2] if again else None,
+                                 "op": prior[1], **builders_mod.said_by(by), "say": "Already asked: this signed call was taken before."}
+            if asked.get("vouch") is not None:
+                # The owner's VECTOR, by delegation (docs/sessions.md, "From a verified device"): one message the bridge
+                # vouched for, fresh, for this account, one op. The same op again is the ask it made.
+                vouch = builders_mod.vouch_of(conn, tenant.id, sub, asked["vouch"], lock=True)
+                if vouch is None or used_elsewhere:
+                    return builders_mod.VOUCH_USED if used_elsewhere else builders_mod.NO_VOUCH
+                if vouch[2] is not None:
+                    if vouch[1] != asked["op"]:
+                        return builders_mod.VOUCH_USED
+                    again = builders_mod.ask_row(conn, tenant.id, vouch[2])
+                    return 202, {"schema": SCHEMA, "status": "duplicate", "ask_id": vouch[2], "builder_id": again[2] if again else None,
+                                 "op": vouch[1], **builders_mod.said_by(by), "say": "Already asked: this message was taken before."}
+                if vouch[0] < now - builders_mod.RELAY_OLDEST:
+                    return builders_mod.VOUCH_TOO_OLD
+            held = builders_mod.asked_before(conn, tenant.id, digest)
+            # The same key is the same ask while it is pending, taken or done. One the host refused or failed is no
+            # answer to a "try again": the same key asks anew, and its old row lets the key go. A relayed
+            # message is one event, never sent twice on purpose, so it keeps its one ask.
+            again = held is not None and held[4] in builders_mod.ASK_AGAIN and held[2] == asked["op"] and not asked.get("relay")
+            if held is not None and not again:
+                if asked.get("relay") and held[3] != asked["relay"]["content"]:
+                    return builders_mod.EVENT_USED
+                if held[2] != asked["op"]:
+                    return 409, error("conflict", "this key was used for another ask")
+                return 202, {"schema": SCHEMA, "status": "duplicate", "ask_id": held[0], "builder_id": held[1], "op": held[2],
+                             "say": "Already asked: the same key is the same ask.", **builders_mod.said_by(by)}
+            once_more = "Asked again after a refusal. " if again else ""
+            if asked["op"] == "start":
+                card, refusal = self._builder_card(conn, tenant, asked["card"])
+                if refusal is not None:
+                    return refusal
+                if not self._builder_theirs(conn, tenant, owner, by, sub, "start", card["session_id"], None):
+                    return builders_mod.NOT_SHOWN_CARD
+                if asked.get("text") and builders_mod.reserved_words(asked["text"]):
+                    return 403, {**error("reserved", "the brief is in the founders' words"),
+                                 "say": "No builder: what it would be asked to do is a reserved matter (money, arming, funds, legal terms, secrets or sending as a person)."}
+                own = ghostowner.own_matter(asked["ghost"], card["title"], asked.get("text"), asked.get("why")) if asked.get("ghost") else None
+                if own is not None:
+                    return self._own_matter(tenant, "the ticket's title or the order", own)
+                if asked.get("ghost") and ghostowner.ON in asked["ghost"]["payload"]:
+                    # The Lead's own start, on somebody else's message: the ticket's description counts too.
+                    if "ticket_text" not in asked:
+                        asked["ticket_card"] = card
+                        return ghostowner.READ_FIRST
+                    text, whole = asked["ticket_text"]
+                    own = ghostowner.own_matter(asked["ghost"], text, card.get("goal"))
+                    if own is not None:
+                        return self._own_matter(tenant, "the ticket's description", own)
+                    asked["ghost_evidence"]["ticket_read"] = "whole" if whole else "not_whole"
+                if sub is None:
+                    asked = {**asked, "text": builders_mod.system_brief(card)}
+                busy = builders_mod.open_for(conn, tenant.id, card["card"], card.get("tracker"))
+                if busy is not None:
+                    return 409, {**error("already", "a builder is open on this card"), "builder_id": busy[0],
+                                 "say": f"A builder is on {card['card']} already ({busy[6]}): one session per card."}
+                capped = builders_mod.caps(conn, tenant.id, now)
+                if capped:
+                    return 429, {**error("too_many", capped), "say": f"Not now: {capped}."}
+                if asked.get("ghost") and ghostowner.starts_last_hour(conn, tenant.id, now) >= tenant.builders_ghost_per_hour:
+                    return ghostowner.too_many(tenant.builders_ghost_per_hour)
+                builder_id = builders_mod.new_id("bld")
+                session_id = self._builder_session(conn, tenant, builder_id, card["title"], card["work_id"], now)
+                kind = asked.get("kind") or builders_mod.kind_for(card["labels"])
+                builders_mod.add_builder(conn, tenant.id, builder_id, card, kind, by, sub, session_id, now)
+                if again:
+                    builders_mod.free_key(conn, tenant.id, held[0])
+                ask_id = builders_mod.add_ask(conn, tenant.id, digest, builder_id, asked, by, sub, now)
+                if asked.get("vouch"):
+                    builders_mod.use_vouch(conn, tenant.id, sub, asked["vouch"], "start", ask_id)
+                if asked.get("ghost"):
+                    ghostowner.use(conn, tenant.id, asked["ghost"], ask_id, "start", now)
+                self._builder_event(conn, tenant, session_id, "builder.asked", f"builder/{builder_id}/asked",
+                                    {"op": "start", **builders_mod.said_by(by), "kind": kind, "card": card["card"], "ask_id": ask_id,
+                                     **builders_mod.via_of(asked)}, actor, now)
+                return 202, {"schema": SCHEMA, "status": "queued", "ask_id": ask_id, "builder_id": builder_id, "op": "start", **builders_mod.said_by(by),
+                             **builders_mod.via_of(asked), "session_id": session_id, "say": f"{once_more}Asked for a builder on {card['card']}: the builder host starts it."}
+            builder_id = asked.get("builder")
+            row = builders_mod.one(conn, tenant.id, builder_id) if builder_id else None
+            if builder_id and row is None:
+                return 404, {**error("not_found", "no such builder"), "say": "No such builder in this company."}
+            if asked["op"] in ("steer", "stop") and row[19] is not None:
+                return 409, {**error("ended", "this builder has ended"), "say": f"The builder on {row[1]} has ended ({row[6]}): nothing to {asked['op']}."}
+            if asked["op"] == "queue_pr":
+                if row is not None and row[12] and row[12] != asked["pr"]:
+                    return 409, error("conflict", "that builder's pull request is another one")
+                if row is None:
+                    found = conn.execute("SELECT id FROM builder WHERE tenant_id = %s AND pr = %s ORDER BY updated_at DESC LIMIT 1",
+                                         (tenant.id, asked["pr"])).fetchone()
+                    builder_id = found[0] if found else None
+                    row = builders_mod.one(conn, tenant.id, builder_id) if builder_id else None
+            if not self._builder_theirs(conn, tenant, owner, by, sub, asked["op"], None, row, asked.get("pr")):
+                return builders_mod.NOT_SHOWN_CARD
+            if again:
+                builders_mod.free_key(conn, tenant.id, held[0])
+            ask_id = builders_mod.add_ask(conn, tenant.id, digest, builder_id, asked, by, sub, now)
+            if asked.get("vouch"):
+                builders_mod.use_vouch(conn, tenant.id, sub, asked["vouch"], asked["op"], ask_id)
+            if asked.get("ghost"):
+                ghostowner.use(conn, tenant.id, asked["ghost"], ask_id, asked["op"], now)
+            if builder_id:
+                session_id = row[13]
+                self._builder_event(conn, tenant, session_id, "builder.ask", f"builder/{builder_id}/ask/{ask_id}", {"op": asked["op"], "ask_id": ask_id, **builders_mod.said_by(by),
+                                    **builders_mod.via_of(asked)}, actor, now)
+            say = ("Sent to the builder: it reads it before its next step." if asked["op"] == "steer"
+                   else "Stopping the builder: the host ends it and keeps its work." if asked["op"] == "stop"
+                   else f"Queued {asked['pr']} for review and the merge queue: the builder host labels it for the reviewer.")
+            return 202, {"schema": SCHEMA, "status": "queued", "ask_id": ask_id, "builder_id": builder_id, "op": asked["op"], **builders_mod.said_by(by),
+                         "say": once_more + say}
+
+    def builder_vouch(self, tenants: list, vouch: dict, now: datetime) -> str:
+        """Keep the bridge's vouch in each of its companies (docs/sessions.md, "From a verified device"): `kept`,
+        `duplicate`, or `conflict` when that message was vouched for otherwise."""
+        found = set()
+        for tenant in tenants:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                found.add(builders_mod.keep_vouch(conn, tenant.id, vouch, now))
+        return "conflict" if "conflict" in found else "kept" if "kept" in found else "duplicate"
+
+    def _vouch_used_elsewhere(self, tenant: Tenant, sub: str, evidence: dict) -> bool:
+        """Whether this message was used for a builder ask in another company the owner has builders in: one message,
+        one op, in one company."""
+        for other in self.config.tenants.values():
+            if other.id == tenant.id or other.builders_owner != sub:
+                continue
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, other.id)
+                row = builders_mod.vouch_of(conn, other.id, sub, evidence)
+            if row is not None and row[2] is not None:
+                return True
+        return False
+
+    def builder_relay(self, tenants: list, relayed: dict, now: datetime) -> tuple:
+        """The owner's own message, relayed by the BRODEC bridge (docs/sessions.md, "Asking in BRODEC"), in one of the
+        bridge's companies (`tenants`): (the company it is for, or None; (status, answer)). The event is looked for
+        in all of them first, so it is never used twice; then its age; then it is the owner's ask like any other."""
+        sub, asked = relayed["sub"], relayed["asked"]
+        digest = builders_mod.key_hash("owner", sub, asked["key"])
+        theirs = []
+        for tenant in tenants:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                held = builders_mod.asked_before(conn, tenant.id, digest)
+                if held is not None:
+                    if held[3] != asked["relay"]["content"] or relayed["tenant"] not in (None, tenant.slug):
+                        return tenant, builders_mod.EVENT_USED
+                    return tenant, (202, {"schema": SCHEMA, "status": "duplicate", "ask_id": held[0], "builder_id": held[1], "op": held[2], "by": "owner",
+                                          "say": "Already asked: this message was taken before."})
+                if self._builder_owner(conn, tenant) == sub:
+                    theirs.append(tenant)
+        if relayed["tenant"] is not None:
+            tenant = next((t for t in tenants if t.slug == relayed["tenant"]), None)
+            if tenant is None:
+                return None, (404, {**error("not_found", "no such company here"), "say": "That isn't a company I can ask for a builder in."})
+        elif len(theirs) > 1:
+            return None, builders_mod.several("company", [t.name or t.slug for t in theirs])
+        elif not theirs:
+            return None, builders_mod.NOT_ENABLED
+        else:
+            tenant = theirs[0]
+        if not now - builders_mod.RELAY_OLDEST <= relayed["sent_at"] <= now + builders_mod.RELAY_AHEAD:
+            return tenant, builders_mod.TOO_OLD
+        if asked.get("card"):
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                if self._builder_owner(conn, tenant) != sub:
+                    return tenant, builders_mod.NOT_THE_OWNER if tenant.builders_owner else builders_mod.NOT_ENABLED
+                asked, refusal = self._relayed_card(conn, tenant, asked)
+            if refusal is not None:
+                return tenant, refusal
+        return tenant, self.builder_ask(tenant, sub, None, "owner", asked)
+
+    def _relayed_card(self, conn, tenant: Tenant, asked: dict) -> tuple:
+        """The card that was named, or for a steer or a stop the open builder on it: (the ask, None) or (None, refusal).
+        A number that fits more than one is asked back by name (`plane:ABC-12`, `linear:ABC-12`), never guessed.
+        `GS-12` alone is always the ghost's card, as everywhere."""
+        ref = asked["card"]
+        named, _, bare = ref.rpartition(":") if ref.startswith(("plane:", "linear:")) else ("", "", ref)
+        item = bool(CARD_ITEM_RE.fullmatch(bare)) and not CARD_SESSION_RE.fullmatch(ref)
+        fits = [r[0] for r in conn.execute("SELECT DISTINCT tracker FROM tracker_entry WHERE tenant_id = %s AND what = 'item' AND removed_at IS NULL "
+                                           "AND record->>'ref' = %s ORDER BY tracker", (tenant.id, bare)).fetchall()] if item else []
+        if asked["op"] == "start":
+            return (None, builders_mod.several("card", [f"{t}:{bare}" for t in fits])) if len(fits) > 1 and not named else (asked, None)
+        if not fits and not named and not CARD_SESSION_RE.fullmatch(ref):
+            # A ghost's card by another of its names (`org/repo#12`, `ses_…`).
+            found = self._resolve_in(conn, tenant, ref)
+            short = conn.execute("SELECT short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, found)).fetchone() if found else None
+            bare = f"GS-{short[0]}" if short else bare
+        # An item's builder by its tracker; one from before the tracker was kept (row[22] NULL, on no ghost's card)
+        # is that of the one tracker with such a number, and nobody's when two have it.
+        rows = []
+        for row in builders_mod.open_on(conn, tenant.id, bare):
+            tracker = row[22] or (None if row[20] else fits[0] if len(fits) == 1 else "unknown")
+            if tracker == named or (not named and (tracker is not None) == item):
+                rows.append((tracker, row))
+        if len(rows) > 1:
+            return None, builders_mod.several("builder", [f"{tracker}:{bare}" for tracker, _row in rows])
+        if not rows:
+            return None, (404, {**error("no_builder", "no builder is open on that card"), "say": f"No builder is open on {ref}."})
+        return {**{k: v for k, v in asked.items() if k != "card"}, "builder": rows[0][1][0]}, None
+
+    def builders(self, tenant: Tenant, open_only: bool | None, card: str | None, limit: int) -> dict:
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            rows, more = builders_mod.listing(conn, tenant.id, open_only, card, limit)
+        return {"schema": SCHEMA, "builders": [builders_mod.row_view(row, asks, short, self.person_name(tenant, row[15]) if row[15] else None, self.config.forge_web)
+                                               for row, asks, short in rows], "more": more,
+                **({"host": self.builder_hosts.view(tenant.id)} if tenant.builders_owner else {})}
+
+    def builder_asks_take(self, tenant: Tenant, host: str, wait: int) -> tuple:
+        """The host takes the pending asks. Whose each is, is checked again now: one kept before the setting, the
+        owner or the card's record changed is refused here, never handed out."""
+        deadline = time.monotonic() + wait
+        while True:
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                owner = self._builder_owner(conn, tenant)
+                if owner is None:
+                    return builders_mod.NOT_ENABLED
+                self.builder_hosts.asked(tenant.id, now)
+                taken, trackers = [], {}
+                for item, asker in builders_mod.take(conn, tenant.id, host, now):
+                    row = builders_mod.one(conn, tenant.id, item["builder_id"], lock=True) if item.get("builder_id") else None
+                    # The owner's own ghost's ask, again: its computer's key still live and that path still on.
+                    ghost_gone = item.get("via") == builders_mod.GHOST_VIA and not ghostowner.still_live(
+                        conn, tenant.id, item["ask_id"], asker, tenant.builders_ghost_per_hour)
+                    if ghost_gone or not self._builder_theirs(conn, tenant, owner, item["by"], asker, item["op"], row[20] if row else None, row, item.get("pr")):
+                        line = ghostowner.GONE_LINE if ghost_gone else builders_mod.NOT_SHOWN_LINE
+                        builders_mod.answer_ask(conn, tenant.id, item["ask_id"], {"state": "refused", "line": line}, now)
+                        if item["op"] == "start" and row is not None and row[19] is None:
+                            self._builder_moved(conn, tenant, item["builder_id"], row, {"state": "failed", "line": line},
+                                                {"kind": "system", "id": "store"}, now)
+                        self.log(event="builders", decision="refused", reason="ghost_owner_gone" if ghost_gone else "not_the_owners", tenant=tenant.slug,
+                                 op=item["op"])
+                        continue
+                    trackers[item["ask_id"]] = row[22] if row else None
+                    item["asked_by"] = {"sub": asker, "name": self.person_name(tenant, asker)} if asker else None
+                    taken.append(item)
+                for item in taken:
+                    if item["op"] == "start" and item.get("builder_id"):
+                        before = builders_mod.one(conn, tenant.id, item["builder_id"], lock=True)
+                        if before is not None and before[6] == "asked":
+                            self._builder_moved(conn, tenant, item["builder_id"], before, {"state": "starting", "host": host}, self._BUILDER_ACTOR["host"], now)
+                    # Always both, so the host can check each ask itself: the card's labels (none: an empty list), and who
+                    # asked by account id (null: the system by itself), since a handle could not be matched there.
+                    item["card_labels"] = []
+                    if item.get("card"):
+                        found = conn.execute("SELECT record->'labels' FROM tracker_entry WHERE tenant_id = %s AND what = 'item' AND removed_at IS NULL "
+                                             "AND record->>'ref' = %s AND (%s::text IS NULL OR tracker = %s) ORDER BY updated_at DESC LIMIT 1",
+                                             (tenant.id, item["card"], trackers[item["ask_id"]], trackers[item["ask_id"]])).fetchone()
+                        item["card_labels"] = [x for x in (found[0] if found and isinstance(found[0], list) else []) if isinstance(x, str)][:40]
+            if taken or time.monotonic() >= deadline:
+                return 200, {"schema": SCHEMA, "asks": taken}
+            time.sleep(1.0)
+
+    def builder_result(self, tenant: Tenant, ask_id: str, result: dict) -> tuple:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            if self._builder_owner(conn, tenant) is None:
+                return builders_mod.NOT_ENABLED
+            row = builders_mod.answer_ask(conn, tenant.id, ask_id, result, now)
+            if row is None:
+                held = builders_mod.ask_row(conn, tenant.id, ask_id)
+                if held is None:
+                    return NOT_FOUND
+                return 409, error("answered", f"this ask was answered already ({held[4]})")
+            _ask, op, builder_id, pr = row
+            fields = dict(result.get("builder") or {})
+            if builder_id is None and op == "queue_pr" and pr:
+                found = conn.execute("SELECT id FROM builder WHERE tenant_id = %s AND pr = %s ORDER BY updated_at DESC LIMIT 1", (tenant.id, pr)).fetchone()
+                builder_id = found[0] if found else None
+            if builder_id:
+                before = builders_mod.one(conn, tenant.id, builder_id, lock=True)
+                if not fields and op == "start" and result["state"] != "done":
+                    fields = {"state": "failed", "line": result["line"]}
+                if not fields and op == "stop" and result["state"] == "done":
+                    fields = {"state": "stopped", "line": result["line"]}
+                if not fields and op == "queue_pr" and result["state"] == "done":
+                    fields = {"state": "queued", "line": result["line"]}
+                if fields and before is not None and before[19] is None:
+                    self._builder_moved(conn, tenant, builder_id, before, fields, self._BUILDER_ACTOR["host"], now)
+                after = builders_mod.one(conn, tenant.id, builder_id)
+                short = conn.execute("SELECT short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, after[13])).fetchone()
+                view = builders_mod.row_view(after, builders_mod.asks_of(conn, tenant.id, [builder_id]).get(builder_id, []), short[0] if short else None, forge=self.config.forge_web)
+            else:
+                view = None
+        return 200, {"schema": SCHEMA, "ask_id": ask_id, "state": result["state"], "builder": view}
+
+    def builder_state(self, tenant: Tenant, builder_id: str, fields: dict) -> tuple:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            if self._builder_owner(conn, tenant) is None:
+                return builders_mod.NOT_ENABLED
+            before = builders_mod.one(conn, tenant.id, builder_id, lock=True)
+            if before is None:
+                return NOT_FOUND
+            if before[19] is not None:
+                return 409, {**error("ended", "this builder has ended"), "say": f"The builder on {before[1]} has ended ({before[6]})."}
+            self._builder_moved(conn, tenant, builder_id, before, {k: v for k, v in fields.items() if k != "key"}, self._BUILDER_ACTOR["host"], now)
+            after = builders_mod.one(conn, tenant.id, builder_id)
+            short = conn.execute("SELECT short_id FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, after[13])).fetchone()
+            view = builders_mod.row_view(after, builders_mod.asks_of(conn, tenant.id, [builder_id]).get(builder_id, []), short[0] if short else None, forge=self.config.forge_web)
+        return 200, {"schema": SCHEMA, "builder": view}
+
+    def builders_due(self, tenant: Tenant) -> dict:
+        """For the lead's building pass (lead/building.py): the cards on the builder lane (the Command
+        Center's cards a builder moves, the founders' left out) with no open builder, and the open
+        builders whose pull request was never asked to be queued. Only cards and builders provably the
+        owner's or the system's own; nothing at all for a company with no `builders` setting,
+        with its counts stated as zero (`eligible: 0`, `held: {}`) so a caller need not infer them."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            owner = self._builder_owner(conn, tenant)
+            if owner is None:
+                return {"schema": SCHEMA, "start": [], "queue": [], "open": 0, "eligible": 0, "held": {}}
+            part = overview._command_one(conn, tenant, "member", None, now, 1, [], overview.SESSIONS_SQL, 1)
+            busy = builders_mod.open_cards(conn, tenant.id)
+            start, eligible, held = builders_mod.due_split(part["others"], busy, lambda session_id: self._builder_origin(conn, tenant, owner, session_id))
+            queue = [{k: q[k] for k in ("builder_id", "pr", "card")} for q in builders_mod.to_queue(conn, tenant.id)
+                     if self._builder_theirs(conn, tenant, owner, "lead", None, "queue_pr", None, builders_mod.one(conn, tenant.id, q["builder_id"]), q["pr"])]
+            return {"schema": SCHEMA, "start": start, "queue": queue, "open": builders_mod.open_count(conn, tenant.id),
+                    "eligible": eligible, "held": held}
 
     def make_job_change(self, tenant: Tenant, sub: str, role: str | None, job_id: str, kind: str, data: dict, surface: str) -> tuple:
         """Change a scheduled job from the Schedules screen (docs/sessions.md,
@@ -6677,6 +10397,10 @@ class Store:
         the row (raises Busy when the key cannot be read: nothing is kept)."""
         from psycopg.types.json import Jsonb
 
+        if not by_lead and (through := delegated_by(self.person_name(tenant, sub) if _VIA.get() else None)):
+            # A card moved by the person's own VECTOR: `via: vector` on `choice.made` and on the choice's row.
+            payload, detail = {**payload, **through}, detail if detail is not None else {}
+            detail.update(through)              # the caller's own: its `find` may add to it (`make_item_choice`)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         choice_id = ids.choice_id(tenant.id, sub, key)
         conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
@@ -6694,21 +10418,34 @@ class Store:
         if conn.execute("SELECT 1 FROM choice WHERE tenant_id = %s AND session_id = %s AND coalesce(target, '') = %s AND state = 'queued'",
                         (tenant.id, session_id, target or "")).fetchone():
             return 409, error("choice_pending", "a choice on this card is still being carried out")
-        if measure:
-            # The lead's dry run: did it predict his choice? (docs/sessions.md,
-            # "Learning"). Only his answer to the card, never an order to stop or pause.
-            card_key = learning.card_key_of_session(conn, tenant.id, session_id)
-            if card_key:
-                learning.answered(conn, tenant.id, card_key, kind, now, None, lambda: ids.random_id("lsn"))
-        seq = self._next_seq(conn, tenant, session_id)
-        record, sig = sign(seq, choice_id, now) if sign else (None, None)
-        actor = {"kind": "lead", "id": "vector"} if by_lead else {"kind": "person", "id": sub[:80]}
-        tenant_seq = self._store_event(conn, tenant, session_id, seq, "choice.made", f"choice/{choice_id}",
-                                       {"choice_id": choice_id, "choice": kind, "surface": surface, **payload}, now, actor=actor)
-        conn.execute("INSERT INTO choice (tenant_id, id, sub, choice_key, session_id, kind, brief, surface, seq, tenant_seq, created_at, updated_at, "
-                     "target, detail, record, sig, request_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                     (tenant.id, choice_id, sub, key, session_id, kind, words, surface, seq, tenant_seq, now, now, target,
-                      Jsonb(detail) if detail is not None else None, Jsonb(record) if record is not None else None, sig, request_id))
+        try:
+            # A savepoint: a choice too large for the tick's page keeps nothing, not its event, not its row.
+            with conn.transaction():
+                if measure:
+                    # The lead's dry run: did it predict his choice? (docs/sessions.md,
+                    # "Learning"). Only his answer to the card, never an order to stop or pause.
+                    card_key = learning.card_key_of_session(conn, tenant.id, session_id)
+                    if card_key:
+                        learning.answered(conn, tenant.id, card_key, kind, now, None, lambda: ids.random_id("lsn"))
+                seq = self._next_seq(conn, tenant, session_id)
+                record, sig = sign(seq, choice_id, now) if sign else (None, None)
+                actor = {"kind": "lead", "id": "vector"} if by_lead else {"kind": "person", "id": sub[:80]}
+                tenant_seq = self._store_event(conn, tenant, session_id, seq, "choice.made", f"choice/{choice_id}",
+                                               {"choice_id": choice_id, "choice": kind, "surface": surface, **payload}, now, actor=actor)
+                conn.execute("INSERT INTO choice (tenant_id, id, sub, choice_key, session_id, kind, brief, surface, seq, tenant_seq, created_at, "
+                             "updated_at, target, detail, record, sig, request_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                             "%s, %s)",
+                             (tenant.id, choice_id, sub, key, session_id, kind, words, surface, seq, tenant_seq, now, now, target,
+                              Jsonb(detail) if detail is not None else None, Jsonb(record) if record is not None else None, sig, request_id))
+                # Its entry on the tick's page, measured as the page lists it (TICK_CHOICE_BYTES).
+                (entry,) = self._tick_entries(conn, tenant, "c.id = %s", (choice_id,), 1)
+                size = _compact_size(entry)
+                if size > TICK_CHOICE_BYTES:
+                    raise _TooLarge(size)
+        except _TooLarge as large:
+            self.log(event="choice", decision="refused", reason="too_large", tenant=tenant.slug, choice=kind, bytes=large.args[0])
+            return 409, {**error("choice_too_large", "this choice is too large for the tick to read; nothing was kept"),
+                         "say": "That can't be kept: it is too long for the ghosts to read. Try again with a shorter reason."}
         return 202, {"schema": SCHEMA, "status": "queued", "choice_id": choice_id, "session_id": session_id, "at": iso(now)}
 
     # -- orders: stop, pause, resume (docs/sessions.md, "Orders") ---------------
@@ -6794,6 +10531,8 @@ class Store:
                       "given_at": iso(at), "event": {"session_id": session_id, "seq": seq}}
             if request_id:
                 record.update(request_id=request_id, asked_by=asked_by)
+            if _BY_GHOST.get():
+                record["by_ghost"] = _BY_GHOST.get()
             try:
                 return record, self.signer.sign(record, ORDER_DOMAIN)
             except NoKey:
@@ -6810,9 +10549,21 @@ class Store:
             return answer
         if answer[1]["status"] == "queued":
             conn.execute("UPDATE choice SET live = %s, run_state = 'pending' WHERE tenant_id = %s AND id = %s", (live, tenant.id, answer[1]["choice_id"]))
+            self._settle_asks(conn, tenant, session_id, kind, now)
         kept = conn.execute("SELECT live, record, sig FROM choice WHERE tenant_id = %s AND id = %s", (tenant.id, answer[1]["choice_id"])).fetchone()
         return 202, {"schema": SCHEMA, "status": answer[1]["status"], "order_id": answer[1]["choice_id"], "order": kind, "session_id": session_id,
                      "live": bool(kept[0]), "say": self.order_words(kind, short, bool(kept[0])), "record": kept[1], "sig": kept[2], "at": answer[1]["at"]}
+
+    def _settle_asks(self, conn, tenant: Tenant, session_id: str, kind: str, now: datetime) -> None:
+        """An owner gave this order themselves: a member's ask for the same
+        one, still open, is settled by it, and a stop settles every ask on
+        the work. Else a late yes would give the order a second time."""
+        for request_id, short in conn.execute(
+                "SELECT id, short_id FROM request WHERE tenant_id = %s AND session_id = %s AND state = 'open' AND order_kind IS NOT NULL "
+                "AND (order_kind = %s OR %s = 'stop') ORDER BY short_id FOR UPDATE", (tenant.id, session_id, kind, kind)).fetchall():
+            conn.execute("UPDATE request SET state = 'withdrawn', updated_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, request_id))
+            self._store_event(conn, tenant, session_id, self._next_seq(conn, tenant, session_id), "request.withdrawn", f"withdraw-ordered/{request_id}",
+                              {"request_id": request_id, "short_id": f"Q-{short}", "why": f"An owner gave the order themselves: {kind}."}, now)
 
     def ask_order(self, tenant: Tenant, sub: str, session_id: str, data: dict, surface: str) -> tuple:
         """A member's stop, pause or resume: a request only an owner may
@@ -6900,12 +10651,27 @@ class Store:
         now = datetime.now(timezone.utc).replace(microsecond=0)
         with self.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
-            rows = conn.execute("SELECT id, kind, created_at FROM choice WHERE tenant_id = %s AND session_id = %s AND run_state = 'pending' "
+            rows = conn.execute("SELECT id, kind, created_at, record, sig FROM choice WHERE tenant_id = %s AND session_id = %s AND run_state = 'pending' "
                                 "ORDER BY created_at, tenant_seq", (tenant.id, session_id)).fetchall()
             for older in rows[:-1]:
                 conn.execute("UPDATE choice SET run_state = 'superseded', run_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, older[0]))
         newest = rows[-1:] if rows else []
-        return {"schema": SCHEMA, "orders": [{"order_id": r[0], "order": r[1], "at": iso(r[2])} for r in newest]}
+        return {"schema": SCHEMA, "orders": [{"order_id": r[0], "order": r[1], "at": iso(r[2]), **signed_order(r[3], r[4])} for r in newest],
+                **self.order_keys(tenant, "ghost_orders")}
+
+    def order_keys(self, tenant: Tenant, read: str) -> dict:
+        """`{"keys": [...]}`: the store's verification keys (the current one
+        and, during a rotation, the one before), as GET /v1/keys lists them,
+        for a reader that gets an order's signed record through the broker
+        (docs/sessions.md, "Orders"). {} when the key cannot be read: such a
+        store keeps no new order either, and the log says so (`order_keys`,
+        `no_signing_key`), so a lost key is told apart from an older store's
+        answer without keys."""
+        try:
+            return {"keys": self.signer.public_keys()}
+        except NoKey:
+            self.log(event="order_keys", decision="unavailable", reason="no_signing_key", tenant=tenant.slug, read=read)
+            return {}
 
     def ghost_order_done(self, tenant: Tenant, session_id: str, order_id: str, line: str, run: str | None) -> tuple:
         """The run carried out its part of an order: `run_line` says what it
@@ -6956,7 +10722,11 @@ class Store:
 
     def person_name(self, tenant: Tenant, sub: str | None) -> str:
         """A person of the company in words: their name in the trackers, else
-        what they are ("an owner")."""
+        what they are ("an owner"). VECTOR's shared account is "VECTOR's
+        account" in every company it is a member of: a session writes with
+        it, not VECTOR (docs/sessions.md, "VECTOR's seat")."""
+        if sub and any(sub in t.coordinators for t in self.config.tenants.values()):
+            return "VECTOR's account"
         names = tenant.names_of(sub)
         if names:
             return names[0]
@@ -7084,6 +10854,7 @@ class Store:
                          (tenant.id, session_id, epoch, _jsonb({"sub": sub, "device": device.get("id") or "", "surface": device["surface"]}), now,
                           datetime.fromtimestamp(until, timezone.utc), run, now))
             name = self.person_name(tenant, sub)
+            self._open_wheel_session(conn, tenant, session_id, epoch, sub, f"{name} at the wheel of {short}", now)
             wheel = wheels.Wheel(tenant.id, session_id, short, epoch, {"sub": sub, "device": device.get("id") or "", "surface": device["surface"]},
                                  name, run, until, data["cols"], data["rows"], data["key"], mono, now)
             self._wheel_record(conn, tenant, wheel, "wheel.requested", {"surface": device["surface"]},
@@ -7092,6 +10863,36 @@ class Store:
         self.wheels.put(wheel)
         self.after_commit(tenant.id)
         return 202, {**self.wheel_view(tenant, wheel, sub, role), "status": "requested", "say": self._take_words(short)}
+
+    def _open_wheel_session(self, conn, tenant: Tenant, parent_id: str, epoch: int, sub: str, title: str, now: datetime) -> str:
+        """The session a take opens (docs/sessions.md, "The wheel", "Lineage"):
+        the person's own stretch of work at the ghost's terminal, a child of
+        the ghost's session (`parent_session_id`), opened by them, with its
+        `session.opened`. Inside the take's transaction, which holds the
+        tenant's row."""
+        from psycopg.types.json import Jsonb
+
+        anchor = wheel_anchor(parent_id, epoch)
+        session_id = ids.session_id(tenant.id, anchor)
+        row = conn.execute("SELECT retention, next_short, last_tenant_seq FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,)).fetchone()
+        retention, short, tenant_seq = {**DEFAULT_RETENTION, **(row[0] or {})}, row[1], row[2] + 1
+        work_id = ids.work_id(tenant.id, anchor)
+        conn.execute("INSERT INTO work (tenant_id, id, title, origin) VALUES (%s, %s, %s, 'interactive')", (tenant.id, work_id, title))
+        conn.execute("INSERT INTO session (tenant_id, id, work_id, kind, anchor, short_id, capabilities, opened_at, updated_at, opened_by, parent_session_id) "
+                     "VALUES (%s, %s, %s, 'interactive', %s, %s, %s, %s, %s, %s, %s)",
+                     (tenant.id, session_id, work_id, anchor, short, Jsonb({}), now, now, sub, parent_id))
+        opened = {"kind": "interactive", "title": title, "origin": "interactive", "anchor": anchor}
+        key = f"open/{session_id}"
+        self._insert_event(conn, tenant, session_id, 1, tenant_seq, "session.opened", now, {"kind": "person", "id": sub}, None, None, "store", key, None,
+                           "index", retention, opened, [], hashlib.sha256(canonical(opened)).hexdigest(), ids.event_id(tenant.id, "store", key), now)
+        conn.execute("UPDATE tenant SET next_short = %s, last_tenant_seq = %s WHERE id = %s", (short + 1, tenant_seq, tenant.id))
+        return session_id
+
+    @staticmethod
+    def _close_wheel_session(conn, tenant: Tenant, parent_id: str, epoch: int, now: datetime) -> None:
+        """The take's session closes when its wheel ends, however it ends."""
+        conn.execute("UPDATE session SET closed_at = %s, updated_at = GREATEST(updated_at, %s) WHERE tenant_id = %s AND id = %s AND closed_at IS NULL",
+                     (now, now, tenant.id, ids.session_id(tenant.id, wheel_anchor(parent_id, epoch))))
 
     @staticmethod
     def _take_words(short: str) -> str:
@@ -7231,6 +11032,7 @@ class Store:
             if done:
                 self._flush_wheel_transcript(conn, tenant, wheel, now)
                 self._wheel_record(conn, tenant, wheel, f"wheel.{state}", payload, line, now)
+                self._close_wheel_session(conn, tenant, wheel.session_id, wheel.epoch, now)
         self.after_commit(tenant.id)
         self.wheels.poke()
         return bool(done)
@@ -7261,6 +11063,7 @@ class Store:
                     stub = wheels.Wheel(tenant.id, session_id, f"GS-{short}", epoch, {"sub": ""}, "", run or "0.0", 0, 80, 24, "", 0, now)
                     self._wheel_record(conn, tenant, stub, "wheel.expired", {"reason": reason},
                                        f"The wheel of GS-{short} went back to the ghost at {wheels.hhmm(now)}: {wheels.EXPIRY_WORDS[reason]}.", now)
+                    self._close_wheel_session(conn, tenant, session_id, epoch, now)
                     count += 1
             if rows:
                 self.after_commit(tenant.id)
@@ -7334,6 +11137,7 @@ class Store:
                                  "AND state = 'requested'", (tenant_now, tenant.id, session_id, wheel.epoch))
                     self._wheel_record(conn, tenant, wheel, "wheel.held", {},
                                        f"The ghost holds at a safe point; {wheel.holder_name}'s terminal is open in its sandbox.", tenant_now)
+                    self._words_end(conn, tenant, run, "terminal")
                 self.after_commit(tenant.id)
             return 200, {"schema": SCHEMA, **wheels.run_view(wheel)}
         if state == "closed":
@@ -7393,20 +11197,55 @@ class Store:
         """The tick's read, through the broker's relay: the choices still to
         carry out, after a tenant_seq, each with its session's anchor and the
         person's brief."""
-        with self.pool.connection() as conn, conn.transaction():
-            as_tenant(conn, tenant.id)
-            rows = conn.execute("SELECT c.tenant_seq, c.id, c.kind, c.brief, c.session_id, s.anchor, c.created_at, "
-                                "(SELECT p.display FROM provider_ref p WHERE p.tenant_id = c.tenant_id AND p.entity_id = c.session_id AND p.provider = 'github' "
-                                "AND p.native_kind = 'issue' ORDER BY p.created_at DESC LIMIT 1), c.target, c.detail FROM choice c "
-                                "JOIN session s ON s.tenant_id = c.tenant_id AND s.id = c.session_id "
-                                "WHERE c.tenant_id = %s AND c.tenant_seq > %s AND c.state = 'queued' ORDER BY c.tenant_seq LIMIT %s",
-                                (tenant.id, after, limit)).fetchall()
+        # An order's `record` and `sig`, as kept, and the keys they check against (docs/sessions.md, "Orders").
+        keys = self.order_keys(tenant, "tick_choices")
+        # The whole answer stays within TICK_CHOICES_BYTES as the broker writes it (compact JSON), so the
+        # oldest tick's reader (brokerclient.MAX_ANSWER_BYTES) can read it: the choices past that wait for the next
+        # page (`next`), and the tick reads them once these are carried out. No entry is let past the limit,
+        # not even the first: none is kept larger than TICK_CHOICE_BYTES (`_queue_choice_in`), which fits.
+        whole = room = TICK_CHOICES_BYTES - _compact_size({"schema": SCHEMA, "choices": [], "next": 2 ** 62, **keys})
+        kept, seen = [], after
+        while len(kept) < limit:
+            with self.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                out = self._tick_entries(conn, tenant, "c.tenant_seq > %s AND c.state = 'queued'", (seen,), limit - len(kept))
+            refused = full = False
+            for entry in out:
+                seen = entry["tenant_seq"]
+                size = _compact_size(entry) + 1
+                if size > whole:
+                    # No page could ever carry it: only a choice kept before the limit was held to can be here. It is
+                    # resolved, never left to hold back every later choice: refused, with a line its card shows, the
+                    # row (its signed record too) kept as it is; the person gives it again, shorter.
+                    self.log(event="tick_choices", decision="too_large", tenant=tenant.slug, choice=entry["choice_id"], bytes=size)
+                    self.choice_outcome(tenant, entry["choice_id"], {"state": "refused", "line": TOO_LARGE_LINE})
+                    refused = True
+                    continue
+                if size > room:
+                    full = True
+                    break
+                room -= size
+                kept.append(entry)
+            # A refused choice leaves its place on the page empty: read on past it, so a fetch full of them
+            # never hides a choice that follows. Each round refuses one at least, so it ends.
+            if full or not refused:
+                break
+        return {"schema": SCHEMA, "choices": kept, "next": kept[-1]["tenant_seq"] if kept else after, **keys}
+
+    @staticmethod
+    def _tick_entries(conn, tenant: Tenant, where: str, params: tuple, limit: int) -> list:
+        """The choices `where` picks, as the tick's page lists them, oldest first."""
+        rows = conn.execute("SELECT c.tenant_seq, c.id, c.kind, c.brief, c.session_id, s.anchor, c.created_at, "
+                            "(SELECT p.display FROM provider_ref p WHERE p.tenant_id = c.tenant_id AND p.entity_id = c.session_id AND p.provider = 'github' "
+                            "AND p.native_kind = 'issue' ORDER BY p.created_at DESC LIMIT 1), c.target, c.detail, c.record, c.sig FROM choice c "
+                            "JOIN session s ON s.tenant_id = c.tenant_id AND s.id = c.session_id "
+                            f"WHERE c.tenant_id = %s AND {where} ORDER BY c.tenant_seq LIMIT %s",
+                            (tenant.id, *params, limit)).fetchall()
         # `issue`: the session's GitHub issue as its refs name it ("org/repo#12"), the thing the tick acts on;
         # `target`: the tracker item's ref (accept, decline) or the job's id (run, pause, resume).
-        # `detail`: what a change to a scheduled job changes, from and to (schedact.check).
-        out = [{"tenant_seq": r[0], "choice_id": r[1], "choice": r[2], "brief": r[3], "session_id": r[4], "anchor": r[5], "at": iso(r[6]),
-                "issue": r[7], "target": r[8], **({"detail": r[9]} if r[9] else {})} for r in rows]
-        return {"schema": SCHEMA, "choices": out, "next": out[-1]["tenant_seq"] if out else after}
+        # `detail`: what a change to a scheduled job changes, from and to (schedact.check); the tick takes no other key (choices.py `detail_of`).
+        return [{"tenant_seq": r[0], "choice_id": r[1], "choice": r[2], "brief": r[3], "session_id": r[4], "anchor": r[5], "at": iso(r[6]),
+                 "issue": r[7], "target": r[8], **({"detail": {k: v for k, v in r[9].items() if k != "confirmed"}} if r[9] else {}), **signed_order(r[10], r[11])} for r in rows]
 
     def choice_outcome(self, tenant: Tenant, choice_id: str, data: dict) -> tuple:
         """What came of a choice, from the tick: `done` or `refused` and one
@@ -7451,7 +11290,11 @@ class Store:
             cards = learning.open_cards(conn, tenant.id, attention, limit)
             for card in cards:
                 card["state"] = learning.state_of(conn, tenant.id, card["kind"])
-                card["lessons"] = learning.lessons_for(conn, tenant.id, card["kind"])
+                lessons = learning.lessons_for(conn, tenant.id, card["kind"], for_prediction=True)
+                lesson_ids = [lesson.pop("lesson_id") for lesson in lessons if "lesson_id" in lesson]
+                if lesson_ids:
+                    card["lesson_ids"] = lesson_ids
+                card["lessons"] = lessons
         return {"schema": SCHEMA, "cards": cards}
 
     def learn_predict(self, tenant: Tenant, data: dict) -> tuple:
@@ -7468,6 +11311,8 @@ class Store:
             if data["choice"] not in card["choices"]:
                 return 400, error("bad_request", "not one of the card's choices")
             status, prediction = learning.record(conn, ids, tenant.id, data["card_key"], card, data["choice"], data["why"], now)
+            if status == "recorded" and data.get("lesson_ids"):
+                learning.fire_lessons(conn, tenant.id, card["kind"], data["lesson_ids"])
             state = learning.state_of(conn, tenant.id, card["kind"])
         acted = None
         if status == "recorded" and state == "on" and card["never"] is None:
@@ -7659,6 +11504,52 @@ class Store:
                             **({"state_seq": body["state_seq"]} if "state_seq" in body else {})}
         return 200, {"schema": SCHEMA, **body}
 
+    def session_ghost(self, tenant: Tenant, session_id: str, ticket: str | None = None) -> str | None:
+        """The ghost a session's work is said by (its `ghost.id`), or None. With `ticket` (`<repo>#<issue>`, as the
+        broker's grant names it), a session the tick has not told of its ghost yet gets the one the engine started
+        this ticket with, from the engine's own start line (docs/sessions.md, "The run's ghost")."""
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            row = conn.execute("SELECT ghost->>'id' FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+            ghost = row[0] if row else None
+            if ghost is None and ticket:
+                ghost = self._started_ghost(conn, tenant, session_id if row else None, ticket)
+        return ghost if isinstance(ghost, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", ghost) else None
+
+    def _started_ghost(self, conn, tenant: Tenant, session_id: str | None, ticket: str) -> str | None:
+        """The ghost on this ticket's newest start line in the Runs ledger, put on its session when there is one. Only a line
+        the tick itself wrote here counts (`st-`, by tick.yml, of the company's own control repository): it writes it before
+        it starts the run, and no run can write one."""
+        import psycopg
+        from psycopg.types.json import Jsonb
+
+        repo, issue = ticket.rsplit("#", 1)
+        line = conn.execute(
+            "SELECT fields->>'ghost', fields->>'ghostby' FROM ledger_line l WHERE tenant_id = %s AND ledger = 'runs' AND repo = %s AND issue = %s "
+            "AND kind = 'start' AND marker = 'agent-run' AND line_key LIKE 'st-%%' AND writer_workflow = 'tick.yml' AND writer_repo IS NOT DISTINCT FROM %s "
+            "AND NOT EXISTS (SELECT 1 FROM ledger_revoke r WHERE r.tenant_id = l.tenant_id AND r.ledger = l.ledger AND r.line_key = l.line_key) "
+            "ORDER BY seq DESC LIMIT 1", (tenant.id, repo, int(issue), None)).fetchone()       # None: the company's own control repository
+        ghost = cast_id(line[0]) if line else None
+        if ghost not in self.config.ghost_ids or line[1] not in GHOST_ASSIGNED_BY:
+            return None
+        if session_id is None:
+            return ghost
+        # The company's row first, as every writer takes them; then as the session is now: the tick may have told it meanwhile.
+        try:
+            conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            seq = self._next_seq(conn, tenant, session_id)
+        except psycopg.errors.QueryCanceled as error:
+            raise Busy() from error     # another writer had the company's turn all that time: asked again, never refused
+        current = conn.execute("SELECT ghost->>'id' FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()[0]
+        if current is not None:
+            return current
+        worn = {"id": ghost, "roster": "public", "assigned_by": line[1], "identity_version": cast()["version"]}
+        self._store_event(conn, tenant, session_id, seq, "ghost.assigned", f"ghost/{session_id}",
+                          {"repo": repo, "issue": int(issue), **worn, "ledger": "Runs"}, datetime.now(timezone.utc).replace(microsecond=0))
+        conn.execute("UPDATE session SET ghost = %s WHERE tenant_id = %s AND id = %s", (Jsonb(worn), tenant.id, session_id))
+        self.log(event="session_ghost", decision="from_start_line", tenant=tenant.slug, session=session_id, ghost=ghost)
+        return ghost
+
     def own_session(self, tenant: Tenant, sub: str, session_id: str) -> bool:
         """Did this account register, or open from a device, this session?"""
         with self.pool.connection() as conn, conn.transaction():
@@ -7669,12 +11560,50 @@ class Store:
 
     def ping(self) -> int | None:
         """The schema version, if the database answers."""
+        return self.readiness()[0]
+
+    def readiness(self) -> tuple[int | None, bool]:
+        """(the schema version if the database answers, else None; whether
+        the pool was busy). A pooled connection if one is free within
+        PING_POOL_WAIT_SECONDS, else one of its own, opened and closed for
+        this: a store whose pool is busy with a burst still answers."""
+        query = "SELECT max(version) FROM schema_migrations"
         try:
-            with self.pool.connection() as conn, conn.transaction():
-                row = conn.execute("SELECT max(version) FROM schema_migrations").fetchone()
-            return row[0]
+            with self.pool.connection(wait=PING_POOL_WAIT_SECONDS) as conn, conn.transaction():
+                return conn.execute(query).fetchone()[0], False
+        except PoolFull:
+            pass
         except Exception:  # noqa: BLE001
-            return None
+            return None, False
+        try:
+            conn = self.pool.connect_alone()
+        except Exception:  # noqa: BLE001
+            return None, True
+        try:
+            return conn.execute(query).fetchone()[0], True
+        except Exception:  # noqa: BLE001
+            return None, True
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def ledger_read_turn(self):
+        """A turn for one whole-ledger page read: LEDGER_READS_AT_ONCE at once,
+        store-wide, in the order asked; Busy past LEDGER_READ_WAIT_SECONDS."""
+        return self.ledger_gate.turn(LEDGER_READ_WAIT_SECONDS)
+
+    @contextlib.contextmanager
+    def bulk_read(self, tenant: Tenant):
+        """A turn for one of a company's bulk reads (BULK_READS_PER_TENANT
+        at once); Busy when none came within BULK_READ_WAIT_SECONDS."""
+        with self._bulk_lock:
+            slots = self._bulk.setdefault(tenant.id, threading.BoundedSemaphore(BULK_READS_PER_TENANT))
+        if not slots.acquire(timeout=BULK_READ_WAIT_SECONDS):
+            raise Busy()
+        try:
+            yield
+        finally:
+            slots.release()
 
 
 # ------------------------------------------------------------------ notices
@@ -7683,7 +11612,8 @@ class Store:
 # the store's notifier thread from the log, each person's read place,
 # presence and preferences. The lock screen only ever says LOCK_TEXT; the
 # `because` line is one of the fixed templates below, with the store's own
-# words for the category and the cost, never the ghost's text.
+# words for the category and the cost, never the ghost's text (a reminder of
+# a founder's own item has the item's title).
 
 CATEGORY_WORDS = {"direction": "a direction", "clarify": "a question", "priority": "a priority", "design": "a design call", "money": "money",
                   "arming": "arming", "funds": "funds", "legal": "legal terms", "secret": "a secret", "send_as_person": "sending in your name"}
@@ -7786,7 +11716,7 @@ TAG_WORDS = {"ticket": "a ticket", "page": "a page", "call": "a call's outcome",
 # The routes whose answers name the company's people (docs/sessions.md,
 # "People"): a person there is their handle within the company, never their
 # account id, whatever the route's own code put in.
-NO_ACCOUNT_ROUTES = ("pages", "page-groups", "page-shares", "lines", "people", "notify")
+NO_ACCOUNT_ROUTES = ("pages", "page-groups", "page-shares", "lines", "people", "founder-items", "notify", "builders")
 
 
 def no_account_ids(answer, parts: list, config, store):
@@ -7796,7 +11726,8 @@ def no_account_ids(answer, parts: list, config, store):
     "person_id": <handle>, "name": <their name>}`, and any other value that
     is an account id becomes its handle."""
     if not (isinstance(answer, tuple) and len(answer) == 2 and isinstance(answer[1], (dict, list)) and len(parts) >= 4 and parts[2] == "t"
-            and parts[4:5] and parts[4] in NO_ACCOUNT_ROUTES):
+            and parts[4:5] and parts[4] in NO_ACCOUNT_ROUTES) or parts[4:] == ["builders", "asks"]:
+        # (The builder host's asks are VECTOR's seat's alone and no screen's: the host matches the owner's account id.)
         return answer
     tenant = config.tenants.get(parts[3])
     if tenant is None:
@@ -7854,6 +11785,12 @@ def because_line(kind: str, prefs: dict, **facts) -> str:
         return (f"{facts['tagger']} tagged you on {facts['on']}" + (f": {facts['ref']}" if facts.get("ref") else ""))[:160]
     if kind == "lead_decided":
         return f"The lead answered {facts['short_id']} for you; you can undo it from its card"[:160]
+    if kind == "missed_call":
+        return (f"You missed the founders' call of {facts['date']}: its recap is on its page" if facts.get("date")
+                else "You missed a founders' call: its recap is on its page")[:160]
+    if kind == "due":
+        # The one line with a thing's title in it: a founder's own item (founderitems.py), to that founder alone, never outside BRODEC.
+        return f"{facts['when']}: {facts['title']}"[:160]
     times = facts.get("times") or 1
     return (f"{facts['short_session']} needs you: stuck" + (f" · happened {times} times" if times > 1 else ""))[:160]
 
@@ -7928,9 +11865,9 @@ def insert_notice(conn, tenant: Tenant, sub: str, collapse_key: str, session_id,
     conn.execute("SELECT pg_notify('ses_notices', %s)", (f"{tenant.id}:{Notifier.ANY}",))
 
 
-def notices_live(conn, tenant: Tenant, sub: str | None = None, collapse_key: str | None = None) -> list:
+def notices_live(conn, tenant: Tenant, sub: str | None = None, collapse_key: str | None = None, priority: str | None = None) -> list:
     """The latest notice of each (person, collapse key) whose last word is
-    not a retraction."""
+    not a retraction. `priority`: only cards of that kind (a card keeps its kind)."""
     where, values = ["tenant_id = %s"], [tenant.id]
     if sub is not None:
         where.append("sub = %s")
@@ -7938,6 +11875,9 @@ def notices_live(conn, tenant: Tenant, sub: str | None = None, collapse_key: str
     if collapse_key is not None:
         where.append("collapse_key = %s")
         values.append(collapse_key)
+    if priority is not None:
+        where.append("priority = %s")
+        values.append(priority)
     rows = conn.execute(f"SELECT DISTINCT ON (sub, collapse_key) sub, collapse_key, action, priority, source_seq, because, open_path, session_id, request_id, "
                         f"deliver FROM notice WHERE {' AND '.join(where)} ORDER BY sub, collapse_key, notice_seq DESC", values).fetchall()
     return [{"sub": r[0], "collapse_key": r[1], "action": r[2], "priority": r[3], "source_seq": r[4], "because": r[5], "open": r[6], "session_id": r[7],
@@ -7949,19 +11889,21 @@ class NoticeMaker:
     and writes the notices it calls for. Woken after every write; looks
     anyway every few seconds."""
 
-    TYPES = ("request.opened", "request.revised", "request.answered", "request.expired", "request.withdrawn", "pr.merged", "pr.closed", "state.changed",
-             keeping.TYPE, "tag.made",
+    TYPES = ("request.opened", "request.revised", "request.noted", "request.answered", "request.expired", "request.withdrawn", "pr.merged", "pr.closed",
+             "state.changed",
+             keeping.TYPE, "tag.made", calls.MISSED,
              # The company's must-see notices (outbound.MUST_SEE): the accounts' usage and the broker's Connections list.
              sources.USAGE_TYPE, "connections.synced",
-             # A day's allowance the system reached (the related change): an alert on the company's channel.
+             # A day's allowance the system reached: an alert on the company's channel.
              keeping.NOTICE,
              # The event bus's money alerts and the alerts nothing handled in time (docs/events.md): must-see.
              sources.ACTED_TYPE)
 
     def __init__(self, config: Config, pool: Pool, log=log_line, clock=lambda: datetime.now(timezone.utc)):
         self.config, self.pool, self.log, self.clock = config, pool, log, clock
-        # When each company's kept-only-so-long digests were last purged (`purge`).
+        # When each company's kept-only-so-long digests were last purged (`purge`), and its founders' items last looked at (`reminders`).
         self.purged: dict = {}
+        self.reminded: dict = {}
         self.poked = threading.Event()
         self.stop = threading.Event()
 
@@ -7976,6 +11918,7 @@ class NoticeMaker:
                     self.process(tenant)
                     self.outbox(tenant)
                     self.digests(tenant)
+                    self.reminders(tenant)
                     self.purge(tenant)
                 except Exception as error:  # noqa: BLE001  (one tenant's trouble never stops the others)
                     self.log(event="notices", result="failed", tenant=tenant.slug, reason=type(error).__name__)
@@ -8039,6 +11982,36 @@ class NoticeMaker:
                 conn.execute("UPDATE notify_out_cursor SET last_notice_seq = %s WHERE tenant_id = %s", (rows[-1][0], tenant.id))
         return queued
 
+    REMIND_EVERY = timedelta(minutes=1)
+
+    def reminders(self, tenant: Tenant) -> int:
+        """Each founder reminded of their own items from calls (founderitems.py):
+        a card the morning before one is due and the morning of the day, and
+        taken back when it is done, given away or moved. Looked at once a
+        minute; never sent outside BRODEC (`outbound.kind_of`). Only where the
+        company turned it on (`remind_founders`): turned off again, the cards
+        that stand are taken back and nothing is recorded."""
+        now = self.clock()
+        last = self.reminded.get(tenant.id)
+        if last is not None and now - last < self.REMIND_EVERY:
+            return 0
+        self.reminded[tenant.id] = now
+        with self.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            given, stand = founderitems.remind(conn, tenant, now) if tenant.remind_founders else ([], set())
+            for one in given:
+                deliver, hold, prefs = self._deliver(conn, tenant, one["sub"], founderitems.PRIORITY, now)
+                action = "update" if notices_live(conn, tenant, one["sub"], one["key"]) else "show"
+                insert_notice(conn, tenant, one["sub"], one["key"], one["session_id"], None, action, founderitems.PRIORITY, deliver, hold,
+                              because_line("due", prefs, when=one["when"], title=one["title"]), one["open"], one["source_seq"])
+            for live in notices_live(conn, tenant, priority=founderitems.PRIORITY):
+                if (live["sub"], live["collapse_key"]) not in stand:
+                    insert_notice(conn, tenant, live["sub"], live["collapse_key"], live["session_id"], None, "retract", founderitems.PRIORITY, "banner", None,
+                                  live["because"], live["open"], live["source_seq"])
+        if given:
+            self.log(event="founder_items", result="reminded", tenant=tenant.slug, count=len(given))
+        return len(given)
+
     PURGE_EVERY = timedelta(hours=1)
 
     def purge(self, tenant: Tenant) -> int:
@@ -8078,7 +12051,8 @@ class NoticeMaker:
                 if not chosen or "digest" not in chosen["what"]:
                     continue
                 for slot in outbound.digest_slots(now, self._digest_zone(conn, tenant, prefs), row[0]):
-                    live = [n for n in notices_live(conn, tenant, sub) if n["priority"] != "digest" or n["deliver"] != "held"]
+                    # A founder's own item is reminded of in BRODEC alone, never outside it (founderitems.py).
+                    live = [n for n in notices_live(conn, tenant, sub) if n["priority"] != founderitems.PRIORITY and (n["priority"] != "digest" or n["deliver"] != "held")]
                     if not live:
                         continue
                     items = [outbound.item("needs_you" if n["priority"] not in ("tag", "lead_decided") else ("tags" if n["priority"] == "tag" else "lead_decided"),
@@ -8106,6 +12080,8 @@ class NoticeMaker:
                     self._one(conn, tenant, now, tenant_seq, seq, kind, session_id, payload or {}, actor or {})
             if events:
                 conn.execute("UPDATE notice_cursor SET last_tenant_seq = %s WHERE tenant_id = %s", (events[-1][0], tenant.id))
+            if len(events) < 500:       # caught up: an answer or a pass-on already in the log is read before the clock speaks
+                self._overdue(conn, tenant, now)
         return len(events)
 
     def _deliver(self, conn, tenant: Tenant, sub: str, priority: str, now: datetime) -> tuple:
@@ -8138,6 +12114,9 @@ class NoticeMaker:
         if kind == "tag.made":
             self._tag(conn, tenant, now, tenant_seq, session_id, payload, actor or {}, owners_only)
             return
+        if kind == calls.MISSED:
+            self._missed_call(conn, tenant, now, tenant_seq, session_id, payload)
+            return
         if kind == sources.USAGE_TYPE:
             self._money_accounts(conn, tenant, now, seq, session_id, payload)
             return
@@ -8147,25 +12126,31 @@ class NoticeMaker:
         if kind == sources.ACTED_TYPE:
             # The event bus (docs/events.md): a money alert, never acted on, and
             # an alert nothing handled in time reach the founders' channel, once each.
-            line = outbound.event_money(payload) if payload.get("act") == "money" else \
-                outbound.event_unhandled(payload) if payload.get("act") == "escalated" else None
-            if line:
-                which = "money" if payload.get("act") == "money" else "alert"
+            # A provider's alert, the GitHub allowance, a doctor's finding and a lab alarm in fixed words of their own.
+            if payload.get("act") in ("dropped", "closed"):
+                # Its ticket went (its alert resolved, or a flood was folded into one per group):
+                # its escalation, if still waiting to go out, goes with it.
+                self._drop_must_see(conn, tenant, f"alert:event:{payload.get('source')}:{payload.get('delivery')}")
+                return
+            told = outbound.event_line(payload, _zone({"quiet": {"tz": stats.company_zone(conn, tenant)[0]}})) \
+                if payload.get("act") in ("money", "escalated") else None
+            if told:
+                which, line = told
                 self._must_see(conn, tenant, now, which, outbound.item(which, line, f"/c/{tenant.slug}/s/{session_id}",
                                                                        key=f"{which}:event:{payload.get('source')}:{payload.get('delivery')}"),
                                now + timedelta(seconds=outbound.FOLD_SECONDS))
             return
         if kind == keeping.NOTICE:
-            # A day's allowance reached (the related change): the founders' channel hears it, once a kind a day.
+            # A day's allowance reached: the founders' channel hears it, once a kind a day. A person's landing on the forge: each one.
             self._must_see(conn, tenant, now, "alert", outbound.item("alert", str(payload.get("line") or "")[:160], f"/c/{tenant.slug}/s/{session_id}",
-                                                                     key=f"alert:{payload.get('kind')}:{payload.get('date')}"), now)
+                                                                     key=f"alert:{payload.get('kind')}:{payload.get('of') or payload.get('date')}"), now)
             return
         if kind == "request.answered" and payload.get("via") == "lead":
             self._lead_decided(conn, tenant, tenant_seq, session_id, payload)
         if kind.startswith("request."):
             request_id = payload.get("request_id")
-            row = conn.execute("SELECT short_id, category, cost, expires_at, eligible, state FROM request WHERE tenant_id = %s AND id = %s",
-                               (tenant.id, request_id)).fetchone()
+            row = conn.execute("SELECT short_id, category, cost, expires_at, eligible, state, requester, order_kind, created_at FROM request "
+                               "WHERE tenant_id = %s AND id = %s", (tenant.id, request_id)).fetchone()
             own_key = f"{tenant.slug}/{session_id}/{request_id}"
             key = own_key if row is not None and row[1] in RESERVED else session_key
             if kind in ("request.answered", "request.expired", "request.withdrawn"):
@@ -8179,24 +12164,12 @@ class NoticeMaker:
                 return
             if row is None or row[5] != "open":
                 return
-            live = {n["sub"]: n for n in notices_live(conn, tenant, collapse_key=key)}
-            route = f"/c/{tenant.slug}/s/{session_id}/request/{request_id}"
-            for sub, role in tenant.members:
-                if not Store.eligible_me(row[4], sub, role) or (owners_only and role != "owner"):
-                    if sub in live and live[sub]["request_id"] == request_id:
-                        # Every notice carries its route and its words, a
-                        # retraction too (the client finds what it withdraws).
-                        insert_notice(conn, tenant, sub, key, session_id, request_id, "retract", "request", "banner", None, live[sub]["because"],
-                                      route, tenant_seq)
-                    continue
-                if self._seen(conn, tenant, sub, session_id) >= seq:
-                    continue
-                deliver, hold, prefs = self._deliver(conn, tenant, sub, "request", now)
-                again = sub in live and live[sub]["request_id"] == request_id
-                because = because_line("request_changed" if again else "request", prefs, short_id=f"Q-{row[0]}", category=row[1], cost=row[2],
-                                       expires_at=row[3])
-                insert_notice(conn, tenant, sub, key, session_id, request_id, "update" if sub in live else "show", "request", deliver, hold, because,
-                              route, tenant_seq)
+            if kind == "request.noted" and (payload.get("note") != "for_a_person" or any(
+                    n["request_id"] == request_id for n in notices_live(conn, tenant, collapse_key=key))):
+                return      # still sorting it out, or an assumption the ghost goes on with; or its people were told already
+            if self._lead_first(conn, tenant, now, tenant_seq, session_id, request_id, row):
+                return      # it waits in Needs you meanwhile, answerable as before
+            self._tell_question(conn, tenant, now, tenant_seq, seq, session_id, request_id, row, key, owners_only)
             return
         session = conn.execute("SELECT s.short_id, w.origin FROM session s JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
                                "WHERE s.tenant_id = %s AND s.id = %s", (tenant.id, session_id)).fetchone()
@@ -8254,6 +12227,79 @@ class NoticeMaker:
             live = notices_live(conn, tenant, sub, session_key)
             insert_notice(conn, tenant, sub, session_key, session_id, None, "update" if live else "show", "failure", deliver, hold, because, route, seq)
 
+    LEAD_FIRST = timedelta(minutes=30)
+
+    def _lead_first(self, conn, tenant: Tenant, now: datetime, tenant_seq: int, session_id: str, request_id: str, row) -> bool:
+        """Is this open question, at this event, still with the lead, so no person is told of
+        it? One the lead may answer and has not passed on (`for_a_person`), in
+        a company that has a lead (without one nobody would look at it first),
+        for its first half hour, or half its life when that is shorter:
+        `_overdue` tells the people of one after it."""
+        _short, category, cost, expires, eligible, _state, requester, order_kind, created = row
+        if not leads_question(requester, category, cost, eligible, order_kind) or now >= created + min(self.LEAD_FIRST, (expires - created) / 2):
+            return False
+        if not any(w.profile == "lead" and tenant.slug in w.tenants for w in self.config.writers):
+            return False
+        return conn.execute("SELECT 1 FROM event e WHERE e.tenant_id = %s AND e.session_id = %s AND e.type = 'request.noted' "
+                            "AND e.tenant_seq <= %s AND e.payload->>'request_id' = %s AND e.payload->>'note' = 'for_a_person' LIMIT 1",
+                            (tenant.id, session_id, tenant_seq, request_id)).fetchone() is None
+
+    def _overdue(self, conn, tenant: Tenant, now: datetime) -> int:
+        """The questions the lead neither answered nor passed on within
+        `LEAD_FIRST` (half its life for one that expires within the hour, so
+        there is time left to answer), whatever the reason (it is down, still
+        sorting, found no basis): the people who may answer are told then,
+        once, so none goes silent. One that ended is no longer open, so never told. Only those
+        somebody is still to be told of are read, and all of them: one whose
+        people all saw its session since it was asked needs no card, and must
+        not stand in the way of a newer one."""
+        subs = [sub for sub, _ in tenant.members]
+        waiting = conn.execute(
+            "SELECT r.short_id, r.category, r.cost, r.expires_at, r.eligible, r.state, r.requester, r.order_kind, r.created_at, r.id, r.session_id, "
+            "s.audience, e.tenant_seq, e.seq FROM request r JOIN session s ON s.tenant_id = r.tenant_id AND s.id = r.session_id "
+            "JOIN event e ON e.tenant_id = r.tenant_id AND e.session_id = r.session_id AND e.seq = r.opened_seq "
+            f"WHERE r.tenant_id = %(t)s AND r.state = 'open' AND r.expires_at > %(now)s AND {LEADS_QUESTION_SQL} "
+            "AND r.created_at + LEAST(%(first)s, (r.expires_at - r.created_at) / 2) <= %(now)s AND EXISTS "
+            "(SELECT 1 FROM unnest(%(subs)s::text[], %(roles)s::text[]) m (sub, role) WHERE m.role IN ('owner', 'member') "
+            "AND r.eligible->'roles' ? m.role AND (s.audience <> 'owners' OR m.role = 'owner') AND NOT EXISTS "
+            "(SELECT 1 FROM reader_cursor c WHERE c.tenant_id = r.tenant_id AND c.sub = m.sub AND c.session_id = r.session_id "
+            "AND c.seen_seq >= r.opened_seq)) ORDER BY r.created_at",
+            {"t": tenant.id, "now": now, "first": self.LEAD_FIRST, "lead": list(LEAD_CATEGORIES), "subs": subs,
+             "roles": [role for _, role in tenant.members]}).fetchall()
+        if not waiting:
+            return 0
+        # Asked apart, by the notices' index: joined above, the database reads every notice of the company for each question.
+        told = {row[0] for row in conn.execute(
+            "SELECT DISTINCT request_id FROM notice WHERE tenant_id = %s AND sub = ANY(%s) AND collapse_key = ANY(%s) AND request_id = ANY(%s)",
+            (tenant.id, subs, [f"{tenant.slug}/{row[10]}" for row in waiting], [row[9] for row in waiting])).fetchall()}
+        fresh = [row for row in waiting if row[9] not in told]
+        for row in fresh:
+            session_id, audience = row[10:12]
+            self._tell_question(conn, tenant, now, *row[12:], session_id, row[9], row[:9], f"{tenant.slug}/{session_id}", audience == "owners")
+        return len(fresh)
+
+    def _tell_question(self, conn, tenant: Tenant, now: datetime, tenant_seq: int, seq: int, session_id: str, request_id: str, row, key: str,
+                       owners_only: bool) -> None:
+        """The card of one open question, to everyone who may answer it."""
+        live = {n["sub"]: n for n in notices_live(conn, tenant, collapse_key=key)}
+        route = f"/c/{tenant.slug}/s/{session_id}/request/{request_id}"
+        for sub, role in tenant.members:
+            if not Store.eligible_me(row[4], sub, role) or (owners_only and role != "owner"):
+                if sub in live and live[sub]["request_id"] == request_id:
+                    # Every notice carries its route and its words, a
+                    # retraction too (the client finds what it withdraws).
+                    insert_notice(conn, tenant, sub, key, session_id, request_id, "retract", "request", "banner", None, live[sub]["because"],
+                                  route, tenant_seq)
+                continue
+            if self._seen(conn, tenant, sub, session_id) >= seq:
+                continue
+            deliver, hold, prefs = self._deliver(conn, tenant, sub, "request", now)
+            again = sub in live and live[sub]["request_id"] == request_id
+            because = because_line("request_changed" if again else "request", prefs, short_id=f"Q-{row[0]}", category=row[1], cost=row[2],
+                                   expires_at=row[3])
+            insert_notice(conn, tenant, sub, key, session_id, request_id, "update" if sub in live else "show", "request", deliver, hold, because,
+                          route, tenant_seq)
+
     def _tag(self, conn, tenant: Tenant, now: datetime, tenant_seq: int, session_id: str, payload: dict, actor: dict, owners_only: bool = False) -> None:
         """An agent tagged a person (`tag.made`): a card for each person it
         names (a member's sub or one of their tracker names, or every owner),
@@ -8284,6 +12330,30 @@ class NoticeMaker:
             because = because_line("tag", prefs, tagger=tagger, on=TAG_WORDS.get(on.get("kind"), "something"), ref=ref)
             insert_notice(conn, tenant, sub, f"{tenant.slug}/{session_id}/tag/{tenant_seq}", session_id, None, "show", "tag", deliver, hold, because,
                           route, tenant_seq)
+
+    def _missed_call(self, conn, tenant: Tenant, now: datetime, tenant_seq: int, session_id: str, payload: dict) -> None:
+        """A founder who missed a call (`call.missed`, docs/meetings.md "A
+        recap for a founder who missed the call"): one card for each member
+        it names (their sub or one of their tracker names; a name that is
+        nobody's, or more than one person's, tells nobody), opening the
+        call's page, in fixed words. Once per person and call, whatever
+        later events say (the collapse key is the call's record)."""
+        record = str(payload.get("record") or "")
+        anchor = conn.execute("SELECT anchor FROM session WHERE tenant_id = %s AND id = %s", (tenant.id, session_id)).fetchone()
+        date = anchor[0].split(":", 1)[1] if anchor and isinstance(anchor[0], str) and anchor[0].startswith(calls.ANCHOR_PREFIX) else ""
+        names = {sub: {n.lower() for n in tenant.names_of(sub)} for sub, _role in tenant.members}
+        route = f"/c/{tenant.slug}/s/{session_id}"
+        for wanted in payload.get("whom") or []:
+            matches = [sub for sub, role in tenant.members if role in ("owner", "member") and (sub == wanted or str(wanted).lower() in names[sub])]
+            if len(matches) != 1:
+                continue
+            sub = matches[0]
+            key = f"{tenant.slug}/{session_id}/missed/{record}"
+            if conn.execute("SELECT 1 FROM notice WHERE tenant_id = %s AND sub = %s AND collapse_key = %s LIMIT 1", (tenant.id, sub, key)).fetchone():
+                continue
+            deliver, hold, prefs = self._deliver(conn, tenant, sub, "tag", now)
+            because = because_line("missed_call", prefs, date=date)
+            insert_notice(conn, tenant, sub, key, session_id, None, "show", "tag", deliver, hold, because, route, tenant_seq)
 
     def _lead_decided(self, conn, tenant: Tenant, tenant_seq: int, session_id: str, payload: dict) -> None:
         """The lead answered a card for its owners (docs/sessions.md,
@@ -8337,7 +12407,8 @@ class NoticeMaker:
         """One must-see item into the company's outbox (a row with no
         founder): only while the company has a channel connected and the
         kind is on (no owner turned it off); told once (its key); folded with
-        what else goes within FOLD_SECONDS of it. True when queued."""
+        what else goes within FOLD_SECONDS of it, FOLD_MOST at most, so that
+        each is a line and never a count. True when queued."""
         if not company_channels(conn, tenant, now) or not company_kinds(conn, tenant)[kind]["on"]:
             return False
         key = one.get("key")
@@ -8345,14 +12416,24 @@ class NoticeMaker:
                                 "AND items @> %s LIMIT 1", (tenant.id, _jsonb([{"key": key}]))).fetchone():
             return False
         open_row = conn.execute("SELECT out_id FROM notify_out WHERE tenant_id = %s AND sub IS NULL AND kind = 'must_see' AND state = 'queued' "
-                                "AND due_at BETWEEN %s AND %s ORDER BY due_at LIMIT 1 FOR UPDATE",
-                                (tenant.id, due - timedelta(seconds=outbound.FOLD_SECONDS), due)).fetchone()
+                                "AND due_at BETWEEN %s AND %s AND jsonb_array_length(items) < %s ORDER BY due_at LIMIT 1 FOR UPDATE",
+                                (tenant.id, due - timedelta(seconds=outbound.FOLD_SECONDS), due, outbound.FOLD_MOST)).fetchone()
         if open_row is not None:
             conn.execute("UPDATE notify_out SET items = items || %s WHERE tenant_id = %s AND out_id = %s", (_jsonb([one]), tenant.id, open_row[0]))
         else:
             conn.execute("INSERT INTO notify_out (tenant_id, sub, kind, due_at, items) VALUES (%s, NULL, 'must_see', %s, %s)", (tenant.id, due, _jsonb([one])))
         self.log(event="must_see", decision="queued", tenant=tenant.slug, kind=kind)
         return True
+
+    @staticmethod
+    def _drop_must_see(conn, tenant: Tenant, key: str) -> None:
+        """A must-see item whose cause went before it was sent: out of its
+        message, and a message left with nothing is dropped."""
+        for out_id, items in conn.execute("SELECT out_id, items FROM notify_out WHERE tenant_id = %s AND sub IS NULL AND kind = 'must_see' "
+                                          "AND state = 'queued' AND items @> %s FOR UPDATE", (tenant.id, _jsonb([{"key": key}]))).fetchall():
+            kept = [i for i in items or [] if i.get("key") != key]
+            conn.execute("UPDATE notify_out SET items = %s, state = %s WHERE tenant_id = %s AND out_id = %s",
+                         (_jsonb(kept), "queued" if kept else "dropped", tenant.id, out_id))
 
     @staticmethod
     def _drop_stuck(conn, tenant: Tenant, route: str) -> None:
@@ -8475,6 +12556,7 @@ class Clock:
                     done["expired"] += self._expire(tenant, now)
                     done["released"] += self._release(tenant, now)
                     done["messages"] += self._expire_messages(tenant, now)
+                    self._asks_overdue(tenant, now)
                     done["withdrawn"] += self._withdraw_done(tenant, now)
                 # A deleted page past its restore window, for good (docs/pages.md, "Life of a page").
                 pages.purge(owner, now, self.log)
@@ -8484,14 +12566,27 @@ class Clock:
                         retired = pages.retire_unseen(self.store, tenant, tenant.retention["pages_days"], now)
                         if retired:
                             self.log(event="pages", result="retired_unseen", tenant=tenant.slug, pages=len(retired))
+                # A person's own sessions' histories with nothing new in the tenant's history_days (docs/sessions.md, "Your own sessions' history").
+                histories = self.store.histories()
+                for tenant in self.store.config.tenants.values() if histories is not None else ():
+                    lapsed = histories.expire(tenant.id, now, {**DEFAULT_RETENTION, **tenant.retention}["history_days"])
+                    if lapsed:
+                        self.log(event="own_history", result="expired", tenant=tenant.slug, histories=lapsed)
                 # A link shared outside, unopened past its lapse date, starts to be removed; its sharer is told first.
                 for tenant in self.store.config.tenants.values():
                     shared = pages.share_tick(self.store, tenant, now, lambda conn, sub, share, t=tenant: self._share_notice(conn, t, sub, share, now))
                     if shared["lapsing"] or shared["warned"]:
                         self.log(event="pages", result="shares", tenant=tenant.slug, **shared)
                 with owner.transaction():
+                    # The words of a call's items, past the company's sensitive_days (calls.expire_quotes).
+                    emptied = calls.expire_quotes(owner, now)
+                    if emptied:
+                        self.log(event="clock", result="call_quotes_emptied", quotes=emptied)
                     owner.execute("DELETE FROM notice WHERE created_at < %s", (now - timedelta(days=NOTICE_DAYS),))
                     owner.execute("DELETE FROM presence WHERE active_until < %s", (now - timedelta(days=1),))
+                # The events set aside because they ran out of time, each once an hour (aside.py): last, since each may take its 15 s.
+                for tenant in self.store.config.tenants.values():
+                    self.store.try_aside_again(tenant)
             finally:
                 owner.execute("SELECT pg_advisory_unlock(7461522)")
         finally:
@@ -8508,6 +12603,14 @@ class Clock:
         insert_notice(conn, tenant, sub, f"page-share:{share['share_id']}", None, None, "show", "digest", "card", None,
                       f"The link to \"{share['title']}\" shared outside lapses {day} unless someone opens it or you keep it"[:160],
                       f"/pages/{share['page_id']}", 0)
+
+    def _asks_overdue(self, tenant: Tenant, now: datetime) -> None:
+        """A ghost's question nobody answered in an hour is the coordinator's (asks.py)."""
+        with self.store.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            late = asks.overdue(conn, tenant.id, now)
+        for message_id in late:
+            self.store.ask_to_coordinator(tenant, message_id, "nobody answered it in an hour.")
 
     def _expire_messages(self, tenant: Tenant, now: datetime) -> int:
         """A queued or held message past its time is expired (slice 2b), and
@@ -8530,6 +12633,8 @@ class Clock:
                          (tenant.id, now - timedelta(days=days)))
             conn.execute("UPDATE direction SET text = NULL, links = NULL WHERE tenant_id = %s AND (text IS NOT NULL OR links IS NOT NULL) AND created_at < %s",
                          (tenant.id, now - timedelta(days=days)))
+            # A founder's brief: their private post, kept as long as other sensitive text (docs/sessions.md, "The founder's brief").
+            conn.execute("DELETE FROM founder_brief WHERE tenant_id = %s AND created_at < %s", (tenant.id, now - timedelta(days=days)))
             # The words in a channel: answers and posts, likewise (docs/sessions.md, "Messages in a channel").
             conn.execute("UPDATE direction_answer SET text = NULL WHERE tenant_id = %s AND text IS NOT NULL AND created_at < %s",
                          (tenant.id, now - timedelta(days=days)))
@@ -8543,14 +12648,15 @@ class Clock:
             store.after_commit(tenant.id)
         return len(rows)
 
-    WITHDRAWN_WHY = "The work is off the ghosts or done: nothing waits on this question."
+    WITHDRAWN_WHY = "The work is off the ghosts, done, or went on another way: nothing waits on this question."
 
     def _withdraw_done(self, tenant: Tenant, now: datetime) -> int:
         """A ghost's open question whose work is now `done` (taken off the
         ghosts, its repository out of scope, or finished: the session's
-        current state, docs/sessions.md "Taken off the ghosts") is withdrawn:
+        current state, docs/sessions.md "Taken off the ghosts"), that was split
+        into parts, or that a later attempt carried on without it, is withdrawn:
         nobody would read its answer, and no card should wait on it
-        (the related change). Each by a `request.withdrawn` the store writes, saying
+       . Each by a `request.withdrawn` the store writes, saying
         why. Checked every pass, so work released before this rule is
         cleared too. A person's request or order is never touched."""
         store = self.store
@@ -8560,7 +12666,11 @@ class Clock:
             rows = conn.execute(
                 "SELECT r.id, r.short_id, r.session_id FROM request r JOIN session s ON s.tenant_id = r.tenant_id AND s.id = r.session_id "
                 "WHERE r.tenant_id = %s AND r.state = 'open' AND r.requester->>'kind' = 'ghost' AND r.order_kind IS NULL "
-                "AND s.snapshot->>'lane' = 'done' ORDER BY r.short_id FOR UPDATE OF r", (tenant.id,)).fetchall()
+                "AND (s.snapshot->>'lane' = 'done' OR s.snapshot->'held'->>'class' = 'split' "
+                # A run's question holds its own next attempt: one that started since went on another way (the ticket was narrowed, or
+                # restarted). The start line is the tick's, written before the run could ask, so only a later one counts.
+                "OR EXISTS (SELECT 1 FROM event e WHERE e.tenant_id = r.tenant_id AND e.session_id = r.session_id AND e.type = 'attempt.started' "
+                "AND e.payload->>'workflow' = 'work' AND e.occurred_at > r.created_at)) ORDER BY r.short_id FOR UPDATE OF r", (tenant.id,)).fetchall()
             for request_id, short, session_id in rows:
                 conn.execute("UPDATE request SET state = 'withdrawn', updated_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, request_id))
                 seq = store._next_seq(conn, tenant, session_id)
@@ -8575,6 +12685,11 @@ class Clock:
         with store.pool.connection() as conn, conn.transaction():
             as_tenant(conn, tenant.id)
             conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+            # A run's question only the owner answers does not run out: it stays theirs until they answer or its work goes another way
+            # (`_withdraw_done`). Q-87 ran out after a day in December 2026, and its ticket was closed over it.
+            conn.execute("UPDATE request SET expires_at = %s WHERE tenant_id = %s AND state = 'open' AND expires_at <= %s AND category = ANY(%s) "
+                         "AND requester->>'kind' = 'ghost' AND requester->>'id' ~ '^run-[0-9]' AND order_kind IS NULL AND ticket IS NULL AND schedule IS NULL",
+                         (now + timedelta(seconds=MAX_REQUEST_SECONDS), tenant.id, now, list(RESERVED)))
             rows = conn.execute("SELECT id, short_id, session_id, version FROM request WHERE tenant_id = %s AND state = 'open' AND expires_at <= %s "
                                 "ORDER BY short_id FOR UPDATE", (tenant.id, now)).fetchall()
             for request_id, short, session_id, version in rows:
@@ -8591,6 +12706,7 @@ class Clock:
             # The tickets ghosts were given: class sensitive, the hash and the run kept.
             conn.execute("UPDATE ticket_text SET title = NULL, body = NULL, contract = NULL WHERE tenant_id = %s AND body IS NOT NULL AND created_at < %s",
                          (tenant.id, now - timedelta(days=days)))
+            forgetexts.expire(conn, tenant.id, now - timedelta(days=days))
         if rows:
             store.after_commit(tenant.id)
         return len(rows)
@@ -8637,7 +12753,50 @@ def error(code: str, message: str) -> dict:
 
 
 BAD_REQUEST = (400, error("bad_request", "bad request"))
+# Not "you may not": the engine's word on which ghost this run is has not arrived (docs/sessions.md, "The run's ghost").
+GHOST_NOT_KNOWN_YET = (409, error("ghost_not_known_yet", "not known yet which ghost this run is: nothing was refused and nothing was done; ask again later"))
+
+
+def say_why(answer: tuple) -> tuple:
+    """An answer of the two routes that settle something (a request's answer,
+    a card's accept or decline): a refusal carries `say`, its reason as one
+    plain sentence a screen or a tool shows as it is, beside `error`. It may
+    also carry `field` and `limit` (what was wrong in the request) and `who`
+    (who can settle it when this caller cannot)."""
+    if answer[0] < 400 or answer[1].get("say"):
+        return answer
+    words = str((answer[1].get("error") or {}).get("message") or "this was refused").strip()
+    return (answer[0], {**answer[1], "say": words[:1].upper() + words[1:] + ("" if words.endswith((".", "?", "!")) else ".")}, *answer[2:])
+
+
+def bad_field(field: str, words: str, **more) -> tuple:
+    """A 400 that names the field and what it takes."""
+    return 400, {**error("bad_request", words), "field": field, **more}
+
+
+def body_why(data, allowed: set, keys: tuple) -> tuple | None:
+    """Why this body is not one of those two routes' (None when it is): its
+    unknown fields, its schema, its idempotency key (`keys`: the field's
+    name) and its device."""
+    if not isinstance(data, dict):
+        return 400, error("bad_request", "the body is not a JSON object")
+    if extra := sorted(set(data) - allowed):
+        return bad_field(str(extra[0])[:40], f"`{str(extra[0])[:40]}` is not a field of this request")
+    if data.get("schema") != SCHEMA or isinstance(data.get("schema"), bool):
+        return bad_field("schema", f"`schema` must be {SCHEMA}")
+    for key in keys:
+        if not (isinstance(data.get(key), str) and re.fullmatch(r"[0-9a-f]{32}", data[key])):
+            return bad_field(key, f"`{key}` must be 32 hexadecimal characters")
+    device = data.get("device")
+    if not isinstance(device, dict) or set(device) - {"id", "surface"} or device.get("surface") not in SURFACES:
+        return bad_field("device", "`device` must name the surface this comes from")
+    return None
 UNAUTHORIZED = (401, error("unauthorized", "a Bromigos access token with lab:read is needed"), {"WWW-Authenticate": 'Bearer realm="sessions"'})
+# A DPoP-bound token's refusals (RFC 9449 section 7.1), and a person's delegation that is no longer live.
+UNAUTHORIZED_DPOP = (401, error("unauthorized", "a DPoP-bound token needs a fresh DPoP proof of its key for this request"),
+                     {"WWW-Authenticate": 'DPoP realm="sessions", algs="ES256"'})
+DELEGATION_ENDED = (401, error("delegation_ended", "this person's delegation to VECTOR was disconnected or has ended: "
+                               "they reconnect it with `bromigos vector connect`"), {"WWW-Authenticate": 'DPoP realm="sessions", error="invalid_token"'})
 FORBIDDEN = (403, error("forbidden", "forbidden"))
 NOT_FOUND = (404, error("not_found", "not found"))
 NOT_ALLOWED = (405, error("method_not_allowed", "method not allowed"))
@@ -8732,16 +12891,23 @@ class Stream:
 
 class WriterStreams:
     """The writers' port's change streams (docs/sessions.md, "Change
-    streams"): at most `cap` at once over every writer. When all are held, a
-    new stream from a writer that already holds one takes the place of that
-    writer's oldest, for the same company first: a service that restarts
-    (the broker's pod rolls) gets its streams back at once, while the dead
-    pod's still wait for their socket to time out. Never another writer's:
-    against them the cap holds, and no writer ever holds more than it."""
+    streams"): one at once for a writer and a company, and at most `cap` over
+    every writer. A new stream always ends the one the same writer has for
+    that company, before anything is counted: a service that restarts (the
+    broker's pod rolls) gets its streams back at once, while the dead pod's
+    still wait for their socket to time out. Until 2026-12-25 it did so only
+    with every place held: a lead that restarted took the place another had
+    just given up, its dead stream kept its own, and the other had none.
+    When all are held and none is for that company, the writer's oldest goes.
+    Never another writer's: against them the cap holds. The writer is the one
+    whose token was read, never a word of the request.
+
+    Of two pods of one writer the newer keeps the place (`away`): the older
+    one, told `replaced`, asks again at once, and would take it back."""
 
     class Slot:
-        def __init__(self, owner: "WriterStreams", writer: str, tenant: str):
-            self.owner, self.writer, self.tenant = owner, writer, tenant
+        def __init__(self, owner: "WriterStreams", writer: str, tenant: str, remote: str):
+            self.owner, self.writer, self.tenant, self.remote = owner, writer, tenant, remote
             self.stop = None
             self.replaced = False
 
@@ -8759,24 +12925,33 @@ class WriterStreams:
                 if self in self.owner.held:
                     self.owner.held.remove(self)
 
-    def __init__(self, cap: int):
-        self.cap = cap
+    def __init__(self, cap: int, monotonic=time.monotonic):
+        self.cap, self.monotonic = cap, monotonic
         self.lock = threading.Lock()
         self.held: list = []
+        self.away: dict = {}    # (writer, company, address) -> until when that address gets no place beside a newer stream
 
-    def take(self, writer: str, tenant: str) -> tuple:
-        """(the new slot, the slot it replaced or None); (None, None) when
-        every place is held and none of them is this writer's."""
+    def take(self, writer: str, tenant: str, remote: str = "") -> tuple:
+        """(the new slot, the slot it replaced or None), or (None, why): `too_many_streams`, every place is held and none
+        of them is this writer's; `newer_stream`, its place went to a newer stream from another address."""
         with self.lock:
-            old = None
-            if len(self.held) >= self.cap:
-                mine = [slot for slot in self.held if slot.writer == writer]
-                old = next((slot for slot in mine if slot.tenant == tenant), mine[0] if mine else None)
+            now = self.monotonic()
+            self.away = {key: until for key, until in self.away.items() if until > now}
+            old = next((slot for slot in self.held if (slot.writer, slot.tenant) == (writer, tenant)), None)
+            if old is not None and old.remote != remote and (writer, tenant, remote) in self.away:
+                self.away[(writer, tenant, remote)] = now + LIVE_REPLACED_SECONDS
+                return None, "newer_stream"
+            if old is None and len(self.held) >= self.cap:
+                old = next((slot for slot in self.held if slot.writer == writer), None)
                 if old is None:
-                    return None, None
+                    return None, "too_many_streams"
+            if old is not None:
                 self.held.remove(old)
                 old.replaced = True
-            slot = WriterStreams.Slot(self, writer, tenant)
+                if old.remote != remote:
+                    self.away[(old.writer, old.tenant, old.remote)] = now + LIVE_REPLACED_SECONDS
+            self.away.pop((writer, tenant, remote), None)
+            slot = WriterStreams.Slot(self, writer, tenant, remote)
             self.held.append(slot)
             stop = old.stop if old is not None else None
         if stop is not None:
@@ -8808,7 +12983,7 @@ def route_of(target: str) -> str:
             out.append("{id}")
         elif before == "t" and n == 3:
             out.append("{t}")
-        elif before in ("schedules", "intake", "editions", "messages", "requests", "choices", "directions", "schedule-changes") and n >= 4 \
+        elif before in ("schedules", "intake", "cards", "editions", "messages", "requests", "choices", "directions", "schedule-changes") and n >= 4 \
                 and part not in ("board", "runs", "preview", "parse", "add", "describe"):
             out.append("{ref}")
         else:
@@ -8934,7 +13109,7 @@ class Server(socketserver.ThreadingTCPServer):
         log_line(event="error", reason=type(sys.exc_info()[1]).__name__)
 
 
-def page_compute(store, cache, tenant, role, sub, requests_of):
+def page_compute(store, cache, tenant, role, sub, requests_of, lab_pools=None):
     """`compute(route, params)` for pages.store_answer: the overview's own
     code for one company, under its row-level security."""
     def compute(route: str, params: dict) -> dict:
@@ -8944,7 +13119,7 @@ def page_compute(store, cache, tenant, role, sub, requests_of):
             key = ("page", tenant.slug, role, sub, params["days"])
             answer = cache.get(key)
             if answer is None:
-                answer = stats.stats(store.pool, tenants, sub, now, params["days"], "day", requests_of)
+                answer = stats.stats(store.pool, tenants, sub, now, params["days"], "day", requests_of, lab_pools)
                 cache.put(key, answer)
             return answer
         if route == "tracker":
@@ -8962,6 +13137,13 @@ def page_compute(store, cache, tenant, role, sub, requests_of):
             return pages.activity_answer(store.pool, tenant, params["days"], now, zone)
         if route == "flow":
             return pages.flow_answer(store.pool, tenant, params["days"], now)
+        if route == "goals":
+            return store.goals(tenant)
+        if route == "shipped":
+            with store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                zone = stats.company_zone(conn, tenant)[0]
+                return shipped.answer(conn, tenant, params["since"], now, zone, overview.hidden_sessions(conn, tenant.id, role))
         return overview.command(store.pool, tenants, sub, now, params["days"], 30, requests_of, STALE_AFTER_SECONDS)
     return compute
 
@@ -8985,7 +13167,7 @@ class WriterPort:
 
     def body_limit(self, method: str, target: str) -> int:
         """The most a request may carry: every POST route's own figure
-        (WRITER_BODY_LIMITS, one per route, the related change); anything else 1 KiB."""
+        (WRITER_BODY_LIMITS, one per route); anything else 1 KiB."""
         if method != "POST":
             return MAX_BODY_BYTES
         return WRITER_BODY_LIMITS.get(writer_route(target.partition("?")[0]), MAX_BODY_BYTES)
@@ -9006,6 +13188,9 @@ class WriterPort:
                                            "/v1/ghost/page/comments", "/v1/ghost/page/shown"):
             return FORBIDDEN
         actor = {"kind": as_, "id": f"{as_}:{anchor}:{run}"[:80] if as_ == "ghost" and run else f"{as_}:{anchor}"[:80], "role": "member"}
+        if as_ == "ghost":
+            # Which ghost: the one on the run's session ("Builder · Max"), so the page names it (docs/ghosts.md).
+            actor["name"] = self.store._session_ghost_name(tenant, ids.session_id(tenant.id, anchor))
         reader = "ghost" if as_ == "ghost" else "member"
         try:
             if path == "/v1/ghost/page":
@@ -9016,7 +13201,8 @@ class WriterPort:
                 if save["by"] != as_:
                     # Who saves is the broker's to say (`Session-As`), and the body must agree.
                     return FORBIDDEN
-                answer = pages.save(self.store, tenant, {"kind": save["by"], "id": actor["id"] if save["by"] == as_ else f"{save['by']}:{anchor}"[:80]},
+                answer = pages.save(self.store, tenant, {"kind": save["by"], "id": actor["id"] if save["by"] == as_ else f"{save['by']}:{anchor}"[:80],
+                                                         **({"name": actor["name"]} if save["by"] == as_ and actor.get("name") else {})},
                                     save, now, grant_session=ids.session_id(tenant.id, anchor))
                 self.log(event="page", decision="saved" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug, status=answer[0],
                          screened=len(clean.taken))
@@ -9030,6 +13216,20 @@ class WriterPort:
                         or run is None or identity.split("/")[1] != run):
                     return BAD_REQUEST
                 return pages.link(self.store, tenant, {"kind": "vector", "id": f"vector:{anchor}"[:80]}, data["page"], identity, now)
+            if path == "/v1/ghost/page/meeting-link":
+                # A page or a Drive file is a meeting's agenda or its outcome, as VECTOR says in the call (docs/meetings.md).
+                if set(data) != {"meeting", "item", "role"} or not all(isinstance(value, str) for value in data.values()):
+                    return BAD_REQUEST
+                if data["role"] not in links_mod.MEETING_ROLES:
+                    return 400, error("bad_request", "role_not_known")
+                try:
+                    (found,) = links_mod.check_links({"links": [{"from": f"meeting:{data['meeting']}", "to": data["item"], "kind": data["role"]}]}, most=1)
+                except links_mod.Invalid as problem:
+                    return 400, error("bad_request", problem.reason)
+                answer = self.store.meeting_link(tenant, found, f"vector:{anchor}"[:80])
+                self.log(event="links", decision="taken" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug, links=1,
+                         linked=int(answer[1].get("status") == "linked"))
+                return answer
             if path == "/v1/ghost/page/live":
                 keep = data.get("keep")
                 if (set(data) - {"page", "keep"} or not isinstance(data.get("page"), str) or not pages.PAGE_ID_RE.fullmatch(data["page"])
@@ -9043,7 +13243,7 @@ class WriterPort:
                     if as_ == "ghost" else "member"
                 # VECTOR's desk or a ghost reading a page is not a person looking at it.
                 answer = pages.live(self.store, tenant, role, data["page"], page_compute(self.store, self.stats_cache, tenant, "member", None,
-                                                                                         lambda _t, _r: []), now, seen=False)
+                                                                                         lambda _t, _r: [], self.config.lab_pools), now, seen=False)
                 if keep is None or answer[0] != 200:
                     return answer
                 # The page as it was shown (docs/pages.md, "As shown"): when the call
@@ -9128,10 +13328,16 @@ class WriterPort:
                     return BAD_REQUEST
                 return 200, pages.templates(self.store, tenant, reader, (wanted or {}).get("line"), (wanted or {}).get("series"))
             if path == "/v1/ghost/pages" and data.get("contents") is True:
-                # What pages say, searched (docs/pages.md, "Searching what pages say"; the related change), with the reader's own access.
-                if set(data) - {"q", "contents"} or not isinstance(data.get("q"), str) or not 1 <= len(data["q"].strip()) <= 80:
+                # What pages say, searched (docs/pages.md, "Searching what pages say"), with the reader's own access.
+                if set(data) - {"q", "contents", "runs"} or data.get("runs", True) is not True or not isinstance(data.get("q"), str) \
+                        or not 1 <= len(data["q"].strip()) <= 80:
                     return BAD_REQUEST
-                return 200, pages.search(self.store, tenant, reader, data["q"], 20)
+                # And what the fleet's runs said, in their kept transcripts (docs/sessions.md, "Searching transcripts"):
+                # the fleet's own runs, never a person's session or an owners-only one. Only when the broker says that this run may
+                # find them (`runs`): they hold private code, and which run may read that is on its grant, not here.
+                found = self.store.search_transcripts(tenant, data["q"], "ghost", None, transcripts.SEARCH_SESSIONS) if data.get("runs") is True \
+                    else {"sessions": [], "searched": "none"}
+                return 200, {**pages.search(self.store, tenant, reader, data["q"], 20), "transcripts": found}
             if path == "/v1/ghost/pages":
                 if set(data) - {"q", "call", "since", "until"} or (data.get("q") is not None and not (isinstance(data["q"], str) and len(data["q"]) <= 80)) \
                         or any(data.get(k) is not None and not (isinstance(data[k], str) and pages.CALL_DATE_RE.fullmatch(data[k])) for k in ("call", "since", "until")):
@@ -9170,17 +13376,45 @@ class WriterPort:
                 found = writer
         return found
 
+    def _verdict(self, writer, tenant: Tenant, keeping: bool, data) -> tuple:
+        """`POST /v1/ledger/verdict/keep` and `/v1/ledger/verdict` (verdicts.py): a verdict refused is 409 with why, one kept or known 200."""
+        import psycopg
+
+        ask = verdicts.check_keep(data) if keeping else verdicts.check_read(data)
+        if ask is None:
+            return BAD_REQUEST
+        with self.store.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            spans = lambda ledger, other: self.store._ledger_sources(conn, tenant, ledger, other)
+            if keeping:
+                answer = verdicts.keep(conn, tenant.id, ask, spans=spans, key_of=line_key, clean=redact)
+            else:
+                conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(LEDGER_READ_STATEMENT_MS),))
+                try:
+                    answer = verdicts.read(conn, tenant.id, ask, spans=spans)
+                except psycopg.errors.QueryCanceled:
+                    raise Busy() from None
+        said = answer.get("result") or answer.get("verdict") or "read"
+        self.log(event="ledger_verdict", decision=said, writer=writer.name, tenant=tenant.slug, keep=keeping, count=answer.get("count"))
+        return (409, {"error": said}) if said in ("not_started", "not_here", "differs", "too_much") else (200, answer)
+
     def handle(self, method: str, target: str, headers: dict, remote: str = "", body: bytes = b""):
         path, _, query = target.partition("?")
         routes = dict(WRITER_ROUTES)
         order_done = re.fullmatch(r"/v1/ghost/orders/(cho_[0-9a-hjkmnp-tv-z]{26})/done", path)
         note = re.fullmatch(r"/v1/ghost/notes/(msg_[0-9a-hjkmnp-tv-z]{26})/(delivered|read|reply)", path)
         said = re.fullmatch(r"/v1/directions/(dir_[0-9a-hjkmnp-tv-z]{26})/outcome", path)
+        ordered = re.fullmatch(r"/v1/directions/(dir_[0-9a-hjkmnp-tv-z]{26})/order", path)
         chose = re.fullmatch(r"/v1/choices/(cho_[0-9a-hjkmnp-tv-z]{26})/outcome", path)
         posted = re.fullmatch(r"/v1/notify/out/([1-9][0-9]{0,18})/result", path)
+        seat_answered = re.fullmatch(r"/v1/seat/reads/(srd_[0-9a-f]{24})/result", path)
+        seat_wrote = re.fullmatch(r"/v1/seat/writes/(stw_[0-9a-f]{24})/result", path)
         undone = re.fullmatch(r"/v1/mail/undo/(mud_[0-9a-f]{24})/done", path)
+        imported = re.fullmatch(r"/v1/claude/imports/(cim_[0-9a-f]{24})/done", path)
         desk_said = re.fullmatch(r"/v1/desk/requests/(dsr_[0-9a-f]{24})/state", path)
+        meeting_said = re.fullmatch(r"/v1/calendar/requests/(mtr_[0-9a-f]{24})/state", path)
         decided = re.fullmatch(r"/v1/mail/decisions/(mpr_[0-9a-f]{24})/done", path)
+        sent_back = re.fullmatch(r"/v1/mail/sends/(msa_[0-9a-f]{24})/done", path)
         tested = re.fullmatch(r"/v1/notify/test/([1-9][0-9]{0,18})", path)
         meant = re.fullmatch(r"/v1/learn/lessons/(lsn_[0-9a-hjkmnp-tv-z]{26})/meaning", path)
         # An answer to a message in a channel: the lead's, or the named ghost's through its grant.
@@ -9190,6 +13424,9 @@ class WriterPort:
         if answered:
             route = "/v1/ghost/directions/{id}/answer" if answered.group(1) else "/v1/directions/{id}/answer"
             routes[route] = "POST"
+        if ordered:
+            route = "/v1/directions/{id}/order"
+            routes[route] = "POST"
         if order_done:
             route = "/v1/ghost/orders/{id}/done"
         if posted:
@@ -9197,15 +13434,33 @@ class WriterPort:
         if undone:
             route = "/v1/mail/undo/{id}/done"
             routes[route] = "POST"
+        if imported:
+            route = "/v1/claude/imports/{id}/done"
+            routes[route] = "POST"
         if desk_said:
             route = "/v1/desk/requests/{id}/state"
+            routes[route] = "POST"
+        if meeting_said:
+            route = "/v1/calendar/requests/{id}/state"
             routes[route] = "POST"
         if decided:
             route = "/v1/mail/decisions/{id}/done"
             routes[route] = "POST"
+        if sent_back:
+            route = "/v1/mail/sends/{id}/done"
+            routes[route] = "POST"
         if tested:
             route = "/v1/notify/test/{id}"
             routes[route] = "GET"
+        if rounds.DONE_RE.fullmatch(path):
+            route = "/v1/vector/asks/{id}/done"
+            routes[route] = "POST"
+        if seat_answered:
+            route = "/v1/seat/reads/{id}/result"
+            routes[route] = "POST"
+        if seat_wrote:
+            route = "/v1/seat/writes/{id}/result"
+            routes[route] = "POST"
         if note or said or chose or order_done or meant or posted:
             routes[route] = "POST"
         if route not in routes:
@@ -9216,18 +13471,30 @@ class WriterPort:
         if writer is None:
             self.log(event="append", decision="refused", reason="unknown_writer", remote=remote, bytes=len(body), route=route)
             return FORBIDDEN
-        wanted = {"/v1/append": ("relay", "lead", "ghost", "connect"), "/v1/ghost/inbox": ("ghost",), "/v1/resolutions": ("lead",),
+        wanted = {**rounds.WRITERS, "/v1/append": ("relay", "lead", "ghost", "connect"), "/v1/ghost/inbox": ("ghost",), "/v1/resolutions": ("lead",),
                   # The lead answers a ghost's question (docs/sessions.md, "The lead answers").
                   "/v1/questions": ("lead",), "/v1/questions/answer": ("lead",), "/v1/coordinate": ("lead",),
+                  # A ghost's question to work no ghost is on (docs/sessions.md, "A question is answered").
+                  "/v1/asks": ("lead",), "/v1/asks/answer": ("lead",),
+                  # Which ticket a session of the lead's own company works on: a founder's "restart GS-n" to VECTOR.
+                  "/v1/session/ticket": ("lead",),
+                  # The founder questions still open, for the next call's brief (docs/lead.md, "Questions for the founders").
+                  "/v1/founder-questions": ("lead",), "/v1/founder-questions/shown": ("lead",),
+                  # The morning brief, for the company's designated founder alone (docs/sessions.md, "The founder's brief").
+                  "/v1/briefs": ("lead",),
+                  # The machines an owner let hand a ghost session to the fleet (docs/sessions.md, "Your own computers").
+                  "/v1/handoff-keys": ("lead",),
+                  # The tick, through the broker's relay: how many are open, for its line on them (a count only).
+                  "/v1/founder-questions/open": ("relay",),
                   # The tick, through the broker's relay: which parked runs' questions are settled (docs/how-it-works.md, "A parked run").
-                  "/v1/questions/state": ("relay",), "/v1/relay/answer": ("bridge",),
-                  "/v1/ghost/send": ("ghost",), "/v1/ghost/notes/{id}/delivered": ("ghost",), "/v1/ghost/transcript": ("ghost",),
+                  "/v1/questions/state": ("relay",), "/v1/relay/answer": ("bridge",), "/v1/relay/note": ("bridge",), "/v1/relay/builder": ("bridge",), "/v1/relay/vouch": ("bridge",),
+                  "/v1/ghost/send": ("ghost",), "/v1/ghost/notes/{id}/delivered": ("ghost",), "/v1/ghost/transcript": ("ghost",), "/v1/ghost/words": ("ghost",),
                   "/v1/ghost/notes/{id}/read": ("ghost",), "/v1/ghost/notes/{id}/reply": ("ghost",),
                   "/v1/ghost/orders": ("ghost",), "/v1/ghost/orders/{id}/done": ("ghost",),
                   "/v1/ghost/wheel/in": ("ghost",), "/v1/ghost/wheel/out": ("ghost",), "/v1/ghost/wheel/state": ("ghost",),
                   "/v1/publish/queue": ("publisher",), "/v1/publish/page": ("publisher",), "/v1/publish/opened": ("publisher",),
                   "/v1/publish/done": ("publisher",), "/v1/publish/removed": ("publisher",), "/v1/feedback": ("lead",), "/v1/directions": ("lead",),
-                  "/v1/directions/{id}/outcome": ("lead",),
+                  "/v1/directions/{id}/outcome": ("lead",), "/v1/directions/{id}/order": ("lead",),
                   # Messages in a channel (docs/sessions.md, "Messages in a channel"): the lead's posts and answers,
                   # and a ghost's or a job's through its session grant.
                   "/v1/posts": ("lead",), "/v1/directions/{id}/answer": ("lead",), "/v1/reactions": ("lead",),
@@ -9239,20 +13506,48 @@ class WriterPort:
                   # The tick, through the broker's relay: the ghosts' work in the line channels, and the cards' edges
                   # (docs/sessions.md, "Work in the channels", "Card edges"); a ghost's own edge and its card's edges through its grant.
                   "/v1/work-posts": ("relay",), "/v1/edges": ("relay",), "/v1/ghost/edge": ("ghost",), "/v1/ghost/edges": ("ghost",),
-                  # The link graph (docs/sessions.md, "Links"; the related change): the tick's links through the broker's relay, and VECTOR's.
+                  # The link graph (docs/sessions.md, "Links"): the tick's links through the broker's relay, and VECTOR's.
                   "/v1/links": ("relay", "lead"),
                   # The engine's ledgers, from the session store's run through the broker's relay, and read back by it and the
-                  # tick (docs/sessions.md, "The ledgers in the store"; the related change).
-                  "/v1/ledger/lines": ("relay",), "/v1/ledger/read": ("relay",),
+                  # tick (docs/sessions.md, "The ledgers in the store").
+                  "/v1/ledger/lines": ("relay",), "/v1/ledger/read": ("relay",), "/v1/ledger/source": ("relay",), "/v1/ledger/revoke": ("relay",), "/v1/ledger/verdict": ("relay",), "/v1/ledger/verdict/keep": ("relay",),
                   # The control repository's completed runs and their jobs, kept once (docs/sessions.md, "Runs kept once").
                   "/v1/runs/keep": ("relay",), "/v1/runs/read": ("relay",),
+                  # What the store set aside because it could not write it, for the shift doctor (docs/sessions.md, "Set aside").
+                  "/v1/aside": ("relay",),
+                  # How we're improving, for the weekly improvement check through the broker's relay (docs/sessions.md).
+                  "/v1/improving/read": ("relay",),
+                  # The owner's choice on the Schedules screen that a branch is named after, for the forge's merge lane, through the broker.
+                  "/v1/owners-change": ("relay",), "/v1/owner-drafts/keep": ("relay",),
+                  # The incremental Plan's per-issue answers, the tick's through the broker's relay (docs/sessions.md).
+                  "/v1/plan-answers/keep": ("relay",), "/v1/plan-answers/read": ("relay",),
+                  # What the forge's tick hands its session run, through the broker's relay (docs/sessions.md).
+                  "/v1/tick-input/keep": ("relay",), "/v1/tick-input/read": ("relay",),
+                  # The open pull requests' runs while they run, from the broker's checks watcher (docs/sessions.md, "Live checks").
+                  "/v1/checks/wanted": ("relay",), "/v1/checks/live": ("relay",),
+                  # The engine's branches' pull request events from the bus, for the tick (docs/sessions.md, "Pull requests from the bus").
+                  "/v1/bus/pull-requests": ("relay",),
+                  # The check events that name their commit, for the tick (docs/sessions.md, "Checks from the bus").
+                  "/v1/bus/checks": ("relay",),
+                  # The lab forge's pull request events (lab PRs), for the tick (docs/sessions.md, "Lab pull requests from the bus").
+                  "/v1/bus/lab-pulls": ("relay",),
+                  # A ghost's run on the lab forge, as a chain of runs: the broker's rows, files and grants (docs/sessions.md, "The run chain").
+                  "/v1/chain": ("relay",),
+                  # Who edited what on the lab forge: the broker keeps what the forge tells it, the tick reads it (docs/sessions.md).
+                  "/v1/forge/text": ("relay",), "/v1/forge/texts": ("relay",), "/v1/forge/texts/words": ("relay",), "/v1/forge/texts/forget": ("relay",), "/v1/forge/texts/unseen": ("relay",),
+                  # Who wrote a ticket before its repository moved there: the tick keeps it, once, and reads it.
+                  "/v1/forge/origins/keep": ("relay",), "/v1/forge/origins/end": ("relay",), "/v1/forge/origins/read": ("relay",), "/v1/forge/origins/who": ("relay",),
                   # A person's choices on cards, for the tick through the broker's relay (docs/sessions.md, "Choices").
                   "/v1/choices": ("relay",), "/v1/choices/{id}/outcome": ("relay",),
                   # An allowed actor's comment on a ticket, as a steer to its work (docs/sessions.md, "Comments that steer").
                   "/v1/steers": ("relay",),
                   # The purpose lines' words, for the lead (docs/sessions.md, "Purpose").
                   "/v1/purpose/due": ("lead",), "/v1/purpose": ("lead",), "/v1/lines": ("lead",), "/v1/lines/change": ("lead",),
+                  # VECTOR's builders, the lead's building pass (docs/sessions.md, "VECTOR's builders"; lead/building.py).
+                  "/v1/builders": ("lead",), "/v1/builders/due": ("lead",),
                   # The lead's learning of the owner's answers (docs/sessions.md, "Learning").
+                  # Its company's fact sheet, and a question to another company's (docs/lead-questions.md).
+                  "/v1/leads/facts": ("lead",), "/v1/leads/questions": ("lead",),
                   "/v1/learn/cards": ("lead",), "/v1/learn/predictions": ("lead",), "/v1/learn/lessons": ("lead",),
                   "/v1/learn/lessons/{id}/meaning": ("lead",), "/v1/learn/kinds": ("lead",), "/v1/learn/offer": ("lead",),
                   # What changed in the company, metadata only: the broker rings the tick's bell from it, the lead wakes on it.
@@ -9260,11 +13555,15 @@ class WriterPort:
                   # Pages (docs/pages.md): the desk makes and reads them through its
                   # session grant; the broker reads the sources pages want.
                   "/v1/ghost/page": ("ghost",), "/v1/ghost/page/live": ("ghost",), "/v1/ghost/pages": ("ghost",), "/v1/ghost/page/link": ("ghost",),
+                  "/v1/ghost/page/meeting-link": ("ghost",),
                   "/v1/ghost/page/get": ("ghost",), "/v1/ghost/page/group": ("ghost",), "/v1/ghost/page/item": ("ghost",),
                   "/v1/ghost/page/owner": ("ghost",), "/v1/ghost/page/comment": ("ghost",), "/v1/ghost/page/comments": ("ghost",),
                   "/v1/ghost/page/shown": ("ghost",),
                   # VECTOR's desk sets the company's icon from the asset library, through the broker (docs/sessions.md, "The company's icon").
                   "/v1/ghost/icon": ("ghost",),
+                  # Memory of calls (docs/meetings.md, "Memory of calls"): the desk reads any earlier call of its
+                  # company, a ghost the one call its work came from.
+                  "/v1/ghost/calls": ("ghost",),
                   # The highlights schedule, through its grant: the pieces that moved, and its words for them (docs/sessions.md, "Progress").
                   "/v1/ghost/progress": ("ghost",),
                   "/v1/pages/wanted": ("relay",), "/v1/pages/readings": ("relay",), "/v1/pages/linked": ("relay",),
@@ -9280,16 +13579,46 @@ class WriterPort:
                   "/v1/notify/test": ("connect",), "/v1/notify/test/{id}": ("connect",),
                   # An owner's Undo of a mail act, for the broker to run, and how it went (docs/sessions.md, "The mailbox").
                   "/v1/mail/undo": ("relay",), "/v1/mail/undo/{id}/done": ("relay",),
+                  # Whether an owner's yes covers an outward act now (docs/sessions.md, "A yes that lasts").
+                  "/v1/yeses": ("relay",), "/v1/yeses/use": ("relay",),
+                  # A founder's Claude Team export, for the broker to write as company documents, and how it went
+                  # (docs/sessions.md, "A Claude Team export").
+                  "/v1/claude/imports": ("relay",), "/v1/claude/imports/{id}/done": ("relay",),
+                  # Whether a commit is one of the forge lane's candidates, and which changes it held (mergeline.py
+                  # `candidate`), for the broker's log route (agents broker/forgelogs.py).
+                  "/v1/forge/candidates": ("relay",),
                   # An owner's start or stop of VECTOR's desk, for the broker to carry out, and how it went (docs/desk.md,
                   # "Start and stop from the app").
                   "/v1/desk/requests": ("relay",), "/v1/desk/requests/{id}/state": ("relay",),
+                  # A founder's new meeting on their own calendar: the broker says what it can do and takes the asks, and how
+                  # each went (docs/google.md, "A new meeting from the app").
+                  "/v1/calendar/requests/take": ("relay",), "/v1/calendar/requests/{id}/state": ("relay",),
                   # An owner's answer to the mail keeper's filter proposal, for the broker to take, and how it went.
-                  "/v1/mail/decisions": ("relay",), "/v1/mail/decisions/{id}/done": ("relay",)}
+                  "/v1/mail/decisions": ("relay",), "/v1/mail/decisions/{id}/done": ("relay",),
+                  # An owner's Send or Not now on a mail ask, for the broker to carry out, and how it went (docs/mail.md, "Sending").
+                  "/v1/mail/sends": ("relay",), "/v1/mail/sends/{id}/done": ("relay",),
+                  # The coordinator's seat's reads of calls and documents, for the broker to answer from the business's Google
+                  # connection, and its answer (docs/sessions.md, "The seat's reads").
+                  "/v1/seat/reads": ("relay",), "/v1/seat/reads/{id}/result": ("relay",),
+                  # VECTOR's seat's tracker writes, for the broker to make through its Plane or Linear client, and
+                  # how each went (docs/sessions.md, "The seat's tracker writes").
+                  "/v1/seat/writes": ("relay",), "/v1/seat/writes/{id}/result": ("relay",),
+                  # Company Files: the items the broker's files keeper has no note for, and the archive candidates due
+                  # to move (docs/sessions.md, "Company Files").
+                  "/v1/documents/keep/wanted": ("relay",), "/v1/documents/archive/due": ("relay",),
+                  "/v1/documents/keep/report": ("relay",),
+                  # Company Files' previews: the Drive files the broker's thumbnail job should fetch a preview for, and the
+                  # previews it fetched with the company's own Google connection (docs/sessions.md, "Previews").
+                  "/v1/documents/thumbs/wanted": ("relay",), "/v1/documents/thumbs/keep": ("relay",)}
         if writer.profile not in wanted[route]:
             self.log(event="append", decision="refused", reason="route_not_for_this_writer", writer=writer.name, remote=remote, route=route)
             return FORBIDDEN
         if writer.profile == "bridge":
-            return self._relay(writer, remote, body)
+            if route == "/v1/relay/builder":
+                return self._relay_builder(writer, remote, body) if not query else BAD_REQUEST
+            if route == "/v1/relay/vouch":
+                return self._relay_vouch(writer, remote, body) if not query else BAD_REQUEST
+            return self._relay_note(writer, remote, body) if route == "/v1/relay/note" else self._relay(writer, remote, body)
         if writer.profile == "publisher":
             return self._publisher(writer, route, body)
         if writer.profile in ("relay", "ghost", "connect"):
@@ -9305,9 +13634,64 @@ class WriterPort:
                 return FORBIDDEN
             slug = writer.tenants[0]
         tenant = self.config.tenants[slug]
+        if path == "/v1/checks/wanted":
+            if query or body:
+                return BAD_REQUEST
+            answer = live_wanted(self.store, tenant, datetime.now(timezone.utc))
+            return 200, answer
+        if path == "/v1/checks/live":
+            try:
+                data = json_object(body or b"{}")
+            except ValueError:
+                return BAD_REQUEST
+            batch = check_live_checks(data)
+            if batch is None or query:
+                self.log(event="live_checks", decision="refused", writer=writer.name, tenant=tenant.slug)
+                return BAD_REQUEST
+            kept = self.store.live_checks.keep(tenant.slug, batch, datetime.now(timezone.utc))
+            self.log(event="live_checks", decision="kept", writer=writer.name, tenant=tenant.slug, prs=len(batch["prs"]), runs=kept,
+                     refused=batch["refused"])
+            return 200, {"schema": 1, "kept": kept, "refused": batch["refused"]}
+        if path == "/v1/handoff-keys":
+            if query or body:
+                return BAD_REQUEST
+            return 200, {"schema": SCHEMA, "keys": [row["key"] for row in self.store.handoff_keys(tenant)]}
+        if path in rounds.ROUTES or rounds.DONE_RE.fullmatch(path):
+            return rounds.handle(self, writer, tenant, method, path, query, body)
         if path == "/v1/coordinate":
             import coordination
             return BAD_REQUEST if query else coordination.handle(self, writer, tenant, body)
+        if path == "/v1/session/ticket":
+            # A founder's "restart GS-n" to VECTOR: the session's GitHub
+            # ticket, `org/repo#n`, in the lead's own company only (its token names
+            # one tenant), so another company's session is never found.
+            try:
+                data = json_object(body)
+            except ValueError:
+                return BAD_REQUEST
+            if query or set(data) != {"ref"} or not isinstance(data["ref"], str) or not _SHORT_RE.fullmatch(data["ref"]):
+                return BAD_REQUEST
+            found = self.store.resolve(tenant, data["ref"])
+            session = self.store.session(tenant, found) if found else None
+            # The session's own GitHub issue, newest first: the ref the tick acts on for an owner's choice (`choices`).
+            ticket = next((r["display"] for r in reversed((session or {}).get("provider_refs") or [])
+                           if r["entity_id"] == found and r["provider"] == "github" and r["native_kind"] == "issue"
+                           and isinstance(r["display"], str) and _REPO_REF_RE.fullmatch(r["display"])), None)
+            self.log(event="session_ticket", decision="served" if ticket else "not_found", writer=writer.name, tenant=tenant.slug)
+            return (200, {"schema": SCHEMA, "session": data["ref"], "ticket": ticket}) if ticket else NOT_FOUND
+        if path == "/v1/briefs":
+            # The lead's morning brief, kept for the company's designated founder alone (docs/sessions.md, "The founder's brief").
+            try:
+                brief = check_brief(json_object(body, depth=4))
+            except ValueError:
+                brief = None
+            if query or brief is None:
+                self.log(event="brief", decision="refused", reason="not_a_brief", writer=writer.name, tenant=tenant.slug)
+                return BAD_REQUEST
+            try:
+                return self.store.post_brief(tenant, brief, writer.name, datetime.now(timezone.utc))
+            except Busy:
+                return UNAVAILABLE
         if path == "/v1/changes/stream":
             return self._changes_stream(writer, tenant, query, headers, remote)
         if path == "/v1/desk/requests":
@@ -9325,6 +13709,148 @@ class WriterPort:
             answer = self.store.desk_request_state(tenant, desk_said.group(1), data)
             self.log(event="desk_request", decision=(data.get("state") if answer[0] == 200 else "refused"), writer=writer.name, tenant=tenant.slug)
             return answer
+        if path == "/v1/calendar/requests/take" or meeting_said:
+            try:
+                data = json_object(body, depth=6)
+            except ValueError:
+                return BAD_REQUEST
+            if query:
+                return BAD_REQUEST
+            if meeting_said:
+                answer = self.store.meeting_state(tenant, meeting_said.group(1), data)
+                self.log(event="meeting_request", decision=(data.get("state") if answer[0] == 200 else "refused"), writer=writer.name, tenant=tenant.slug)
+                return answer
+            answer = self.store.meetings_take(tenant, data)
+            if answer[0] != 200 or answer[1]["requests"]:
+                self.log(event="meeting_request", decision="listed" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug,
+                         pending=len(answer[1].get("requests") or []))
+            return answer
+        if path == "/v1/documents/thumbs/wanted":
+            if body:
+                return BAD_REQUEST
+            limit = companyfiles.check_thumbs_query(_query(query, {"limit"}))
+            if limit is None:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                answer = companyfiles.thumbs_wanted(conn, tenant, limit)
+            self.log(event="files_thumbs", decision="listed", writer=writer.name, tenant=tenant.slug, items=len(answer["items"]))
+            return 200, {"schema": SCHEMA, **answer}
+        if path == "/v1/documents/thumbs/keep":
+            if query:
+                return BAD_REQUEST
+            try:
+                data = json_object(body or b"", depth=4)
+            except ValueError:
+                return BAD_REQUEST
+            if data.get("schema") != SCHEMA:
+                return BAD_REQUEST
+            try:
+                with self.store.pool.connection() as conn, conn.transaction():
+                    as_tenant(conn, tenant.id)
+                    answer = companyfiles.thumbs_put(conn, tenant, data, datetime.now(timezone.utc).replace(microsecond=0))
+            except companyfiles.Refused as refused:
+                self.log(event="files_thumbs", decision="refused", reason=refused.reason, writer=writer.name, tenant=tenant.slug)
+                return refused.status, error("bad_request", refused.reason)
+            self.log(event="files_thumbs", decision="kept", writer=writer.name, tenant=tenant.slug, kept=answer["kept"], refused=len(answer["refused"]))
+            return 200, {"schema": SCHEMA, **answer}
+        if path in ("/v1/documents/keep/wanted", "/v1/documents/archive/due", "/v1/documents/keep/report"):
+            # Company Files (docs/sessions.md, "Company Files"): the files keeper's and the archive job's reads.
+            if body:
+                return BAD_REQUEST
+            now = datetime.now(timezone.utc)
+            if path == "/v1/documents/keep/wanted":
+                limit = companyfiles.check_wanted_query(_query(query, {"limit"}))
+                if limit is None:
+                    return BAD_REQUEST
+                with self.store.pool.connection() as conn, conn.transaction():
+                    as_tenant(conn, tenant.id)
+                    answer = companyfiles.wanted(conn, tenant, limit)
+                self.log(event="files_keeper", decision="listed", writer=writer.name, tenant=tenant.slug, items=len(answer["items"]))
+            elif path == "/v1/documents/keep/report":
+                accounts = companyfiles.check_report_query(_query(query, {"accounts"}))
+                if accounts is None:
+                    return BAD_REQUEST
+                with self.store.pool.connection() as conn, conn.transaction():
+                    as_tenant(conn, tenant.id)
+                    answer = companyfiles.report(conn, tenant, accounts)
+                self.log(event="files_keeper", decision="reported", writer=writer.name, tenant=tenant.slug, items=answer["items"])
+            else:
+                due = companyfiles.check_due_query(_query(query, {"account", "limit", "grace_days"}))
+                if due is None:
+                    return BAD_REQUEST
+                with self.store.pool.connection() as conn, conn.transaction():
+                    as_tenant(conn, tenant.id)
+                    answer = companyfiles.archive_due(conn, tenant, due["account"], due["limit"], due["grace_days"], now)
+                self.log(event="files_archive", decision="listed", writer=writer.name, tenant=tenant.slug, items=len(answer["items"]))
+            return 200, {"schema": SCHEMA, **answer}
+        if path == "/v1/forge/candidates":
+            try:
+                data = json_object(body, depth=2)
+            except ValueError:
+                return BAD_REQUEST
+            reader = getattr(self.config, "merge_line", None)
+            if reader is None or tenant.slug != reader.company:
+                return 404, {"error": "not_found"}
+            asked = mergeline.candidate_ask(data)
+            if asked is None:
+                return BAD_REQUEST
+            raw, _at, why = reader.read(datetime.now(timezone.utc))
+            if raw is None:
+                return 503, {"error": "unavailable", "why": str(why or "")[:120]}
+            answer = mergeline.candidate(raw, asked["repo"], asked["sha"])
+            self.log(event="forge_candidate", decision="found" if answer["found"] else "absent", writer=writer.name, tenant=tenant.slug)
+            return 200, {"schema": 1, **answer}
+        if path == "/v1/claude/imports":
+            if query:
+                return BAD_REQUEST
+            answer = self.store.claude_pending(tenant)
+            self.log(event="claude_import", decision="listed", writer=writer.name, tenant=tenant.slug, pending=len(answer["imports"]))
+            return 200, answer
+        if imported:
+            try:
+                data = json_object(body, depth=3)
+            except ValueError:
+                return BAD_REQUEST
+            answer = self.store.claude_done(tenant, imported.group(1), data)
+            self.log(event="claude_import", decision=answer[1].get("status", "refused") if answer[0] == 200 else "refused", writer=writer.name,
+                     tenant=tenant.slug)
+            return answer
+        if path in ("/v1/leads/facts", "/v1/leads/questions"):
+            if tenant.slug not in self.config.lead_questions:
+                return NOT_FOUND
+            try:
+                data = json_object(body, depth=5) if not query else None
+            except ValueError:
+                data = None
+            if path == "/v1/leads/facts":
+                sheet = leadquestions.check_sheet(data, datetime.now(timezone.utc))
+                answer = (BAD_REQUEST if sheet is None else
+                          (200, {"schema": SCHEMA, "status": "kept" if self.store.lead_facts_keep(tenant, *sheet) else "older"}))
+                self.log(event="lead_facts", decision=answer[1].get("status", "refused"), writer=writer.name, tenant=tenant.slug)
+                return answer
+            asked = leadquestions.check_question(data)
+            if asked is None or asked["to"] == tenant.slug:
+                self.log(event="lead_question", decision="refused", writer=writer.name, tenant=tenant.slug)
+                return BAD_REQUEST
+            answer = self.store.lead_question(tenant, asked)
+            # The asking company's line alone: the other company is its record's to name, not the shared log's.
+            self.log(event="lead_question", decision=answer[1].get("state") or answer[1].get("error", {}).get("code"), writer=writer.name, tenant=tenant.slug)
+            return answer
+        if path == "/v1/yeses/use":
+            try:
+                data = json_object(body, depth=3)
+            except ValueError:
+                return BAD_REQUEST
+            answer = self.store.yes_used(tenant, data) if not query else BAD_REQUEST
+            self.log(event="outward_use", decision="counted" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug)
+            return answer[0], {"schema": SCHEMA, **answer[1]}
+        if path == "/v1/yeses":
+            q = _query(query, {"what", "by", "task"})
+            if (q is None or not yeses.WHAT_RE.fullmatch(q.get("what") or "") or not yeses.ASKER_RE.fullmatch(q.get("by") or "")
+                    or len(q.get("task") or "") > 300):
+                return BAD_REQUEST
+            return 200, {"schema": SCHEMA, "yes": self.store.yes_standing(tenant, q["what"], q["by"], q.get("task") or "")}
         if path == "/v1/mail/undo":
             if query:
                 return BAD_REQUEST
@@ -9338,6 +13864,20 @@ class WriterPort:
                 return BAD_REQUEST
             answer = self.store.mail_done(tenant, undone.group(1), data)
             self.log(event="mail_undo", decision="done" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug)
+            return answer
+        if path == "/v1/mail/sends":
+            if query:
+                return BAD_REQUEST
+            answer = self.store.mail_sends(tenant)
+            self.log(event="mail_send", decision="listed", writer=writer.name, tenant=tenant.slug, pending=len(answer["sends"]))
+            return 200, answer
+        if sent_back:
+            try:
+                data = json_object(body, depth=3)
+            except ValueError:
+                return BAD_REQUEST
+            answer = self.store.mail_send_done(tenant, sent_back.group(1), data)
+            self.log(event="mail_send", decision="done" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug)
             return answer
         if path == "/v1/mail/decisions":
             if query:
@@ -9353,6 +13893,48 @@ class WriterPort:
             answer = self.store.mail_decision_done(tenant, decided.group(1), data)
             self.log(event="mail_decision", decision="done" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug)
             return answer
+        if path == "/v1/seat/writes":
+            q = _query(query, {"wait"})
+            wait = _number((q or {}).get("wait"), 0, MAX_WAIT_SECONDS, 0)
+            if q is None or wait is None or body:
+                return BAD_REQUEST
+            writes = self.store.seat_writes.take(tenant.id, wait)
+            if writes:
+                self.log(event="seat_write", decision="taken", by=BY_SEAT, writer=writer.name, tenant=tenant.slug, writes=len(writes))
+            return 200, {"schema": SCHEMA, "writes": writes}
+        if seat_wrote:
+            try:
+                data = json_object(body)
+            except ValueError:
+                return BAD_REQUEST
+            result = seattracker.check_result(data)
+            if result is None:
+                return BAD_REQUEST
+            kept = self.store.seat_writes.answer(tenant.id, seat_wrote.group(1), result)
+            self.log(event="seat_write", decision="answered" if kept else "gone", by=BY_SEAT, writer=writer.name, tenant=tenant.slug,
+                     result=result["status"])
+            return (200, {"schema": SCHEMA, "status": "kept"}) if kept else (404, error("not_found", "no such write waits: it was answered or it timed out"))
+        if path == "/v1/seat/reads":
+            q = _query(query, {"wait"})
+            wait = _number((q or {}).get("wait"), 0, MAX_WAIT_SECONDS, 0)
+            if q is None or wait is None or body:
+                return BAD_REQUEST
+            reads = self.store.seat_reads.take(tenant.id, wait)
+            if reads:
+                self.log(event="seat_read", decision="taken", by=BY_SEAT, writer=writer.name, tenant=tenant.slug, reads=len(reads))
+            return 200, {"schema": SCHEMA, "reads": reads}
+        if seat_answered:
+            try:
+                data = json_object(body)
+            except ValueError:
+                return BAD_REQUEST
+            result = seatqueue.check_result(data)
+            if result is None:
+                return BAD_REQUEST
+            kept = self.store.seat_reads.answer(tenant.id, seat_answered.group(1), result)
+            self.log(event="seat_read", decision="answered" if kept else "gone", by=BY_SEAT, writer=writer.name, tenant=tenant.slug,
+                     result=result["status"])
+            return (200, {"schema": SCHEMA, "status": "kept"}) if kept else (404, error("not_found", "no such read waits: it was answered or it timed out"))
         if path == "/v1/notify/out":
             q = _query(query, {"wait", "company", "held"})
             wait = _number((q or {}).get("wait"), 0, MAX_WAIT_SECONDS, 0)
@@ -9402,17 +13984,22 @@ class WriterPort:
                      linked=sum(1 for r in answer["results"] if r["result"] == "linked"))
             return 200, answer
         if path == "/v1/diffs":
-            # Each step's diff, after its event (docs/sessions.md, "A step's diff"; the related change).
+            # Each step's diff, after its event (docs/sessions.md, "A step's diff").
             try:
                 data = json_object(body, depth=10)
             except ValueError:
+                self.log(event="diffs", decision="refused", reason="not_json", writer=writer.name, tenant=tenant.slug, bytes=len(body))
                 return BAD_REQUEST
             diffs = check_diffs(data)
             if diffs is None:
+                self.log(event="diffs", decision="refused", reason="bad_shape", writer=writer.name, tenant=tenant.slug, bytes=len(body))
                 return BAD_REQUEST
             answer = self.store.store_diffs(tenant, diffs)
+            # Which were refused and why, by their events' keys: never a line of code.
+            refused = [{"key": r["source"]["key"] if r["source"] and _DIFF_KEY_RE.fullmatch(r["source"]["key"]) else None, "why": r["why"]}
+                       for r in answer["results"] if r["result"] == "refused"]
             self.log(event="diffs", decision="taken", writer=writer.name, tenant=tenant.slug, diffs=len(diffs),
-                     kept=sum(1 for r in answer["results"] if r["result"] == "kept"))
+                     kept=sum(1 for r in answer["results"] if r["result"] == "kept"), **({"refused": refused} if refused else {}))
             return 200, answer
         if path in ("/v1/work-posts", "/v1/edges"):
             # The ghosts' work in the line channels and the cards' edges, from the tick
@@ -9430,8 +14017,30 @@ class WriterPort:
             if edges is None:
                 return BAD_REQUEST
             return 200, self.store.put_edges(tenant, edges)
+        if path == "/v1/ledger/source":
+            # Where a ledger's lines are written from now (docs/sessions.md, "The store as the ledgers' record").
+            try:
+                data = json_object(body, depth=3)
+            except ValueError:
+                return BAD_REQUEST
+            ask = check_ledger_source(data)
+            if ask is None:
+                return BAD_REQUEST
+            return 200, self.store.open_ledger_source(tenant, ask)
+        if path == "/v1/ledger/revoke":
+            # A line taken back (docs/sessions.md, "Taking a line back"), by the lead, the shift doctor or what GitHub had edited.
+            try:
+                data = json_object(body, depth=2)
+            except ValueError:
+                return BAD_REQUEST
+            ask = check_ledger_revoke(data)
+            if ask is None or query:
+                return BAD_REQUEST
+            answer = self.store.revoke_ledger_line(tenant, ask)
+            self.log(event="ledger_revoke", decision=answer["result"], writer=writer.name, tenant=tenant.slug, ledger=ask["ledger"], key=ask["key"], by=ask["by"], who=ask["who"])
+            return 200, answer
         if path == "/v1/ledger/lines":
-            # The engine's ledgers' lines (docs/sessions.md, "The ledgers in the store"; the related change).
+            # The engine's ledgers' lines (docs/sessions.md, "The ledgers in the store").
             try:
                 data = json_object(body, depth=4)
             except ValueError:
@@ -9446,6 +14055,97 @@ class WriterPort:
             self.log(event="ledger", decision="taken", writer=writer.name, tenant=tenant.slug, ledger=batch["ledger"], lines=len(batch["lines"]),
                      checked=batch["check"] is not None, **counts)
             return 200, answer
+        if path in ("/v1/plan-answers/keep", "/v1/plan-answers/read"):
+            # The incremental Plan's per-issue answers (docs/sessions.md, "The incremental Plan's answers").
+            try:
+                data = json_object(body or b"{}", depth=16)
+            except ValueError:
+                return BAD_REQUEST
+            if path == "/v1/plan-answers/keep":
+                batch = check_plan_answers_keep(data)
+                if batch is None:
+                    return BAD_REQUEST
+                answer = self.store.keep_plan_answers(tenant, batch)
+                count = len(answer["results"])
+            else:
+                ask = check_plan_answers_read(data)
+                if ask is None or query:
+                    return BAD_REQUEST
+                try:
+                    with self.store.bulk_read(tenant):
+                        answer = self.store.read_plan_answers(tenant, ask)
+                except Busy:
+                    self.log(event="plan_answers", decision="unavailable", reason="busy", writer=writer.name, tenant=tenant.slug)
+                    return UNAVAILABLE
+                count = len(answer["answers"])
+            self.log(event="plan_answers", decision=path.rsplit("/", 1)[1], writer=writer.name, tenant=tenant.slug, count=count)
+            return 200, answer
+        if path in ("/v1/tick-input/keep", "/v1/tick-input/read"):
+            # What the forge's tick hands its session run (docs/sessions.md, "What the forge's tick hands over").
+            try:
+                data = json_object(body or b"{}", depth=2)
+            except ValueError:
+                return BAD_REQUEST
+            keeps = path == "/v1/tick-input/keep"
+            asked = check_tick_input_keep(data) if keeps else check_tick_input_read(data)
+            if asked is None or query:
+                return BAD_REQUEST
+            if keeps:
+                answer = self.store.keep_tick_input(tenant, asked)
+            else:
+                try:
+                    with self.store.bulk_read(tenant):
+                        answer = self.store.read_tick_input(tenant, asked)
+                except Busy:
+                    self.log(event="tick_input", decision="unavailable", reason="busy", writer=writer.name, tenant=tenant.slug)
+                    return UNAVAILABLE
+            self.log(event="tick_input", decision=answer.get("result") or ("missing" if answer.get("missing") else "read"), writer=writer.name, tenant=tenant.slug,
+                     side=asked["side"], run=asked["run"])
+            return 200, answer
+        if path == "/v1/owner-drafts/keep":
+            # The text a draft's pull request was opened with, before the owner is asked (docs/security.md, "What an owner chose"; ownerdraft.py).
+            try:
+                ask = ownerdraft.check_keep(json_object(body, depth=1))
+            except ValueError:
+                return BAD_REQUEST
+            if ask is None or query:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                answer = ownerdraft.keep(conn, tenant.id, ask)
+            self.log(event="owner_draft", decision=answer["result"], writer=writer.name, tenant=tenant.slug, request=ask["request"][:8], number=ask["number"])
+            return 200, answer
+        if path == "/v1/owners-change":
+            # What an owner chose, as the merge lane makes it again before it lands it (docs/security.md, "What an owner chose").
+            try:
+                data = json_object(body, depth=1)
+            except ValueError:
+                return BAD_REQUEST
+            if query or set(data) != {"schema", "branch"} or data["schema"] != 1 or not isinstance(data["branch"], str) or len(data["branch"]) > 200:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                found = (ownerdraft.said if ownerdraft.BRANCH_RE.fullmatch(data["branch"]) else schedact.owners_change)(conn, tenant.id, data["branch"])
+            self.log(event="owners_change", decision="read" if found else "none", writer=writer.name, tenant=tenant.slug, choice=found["id"] if found else "")
+            return 200, {"schema": SCHEMA, "branch": data["branch"], "choice": found}
+        if path == "/v1/improving/read":
+            # How we're improving, this company's, for the weekly improvement check (docs/sessions.md, "How we're improving").
+            try:
+                data = json_object(body or b"{}", depth=1)
+            except ValueError:
+                return BAD_REQUEST
+            if query or set(data) - {"schema"} or data.get("schema", 1) != 1:
+                return BAD_REQUEST
+            answer = improving_mod.improving(self.store.pool, [(tenant, None)], datetime.now(timezone.utc), self.config.lab_weeks)
+            self.log(event="improving", decision="read", writer=writer.name, tenant=tenant.slug)
+            return 200, answer
+        if path == "/v1/aside":
+            if query:
+                return BAD_REQUEST
+            try:
+                return 200, self.store.read_aside(tenant)
+            except Busy:
+                return UNAVAILABLE
         if path in ("/v1/runs/keep", "/v1/runs/read"):
             # The control repository's completed runs and their jobs (docs/sessions.md, "Runs kept once").
             try:
@@ -9461,9 +14161,94 @@ class WriterPort:
                 ask = check_runs_read(data)
                 if ask is None or query:
                     return BAD_REQUEST
-                answer = self.store.read_runs(tenant, ask)
+                try:
+                    with self.store.bulk_read(tenant):
+                        answer = self.store.read_runs(tenant, ask)
+                except Busy:
+                    self.log(event="runs", decision="unavailable", reason="busy", writer=writer.name, tenant=tenant.slug)
+                    return UNAVAILABLE
             self.log(event="runs", decision=path.rsplit("/", 1)[1], writer=writer.name, tenant=tenant.slug,
                      count=len(answer.get("results") or answer.get("runs") or []))
+            return 200, answer
+        if path in ("/v1/forge/origins/keep", "/v1/forge/origins/end", "/v1/forge/origins/read", "/v1/forge/origins/who"):
+            # Who wrote a ticket before its repository moved (docs/sessions.md, "Tickets from before a move"; ticketorigin.py).
+            try:
+                data = json_object(body or b"{}", depth=7)
+            except ValueError:
+                return BAD_REQUEST
+            check, does = {"/v1/forge/origins/keep": (ticketorigin.check_keep, ticketorigin.keep), "/v1/forge/origins/end": (ticketorigin.check_end, ticketorigin.end),
+                           "/v1/forge/origins/read": (ticketorigin.check_read, ticketorigin.read), "/v1/forge/origins/who": (ticketorigin.check_who, ticketorigin.who)}[path]
+            ask = check(data)
+            if ask is None or query:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                answer = does(conn, tenant.id, ask)
+            self.log(event="ticket_origin", decision=answer.get("result") or "read", writer=writer.name, tenant=tenant.slug, repo=ask["repo"],
+                     count=len(answer.get("rows") or []))
+            return 200, answer
+        if path in ("/v1/ledger/verdict/keep", "/v1/ledger/verdict"):
+            # A review's verdict on the lab forge, and what a commit's reviews say (docs/sessions.md, "A verdict from the lab forge"; verdicts.py).
+            try:
+                data = json_object(body or b"{}", depth=5)
+            except ValueError:
+                return BAD_REQUEST
+            return self._verdict(writer, tenant, path.endswith("/keep"), data) if not query else BAD_REQUEST
+        if path in ("/v1/forge/text", "/v1/forge/texts", "/v1/forge/texts/words", "/v1/forge/texts/forget", "/v1/forge/texts/unseen"):
+            # Who edited what on the lab forge (docs/sessions.md, "Who edited what on the lab forge"; forgetexts.py).
+            try:
+                data = json_object(body or b"{}", depth=3)
+            except ValueError:
+                return BAD_REQUEST
+            check, does = {"/v1/forge/text": (forgetexts.check_keep, forgetexts.keep), "/v1/forge/texts": (forgetexts.check_read, forgetexts.read),
+                           "/v1/forge/texts/words": (forgetexts.check_words, forgetexts.words),
+                           "/v1/forge/texts/forget": (forgetexts.check_forget, forgetexts.forget),
+                           "/v1/forge/texts/unseen": (forgetexts.check_unseen, forgetexts.unseen)}[path]
+            ask = check(data)
+            if ask is None or query:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                answer = does(conn, tenant.id, ask)
+            self.log(event="forge_text", decision=answer.get("result") or "read", writer=writer.name, tenant=tenant.slug, repo=ask["repo"],
+                     count=len(answer.get("texts") or []))
+            return 200, answer
+        if path == "/v1/chain":
+            # A ghost's run on the lab forge, as a chain of runs (docs/sessions.md, "The run chain"; chainrows.py).
+            try:
+                data = json_object(body or b"{}", depth=6)
+            except ValueError:
+                return BAD_REQUEST
+            ask = chainrows.check(data)
+            if ask is None or query:
+                return BAD_REQUEST
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                answer = chainrows.answer(conn, tenant.id, ask)
+            # Never a grant's hash: which one it was, the broker's own log line says by its start and step.
+            self.log(event="run_chain", ask=ask["do"], decision="refused" if answer.get("refused") else "done", reason=answer.get("refused"),
+                     writer=writer.name, tenant=tenant.slug, start=ask.get("start"), step=ask.get("step"), number=ask.get("try"))
+            return 200, answer
+        if path in ("/v1/bus/pull-requests", "/v1/bus/checks", "/v1/bus/lab-pulls"):
+            # The engine's branches' pull request events, and the check events that name their commit, for the tick through the
+            # broker (docs/sessions.md, "Pull requests from the bus", "Checks from the bus").
+            try:
+                data = json_object(body or b"{}", depth=2)
+            except ValueError:
+                return BAD_REQUEST
+            ask = check_pull_request_events_read(data)
+            if ask is None or query:
+                return BAD_REQUEST
+            name, read = {"/v1/bus/pull-requests": ("bus_pull_requests", self.store.read_pull_request_events),
+                          "/v1/bus/checks": ("bus_checks", self.store.read_check_events),
+                          "/v1/bus/lab-pulls": ("bus_lab_pulls", self.store.read_lab_pull_events)}[path]
+            try:
+                with self.store.bulk_read(tenant):
+                    answer = read(tenant, ask)
+            except Busy:
+                self.log(event=name, decision="unavailable", reason="busy", writer=writer.name, tenant=tenant.slug)
+                return UNAVAILABLE
+            self.log(event=name, decision="read", writer=writer.name, tenant=tenant.slug, count=len(answer["events"]), more=answer["more"])
             return 200, answer
         if path == "/v1/ledger/read":
             try:
@@ -9473,7 +14258,15 @@ class WriterPort:
             ask = check_ledger_read(data)
             if ask is None or query:
                 return BAD_REQUEST
-            answer = self.store.read_ledger(tenant, ask)
+            try:
+                # In order, store-wide (a burst queues, LEDGER_READS_AT_ONCE served at once): the company's own turns
+                # (bulk_read) are not taken as well, so a read holding a store-wide turn never waits behind its company.
+                with self.store.ledger_read_turn():
+                    answer = self.store.read_ledger(tenant, ask)
+            except Busy:
+                self.log(event="ledger", decision="unavailable", reason="busy", writer=writer.name, tenant=tenant.slug, ledger=ask["ledger"])
+                # Which pod of the store it was: the reader's log can then tell a busy store from a pod that is being changed.
+                return UNAVAILABLE[0], {**UNAVAILABLE[1], "pod": os.environ.get("HOSTNAME", "")[:100]}, UNAVAILABLE[2]
             self.log(event="ledger", decision="read", writer=writer.name, tenant=tenant.slug, ledger=ask["ledger"], lines=len(answer["lines"]),
                      keys_only=ask["keys_only"])
             return 200, answer
@@ -9518,6 +14311,10 @@ class WriterPort:
         run = headers.get("session-run") if writer.profile == "ghost" else None
         if run is not None and not _RUN_RE.fullmatch(run):
             return BAD_REQUEST
+        # And the ticket it was started for, from the grant too, never from the run (docs/sessions.md, "The run's ghost").
+        ticket = headers.get("session-ticket") if writer.profile == "ghost" else None
+        if ticket is not None and not _RUN_TICKET_RE.fullmatch(ticket):
+            return BAD_REQUEST
         try:
             if run is not None:
                 self.store.ghost_seen(tenant, ids.session_id(tenant.id, anchor), run)
@@ -9531,17 +14328,17 @@ class WriterPort:
                     checked = None
                 if checked is None:
                     return BAD_REQUEST
-                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor)) if as_ == "ghost" else None
+                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor), ticket) if as_ == "ghost" else None
                 if as_ == "ghost" and not ghost:
-                    return 403, error("forbidden", "this run's session has no ghost on it")
+                    return GHOST_NOT_KNOWN_YET
                 return self.store.react(tenant, {"kind": as_, "id": ghost if as_ == "ghost" else anchor}, checked)
             if path in ("/v1/ghost/edge", "/v1/ghost/edges"):
                 # A dependency a ghost found on its own card, and its card's edges for its brief (docs/sessions.md, "Card edges").
                 if headers.get("session-as", "ghost") != "ghost":
                     return 403, error("forbidden", "a scheduled job has no card")
-                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor))
+                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor), ticket)
                 if not ghost:
-                    return 403, error("forbidden", "this run's session has no ghost on it")
+                    return GHOST_NOT_KNOWN_YET
                 try:
                     data = json_object(body or b"{}", depth=4)
                 except ValueError:
@@ -9565,9 +14362,9 @@ class WriterPort:
                 except ValueError:
                     return BAD_REQUEST
                 # Which ghost: the one the store has on this run's session (`ghost.assigned`), never the body's word.
-                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor)) if as_ == "ghost" else None
+                ghost = self.store.session_ghost(tenant, ids.session_id(tenant.id, anchor), ticket) if as_ == "ghost" else None
                 if as_ == "ghost" and not ghost:
-                    return 403, error("forbidden", "this run's session has no ghost on it")
+                    return GHOST_NOT_KNOWN_YET
                 checked = check_post(data) if path == "/v1/ghost/post" else check_answer(data)
                 if checked is None:
                     return BAD_REQUEST
@@ -9589,6 +14386,19 @@ class WriterPort:
                 self.log(event="progress_highlights", decision="saved" if status == 200 else "refused", writer=writer.name, tenant=tenant.slug,
                          saved=len(answer.get("saved") or []), refused=len(answer.get("refused") or []))
                 return status, answer
+            if path == "/v1/ghost/calls":
+                # Memory of calls (docs/meetings.md, "Memory of calls"): who reads is the broker's to say (`Session-As`).
+                as_ = headers.get("session-as", "ghost")
+                if as_ not in ("vector", "ghost"):
+                    return 403, error("forbidden", "the memory of calls is the desk's and the ghosts' whose work came from a call")
+                try:
+                    data = json_object(body or b"{}", depth=2)
+                except ValueError:
+                    return BAD_REQUEST
+                date = data.get("date")
+                if set(data) - {"schema", "date"} or (date is not None and not (isinstance(date, str) and CALL_DATE_RE.fullmatch(date))):
+                    return BAD_REQUEST
+                return self.store.call_memory(tenant, ids.session_id(tenant.id, anchor), as_, date)
             if path == "/v1/ghost/icon":
                 # The company's icon, set by VECTOR's desk only (never a ghost at work): the first fill from the asset library.
                 if headers.get("session-as", "vector") != "vector":
@@ -9607,7 +14417,9 @@ class WriterPort:
             if path == "/v1/ghost/inbox":
                 return self._ghost_inbox(tenant, anchor, query, run)
             if path == "/v1/ghost/send":
-                return self._ghost_send(writer, tenant, anchor, body)
+                return self._ghost_send(writer, tenant, anchor, body, run)
+            if path == "/v1/ghost/words":
+                return self._ghost_words(writer, tenant, anchor, body, run)
             if path == "/v1/ghost/transcript":
                 return self._ghost_transcript(writer, tenant, anchor, body)
             if path == "/v1/ghost/orders":
@@ -9714,7 +14526,7 @@ class WriterPort:
                 return 200, self.store.learn_kinds(tenant, window, percent)
             if path in ("/v1/learn/predictions", "/v1/learn/offer") or meant:
                 try:
-                    data = json_object(body, depth=1)
+                    data = json_object(body, depth=2 if path == "/v1/learn/predictions" else 1)
                 except ValueError:
                     return BAD_REQUEST
                 if meant:
@@ -9725,7 +14537,12 @@ class WriterPort:
                     except Invalid:
                         return BAD_REQUEST
                 if path == "/v1/learn/predictions":
-                    if (set(data) != {"card_key", "choice", "why"} or not isinstance(data["card_key"], str) or not _CARD_KEY_RE.fullmatch(data["card_key"])
+                    lesson_ids = data.get("lesson_ids", [])
+                    if (set(data) - {"lesson_ids"} != {"card_key", "choice", "why"}
+                            or not isinstance(lesson_ids, list) or len(lesson_ids) > learning.MAX_LESSONS_SHOWN
+                            or any(not isinstance(item, str) or not learning.LESSON_ID.fullmatch(item) for item in lesson_ids)
+                            or len(set(lesson_ids)) != len(lesson_ids)
+                            or not isinstance(data["card_key"], str) or not _CARD_KEY_RE.fullmatch(data["card_key"])
                             or not isinstance(data["choice"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}", data["choice"])
                             or not isinstance(data["why"], str) or not data["why"].strip()):
                         return BAD_REQUEST
@@ -9763,6 +14580,29 @@ class WriterPort:
                                                 {"sub": sub, "why": data["why"], "rule": data["rule"]})
                 self.log(event="line", decision="changed" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug, status=answer[0])
                 return answer
+            if path == "/v1/builders/due":
+                # The lead's building pass: builder-lane cards with no open builder, and pull requests to queue.
+                if query or body:
+                    return BAD_REQUEST
+                answer = self.store.builders_due(tenant)
+                self.log(event="builders", decision="due", writer=writer.name, tenant=tenant.slug, start=len(answer["start"]), queue=len(answer["queue"]),
+                         eligible=answer.get("eligible", 0), held=sum((answer.get("held") or {}).values()))
+                return 200, answer
+            if path == "/v1/builders":
+                try:
+                    data = json_object(body, depth=2)
+                except ValueError:
+                    return BAD_REQUEST
+                asked = builders_mod.check_ask(data)
+                if asked is None or query:
+                    self.log(event="builders", decision="refused", reason="bad_request", writer=writer.name, tenant=tenant.slug)
+                    return BAD_REQUEST
+                if asked.get("text"):
+                    asked["text"] = redact(asked["text"])
+                answer = self.store.builder_ask(tenant, None, None, "lead", asked)
+                self.log(event="builders", decision=answer[1].get("status", "refused") if answer[0] == 202 else "refused", writer=writer.name,
+                         tenant=tenant.slug, op=asked["op"], by="lead", status=answer[0])
+                return answer
             if path == "/v1/purpose/due":
                 q = _query(query, {"limit"})
                 limit = _number((q or {}).get("limit"), 1, 50, 10)
@@ -9783,6 +14623,16 @@ class WriterPort:
                 except Invalid:
                     return BAD_REQUEST
                 return self.store.purpose_words(tenant, data)
+            if path == "/v1/asks":
+                q = _query(query, {"limit"})
+                limit = _number((q or {}).get("limit"), 1, 20, 10)
+                return BAD_REQUEST if q is None or limit is None else (200, self.store.lead_asks(tenant, limit))
+            if path == "/v1/asks/answer":
+                try:
+                    data = json_object(body, depth=1)
+                except ValueError:
+                    return BAD_REQUEST
+                return self.store.lead_ask_answer(tenant, data)
             if path == "/v1/questions":
                 q = _query(query, {"limit", "rules"})
                 limit = _number((q or {}).get("limit"), 1, 50, 20)
@@ -9790,15 +14640,34 @@ class WriterPort:
                 if q is None or limit is None or rules is None:
                     return BAD_REQUEST
                 return 200, self.store.lead_questions(tenant, limit, rules)
+            if path == "/v1/founder-questions":
+                if query:
+                    return BAD_REQUEST
+                return 200, self.store.founder_questions(tenant)
+            if path == "/v1/founder-questions/open":
+                if query:
+                    return BAD_REQUEST
+                return 200, self.store.founder_questions_open(tenant)
+            if path == "/v1/founder-questions/shown":
+                try:
+                    data = json_object(body or b"{}", depth=2)
+                except ValueError:
+                    return BAD_REQUEST
+                shown = data.get("request_ids")
+                if (query or set(data) != {"request_ids"} or not isinstance(shown, list) or not 1 <= len(shown) <= 200
+                        or not all(isinstance(r, str) and _REQ_RE.fullmatch(r) for r in shown)):
+                    return BAD_REQUEST
+                return 200, self.store.founder_questions_shown(tenant, shown)
             if path == "/v1/questions/state":
                 try:
                     data = json_object(body or b"{}", depth=2)
                 except ValueError:
                     return BAD_REQUEST
                 days = data.get("days")
-                if query or set(data) != {"days"} or not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= SETTLED_DAYS:
+                if (query or set(data) - {"open"} != {"days"} or not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= SETTLED_DAYS
+                        or data.get("open", True) is not True):
                     return BAD_REQUEST
-                return 200, self.store.question_states(tenant, days)
+                return 200, self.store.question_states(tenant, days, "open" in data)
             if path == "/v1/questions/answer":
                 try:
                     data = json_object(body or b"{}", depth=4)
@@ -9830,6 +14699,16 @@ class WriterPort:
                 if data.get("line") is not None:
                     data["line"] = _clean_line(redact(data["line"]), 600, "line") if data["line"].strip() else None
                 return self.store.direction_outcome(tenant, said.group(1), data)
+            if ordered:
+                try:
+                    data = json_object(body, depth=2)
+                except ValueError:
+                    return BAD_REQUEST
+                if (set(data) != {"ref"} or not isinstance(data["ref"], str) or not seattracker.REF_RE.fullmatch(data["ref"])):
+                    return BAD_REQUEST
+                decision, why, answer = self.store.direction_order(tenant, ordered.group(1), data["ref"])
+                self.log(event="direction_order", decision=decision, reason=why, writer=writer.name, tenant=tenant.slug, ref=data["ref"])
+                return answer
             if path == "/v1/reactions":
                 try:
                     checked = check_reaction(json_object(body, depth=3), agent=True)
@@ -9852,7 +14731,7 @@ class WriterPort:
         if len(body) > MAX_APPEND_BYTES:
             return TOO_LARGE
         try:
-            data = json_object(body)
+            data = json_object(body, MAX_APPEND_DEPTH)
         except ValueError:
             self.log(event="append", decision="refused", reason="not_json", writer=writer.name, tenant=slug, bytes=len(body))
             return BAD_REQUEST
@@ -10016,12 +14895,12 @@ class WriterPort:
         after = _number(last if last is not None else q.get("after"), 0, 2 ** 62, None)
         if kinds is None or (last is not None and after is None) or (q.get("after") and after is None):
             return BAD_REQUEST
-        slot, replaced = self.streams.take(writer.name, tenant.slug)
+        slot, replaced = self.streams.take(writer.name, tenant.slug, remote)
         if slot is None:
-            self.log(event="stream", decision="refused", reason="too_many_streams", writer=writer.name, remote=remote)
+            self.log(event="stream", decision="refused", reason=replaced, writer=writer.name, remote=remote)
             return UNAVAILABLE
         if replaced is not None:
-            # The same writer's oldest stream (a pod that restarted left it): closed, its place this one's.
+            # The same writer's older stream (a pod that restarted left it): closed, its place this one's.
             self.log(event="stream", decision="replaced", reason="same_writer", writer=writer.name, tenant=replaced.tenant, remote=remote)
         self.log(event="stream", decision="streaming", reason="ok", writer=writer.name, tenant=tenant.slug, after=after, remote=remote)
         stream = live_stream(self.store, self.notifier, self.clock, [_LiveSource(tenant, after, False)], kinds, None, self.clock() + LIVE_WRITER_SECONDS,
@@ -10041,26 +14920,52 @@ class WriterPort:
         while True:
             page = self.store.ghost_inbox(tenant, session_id, after, run=run)
             if page["resolutions"] or page["notes"] or time.monotonic() >= deadline:
-                return 200, page
+                lost = self.store.undelivered(tenant, session_id, run) if runwords.attempt_of(run) else []
+                # A reaction never ends the wait: it is read once here, as information (docs/sessions.md, "Reactions").
+                return 200, {**page, **self.store.ghost_reactions(tenant, session_id, after), **({"undelivered": lost} if lost else {})}
             self.sleep(1.0)
 
-    def _ghost_send(self, writer: Writer, tenant: Tenant, anchor: str, body: bytes):
+    def _ghost_send(self, writer: Writer, tenant: Tenant, anchor: str, body: bytes, wrote: str | None = None):
         """A ghost's note or ask to another session of its company, from its
-        own session (the broker's session grant: POST /v1/session/send)."""
+        own session (the broker's session grant: POST /v1/session/send).
+        `to` is the other work's `GS-n` or `ses_…`, or its ticket or pull
+        request; without `expires_in` a note to a ghost's work waits for its
+        next run (docs/sessions.md, "Ghost-to-ghost messages")."""
         try:
             data = json_object(body, depth=4)
         except ValueError:
             return BAD_REQUEST
         to = data.get("to")
-        message = check_message({k: v for k, v in data.items() if k != "to"}, SOURCE_KEYS["ghost"])
+        message = check_message({k: v for k, v in data.items() if k != "to"}, SOURCE_KEYS["ghost"], max_seconds=MAX_WAITING_NOTE_SECONDS)
         if message is None or not isinstance(to, str):
             return BAD_REQUEST
         session_id = ids.session_id(tenant.id, anchor)
         run = message["key"].split("/")[1]
-        sender = {"party": session_id, "session_id": session_id, "actor": {"kind": "ghost", "id": f"run-{run}"}, "kind": "ghost"}
+        # The sending ghost by name (its session's ghost), so every screen says who wrote it; the run when the session has none.
+        ghost = self.store.session_ghost(tenant, session_id)
+        sender = {"party": session_id, "session_id": session_id, "actor": {"kind": "ghost", "id": ghost or f"run-{run}"}, "kind": "ghost",
+                  "run": wrote if runwords.attempt_of(wrote) else None}
         answer = self.store.send_message(tenant, sender, to, message)
         self.log(event="message", decision="sent" if answer[0] == 200 else "refused", writer=writer.name, tenant=tenant.slug, status=answer[0])
         return answer
+
+    def _ghost_words(self, writer: Writer, tenant: Tenant, anchor: str, body: bytes, run: str | None):
+        """What this attempt may read of earlier runs (runwords.py): the
+        broker opens its words when it makes the grant, clears them before
+        something that ends them reaches the run, and asks before a power."""
+        who = runwords.attempt_of(run)
+        try:
+            asked = runwords.check(json_object(body, depth=4))
+        except ValueError:
+            asked = None
+        if who is None or asked is None:
+            return BAD_REQUEST
+        try:
+            answer = self.store.run_words(tenant, ids.session_id(tenant.id, anchor), who, asked)
+        except ValueError:
+            return BAD_REQUEST
+        self.log(event="run_words", decision=asked[0], writer=writer.name, tenant=tenant.slug, run=run, **answer)
+        return 200, {"schema": SCHEMA, **answer}
 
     def _ghost_transcript(self, writer: Writer, tenant: Tenant, anchor: str, body: bytes):
         """A batch of a ghost's run's transcript lines (docs/sessions.md,
@@ -10133,7 +15038,7 @@ class WriterPort:
             data = json_object(body)
         except ValueError:
             return BAD_REQUEST
-        allowed = {"schema", "tenant", "on_behalf_of", "request_id", "version", "choice", "answer_key", "via", "device", "evidence", "note"}
+        allowed = {"schema", "tenant", "on_behalf_of", "request_id", "version", "choice", "choices", "answer_key", "via", "device", "evidence", "note"}
         if (set(data) - allowed or data.get("schema") != SCHEMA or isinstance(data.get("schema"), bool) or data.get("via") not in ("watch", "phone")
                 or not isinstance(data.get("request_id"), str) or not isinstance(data.get("on_behalf_of"), str)):
             return BAD_REQUEST
@@ -10145,8 +15050,10 @@ class WriterPort:
         if evidence is not None and (not isinstance(evidence, dict) or set(evidence) - {"room", "event_id"}
                                      or not all(isinstance(v, str) and re.fullmatch(r"[!-~]{1,255}", v) for v in evidence.values())):
             return BAD_REQUEST
-        answer = _answer_fields(data)
-        if answer is None:
+        if too_long := _note_too_long(data):
+            return too_long
+        answer, choices = _answer_fields(data), _answer_choices(data)
+        if answer is None or choices is False:
             return BAD_REQUEST
         slugs = [data["tenant"]] if isinstance(data.get("tenant"), str) else list(writer.tenants)
         try:
@@ -10158,9 +15065,121 @@ class WriterPort:
                 if role is None:
                     continue
                 status, out, *rest = self.store.answer(tenant, data["request_id"], sub, role, *answer, via=data["via"], relayed_by=writer.name,
-                                                       evidence=evidence)
+                                                       evidence=evidence, choices=choices)
                 if status != 404:
                     self.log(event="relay", decision=str(status), writer=writer.name, tenant=slug, remote=remote)
+                    return (status, out, *rest)
+        except Busy:
+            return UNAVAILABLE
+        return NOT_FOUND
+
+
+    def _relay_builder(self, writer: Writer, remote: str, body: bytes):
+        """The BRODEC bridge relays a command the owner typed in their own chat with VECTOR: start, steer or stop a
+        builder, or queue a pull request (docs/sessions.md, "Asking in BRODEC"). Only for the one account the
+        bridge is bound to, and only where the builders are that person's; then it is their ask like any other, kept with
+        `via` and the bridge's evidence. Every answer has `say`, which the bridge posts in the chat as it is."""
+        try:
+            data = json_object(body, depth=3)
+        except ValueError:
+            return BAD_REQUEST
+        relayed = builders_mod.check_relay(data)
+        if relayed is None:
+            self.log(event="relay", decision="refused", reason="bad_request", writer=writer.name, remote=remote, what="builder")
+            return BAD_REQUEST
+        if writer.subs != (relayed["sub"],):
+            self.log(event="relay", decision="refused", reason="sub_not_for_this_bridge", writer=writer.name, remote=remote, what="builder")
+            return 403, {**error("forbidden", "this bridge does not ask for that account"), "say": "This chat isn't set up to ask for builders."}
+        if relayed["asked"].get("text"):
+            relayed["asked"]["text"] = redact(relayed["asked"]["text"])
+        try:
+            tenant, (status, answer) = self.store.builder_relay([self.config.tenants[slug] for slug in writer.tenants], relayed, datetime.now(timezone.utc))
+        except Busy:
+            return UNAVAILABLE
+        self.log(event="relay", decision=answer.get("status", "refused") if status == 202 else "refused", status=status, writer=writer.name, remote=remote,
+                 what="builder", op=relayed["asked"]["op"], **({"tenant": tenant.slug} if tenant else {}))
+        say = builders_mod.plain_say(answer.get("say") or (answer.get("error") or {}).get("message"))
+        return status, {**answer, "say": say, **({"tenant": tenant.slug, "via": builders_mod.RELAY_VIA} if status == 202 else {})}
+
+    def _relay_vouch(self, writer: Writer, remote: str, body: bytes):
+        """The BRODEC bridge's word that the owner sent a message from a device their identity cross-signed (docs/sessions.md,
+        "From a verified device"): kept ten minutes, in each of the bridge's companies, for a builder ask the owner's VECTOR
+        makes for that message. Never for a guest's, a group's or an unverified device's message, a transcript, a quote or
+        an edit: the bridge sends none for those. The room and the event id are never logged."""
+        try:
+            data = json_object(body, depth=3)
+        except ValueError:
+            return BAD_REQUEST
+        vouch = builders_mod.check_vouch(data)
+        if vouch is None:
+            self.log(event="relay", decision="refused", reason="bad_request", writer=writer.name, remote=remote, what="vouch")
+            return BAD_REQUEST
+        if writer.subs != (vouch["sub"],):
+            self.log(event="relay", decision="refused", reason="sub_not_for_this_bridge", writer=writer.name, remote=remote, what="vouch")
+            return 403, error("forbidden", "this bridge does not vouch for that account")
+        now = datetime.now(timezone.utc)
+        if not now - builders_mod.RELAY_OLDEST <= vouch["sent_at"] <= now + builders_mod.RELAY_AHEAD:
+            self.log(event="relay", decision="refused", reason="too_old", writer=writer.name, remote=remote, what="vouch")
+            return 410, error("too_old", "the message is more than ten minutes old, or from the future")
+        try:
+            status = self.store.builder_vouch([self.config.tenants[slug] for slug in writer.tenants], vouch, now)
+        except Busy:
+            return UNAVAILABLE
+        self.log(event="relay", decision=status, writer=writer.name, remote=remote, what="vouch")
+        if status == "conflict":
+            return 409, error("event_used", "that message was vouched for with another room or time")
+        return 202, {"schema": SCHEMA, "status": status}
+
+    def _relay_note(self, writer: Writer, remote: str, body: bytes):
+        """The BRODEC bridge relays a note the owner wrote on the watch to a
+        ghost's session (control#2594): only for the accounts it is configured
+        for, as `/v1/relay/answer`. Then it is that account's note like any
+        other (the people's `POST /v1/t/{t}/sessions/{id}/messages`, kind
+        `note`: the same membership, caps, hold and idempotency on `key`, the
+        same answer), marked `via` with the bridge's evidence kept."""
+        try:
+            data = json_object(body)
+        except ValueError:
+            return BAD_REQUEST
+        allowed = {"schema", "tenant", "on_behalf_of", "session_id", "kind", "text", "key", "via", "device", "evidence"}
+        session_id, text = data.get("session_id"), data.get("text")
+        if (set(data) - allowed or data.get("schema") != SCHEMA or isinstance(data.get("schema"), bool) or data.get("via") not in ("watch", "phone")
+                or data.get("kind", "note") != "note" or not isinstance(data.get("on_behalf_of"), str)
+                or not isinstance(session_id, str) or not ids.ID_RE.fullmatch(session_id) or not session_id.startswith("ses_")
+                or not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_RELAYED_NOTE_CHARS):
+            return BAD_REQUEST
+        device = data.get("device")
+        if device is not None and (not isinstance(device, dict) or set(device) - {"id"}
+                                   or not (isinstance(device.get("id"), str) and re.fullmatch(r"[!-~]{1,255}", device["id"]))):
+            return BAD_REQUEST
+        sub = data["on_behalf_of"]
+        if sub not in writer.subs:
+            self.log(event="relay", decision="refused", reason="sub_not_for_this_bridge", writer=writer.name, remote=remote)
+            return 403, error("forbidden", "this bridge does not send notes for that account")
+        evidence = data.get("evidence")
+        if evidence is not None and (not isinstance(evidence, dict) or set(evidence) - {"room", "event_id"}
+                                     or not all(isinstance(v, str) and re.fullmatch(r"[!-~]{1,255}", v) for v in evidence.values())):
+            return BAD_REQUEST
+        message = check_message({"key": data.get("key"), "kind": "note", "text": text}, re.compile(r"[0-9a-f]{32}"), max_seconds=MAX_WAITING_NOTE_SECONDS)
+        if message is None:
+            return BAD_REQUEST
+        sender = {"party": f"person:{sub}", "session_id": None, "actor": {"kind": "person", "id": sub}, "kind": "person",
+                  "via": data["via"], "relayed_by": writer.name, "evidence": evidence}
+        slugs = [data["tenant"]] if isinstance(data.get("tenant"), str) else list(writer.tenants)
+        try:
+            for slug in slugs:
+                tenant = self.config.tenants.get(slug) if slug in writer.tenants else None
+                if tenant is None:
+                    continue
+                # A viewer reads only (the people's route refuses its POST); anyone else is not found.
+                role = self.store.member_role(tenant, sub)
+                if role is None:
+                    continue
+                if role == "viewer":
+                    return 403, error("forbidden", "a viewer reads only")
+                status, out, *rest = self.store.send_message(tenant, sender, session_id, message, screened=secrets_in(text))
+                if status != 404:
+                    self.log(event="relay", decision=str(status), writer=writer.name, tenant=slug, remote=remote, what="note")
                     return (status, out, *rest)
         except Busy:
             return UNAVAILABLE
@@ -10271,6 +15290,18 @@ def check_edition(data, now: datetime) -> dict | None:
     return {"key": key, "items": out_items, "audience": audience, "expires_at": iso(expires.replace(microsecond=0)), "note": note}
 
 
+def _answer_choices(data: dict) -> list | None | bool:
+    """An answer's `choices` (several options of a request whose options are
+    not exclusive), or None when it gives none; False when it is not one."""
+    choices = data.get("choices")
+    if choices is None:
+        return None
+    if (not isinstance(choices, list) or not 1 <= len(choices) <= 5 or not all(isinstance(c, str) and _OPTION_ID_RE.fullmatch(c) for c in choices)
+            or choices[0] != data.get("choice")):
+        return False
+    return choices
+
+
 def _answer_fields(data: dict) -> tuple | None:
     """(version, choice, note, answer_key, device id) from an answer's body,
     or None when it is not one."""
@@ -10286,10 +15317,33 @@ def _answer_fields(data: dict) -> tuple | None:
         if not isinstance(note, str):
             return None
         try:
-            note = _clean_line(note, 300, "note") or None
+            note = _clean_line(note, MAX_ANSWER_NOTE, "note") or None
         except Invalid:
             return None
     return version, choice, note, key, device
+
+
+def _note_too_long(data: dict) -> tuple | None:
+    """The refusal of an answer whose note is too long, which says so, or None."""
+    note = data.get("note")
+    length = len(" ".join(redact(_CONTROL_RE.sub("", note)).split())) if isinstance(note, str) else 0
+    return None if length <= MAX_ANSWER_NOTE else (400, {**error("note_too_long", f"a note is at most {MAX_ANSWER_NOTE} characters; this one is {length}"),
+                                                         "field": "note", "limit": MAX_ANSWER_NOTE})
+
+
+# At most this many sessions in one `ids` read of the session list.
+LIST_IDS = 10
+
+
+def _conditional(answer: dict, headers: dict):
+    """A list's answer with its ETag (a hash of exactly what it says, for this
+    reader): 304 with no body when the reader's If-None-Match names it, so an
+    unchanged re-read costs a header (docs/sessions.md, "Reading less")."""
+    tag = hashlib.sha256(dumps(answer)).hexdigest()[:20]
+    heads = {"ETag": f'"{tag}"', "Cache-Control": "private, no-cache"}
+    if tag in [t.strip().strip('"') for t in (headers.get("if-none-match") or "").split(",")]:
+        return 304, b"", heads
+    return 200, answer, heads
 
 
 def _query(text: str, allowed: set) -> dict | None:
@@ -10302,7 +15356,8 @@ def _query(text: str, allowed: set) -> dict | None:
         return None
     out = {}
     for name, value in pairs:
-        if name not in allowed or name in out or len(value) > 300 or _CONTROL_RE.search(value):
+        most = LIST_IDS * 31 if name == "ids" else 300   # a session id is 30 characters, and a comma
+        if name not in allowed or name in out or len(value) > most or _CONTROL_RE.search(value):
             return None
         out[name] = value
     return out
@@ -10487,7 +15542,7 @@ def _number(value, low: int, high: int, default: int) -> int | None:
 # /v1/tracker and /v1/stats on the people's port, and the same under /v1/svc/
 # on the service port.
 OVERVIEW_ROUTES = (["command"], ["schedules"], ["calendar"], ["crew"], ["tracker"], ["stats"], ["connections"], ["schedules", "board"],
-                   ["schedules", "runs"], ["schedule-templates"], ["wakes"], ["plans"], ["progress"])
+                   ["schedules", "runs"], ["schedule-templates"], ["wakes"], ["plans"], ["progress"], ["checks"], ["line"], ["improving"], ["evaluation"])
 OVERVIEW_QUERY = {
     # The Schedules screen (docs/sessions.md, "The Schedules screen").
     "schedules/board": {"companies", "tz"},
@@ -10503,6 +15558,10 @@ OVERVIEW_QUERY = {
     "connections": {"companies"},
     "wakes": {"companies"},
     "plans": {"companies"},
+    "checks": {"companies"},
+    "line": {"companies"},
+    "improving": {"companies"},
+    "evaluation": {"companies"},
 }
 
 
@@ -10517,7 +15576,11 @@ def _route_method(parts: list) -> str | None:
         return "POST"
     if parts == ["me", "page-items"]:
         return "GET"
+    if parts == ["me", "gateway"]:
+        return "POST"
     if parts == ["documents"]:
+        return "GET"
+    if parts == ["files"]:
         return "GET"
     if parts == ["me", "notify"]:
         return "GET|PUT"
@@ -10526,6 +15589,8 @@ def _route_method(parts: list) -> str | None:
     if len(parts) >= 3 and parts[0] == "t":
         rest = parts[2:]
         if len(rest) == 3 and rest[0] == "sessions":
+            if rest[2] in DIRECT_CONTROLS:
+                return "POST"
             return {"seen": "PUT", "messages": "GET|POST", "mailbox": "GET|PUT", "editions": "GET|POST", "decide": "POST", "orders": "POST",
                     "wheel": "GET|POST"}.get(rest[2], "GET")
         if len(rest) == 4 and rest[0] == "sessions" and rest[2] == "wheel":
@@ -10538,7 +15603,37 @@ def _route_method(parts: list) -> str | None:
             return "POST"
         if len(rest) == 3 and rest[0] == "editions" and rest[2] in ("seal", "revoke", "publish"):
             return "POST"
-        if rest == ["own", "append"]:
+        if rest in (["own", "append"], ["own", "transcript"]):
+            return "POST"
+        if rest in (["own", "handoff-keys"], ["own", "ghost-owner-keys"]):
+            return "GET|POST"
+        # A person's own sessions' full history (docs/sessions.md): a part sent, the list, one session's parts, a part read, forgotten.
+        if rest == ["own", "history"]:
+            return "GET|POST"
+        if rest[:2] == ["own", "history"] and len(rest) in (3, 4, 5):
+            return "GET" if len(rest) != 4 else "POST"
+        if rest == ["seat", "read"]:
+            return "POST"
+        if rest == ["seat", "tracker"]:
+            return "POST"
+        # What VECTOR did here, and an owner's switch (docs/sessions.md, "VECTOR's rounds").
+        if rest == ["vector"]:
+            return "GET"
+        if rest == ["vector", "switch"]:
+            return "POST"
+        if rest in (["files", "groups"], ["files", "items"]) or (len(rest) == 3 and rest[:2] == ["files", "groups"]):
+            return "POST"
+        # An owner's "this first", "not now" or priority on a ticket (docs/sessions.md, "This first, not now").
+        if rest == ["ledger", "revoke"] or (len(rest) == 3 and rest[0] == "tickets" and rest[2] == "order"):
+            return "POST"
+        # VECTOR's builders (docs/sessions.md, "VECTOR's builders").
+        if rest == ["builders"]:
+            return "GET|POST"
+        if rest == ["builders", "asks"]:
+            return "GET"
+        if len(rest) == 4 and rest[:2] == ["builders", "asks"] and rest[3] == "result":
+            return "POST"
+        if len(rest) == 3 and rest[0] == "builders" and rest[2] == "state":
             return "POST"
         if rest == ["feedback"]:
             return "GET|POST"
@@ -10552,18 +15647,38 @@ def _route_method(parts: list) -> str | None:
             return "GET|POST"
         if rest == ["pages", "search"]:
             return "GET"
+        if rest == ["search"]:
+            return "GET"
         if rest == ["icon"]:
             return "GET|POST"
         if rest == ["desk", "grant"]:
             return "POST"
-        if rest == ["desk", "requests"]:
+        if rest in (["desk", "requests"], ["calendar", "requests"]):
             return "POST"
-        if len(rest) == 3 and rest[:2] == ["desk", "requests"]:
+        if rest == ["calendar", "new"]:
             return "GET"
+        if len(rest) == 3 and rest[:2] in (["desk", "requests"], ["calendar", "requests"]):
+            return "GET"
+        if rest == ["lead-questions"]:
+            return "GET|PUT"
+        if rest == ["yeses"]:
+            return "GET|POST"
+        if len(rest) == 3 and rest[0] == "yeses" and rest[2] == "revoke":
+            return "POST"
         if rest == ["mail", "undo"]:
+            return "POST"
+        if rest == ["imports", "claude"]:
+            return "GET|POST"
+        if rest == ["imports", "claude", "check"]:
             return "POST"
         if rest == ["mail", "decide"]:
             return "POST"
+        if rest == ["mail", "send"]:
+            return "POST"
+        if rest == ["mail", "asks"]:
+            return "GET"
+        if rest == ["mail"]:
+            return "GET"
         if rest == ["pages", "templates"]:
             return "GET"
         if rest == ["people", "policy"]:
@@ -10616,6 +15731,8 @@ def _route_method(parts: list) -> str | None:
             return "POST"
         if len(rest) == 3 and ((rest[0] == "intake" and rest[2] == "decide") or (rest[0] == "schedules" and rest[2] in ("run", "pause"))):
             return "POST"
+        if len(rest) == 3 and rest[0] == "cards" and rest[2] == "close":
+            return "POST"
         if len(rest) == 2 and rest[0] == "learning":
             return "POST" if rest[1] in ("lessons", "override") else "PUT"
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] in schedact.ROUTES:
@@ -10650,6 +15767,16 @@ REACTIONS = {"1f44d": "\U0001f44d", "1f44e": "\U0001f44e", "1f440": "\U0001f440"
 # What an agent's reaction may say: a signal, never chatter (seen, done, a
 # question, agreed). One per item per agent, and never on a reaction.
 AGENT_REACTIONS = ("1f440", "2705", "2753", "1f44d")
+# How a ghost reads a person's reaction on what it said (docs/sessions.md, "A
+# ghost reads reactions as signals"): the same four, by meaning. Any other
+# emoji is a reaction with no signal in it.
+REACTION_SIGNALS = {"1f440": "seen", "2705": "done", "2753": "needs_answer", "1f44d": "agreed"}
+
+
+def reaction_signal(code) -> str | None:
+    """The signal a reaction's code carries (seen, done, needs_answer,
+    agreed), or None."""
+    return REACTION_SIGNALS.get(code) if isinstance(code, str) else None
 REACTION_ITEMS = ("message", "post", "answer", "thread")
 _REACTION_ITEM_RE = {"message": re.compile(r"dir_[0-9a-hjkmnp-tv-z]{26}"), "post": re.compile(r"pst_[0-9a-hjkmnp-tv-z]{26}"),
                      "answer": re.compile(r"dir_[0-9a-hjkmnp-tv-z]{26}/[a-z0-9][a-z0-9._-]{0,63}"), "thread": re.compile(r"msg_[0-9a-hjkmnp-tv-z]{26}")}
@@ -10689,6 +15816,50 @@ def check_target(raw, goals: bool = True) -> dict | None:
     if goals and raw.get("kind") == "goal" and set(raw) == {"kind", "goal"} and isinstance(raw["goal"], str) and _GOAL_RE.fullmatch(raw["goal"]):
         return {"kind": "goal", "ref": raw["goal"]}
     return None
+
+
+def carry_note(name: str, company: str) -> str:
+    """The line a carried message ends with, so the answering agent knows its answer leaves its company."""
+    return f"\n\n(VECTOR for {name} will pass your answer to {company}.)"
+
+
+_CARRY_NOTE_RE = re.compile(r"\n\n\(VECTOR for [^\n]{1,200} will pass your answer to [^\n]{1,200}\.\)\Z")
+
+
+def whose_message(receipt: dict) -> dict:
+    """What the answer to a channel message carried for an owner says: whether its record counts it as from a message of
+    theirs (docs/sessions.md, "The owner's own words, carried"). Read from the record, so a message sent again says the same."""
+    return {"owners_message": receipt.get("owners_message") is True} if receipt.get("target") and receipt.get("through") and receipt.get("role") == "owner" else {}
+
+
+def check_carry(raw, here: str) -> dict | None:
+    """Where a channel message's answer is carried (docs/sessions.md, "Carrying a fact between companies"):
+    `{"company": <another company's slug>, "target": {"kind": "company"} | {"kind": "line", "line": <key>}}`, as
+    {company, target {kind, ref}}: General or a line there, never its jobs channel or a goal. None otherwise."""
+    if not isinstance(raw, dict) or set(raw) != {"company", "target"} or not isinstance(raw["company"], str) or not _NAME_RE.fullmatch(raw["company"]):
+        return None
+    target = check_target(raw["target"], goals=False)
+    if raw["company"] == here or target is None or (target["kind"] == "company" and target["ref"] != "general"):
+        return None
+    return {"company": raw["company"], "target": target}
+
+
+# What of the answering company's own a carried answer never takes along (docs/sessions.md, "Carrying a fact between
+# companies"): addresses into its app, and the ids of its sessions, requests, pages, posts and messages.
+_CARRY_STRIP_RE = re.compile(r"(?:https://\S+)?/c/[A-Za-z0-9._~/-]{1,300}|\b(?:ses|req|pg|pst|dir|msg|cho)_[0-9a-hjkmnp-tv-z]{26}\b|\bGS-[1-9][0-9]{0,15}\b")
+MAX_CARRIED_QUESTION = 300
+
+
+def carried_text(company: str, question: str, answer: str) -> str:
+    """A carried answer as it is posted in the other company: from whose agent, the person's own question, and the
+    answer, with nothing of the answering company's own (its app's addresses, its ids) taken along."""
+    clean = _CARRY_STRIP_RE.sub("…", answer or "").strip() or "…"
+    asked = _CARRY_STRIP_RE.sub("…", question or "").strip()
+    if len(asked) > MAX_CARRIED_QUESTION:
+        asked = asked[: MAX_CARRIED_QUESTION - 1] + "…"
+    head = f"From {company}'s agent" + (f", asked \u201c{asked}\u201d" if asked else "") + ": "
+    text = head + clean
+    return text if len(text) <= MAX_POST_CHARS else text[: MAX_POST_CHARS - 1] + "…"
 
 
 def check_links(raw) -> list | None:
@@ -10742,39 +15913,82 @@ MAX_DIFFS_BODY_BYTES = 4 * 1024 * 1024
 MAX_LEDGER_BODY_BYTES = 4 * 1024 * 1024
 # A batch of completed runs and their jobs in one body (check_runs_keep).
 MAX_RUNS_BODY_BYTES = 4 * 1024 * 1024
+# A keep of the incremental Plan's answers (check_plan_answers_keep).
+MAX_PLAN_ANSWERS_BODY_BYTES = 4 * 1024 * 1024
+# What the forge's tick hands its session run, gzipped (migration 117), and
+# its keep's body: that in base64, and the few fields beside it.
+MAX_TICK_INPUT_BYTES = 3 * 1024 * 1024
+MAX_TICK_INPUT_BODY_BYTES = MAX_TICK_INPUT_BYTES // 3 * 4 + 1024
+TICK_INPUT_PART = 512 * 1024
+TICK_INPUT_HOURS = 24
+MAX_TICK_INPUTS = 1500                 # more than a day has, with a tick every minute
+# Live checks' whole set for a company (docs/sessions.md, "Live checks").
+MAX_LIVE_CHECKS_BYTES = 8 * 1024 * 1024
+
+
+# The founder's brief (docs/sessions.md, "The founder's brief"):
+# what the lead may post, and nothing else. Counts first; links to a GitHub
+# Actions run or to one of the company's own Pages; a few lines of words.
+BRIEF_ID_RE = re.compile(r"brf_[0-9a-f]{32}")
+MAX_BRIEF_COUNTS, MAX_BRIEF_LINKS, MAX_BRIEF_LINES = 24, 40, 40
+MAX_BRIEF_LABEL, MAX_BRIEF_TITLE, MAX_BRIEF_LINE = 80, 120, 400
+MAX_BRIEF_BODY_BYTES = 64 * 1024
+INBOX_BRIEFS = 7
+# An owner is GitHub's login shape (letters, digits, single hyphens inside,
+# at most 39 characters with the hyphens);
+# a repository name is never "." or "..", which GitHub refuses.
+_BRIEF_RUN_RE = re.compile(r"https://github\.com/(?=[A-Za-z0-9-]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/(?!\.\.?/)[A-Za-z0-9_.-]{1,100}/actions/runs/[1-9][0-9]{0,19}"
+                           r"(/job/[1-9][0-9]{0,19}|/attempts/[1-9][0-9]{0,3})?")
+_BRIEF_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 # The writers' port's routes (WriterPort.handle): each fixed route and its
 # method; the routes with an id in them are WRITER_TEMPLATES, by template.
-WRITER_ROUTES = {"/v1/append": "POST", "/v1/mail/undo": "GET", "/v1/mail/decisions": "GET", "/v1/desk/requests": "GET", "/v1/ghost/inbox": "GET", "/v1/resolutions": "GET", "/v1/questions": "GET", "/v1/questions/answer": "POST",
-          "/v1/questions/state": "POST", "/v1/relay/answer": "POST", "/v1/ghost/send": "POST", "/v1/coordinate": "POST",
+WRITER_ROUTES = {**rounds.ROUTES, "/v1/append": "POST", "/v1/calendar/requests/take": "POST", "/v1/forge/candidates": "POST", "/v1/documents/keep/wanted": "GET", "/v1/documents/thumbs/wanted": "GET", "/v1/documents/thumbs/keep": "POST", "/v1/documents/archive/due": "GET", "/v1/documents/keep/report": "GET", "/v1/yeses": "GET", "/v1/yeses/use": "POST", "/v1/mail/undo": "GET", "/v1/claude/imports": "GET", "/v1/mail/decisions": "GET", "/v1/mail/sends": "GET", "/v1/desk/requests": "GET", "/v1/ghost/inbox": "GET", "/v1/resolutions": "GET", "/v1/questions": "GET", "/v1/questions/answer": "POST", "/v1/asks": "GET", "/v1/asks/answer": "POST",
+          "/v1/founder-questions": "GET", "/v1/founder-questions/open": "GET", "/v1/founder-questions/shown": "POST", "/v1/briefs": "POST",
+          "/v1/handoff-keys": "GET",
+          "/v1/questions/state": "POST", "/v1/relay/answer": "POST", "/v1/relay/note": "POST", "/v1/relay/builder": "POST", "/v1/relay/vouch": "POST", "/v1/ghost/send": "POST", "/v1/coordinate": "POST", "/v1/session/ticket": "POST",
           "/v1/publish/queue": "GET", "/v1/publish/done": "POST", "/v1/publish/removed": "POST", "/v1/publish/page": "POST", "/v1/publish/opened": "POST", "/v1/feedback": "GET", "/v1/directions": "GET",
-          "/v1/choices": "POST", "/v1/ghost/transcript": "POST", "/v1/purpose/due": "GET", "/v1/purpose": "POST", "/v1/lines": "GET", "/v1/lines/change": "POST", "/v1/ghost/orders": "GET", "/v1/steers": "POST",
+          "/v1/choices": "POST", "/v1/ghost/transcript": "POST", "/v1/ghost/words": "POST", "/v1/builders": "POST", "/v1/builders/due": "GET", "/v1/purpose/due": "GET", "/v1/purpose": "POST", "/v1/lines": "GET", "/v1/lines/change": "POST", "/v1/ghost/orders": "GET", "/v1/steers": "POST",
+          "/v1/leads/facts": "POST", "/v1/leads/questions": "POST",
           "/v1/learn/cards": "GET", "/v1/learn/predictions": "POST", "/v1/learn/lessons": "GET", "/v1/learn/kinds": "GET", "/v1/learn/offer": "POST",
           "/v1/ghost/wheel/in": "GET", "/v1/ghost/wheel/out": "POST", "/v1/ghost/wheel/state": "POST",
           "/v1/changes/stream": "GET",
           "/v1/ghost/page": "POST", "/v1/ghost/page/live": "POST", "/v1/ghost/pages": "POST", "/v1/ghost/page/link": "POST",
+          "/v1/ghost/page/meeting-link": "POST",
           "/v1/ghost/page/get": "POST", "/v1/ghost/page/group": "POST", "/v1/ghost/page/item": "POST", "/v1/ghost/page/owner": "POST",
           "/v1/ghost/page/comment": "POST", "/v1/ghost/page/comments": "POST", "/v1/ghost/page/shown": "POST", "/v1/ghost/icon": "POST", "/v1/ghost/progress": "POST",
+          "/v1/ghost/calls": "POST",
           "/v1/pages/wanted": "POST", "/v1/pages/readings": "POST", "/v1/pages/linked": "POST", "/v1/held": "POST", "/v1/notify/out": "GET", "/v1/notify/test": "POST",
           "/v1/schedule/digest": "POST", "/v1/schedule/feedback": "POST", "/v1/posts": "POST", "/v1/ghost/post": "POST",
           "/v1/reactions": "POST", "/v1/ghost/reaction": "POST", "/v1/job-posts": "POST", "/v1/diffs": "POST",
           "/v1/work-posts": "POST", "/v1/edges": "POST", "/v1/ghost/edge": "POST", "/v1/ghost/edges": "POST", "/v1/links": "POST",
-          "/v1/ledger/lines": "POST", "/v1/ledger/read": "POST", "/v1/runs/keep": "POST", "/v1/runs/read": "POST"}
-WRITER_TEMPLATES = {"/v1/ghost/orders/{id}/done": "POST", "/v1/ghost/notes/{id}/delivered": "POST", "/v1/ghost/notes/{id}/read": "POST",
-                    "/v1/ghost/notes/{id}/reply": "POST", "/v1/directions/{id}/outcome": "POST", "/v1/choices/{id}/outcome": "POST",
+          "/v1/ledger/lines": "POST", "/v1/ledger/read": "POST", "/v1/ledger/source": "POST", "/v1/ledger/revoke": "POST", "/v1/ledger/verdict": "POST", "/v1/ledger/verdict/keep": "POST", "/v1/runs/keep": "POST", "/v1/runs/read": "POST", "/v1/aside": "GET", "/v1/improving/read": "POST", "/v1/owners-change": "POST", "/v1/owner-drafts/keep": "POST",
+          "/v1/plan-answers/keep": "POST", "/v1/plan-answers/read": "POST",
+          "/v1/tick-input/keep": "POST", "/v1/tick-input/read": "POST",
+          "/v1/checks/wanted": "GET", "/v1/checks/live": "POST", "/v1/seat/reads": "GET", "/v1/seat/writes": "GET", "/v1/bus/pull-requests": "POST", "/v1/bus/checks": "POST", "/v1/bus/lab-pulls": "POST",
+          "/v1/forge/text": "POST", "/v1/forge/texts": "POST", "/v1/forge/texts/words": "POST", "/v1/forge/texts/forget": "POST", "/v1/forge/texts/unseen": "POST",
+          "/v1/forge/origins/keep": "POST", "/v1/forge/origins/end": "POST", "/v1/forge/origins/read": "POST", "/v1/forge/origins/who": "POST", "/v1/chain": "POST"}
+WRITER_TEMPLATES = {"/v1/vector/asks/{id}/done": "POST", "/v1/seat/reads/{id}/result": "POST", "/v1/seat/writes/{id}/result": "POST", "/v1/ghost/orders/{id}/done": "POST", "/v1/ghost/notes/{id}/delivered": "POST", "/v1/ghost/notes/{id}/read": "POST",
+                    "/v1/ghost/notes/{id}/reply": "POST", "/v1/directions/{id}/outcome": "POST", "/v1/directions/{id}/order": "POST", "/v1/choices/{id}/outcome": "POST",
                     "/v1/learn/lessons/{id}/meaning": "POST", "/v1/notify/out/{id}/result": "POST", "/v1/notify/test/{id}": "GET",
-                    "/v1/directions/{id}/answer": "POST", "/v1/ghost/directions/{id}/answer": "POST"}
+                    "/v1/directions/{id}/answer": "POST", "/v1/ghost/directions/{id}/answer": "POST",
+                    "/v1/calendar/requests/{id}/state": "POST"}
 _WRITER_TEMPLATE_RES = (
+    (rounds.DONE_RE, "/v1/vector/asks/{id}/done"),
     (re.compile(r"/v1/ghost/orders/cho_[0-9a-hjkmnp-tv-z]{26}/done"), "/v1/ghost/orders/{id}/done"),
     (re.compile(r"/v1/ghost/notes/msg_[0-9a-hjkmnp-tv-z]{26}/(delivered|read|reply)"), "/v1/ghost/notes/{id}/"),
     (re.compile(r"/v1/directions/dir_[0-9a-hjkmnp-tv-z]{26}/outcome"), "/v1/directions/{id}/outcome"),
+    (re.compile(r"/v1/directions/dir_[0-9a-hjkmnp-tv-z]{26}/order"), "/v1/directions/{id}/order"),
     (re.compile(r"/v1/choices/cho_[0-9a-hjkmnp-tv-z]{26}/outcome"), "/v1/choices/{id}/outcome"),
     (re.compile(r"/v1/learn/lessons/lsn_[0-9a-hjkmnp-tv-z]{26}/meaning"), "/v1/learn/lessons/{id}/meaning"),
     (re.compile(r"/v1/notify/out/[1-9][0-9]{0,18}/result"), "/v1/notify/out/{id}/result"),
+    (re.compile(r"/v1/seat/reads/srd_[0-9a-f]{24}/result"), "/v1/seat/reads/{id}/result"),
+    (re.compile(r"/v1/seat/writes/stw_[0-9a-f]{24}/result"), "/v1/seat/writes/{id}/result"),
     (re.compile(r"/v1/notify/test/[1-9][0-9]{0,18}"), "/v1/notify/test/{id}"),
     (re.compile(r"/v1/directions/dir_[0-9a-hjkmnp-tv-z]{26}/answer"), "/v1/directions/{id}/answer"),
     (re.compile(r"/v1/ghost/directions/dir_[0-9a-hjkmnp-tv-z]{26}/answer"), "/v1/ghost/directions/{id}/answer"),
+    (re.compile(r"/v1/calendar/requests/mtr_[0-9a-f]{24}/state"), "/v1/calendar/requests/{id}/state"),
 )
 
 
@@ -10795,6 +16009,7 @@ JSON_BYTES_A_CHAR = 12
 # Short text fields (a line, a goal, a note, a why: at most a few hundred
 # characters each) with their ids.
 MAX_SHORT_TEXT_BODY_BYTES = 16 * 1024
+MAX_FORGE_TEXT_BODY_BYTES = 480 * 1024     # a ticket's text as it read (forgetexts.MOST_TEXT), every character escaped
 # A post: MAX_POST_CHARS of text, three pages, its key, target and reply.
 MAX_POST_BODY_BYTES = JSON_BYTES_A_CHAR * MAX_POST_CHARS + 8192
 # An answer: MAX_ANSWER_CHARS of text, and what it did (a title of 200).
@@ -10802,22 +16017,43 @@ MAX_ANSWER_BODY_BYTES = JSON_BYTES_A_CHAR * (MAX_ANSWER_CHARS + 200) + 8192
 # A comment on a page: pages.MAX_COMMENT of text, its page and its place.
 MAX_COMMENT_BODY_BYTES = JSON_BYTES_A_CHAR * pages.MAX_COMMENT + 8192
 
-# The most each POST route of the writers' port takes (the related change). One line
+# The most each POST route of the writers' port takes. One line
 # per route, never a default: a route left out here is refused at 1 KiB, and
 # tests/test_body_limits.py fails until it has its own line. Each figure is
 # the route's largest valid body by its own checks, or the sender's figure
 # when a relay passes the body on as it came (job posts, steers, events).
 WRITER_BODY_LIMITS = {
     "/v1/append": MAX_APPEND_BYTES,
+    # What the lab can do with a company's calendars (accounts, own addresses, people by name), and how one ask went: a
+    # line and its result, up to 20 free times (docs/sessions.md, "New meeting").
+    "/v1/calendar/requests/take": meetingrequests.MAX_LAB_BYTES,
+    "/v1/calendar/requests/{id}/state": meetingrequests.MAX_STATE_BYTES,
+    # One read's answer: at most a part of 20,000 characters, or a list (docs/sessions.md, "The seat's reads").
+    "/v1/seat/reads/{id}/result": seatqueue.MAX_RESULT_BYTES,
+    # One tracker write's outcome: a status and a few short fields (docs/sessions.md, "The seat's tracker writes").
+    "/v1/seat/writes/{id}/result": seattracker.MAX_RESULT_BYTES,
     "/v1/questions/answer": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/asks/answer": MAX_SHORT_TEXT_BODY_BYTES,
+    # One ask of VECTOR's builders: a start's or a steer's brief of at most 4,000 characters (docs/sessions.md, "VECTOR's builders").
+    "/v1/builders": 16 * 1024,
     "/v1/questions/state": MAX_BODY_BYTES,
-    "/v1/relay/answer": 4096,
+    # Up to 200 request ids (`req_` and 26 characters, quoted, a comma).
+    "/v1/founder-questions/shown": 8192,
+    "/v1/relay/answer": 8192,        # a note of MAX_ANSWER_NOTE characters, escaped, with its signature's evidence
+    # A note of at most 500 characters with its signature's evidence (control#2594).
+    "/v1/relay/note": 4096,
+    # A builder's brief or steer of at most 4,000 characters (docs/sessions.md, "Asking in BRODEC").
+    "/v1/relay/builder": 16 * 1024,
+    # The bridge's word that a message came from the owner's verified device (docs/sessions.md, "From a verified device").
+    "/v1/relay/vouch": 4096,
     "/v1/ghost/send": 16384,
     "/v1/ghost/notes/{id}/delivered": MAX_BODY_BYTES,
     "/v1/ghost/notes/{id}/read": MAX_BODY_BYTES,
     "/v1/ghost/notes/{id}/reply": 8192,
     "/v1/ghost/orders/{id}/done": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/ghost/transcript": MAX_TRANSCRIPT_BODY_BYTES,
+    # What a run may read of earlier runs: a repository's name, a ticket, five yes or no and at most 20 runs it takes up (runwords.check).
+    "/v1/ghost/words": MAX_BODY_BYTES,
     "/v1/ghost/wheel/out": MAX_WHEEL_OUT_BYTES,
     "/v1/ghost/wheel/state": MAX_WHEEL_OUT_BYTES,
     "/v1/publish/done": 4096,
@@ -10825,6 +16061,7 @@ WRITER_BODY_LIMITS = {
     "/v1/publish/page": MAX_BODY_BYTES,
     "/v1/publish/opened": MAX_BODY_BYTES,
     "/v1/directions/{id}/outcome": 4096,
+    "/v1/directions/{id}/order": 4096,
     "/v1/directions/{id}/answer": MAX_ANSWER_BODY_BYTES,
     "/v1/ghost/directions/{id}/answer": MAX_ANSWER_BODY_BYTES,
     "/v1/posts": MAX_POST_BODY_BYTES,
@@ -10839,13 +16076,42 @@ WRITER_BODY_LIMITS = {
     "/v1/ghost/edges": MAX_BODY_BYTES,
     "/v1/links": 64 * 1024,
     "/v1/ledger/lines": MAX_LEDGER_BODY_BYTES,
+    "/v1/ledger/source": 4096,
+    "/v1/ledger/revoke": 4096,
     "/v1/ledger/read": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/runs/keep": MAX_RUNS_BODY_BYTES,
+    "/v1/checks/live": MAX_LIVE_CHECKS_BYTES,
+    "/v1/bus/pull-requests": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/bus/checks": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/bus/lab-pulls": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/chain": 128 * 1024,   # the longest: 200 objects' names, said to be gone (chainrows.MOST_SWEPT)
+    "/v1/forge/candidates": MAX_BODY_BYTES,
+    "/v1/forge/text": MAX_FORGE_TEXT_BODY_BYTES,
+    "/v1/forge/texts": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/forge/texts/words": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/forge/texts/forget": MAX_FORGE_TEXT_BODY_BYTES,
+    "/v1/forge/texts/unseen": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/forge/origins/keep": ticketorigin.MOST_BYTES + 4096,
+    "/v1/forge/origins/end": ticketorigin.MOST_BYTES + 4096,
+    "/v1/ledger/verdict/keep": verdicts.MOST_BYTES,
+    "/v1/ledger/verdict": 16 * 1024,        # 250 commits
+    "/v1/forge/origins/read": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/forge/origins/who": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/runs/read": MAX_SHORT_TEXT_BODY_BYTES * 4,
+    "/v1/improving/read": 64,   # "{}" or {"schema": 1}
+    "/v1/owners-change": 1024,
+    "/v1/owner-drafts/keep": 12 * ownerdraft.MOST_TEXT + 4096,   # one character is at most six in JSON
+    "/v1/plan-answers/keep": MAX_PLAN_ANSWERS_BODY_BYTES,
+    "/v1/plan-answers/read": MAX_SHORT_TEXT_BODY_BYTES,
+    "/v1/tick-input/keep": MAX_TICK_INPUT_BODY_BYTES,
+    "/v1/tick-input/read": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/choices": MAX_BODY_BYTES,
     "/v1/choices/{id}/outcome": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/steers": MAX_STEERS_BYTES,
     "/v1/coordinate": 32 * 1024,
+    "/v1/rounds/asks": rounds.MAX_BODY,
+    "/v1/rounds/record": rounds.MAX_BODY,
+    "/v1/vector/asks/{id}/done": rounds.MAX_BODY,
     "/v1/purpose": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/lines/change": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/learn/predictions": MAX_SHORT_TEXT_BODY_BYTES,
@@ -10855,7 +16121,9 @@ WRITER_BODY_LIMITS = {
     "/v1/ghost/page/live": 4096,
     "/v1/ghost/pages": 4096,
     "/v1/ghost/page/link": MAX_BODY_BYTES,
+    "/v1/ghost/page/meeting-link": 4096,
     "/v1/ghost/page/get": MAX_BODY_BYTES,
+    "/v1/ghost/calls": 1024,
     "/v1/ghost/page/group": MAX_SHORT_TEXT_BODY_BYTES,
     "/v1/ghost/page/item": 4096,
     "/v1/ghost/page/owner": MAX_SHORT_TEXT_BODY_BYTES,
@@ -10867,15 +16135,90 @@ WRITER_BODY_LIMITS = {
     "/v1/pages/wanted": MAX_BODY_BYTES,
     "/v1/pages/readings": 4 * 1024 * 1024,
     "/v1/pages/linked": MAX_BODY_BYTES,
+    # Five previews of at most 64 KiB each, in base64, with their names (companyfiles.py `thumbs_put`; "Previews").
+    "/v1/documents/thumbs/keep": companyfiles.MAX_THUMBS_BODY_BYTES,
     "/v1/held": MAX_HELD_KEYS * 210 + 1024,
+    # One outward action: its sentence of at most 200 characters and a few short names (yeses.py `used`).
+    "/v1/yeses/use": 4096,
+    # A few typed fields; a question names a company, a few facts and where it came from (leadquestions.py).
+    "/v1/leads/facts": 2048, "/v1/leads/questions": 1024,
     "/v1/schedule/digest": MAX_SCHEDULE_DIGEST_BYTES,
     "/v1/schedule/feedback": 256,
     "/v1/notify/out/{id}/result": MAX_BODY_BYTES,
     "/v1/notify/test": MAX_BODY_BYTES,
+    # {"ref": "GS-n"}: the lead asks which ticket a session works on.
+    "/v1/session/ticket": 256,
+    # The founder's brief: its counts, links and lines (check_brief's caps).
+    "/v1/briefs": MAX_BRIEF_BODY_BYTES,
 }
 
 
-# A step's diff (docs/sessions.md, "A step's diff"; the related change; the desktop's
+def brief_id(tenant: Tenant, key: str) -> str:
+    """A brief's id: its company and the lead's key, so a resend is the same brief."""
+    return "brf_" + hashlib.sha256(f"brief.v1|{tenant.id}|{key}".encode()).hexdigest()[:32]
+
+
+def check_brief(data) -> dict | None:
+    """The lead's brief as the store keeps it, or None when it is not one:
+    {schema: 1, key, day, title, counts: [{label, value}] (at least one),
+    links: [{kind: run, label, url} | {kind: page, label, page_id}], lines?}.
+    Every word goes through the store's credential screen."""
+    if not isinstance(data, dict) or set(data) - {"schema", "key", "day", "title", "counts", "links", "lines"} \
+            or not {"schema", "key", "day", "title", "counts", "links"} <= set(data) or data["schema"] != SCHEMA or isinstance(data["schema"], bool):
+        return None
+    key, day, title = data["key"], data["day"], data["title"]
+    counts, links, lines = data["counts"], data["links"], data.get("lines", [])
+    if not (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key)) or not (isinstance(day, str) and _BRIEF_DAY_RE.fullmatch(day)):
+        return None
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return None
+
+    def words(value, most: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            text = _clean_line(value, most, "brief")
+        except Invalid:
+            return None
+        return text or None
+
+    title = words(title, MAX_BRIEF_TITLE)
+    if (title is None or not isinstance(counts, list) or not 1 <= len(counts) <= MAX_BRIEF_COUNTS or not isinstance(links, list)
+            or len(links) > MAX_BRIEF_LINKS or not isinstance(lines, list) or len(lines) > MAX_BRIEF_LINES):
+        return None
+    kept_counts = []
+    for count in counts:
+        if not isinstance(count, dict) or set(count) != {"label", "value"} or not _whole_at_least(count["value"]):
+            return None
+        label = words(count["label"], MAX_BRIEF_LABEL)
+        if label is None:
+            return None
+        kept_counts.append({"label": label, "value": count["value"]})
+    kept_links = []
+    for link in links:
+        if not isinstance(link, dict) or link.get("kind") not in ("run", "page"):
+            return None
+        target = "url" if link["kind"] == "run" else "page_id"
+        if set(link) != {"kind", "label", target} or not isinstance(link[target], str):
+            return None
+        if not (_BRIEF_RUN_RE if link["kind"] == "run" else pages.PAGE_ID_RE).fullmatch(link[target]):
+            return None
+        label = words(link["label"], MAX_BRIEF_LABEL)
+        if label is None:
+            return None
+        kept_links.append({"kind": link["kind"], "label": label, target: link[target]})
+    kept_lines = []
+    for line in lines:
+        text = words(line, MAX_BRIEF_LINE)
+        if text is None:
+            return None
+        kept_lines.append(text)
+    return {"key": key, "day": day, "title": title, "counts": kept_counts, "links": kept_links, "lines": kept_lines}
+
+
+# A step's diff (docs/sessions.md, "A step's diff"; ticket 1121; the desktop's
 # record shape, company-faction diff/RECORD-SHAPE.md). Kept whole up to these
 # caps; read with DIFF_FILE_LINES a file and DIFF_ANSWER_LINES an answer.
 DIFF_STEP_TYPES = ("pr.opened", "attempt.finished", "review.verdict")
@@ -10891,10 +16234,27 @@ _DIFF_GITHUB_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-
 _DIFF_MEDIA_RE = re.compile(r"^md_[0-9a-hjkmnp-tv-z]{26}$")
 _DIFF_LANGUAGE_RE = re.compile(r"^[a-z0-9+#-]{1,20}$")
 _DIFF_SOURCE_RE = re.compile(r"^[a-z0-9-]{1,30}$")
+_DIFF_KEY_RE = re.compile(r"[A-Za-z0-9._/:#-]{1,200}")      # a source's key as a log line may have it
 
 
 def _whole_at_least(value, least: int = 0) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and least <= value < 2 ** 31
+
+
+def _ticket_answer(ticket: dict, read: dict, offset: int) -> dict:
+    """One ticket's answer to VECTOR's seat (docs/sessions.md, "The seat's
+    reads"): what the list says of it, and the description the broker read
+    live, cleaned whole as any store text is (credential shapes, and any
+    e-mail address) before it is cut into numbered parts. Kept nowhere."""
+    text = read.get("text")
+    if not isinstance(text, str) or len(text) > seatqueue.MAX_TICKET_CHARS:
+        return {"status": "failed", "why": "bad_answer"}
+    text = audience_screen.EMAIL_RE.sub(audience_screen.TAKEN["email"], redact(scrub.clean(text))).strip("\n")
+    try:
+        part = seatqueue.part(text, offset)
+    except ValueError as wrong:
+        return {"status": "refused", "why": str(wrong)}
+    return {"status": "ok", "data": {**{k: v for k, v in ticket.items() if k != "item"}, "truncated": read.get("truncated") is True, **part}}
 
 
 def _diff_text(raw, most: int) -> str | None:
@@ -10908,6 +16268,25 @@ def _diff_text(raw, most: int) -> str | None:
 def check_diff_record(record) -> dict | None:
     """A step's diff in the record shape, every field checked, every text
     screened; None when anything is off or it is over the caps."""
+    return read_diff_record(record)[0]
+
+
+def read_diff_record(record) -> tuple[dict | None, str]:
+    """(the record checked and screened, "") or (None, why not): `bad_record`,
+    `too_many_lines` (MAX_DIFF_KEPT_LINES, or its hunks) or `too_large` (MAX_DIFF_RECORD_BYTES)."""
+    found = _clean_diff_record(record)
+    if found is None:
+        return None, "bad_record"
+    clean, lines, hunks = found
+    if lines > MAX_DIFF_KEPT_LINES or hunks > MAX_DIFF_HUNKS * 10:
+        return None, "too_many_lines"
+    if len(dumps(clean)) > MAX_DIFF_RECORD_BYTES:
+        return None, "too_large"
+    return clean, ""
+
+
+def _clean_diff_record(record) -> tuple[dict, int, int] | None:
+    """The record checked and screened, with its lines and hunks counted; None when anything is off."""
     if not isinstance(record, dict) or set(record) - {"schema", "repo", "base", "head", "pr", "commit", "totals", "truncated", "files"}:
         return None
     if record.get("schema") != 1 or not isinstance(record.get("repo"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", record["repo"]):
@@ -10976,20 +16355,21 @@ def check_diff_record(record) -> dict | None:
         if images is not None:
             out["images"] = images
         out_files.append(out)
-    if lines_kept > MAX_DIFF_KEPT_LINES or hunks_kept > MAX_DIFF_HUNKS * 10:
-        return None
     clean = {"schema": 1, "repo": record["repo"], "base": record.get("base"), "head": record.get("head"), "pr": pr, "totals": dict(totals),
              "truncated": record["truncated"], "files": out_files}
     if record.get("commit"):
         clean["commit"] = record["commit"]
-    if len(dumps(clean)) > MAX_DIFF_RECORD_BYTES:
-        return None
-    return clean
+    return clean, lines_kept, hunks_kept
 
 
 def check_diffs(data) -> list | None:
     """The body of POST /v1/diffs: {"schema": 1, "diffs": [{"source":
-    {"adapter", "key"}, "record"}]}, each record checked and screened."""
+    {"adapter", "key", "url"?}, "record"}]}, each checked and screened by
+    itself: {source, record}, or {source, why} for one that is not taken
+    (`source` None when that is what is wrong), so one bad diff never costs
+    the others. None when the body itself is not of this shape. `url`, the
+    page an event's own source may name, is let go: a tick from before
+    2026-12-25 sends it."""
     if not isinstance(data, dict) or set(data) - {"schema", "diffs"} or data.get("schema", 1) != 1:
         return None
     diffs = data.get("diffs")
@@ -10997,38 +16377,141 @@ def check_diffs(data) -> list | None:
         return None
     out = []
     for item in diffs:
-        if not isinstance(item, dict) or set(item) != {"source", "record"}:
-            return None
-        source = item["source"]
-        if (not isinstance(source, dict) or set(source) != {"adapter", "key"} or not isinstance(source["adapter"], str)
-                or not _DIFF_SOURCE_RE.fullmatch(source["adapter"]) or not isinstance(source["key"], str) or not 1 <= len(source["key"]) <= 200):
-            return None
-        record = check_diff_record(item["record"])
-        if record is None:
-            return None
-        out.append({"source": {"adapter": source["adapter"], "key": source["key"]}, "record": record})
+        source = _diff_source(item.get("source")) if isinstance(item, dict) else None
+        if source is None:
+            out.append({"source": None, "why": "bad_source"})
+        elif set(item) != {"source", "record"}:
+            out.append({"source": source, "why": "bad_record"})
+        else:
+            record, why = read_diff_record(item["record"])
+            out.append({"source": source, "why": why} if record is None else {"source": source, "record": record})
     return out
 
 
+def _diff_source(source) -> dict | None:
+    if (not isinstance(source, dict) or set(source) - {"url"} != {"adapter", "key"} or not isinstance(source["adapter"], str)
+            or not _DIFF_SOURCE_RE.fullmatch(source["adapter"]) or not isinstance(source["key"], str) or not 1 <= len(source["key"]) <= 200):
+        return None
+    return {"adapter": source["adapter"], "key": source["key"]}
+
+
 # The engine's ledgers in the store (docs/sessions.md, "The ledgers in the
-# store"; the related change, migrations 066 and 069). `runs`, then `reviews` and
+# store"; ticket 732, migrations 066 and 069). `runs`, then `reviews` and
 # `accounts`. A line is kept as its mirror's comment has it, whole; its
 # marker's fields beside it (an Accounts line has no marker: none, and {}).
 # Every ledger by its name, as migration 074 holds it: the mirror's title in lower case, `_` for a space.
 LEDGER_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 LEDGERS = ("runs", "reviews", "accounts")   # the first slices' ledgers; any name LEDGER_NAME_RE takes is one
-LEDGER_WRITERS = ("tick.yml", "sessions-tick.yml")
+# The writers that write a machine ledger's lines here first (migration 109; docs/sessions.md, "The store as the
+# ledgers' record"): a work, review or schedule run's writer jobs, and the desk's, each proven to
+# the account broker by its own identity token (broker.py `prove_run`). Direct lines only, of the machine ledgers only, at the
+# store's own time, each naming the writer's own run as its writer.
+STORE_FIRST_WRITERS = ("work.yml", "review.yml", "schedule.yml", "desk.yml", "desk-finish.yml")
+# The files whose runs write on the lab's forge, where a run's last job is a run of its own (migration 118): of the forge's runs alone.
+FORGE_STEP_WRITERS = ("work-finish.yml", "review-report.yml", "schedule-file.yml", "schedule-report.yml")
+# The workflow each is a step of (the broker's FORGE_STEPS), by which a GitHub spend line names it on either side.
+FORGE_STEP_OF = {name: f"{name.split('-', 1)[0]}.yml" for name in FORGE_STEP_WRITERS}
+STORE_FIRST_WRITERS += FORGE_STEP_WRITERS
+LEDGER_WRITERS = ("tick.yml", "sessions-tick.yml") + STORE_FIRST_WRITERS
+# Another control repository of the company's lab (a trial of its engine beside the real one; migration 118) writes no comment
+# anywhere: its ledgers are here alone, and always were.
+OTHER_REPOSITORY_SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_CONTROL_REPOSITORY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
+# Whose number a writer's run has (migration 114): GitHub's, or the lab forge's.
+LEDGER_PLACES = ("github", "forge")
+# The ledgers whose readers never decide on whether a line was edited (the engine's `ledgerstore.MACHINE`, held equal
+# by tests/test_ledger_classes.py): the only ones a writer may write here first, or whose interval may leave `github`.
+MACHINE_LEDGERS = frozenset(("runs", "accounts", "plan_cost", "waits", "schedule_events", "admin_proposals", "acts", "github_spend",
+                             "quick_trial", "planted_defects", "model_trials", "trials"))
+# How far a store-first writer's own time for a line may be from the store's: the store keeps its own.
+LEDGER_CLOCK_SECONDS = 300
+# How long after a run ended, by its kept record, a pass of it (the broker's runpass.py) may still bring a line: the
+# record can be stamped before the last job's own last step.
+RUN_OVER_SECONDS = 15 * 60
+# Where a ledger's stretch of lines is written (migration 109, `ledger_source`): at most this many boundaries a ledger
+# (a reader takes 50 intervals, the first `github` among them), each at least LEDGER_SOURCE_GAP seconds after the last.
+LEDGER_SOURCES = ("github", "dual", "store")
+MAX_LEDGER_SOURCES = 40
+LEDGER_SOURCE_GAP = 60
+# And how long `dual` lasts before `store` may begin: longer than a run does (its jobs' own limits add up to about 14
+# hours, and a job may wait for a runner on top).
+LEDGER_DUAL_SECONDS = 24 * 3600
+# No writer writes a revocation as a line: it is a row of its own, through a route of its own (`check_ledger_revoke`).
+_REVOKE_MARKER = "agent-revoke"
+# The ledgers a line of which can be taken back: those some reader decides on whether a line was edited (the engine's
+# `ledgerstore.EDIT_SENSITIVE`, held equal by tests/test_ledger_classes.py). A machine ledger undoes with a line of its own.
+REVOCABLE_LEDGERS = frozenset(("reviews", "lead", "plane", "linear", "tracker", "choices", "triage", "lanes", "split", "keeper", "unstick", "grants",
+                               "ghost_tickets", "messages", "experiments", "stalls", "security_accepted", "findings"))
+# The ledgers whose readers take a line by its marker alone, at the very start of its text: what follows is a payload (an
+# act's arguments, an event's words, a reason, a ticket), where a `run=` is text like any other. All but three
+# (tests/test_ledger_writers.py holds each reader to it).
+MARKER_ONLY_LEDGERS = (MACHINE_LEDGERS | REVOCABLE_LEDGERS) - {"runs", "accounts", "github_spend"}
+# Who takes one back through the account broker: the lead, by its own token; the shift doctor's filing job and the session
+# store's run (what it found edited on GitHub), by their runs. A founder and VECTOR's seat sign in here themselves.
+LEDGER_REVOKERS = ("lead", "doctor", "history")
+# At most so many a day of each asker but a founder and `history`. It guards the readers: past MAX_LEDGER_REVOKES in the months
+# asked for, a ledger is given to nobody (`_ledger_revokes`), so an asker run wild could make one unreadable for everyone. This
+# leaves days to see it.
+LEDGER_REVOKES_PER_DAY = 100
+# The ledgers that may be kept here first: every one, since each one's writers write here themselves. Both the interval and
+# the direct lines ask this one set, so no ledger moves with writers left behind.
+MOVABLE_LEDGERS = MACHINE_LEDGERS | REVOCABLE_LEDGERS
+# And those of another control repository on the lab forge (migration 118): here alone from its first day, for there is nowhere else to write
+# them, so none here is none.
+OTHER_REPOSITORY_LEDGERS = MOVABLE_LEDGERS
+MAX_LEDGER_REVOKES = 2000
+# A read's tickets by number at most (the broker takes an ask of 4096 bytes), and the tickets one may say it left out (`_ledger_left`).
+MAX_LEDGER_TICKETS = 50
+MAX_LEDGER_LEFT = 20000
+_LEDGER_TICKET_RE = re.compile(r"([A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,8})")
+MAX_REVOKE_WHY = 300
+# Direct lines (migration 087; docs/sessions.md, "Lines the engine writes
+# here itself"): a line the engine wrote to the store itself, with no GitHub
+# comment as its source, keyed `st-<32 hex>`. Only the tick writes them (the
+# session store's run copies comments, `gh-` lines); each reads as the
+# engine's own bot wrote it, the way its comment did; a reader takes them
+# only when it asks (`direct`), so none of today's readers sees one twice.
+# Its id as a reader takes it: DIRECT_ID_BASE + its seq, far above any
+# GitHub comment id, so the two never meet.
+DIRECT_WRITERS = ("tick.yml",) + STORE_FIRST_WRITERS
+DIRECT_AUTHOR = "github-actions[bot]"
+DIRECT_ID_BASE = 10 ** 15
+LEDGER_DIRECT_READS = ("exclude", "include", "only")
 MAX_LEDGER_LINES = 500
 MAX_LEDGER_LINE_BYTES = 65536
 MAX_LEDGER_READ = 2000
 MAX_LEDGER_FIELDS = 40
-_LEDGER_KEY_RE = re.compile(r"gh-[1-9][0-9]{0,19}")
+# Every page of a growing list read through the account broker stays under
+# this many bytes of JSON (control#2870): the broker relays at most 1 MB of a
+# store's answer (broker/broker.py MAX_SESSIONS_ANSWER_BYTES) and refuses a
+# larger one as `answer_too_large`. On 2026-12-16 every work run's first page
+# of the Tracker ledger (1,000 lines) was refused twice before a page of 250
+# fit. A page is cut here instead, with `more`, whatever `limit` asked for,
+# so the reader's next page starts after it and nothing is refused.
+STORE_PAGE_BYTES = 512 * 1024
+
+
+def page_cut(items: list, size_of, budget: int | None = None) -> int:
+    """How many of `items`, from the first, fit in `budget` bytes
+    (STORE_PAGE_BYTES by default) by `size_of(item)`: at least one, so a page
+    always moves its reader on."""
+    budget, used = STORE_PAGE_BYTES if budget is None else budget, 0
+    for count, item in enumerate(items):
+        used += size_of(item)
+        if count and used > budget:
+            return count
+    return len(items)
+_LEDGER_KEY_RE = re.compile(r"gh-[1-9][0-9]{0,19}|st-[0-9a-f]{32}")
+# The most months of a ledger one read or comparison names: the Security accepted ledger is read as far back as this.
+MAX_LEDGER_MONTHS = 120
 _LEDGER_MONTH_RE = re.compile(r"20[0-9]{2}-(0[1-9]|1[0-2])")
 _LEDGER_AUTHOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
 # The hidden first line of every ledger line: `<!-- agent-<marker> key=value ... -->`.
 _LEDGER_MARKER_RE = re.compile(r"\A<!-- (agent-[a-z][a-z-]{0,38})(?= )")
 _LEDGER_FIELDS_RE = re.compile(r"\A<!-- agent-[a-z][a-z-]{0,38}((?: [a-z]{1,20}=[!-~]{1,200})*) -->")
 _LEDGER_CHECK_COUNTS = ("mirror", "held", "missing", "sent", "failed", "extra", "differs")
+# A marker's first line as its fields: `<!-- agent-x a=1 b=2 -->`, any length of value.
+_MARKER_TOKENS_RE = re.compile(r"\A<!-- agent-[a-z][a-z-]{0,38}((?: [^ \r\n]+)*?) -->\Z")
 
 
 def ledger_fields(body: str) -> tuple[str, dict] | None:
@@ -11050,25 +16533,270 @@ def ledger_fields(body: str) -> tuple[str, dict] | None:
     return marker.group(1), fields
 
 
-def check_ledger_lines(data) -> dict | None:
+def ledger_intervals(rows) -> list:
+    """[(source, from_at)...] oldest first, as intervals: [{source, from, to}], `github` before the first, a row of
+    the source already current folded in; [] for no rows."""
+    spans: list = []
+    for source, at in rows:
+        if not spans:
+            if source == "github":
+                continue
+            spans = [{"source": "github", "from": None, "to": None}]
+        if source == spans[-1]["source"]:
+            continue
+        stamp = iso(at)
+        spans[-1]["to"] = stamp
+        spans.append({"source": source, "from": stamp, "to": None})
+    return spans
+
+
+def _ledger_writer(writer, workflows: tuple) -> dict | None:
+    """Who brought a line or an interval here, as the broker says it from the identity token it verified: {"workflow",
+    "run"}, and "place", whose run number that is (migration 114): `forge`, the lab's forge, or `github`, also when it
+    is not said. Each place counts its runs by itself. A run on the forge says its control repository too (migration 118):
+    "repository", null for the company's own, another's name otherwise; without that word nobody knows whose line it is. None when off."""
+    if (not isinstance(writer, dict) or not {"workflow", "run"} <= set(writer) <= {"workflow", "run", "place", "repository"} or writer["workflow"] not in workflows
+            or not _whole(writer["run"]) or not 1 <= writer["run"] < 10 ** 18 or writer.get("place", "github") not in LEDGER_PLACES):
+        return None
+    place, other = writer.get("place", "github"), writer.get("repository")
+    if (place == "forge") != ("repository" in writer) or (other is not None and not (isinstance(other, str) and _CONTROL_REPOSITORY_RE.fullmatch(other))):
+        return None
+    if place != "forge" and writer["workflow"] in FORGE_STEP_WRITERS:
+        return None
+    return {"workflow": writer["workflow"], "run": writer["run"], "place": place, **({"repository": other.lower()} if other is not None else {})}
+
+
+def check_ledger_source(data) -> dict | None:
+    """The body of POST /v1/ledger/source, as the broker's relay sends it for the tick: {"schema": 1, "ledger",
+    "source", "writer": {"workflow": "tick.yml", "run"} (`_ledger_writer`)}. Only MOVABLE_LEDGERS leave `github`. None when off."""
+    if not isinstance(data, dict) or set(data) != {"schema", "ledger", "source", "writer"} or data.get("schema") != 1:
+        return None
+    ledger, source, writer = data["ledger"], data["source"], _ledger_writer(data["writer"], ("tick.yml",))
+    if not isinstance(ledger, str) or not LEDGER_NAME_RE.fullmatch(ledger) or source not in LEDGER_SOURCES:
+        return None
+    if source != "github" and ledger not in MOVABLE_LEDGERS:
+        return None
+    if writer is None or "repository" in writer:        # another repository's ledgers have one interval, for good
+        return None
+    return {"ledger": ledger, "source": source, "writer": writer}
+
+
+# What the shift doctor may take back: the engine's own lines that approve nothing and that no founder and no VECTOR is behind
+# (decided 2026-12-22), and never the record of something made or sent, without which it would be done twice (a
+# ticket, a tracker's item, a message, a split, a restart). By the line's marker, with the values of one field that may be; a marker
+# that isn't here may not.
+_DOCTOR_LINES = {
+    "agent-review": ("verdict", "request_changes|unavailable"), "agent-lead-ticket": ("outcome", "never"), "agent-triage": ("decision", "decline|owner|coordinator"),
+    "agent-keep": ("by", "lead|fact|settles|rule"),                              # `intake`: a proposal VECTOR accepted
+    "agent-ghost-tickets": ("source", "author|gate|second|schedule|split|event"),    # `desk` and `call`: what people asked for in a call
+    "agent-ghost-ticket": ("outcome", "never"), "agent-ghost-message": ("outcome", "never"),
+    "agent-unstick": ("reset", "no"),                                            # `yes`: a restart, which a ticket has once
+    **{name: None for name in ("agent-lane", "agent-tracker-waiting", "agent-experiment", "agent-ghost-messages")},
+}
+_LINE_CHOICE_RE = re.compile(r"\A<!-- agent-choice [^\n]{1,600} -->\n```json\n(\{[^\n]{1,20000}\})\n```")
+_LINE_CALL_RE = re.compile(r"(?m)^<!-- agent-call meeting/\S{1,40} -->$")
+# What people asked for in a call: the request for tickets, each ticket's own line (agentlib/ghosttickets.py), an item for the tracker (trackeritems.py).
+_LINE_ASKED_RE = re.compile(r"\A<!-- (?:agent-ghost-tickets (?=[^\n]*\bsource=(?:call|desk)\b)|agent-ghost-ticket key=ghost/[0-9]{1,15}/(?:call|desk)/|agent-tracker-item key=meeting/)")
+_LINE_MARKS_RE = re.compile(r"\b(?:tokens|gatemodel|model|verdict)=\S*")
+# Who may approve is the founders' alone too, and no word of founderq's kinds. Any word on approving is one of these: how it
+# is put can't be listed ("developers can approve their own", "two approvals are enough").
+_WHO_APPROVES_RE = re.compile(r"\bapprov\w*|\b(?:sign(?:s|ed|ing)?[ -]?offs?|code[ -]?owners?|required reviewers?)\b"
+                              r"|\b(?:who|whom|whoever|whose|anyone|anybody|nobody|no one|everyone|only|own|allowed|allow|permitted|permissions?|rights?|lets?|may|must|can|could|should|shall|will)\b"
+                              r"[^.\n]{0,80}\b(?:merges?|merging)\b", re.I)
+
+
+def line_whose(body: str) -> str:
+    """Whose decision a ledger line is, by its own words: `founder`, `vector`, or `engine`. A founder's choice names nobody
+    (agentlib/choices.py `comment`), so a choice that can't be read is a founder's; so are one VECTOR carried out because a
+    person asked ("VECTOR, asked by ..."), and an item heard, or a ticket asked for, in the founders' call."""
+    body = body.replace("\r\n", "\n")
+    if body.startswith("<!-- agent-choice "):
+        found = _LINE_CHOICE_RE.match(body)
+        try:
+            by = json.loads(found.group(1)).get("by") if found else None
+        except (ValueError, RecursionError, AttributeError):
+            by = None
+        return "vector" if by in ("vector", "coordinator") else "founder"
+    return "founder" if _LINE_CALL_RE.search(body) or _LINE_ASKED_RE.match(body) else "engine"
+
+
+def line_reserved(ledger: str, body: str) -> str:
+    """Which of the founders' reserved kinds a line is about, '' for none: money, arming, legal, secret, send_as_person
+    (agentlib/founderq.py, the list that says who decides a question) or who_approves. A word too many costs the founders one
+    look; one too few would let VECTOR undo what is theirs."""
+    if ledger == "grants":
+        return "who_approves"
+    words = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), body)
+    head, _, rest = words.partition("\n")
+    words = _LINE_MARKS_RE.sub(" ", head) + "\n" + rest
+    return founderq.reserved_kind(words) or ("who_approves" if _WHO_APPROVES_RE.search(words) else "")
+
+
+def revoke_refused(by: str, ledger: str, body: str) -> str:
+    """'' when `by` may take this line back, else why not. A founder may take back any, and `history` ends what an edit on
+    GitHub had ended. VECTOR and the lead never a founder's, nor one about a reserved question. The shift doctor only _DOCTOR_LINES."""
+    if by in ("founder", "history"):
+        return ""
+    if line_whose(body) == "founder":
+        return "a_founders"
+    if by in ("vector", "lead"):
+        return "reserved" if line_reserved(ledger, body) else ""
+    marker = _LEDGER_MARKER_RE.match(body)
+    name = marker.group(1) if marker else ""
+    if name not in _DOCTOR_LINES:
+        return "not_the_engines"
+    rule = _DOCTOR_LINES[name]
+    said = re.findall(rf" {rule[0]}=(\S*)", body.split("\n", 1)[0]) if rule is not None else []
+    return "" if rule is None or (len(said) == 1 and re.fullmatch(rule[1], said[0])) else "not_the_engines"
+
+
+def check_ledger_revoke(data, relayed: bool = True) -> dict | None:
+    """A line to take back: {"schema": 1, "ledger", "key", "why"}, and from the broker's relay who asks: "by"
+    (LEDGER_REVOKERS) and "who" (the run, or the lead). A founder or VECTOR's seat, who sign in here themselves, may name
+    another control repository on the lab forge whose line it is: "repository". None when off, or with no reason in words."""
+    wanted = {"schema", "ledger", "key", "why"} | ({"by", "who"} if relayed else {"repository"} & set(data if isinstance(data, dict) else ()))
+    if not isinstance(data, dict) or set(data) != wanted or type(data.get("schema")) is not int or data["schema"] != 1:
+        return None
+    if data["ledger"] not in REVOCABLE_LEDGERS if isinstance(data["ledger"], str) else True:
+        return None
+    if not isinstance(data["key"], str) or not _LEDGER_KEY_RE.fullmatch(data["key"]) or not isinstance(data["why"], str):
+        return None
+    try:
+        why = _clean_line(data["why"], MAX_REVOKE_WHY, "why")
+    except Invalid:
+        return None
+    if not why:
+        return None
+    if not relayed:
+        other = data.get("repository")
+        if "repository" in data and not (isinstance(other, str) and _CONTROL_REPOSITORY_RE.fullmatch(other)):
+            return None
+        return {"ledger": data["ledger"], "key": data["key"], "why": why, **({"repository": other.lower()} if other else {})}
+    if data["by"] not in LEDGER_REVOKERS or not isinstance(data["who"], str) or not re.fullmatch(r"[ -~]{1,120}", data["who"]):
+        return None
+    return {"ledger": data["ledger"], "key": data["key"], "why": why, "by": data["by"], "who": data["who"]}
+
+
+def _spend_line(body: str, workflow: str, given: dict | None) -> str:
+    """'' when a GitHub spend line's own fields are its writer's, else why it is refused. Its reader takes one line a run
+    and attempt, the first (agents' ghspend.entries), so a line that claims another attempt would stand in for that
+    attempt's own. The attempt is known when a run's pass brought the line. A step of the lab's forge that is a file of its
+    own (`schedule-file.yml`) writes its workflow's line (`schedule`), the only names the line's reader takes."""
+    first = body.split("\n", 1)[0]
+    if any(found != FORGE_STEP_OF.get(workflow, workflow).removesuffix(".yml") for found in re.findall(r"\bworkflow=(\S*)", first)):
+        return "wrong_writer"
+    if given is not None and any(found != str(given["attempt"]) for found in re.findall(r"\battempt=(\S*)", first)):
+        return "wrong_attempt"
+    return ""
+
+
+def _verdict_line(body: str, writer: dict) -> str | None:
+    """Of a line of the Reviews ledger that is a verdict (its marker says so, in any shape): why this writer may not write it, ''
+    when it may; None for any other line, which the general rule holds. A run on the lab's forge has a way of its own
+    (verdicts.py: `verdict_route`), and none of its lines may even look like one. The tick writes one for another run, whose verdict GitHub's rate limit kept
+    from being written, and says so: exactly one `posted=`, its own run (`not_posted`)."""
+    first = body.split("\n", 1)[0]
+    if not re.match(r"<!-- agent-review(?![a-z-])", first):
+        return None
+    if writer["place"] == "forge":
+        return "verdict_route"
+    if writer["workflow"] != "tick.yml":
+        return None
+    fields = (ledger_fields(body) or (None, {}))[1]
+    good = (first.count("posted=") == 1 and fields.get("posted") == str(writer["run"]) and len(re.findall(r"\brun=", first)) == 1
+            and re.fullmatch(r"[1-9][0-9]{0,17}", fields.get("run", "")) and fields["run"] != fields["posted"])
+    return "" if good else "not_posted"
+
+
+def _writer_field(body: str, run: int, ledger: str = "") -> str:
+    """Why a store-first writer's line does not name its writer's run ('' when
+    it does): every `run=` anywhere in its text must be the writer's run (a
+    reader may take any of them: the Accounts ledger's reads every usage line
+    of a body), and the first line must name it. A `posted=` anywhere (a line
+    one run posts for another, which only the tick writes, of an
+    edit-sensitive ledger) is `ambiguous_writer`. In a ledger of MARKER_ONLY_LEDGERS a line opens with its marker, and
+    the marker alone is held to this."""
+    if ledger in MARKER_ONLY_LEDGERS:
+        if not _LEDGER_MARKER_RE.match(body):
+            return "no_writer_field"
+        body = body.split("\n", 1)[0]
+    # A field however it is set off (`\b`, as the store's own extraction and the readers find it: `(run=1)`, `x:run=1`).
+    if re.search(r"\bposted=", body):
+        return "ambiguous_writer"
+    named = re.findall(r"\brun=([^\s]*)", body)
+    first = (body.splitlines() or [""])[0]
+    # Fields set off by plain spaces only: a first line with anything but printable ASCII (a tab, a control, a no-break
+    # space, a Unicode line separator), or one that opens like a marker and is none, is a line no reader takes as meant.
+    if not re.fullmatch(r"[ -~]*", first) or (first.startswith("<!--") and not _LEDGER_MARKER_RE.match(body)):
+        return "no_writer_field"     # printable ASCII only: fields set off by plain spaces, as every reader splits them
+    if _LEDGER_MARKER_RE.match(body):
+        # A line with a hidden marker names its writer among the marker's own space-separated fields (what the readers
+        # take), however long another field is (a GitHub spend line's `jobs=`).
+        tokens = _MARKER_TOKENS_RE.match(first)
+        pairs = [pair for pair in tokens.group(1).split(" ") if pair] if tokens else []
+        if tokens is None or not all(re.fullmatch(r"[a-z][a-z0-9_]{0,19}=\S+", pair) for pair in pairs) or not any(p.startswith("run=") for p in pairs):
+            return "no_writer_field"
+    elif not re.search(r"\brun=", first):
+        return "no_writer_field"   # a plain line (an Accounts line): on its first line
+    if any(not (re.fullmatch(r"[1-9][0-9]{0,17}", value) and int(value) == run) for value in named):
+        return "wrong_writer"
+    return ""
+
+
+def check_ledger_lines(data, now: datetime | None = None) -> dict | None:
     """The body of POST /v1/ledger/lines, as the broker's relay sends it:
-    {"schema": 1, "ledger", "writer": {"workflow", "run"} (the broker's,
-    from the identity token), "lines": [{key, comment_id, mirror_issue,
+    {"schema": 1, "ledger", "writer": {"workflow", "run", "place"} (the
+    broker's, from the identity token: `_ledger_writer`), "lines": [{key, comment_id, mirror_issue,
     month, body, author, at}], "check": {...} (optional: the comparison with
     the mirror this run made)}. Every field checked; None when anything is
     off. A body the store's screen would change is no ledger line (none of
-    today's carries a credential): refused whole, never kept altered."""
-    if not isinstance(data, dict) or set(data) - {"schema", "ledger", "writer", "lines", "check"} or data.get("schema") != 1:
+    today's carries a credential): refused whole, never kept altered.
+
+    A store-first writer (STORE_FIRST_WRITERS, and the tick when it says the
+    interval it writes under) sends direct lines only and no
+    comparison, of a machine ledger only (`edit_sensitive`), each at most
+    LEDGER_CLOCK_SECONDS from the store's time (`bad_time`) and kept at the
+    store's own (`now`); each must name its writer's run (its one `run=`; no `posted=`
+    on a line one run posts for another), never another's (`wrong_writer`) or
+    none (`no_writer_field`), and never ambiguously (`ambiguous_writer`). No
+    writer writes a revocation (`revoke`)."""
+    if not isinstance(data, dict) or set(data) - {"schema", "ledger", "writer", "lines", "check", "interval", "pass"} or data.get("schema") != 1:
         return None
     if not isinstance(data.get("ledger"), str) or not LEDGER_NAME_RE.fullmatch(data["ledger"]):
         return None
-    writer = data.get("writer")
-    if (not isinstance(writer, dict) or set(writer) != {"workflow", "run"} or writer["workflow"] not in LEDGER_WRITERS
-            or not _whole(writer["run"]) or not 1 <= writer["run"] < 10 ** 18):
+    writer = _ledger_writer(data.get("writer"), LEDGER_WRITERS)
+    if writer is None:
         return None
     lines = data.get("lines")
-    if not isinstance(lines, list) or len(lines) > MAX_LEDGER_LINES or (not lines and data.get("check") is None):
+    # The tick writes under an interval when it says one (its shadow lines, sent after their comments, say none).
+    first = writer["workflow"] in STORE_FIRST_WRITERS or (writer["workflow"] == "tick.yml" and "interval" in data)
+    # No line from a store-first writer is its question: where is this ledger written now (`keep_ledger_lines` answers it)?
+    if not isinstance(lines, list) or len(lines) > MAX_LEDGER_LINES or (not lines and not first and data.get("check") is None):
         return None
+    # Said by the broker when a run's pass brought the lines, not an identity token: whose run it is, and its attempt.
+    given = data.get("pass")
+    if "pass" in data and (not first or not isinstance(given, dict) or set(given) != {"place", "repo", "attempt"} or given["place"] not in ("github", "forge")
+                           or not isinstance(given["repo"], str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", given["repo"])
+                           or not _whole(given["attempt"]) or not 1 <= given["attempt"] < 10 ** 6
+                           or given["place"] != writer["place"]):
+        return None
+    if first and data.get("check") is not None:
+        return None          # the comparison with the mirror is the session store's run's alone
+    if "repository" in writer and writer["workflow"] not in STORE_FIRST_WRITERS:
+        return None          # another control repository's tick and copies are not here
+    # A store-first writer says which interval it wrote under, as its ledgers file showed it: its source (`dual`: it
+    # posted the comment, and this is its twin; `store`: no comment) and when it began; the store keeps the lines only
+    # while the ledger is still in that very interval (`keep_ledger_lines`).
+    interval = data.get("interval")
+    if first:
+        if interval is None and not lines:
+            pass                 # the question alone: it has no interval to state yet
+        elif (not isinstance(interval, dict) or set(interval) != {"source", "from"} or interval["source"] not in ("dual", "store")
+                or not isinstance(interval["from"], str) or parse_time(interval["from"]) is None):
+            return None
+    elif "interval" in data:
+        return None
+    now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     out = []
     for line in lines:
         # The line's key first: without one no answer can name it, and the
@@ -11077,11 +16805,23 @@ def check_ledger_lines(data) -> dict | None:
         if not isinstance(line, dict) or set(line) - {"key", "comment_id", "mirror_issue", "month", "body", "author", "at"}:
             return None
         key, comment, issue, body = line.get("key"), line.get("comment_id"), line.get("mirror_issue"), line.get("body")
-        if not isinstance(key, str) or not _LEDGER_KEY_RE.fullmatch(key) or not _whole(comment) or key != f"gh-{comment}":
+        if not isinstance(key, str) or not _LEDGER_KEY_RE.fullmatch(key):
+            return None
+        direct = key.startswith("st-")
+        # A copy names its comment, and is keyed by it; a direct line has none.
+        if (comment is not None or "comment_id" in line) if direct else (not _whole(comment) or key != f"gh-{comment}"):
             return None
         why = ""
         at = parse_time(line.get("at"))
-        if issue is not None and not (_whole(issue) and 1 <= issue <= 999999999):
+        if first and not direct:
+            why = "direct_only"
+        elif first and data["ledger"] not in MOVABLE_LEDGERS:
+            why = "edit_sensitive"
+        elif direct and writer["workflow"] not in DIRECT_WRITERS:
+            why = "not_a_direct_writer"
+        elif direct and (issue is not None or line.get("author") != DIRECT_AUTHOR):
+            why = "not_direct"
+        elif issue is not None and not (_whole(issue) and 1 <= issue <= 999999999):
             why = "bad_mirror_issue"
         elif not isinstance(line.get("month"), str) or not _LEDGER_MONTH_RE.fullmatch(line["month"]):
             why = "bad_month"
@@ -11093,21 +16833,38 @@ def check_ledger_lines(data) -> dict | None:
             why = "bad_body"
         elif redact(body) != body:
             why = "screened"
+        elif (ledger_fields(body) or (None, {}))[0] == _REVOKE_MARKER:
+            why = "revoke"
+        elif first and abs((at - now).total_seconds()) > LEDGER_CLOCK_SECONDS:
+            why = "bad_time"
+        elif first and line["month"] != now.strftime("%Y-%m"):
+            why = "bad_month"
+        elif first:
+            verdict = _verdict_line(body, writer) if data["ledger"] == "reviews" else None
+            why = verdict if verdict is not None and (verdict or writer["workflow"] == "tick.yml") else _writer_field(body, writer["run"], data["ledger"]) or (_spend_line(body, writer["workflow"], given) if data["ledger"] == "github_spend" else "")
         if why:
             out.append({"key": key, "error": why})
             continue
+        if first:
+            at = now          # the store's own time, never the writer's
         # A line without a hidden marker (an Accounts line: `account 1 usage ...`): no marker, no fields.
         marker, fields = ledger_fields(body) or (None, {})
         out.append({"key": key, "comment_id": comment, "mirror_issue": issue, "month": line["month"], "body": body, "author": line["author"],
                     "at": at, "marker": marker, "fields": fields})
     check = data.get("check")
     if check is not None:
-        if (not isinstance(check, dict) or set(check) != {"months", "watermark", *_LEDGER_CHECK_COUNTS} or not isinstance(check["months"], list)
+        if (not isinstance(check, dict) or set(check) - {"edits"} != {"months", "watermark", *_LEDGER_CHECK_COUNTS} or not isinstance(check["months"], list)
                 or not _whole(check["watermark"]) or not 0 <= check["watermark"] < 2 ** 62
-                or not 1 <= len(check["months"]) <= 12 or not all(isinstance(m, str) and _LEDGER_MONTH_RE.fullmatch(m) for m in check["months"])
+                or not 1 <= len(check["months"]) <= MAX_LEDGER_MONTHS or not all(isinstance(m, str) and _LEDGER_MONTH_RE.fullmatch(m) for m in check["months"])
                 or not all(_whole(check[k]) and 0 <= check[k] < 2 ** 31 for k in _LEDGER_CHECK_COUNTS)):
             return None
-    return {"ledger": data["ledger"], "writer": dict(writer), "lines": out, "check": check}
+        # The months whose every comment was read with its edit time, each edited one taken back (migration 116): of these months.
+        if "edits" in check and (data["ledger"] not in REVOCABLE_LEDGERS or not isinstance(check["edits"], list) or len(check["edits"]) > MAX_LEDGER_MONTHS
+                                 or not all(isinstance(m, str) and m in check["months"] for m in check["edits"])):
+            return None
+    return {"ledger": data["ledger"], "writer": dict(writer), "lines": out, "check": check,
+            "interval": {"source": interval["source"], "from": parse_time(interval["from"])} if first and interval is not None else None, "first": first,
+            "pass": dict(given) if given else None}
 
 
 def ledger_check_summary(rows: list) -> dict:
@@ -11133,27 +16890,63 @@ def ledger_check_summary(rows: list) -> dict:
     # store's lines up to its watermark and the mirror's tail after it.
     complete = next((row for row in rows if not dict(zip(_LEDGER_CHECK_COUNTS, row[2:9]))["failed"]), None)
     return {"latest": entry(rows[0]) if rows else None, "matched_since": iso(rows[run - 1][0]) if run else None, "matching": run,
-            "complete": {"at": iso(complete[0]), "watermark": complete[9], "months": list(complete[1])} if complete else None}
+            "complete": {"at": iso(complete[0]), "watermark": complete[9], "months": list(complete[1]),
+                         **({"edits": sorted(complete[10])} if len(complete) > 10 and complete[10] is not None else {})} if complete else None}
+
+
+def line_key(other: str | None, key: str) -> str:
+    """The key a line is kept under: its own, or for another control repository's line (migration 118) one made of the
+    repository's name and it. A key may be made from a run's number and what it says, and run 41 of a trial is another run
+    than run 41 of the company's own: neither may ever find the other's line under its key, nor take that key first."""
+    return key if other is None else "st-" + hashlib.sha256(f"{other} {key}".encode()).hexdigest()[:32]
+
+
+def ledger_line_id(key: str, seq: int) -> int:
+    """A line's id as a reader takes it: its comment's id for a copy
+    (`gh-<id>`), DIRECT_ID_BASE + its seq for a direct line."""
+    return int(key[3:]) if key.startswith("gh-") else DIRECT_ID_BASE + int(seq)
 
 
 def check_ledger_read(data) -> dict | None:
     """The body of POST /v1/ledger/read: {"schema": 1, "ledger", "months":
-    [1-12 months], "after": a line's seq (0 to start), "limit": 1 to
-    MAX_LEDGER_READ, "keys_only": bool}."""
-    if not isinstance(data, dict) or set(data) - {"schema", "ledger", "months", "after", "limit", "keys_only", "since"} or data.get("schema") != 1:
+    [1 to MAX_LEDGER_MONTHS months], "after": a line's seq (0 to start), "limit": 1 to
+    MAX_LEDGER_READ, "keys_only": bool, "repository"?: the broker's word,
+    "quiet"?: a time, "keep"?: [marker], "left"?: true, or "tickets"?: ["repo#12"]}."""
+    if not isinstance(data, dict) or set(data) - {"schema", "ledger", "months", "after", "limit", "keys_only", "since", "direct", "repository", "quiet", "keep", "left", "tickets"} or data.get("schema") != 1:
+        return None
+    # Another control repository's lines (migration 118), and none of the company's own; without it, the other way round.
+    if "repository" in data and not (isinstance(data["repository"], str) and _CONTROL_REPOSITORY_RE.fullmatch(data["repository"])):
+        return None
+    # Direct lines (migration 087): left out unless asked for, so a reader from
+    # before them never takes one; `only` for the comparison with their comments.
+    direct = data.get("direct", "exclude")
+    if direct not in LEDGER_DIRECT_READS:
         return None
     # A window by when each line was written (the Accounts ledger's last days).
     since = parse_time(data["since"]) if "since" in data else None
     if "since" in data and since is None:
         return None
+    # Without the lines of a ticket that has none since `quiet`, but for those of the markers in `keep` (with `left`, which tickets those
+    # are, and no line); or some tickets' lines alone.
+    quiet, keep, tickets = parse_time(data["quiet"]) if "quiet" in data else None, data.get("keep", []), data.get("tickets")
+    if ("quiet" in data and quiet is None) or not isinstance(keep, list) or len(keep) > 10 or not all(isinstance(m, str) and re.fullmatch(r"agent-[a-z][a-z-]{0,38}", m) for m in keep):
+        return None
+    if "left" in data and (data["left"] is not True or quiet is None):
+        return None
+    if "tickets" in data and (quiet is not None or not isinstance(tickets, list) or not 1 <= len(tickets) <= MAX_LEDGER_TICKETS
+                              or not all(isinstance(t, str) and _LEDGER_TICKET_RE.fullmatch(t) for t in tickets)):
+        return None
     months, after, limit, keys_only = data.get("months"), data.get("after", 0), data.get("limit", 1000), data.get("keys_only", False)
-    if not isinstance(data.get("ledger"), str) or not LEDGER_NAME_RE.fullmatch(data["ledger"]) or not isinstance(months, list) or not 1 <= len(months) <= 12:
+    if not isinstance(data.get("ledger"), str) or not LEDGER_NAME_RE.fullmatch(data["ledger"]) or not isinstance(months, list) or not 1 <= len(months) <= MAX_LEDGER_MONTHS:
         return None
     if not all(isinstance(m, str) and _LEDGER_MONTH_RE.fullmatch(m) for m in months) or len(set(months)) != len(months):
         return None
     if not _whole(after) or not 0 <= after < 2 ** 62 or not _whole(limit) or not 1 <= limit <= MAX_LEDGER_READ or not isinstance(keys_only, bool):
         return None
-    return {"ledger": data["ledger"], "months": sorted(months), "after": after, "limit": limit, "keys_only": keys_only, "since": since}
+    return {"ledger": data["ledger"], "months": sorted(months), "after": after, "limit": limit, "keys_only": keys_only, "since": since,
+            **({"direct": direct} if direct != "exclude" else {}), **({"repository": data["repository"].lower()} if "repository" in data else {}),
+            **({"quiet": quiet, "keep": keep} if quiet is not None else {}), **({"left": True} if "left" in data else {}),
+            **({"tickets": [(t.rsplit("#", 1)[0], int(t.rsplit("#", 1)[1])) for t in tickets]} if tickets else {})}
 
 
 # The control repository's completed runs and their jobs, kept once
@@ -11274,6 +17067,119 @@ def check_runs_keep(data) -> dict | None:
     return {"repo": data["repo"], "runs": checked_runs, "jobs": checked_jobs}
 
 
+# The incremental Plan's answers (migration 088): at most this many a keep,
+# this many a read, a page's answers within this many bytes, kept this many
+# days after a tick last kept them.
+MAX_PLAN_ANSWERS = 500
+MAX_PLAN_ANSWERS_READ = 500
+# A page of the kept answers (broker.py relays this read up to MAX_PLAN_ANSWERS_BYTES, 4 MiB): 768 KiB until
+# 2026-12-22, when 3,244 answers took 105 pages, each with an identity token of its own.
+PLAN_ANSWERS_READ_BYTES = 3 * 1024 * 1024
+PLAN_ANSWERS_DAYS = 2
+_PLAN_ANSWER_KEY_RE = re.compile(r"[a-z_]{1,20}(\|[^\s]{0,200})?")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def plan_answer_digest(answer) -> str:
+    """The SHA-256 the engine gives an answer (agentlib/incremental.py `digest`)."""
+    return hashlib.sha256(json.dumps(answer, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+
+
+def check_plan_answers_keep(data) -> dict | None:
+    """The body of POST /v1/plan-answers/keep: {"schema": 1, "answers":
+    [{repo, number, key, updated_at, sha256, answer}]}. An answer that is
+    off (its digest not its answer's, a field out of shape) is refused
+    alone; the envelope off, the whole body."""
+    if not isinstance(data, dict) or set(data) - {"schema", "answers"} or data.get("schema") != 1:
+        return None
+    answers = data.get("answers")
+    if not isinstance(answers, list) or not answers or len(answers) > MAX_PLAN_ANSWERS:
+        return None
+    out = []
+    for item in answers:
+        if not (isinstance(item, dict) and not set(item) - {"repo", "number", "key", "updated_at", "sha256", "answer"}
+                and isinstance(item.get("repo"), str) and _RUN_REPO_RE.fullmatch(item["repo"])
+                and _whole(item.get("number")) and 0 < item["number"] < 2 ** 31
+                and isinstance(item.get("key"), str) and _PLAN_ANSWER_KEY_RE.fullmatch(item["key"])
+                and isinstance(item.get("updated_at"), str) and parse_time(item["updated_at"]) is not None
+                and isinstance(item.get("sha256"), str) and _SHA256_RE.fullmatch(item["sha256"]) and "answer" in item):
+            out.append({"error": "bad_answer"})
+        elif plan_answer_digest(item["answer"]) != item["sha256"]:
+            out.append({"error": "bad_digest"})
+        else:
+            out.append({k: item[k] for k in ("repo", "number", "key", "updated_at", "sha256", "answer")})
+    return {"answers": out}
+
+
+def _tick_run(data) -> bool:
+    return data.get("side") in ("github", "forge") and _whole(data.get("run")) and 0 < data["run"] < 2 ** 62
+
+
+def check_tick_input_keep(data) -> dict | None:
+    """The body of POST /v1/tick-input/keep: {"schema": 1, "side", "run",
+    "attempt", "sha256", "gz"}: the gzipped file in base64, and its hash."""
+    if (not isinstance(data, dict) or set(data) != {"schema", "side", "run", "attempt", "sha256", "gz"} or data["schema"] != 1 or not _tick_run(data)
+            or not _whole(data["attempt"]) or not 0 < data["attempt"] < 100000 or not isinstance(data["sha256"], str) or not isinstance(data["gz"], str)):
+        return None
+    try:
+        body = base64.b64decode(data["gz"].encode("ascii"), validate=True)
+    except ValueError:
+        return None
+    if not 0 < len(body) <= MAX_TICK_INPUT_BYTES or hashlib.sha256(body).hexdigest() != data["sha256"]:
+        return None
+    return {"side": data["side"], "run": data["run"], "attempt": data["attempt"], "sha256": data["sha256"], "body": body}
+
+
+def check_tick_input_read(data) -> dict | None:
+    """The body of POST /v1/tick-input/read: {"schema": 1, "side"} for the
+    list, and {"schema": 1, "side", "run", "from"} for a part of one."""
+    if not isinstance(data, dict) or set(data) not in ({"schema", "side"}, {"schema", "side", "run", "from"}) or data["schema"] != 1:
+        return None
+    if len(data) == 2:
+        return {"side": data["side"], "run": None, "from": 0} if data["side"] in ("github", "forge") else None
+    if not _tick_run(data) or not _whole(data["from"]) or not 0 <= data["from"] < MAX_TICK_INPUT_BYTES:
+        return None
+    return {"side": data["side"], "run": data["run"], "from": data["from"]}
+
+
+def check_plan_answers_read(data) -> dict | None:
+    """The body of POST /v1/plan-answers/read: {"schema": 1, "after", "limit"}."""
+    if not isinstance(data, dict) or set(data) - {"schema", "after", "limit"} or data.get("schema") != 1:
+        return None
+    after, limit = data.get("after", 0), data.get("limit", MAX_PLAN_ANSWERS_READ)
+    if not _whole(after) or not 0 <= after < 2 ** 62 or not _whole(limit) or not 1 <= limit <= MAX_PLAN_ANSWERS_READ:
+        return None
+    return {"after": after, "limit": limit}
+
+# A read of the bus's pull request events looks at most this many events of
+# any kind, and gives at most MAX_PR_EVENTS_READ.
+PR_EVENTS_WINDOW = 20000
+# The engine's own branches, the only ones the relay names (broker relay.FACT_SHAPES).
+_PR_HEAD_RE = re.compile(r"agent/issue-[1-9][0-9]{0,8}")
+# A lab PR's subject on the bus (agents broker/forgehooks.py): forge/<owner>-work/<name>/pull/<n>.
+_LAB_SUBJECT_RE = re.compile(r"forge/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/pull/[1-9][0-9]{0,6}")
+# A commit as the relay names it (broker relay.FACT_SHAPES).
+_CHECK_SHA_RE = re.compile(r"[0-9a-f]{7}")
+_CHECK_REPO_RE = re.compile(r"[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}")
+MAX_PR_EVENTS_READ = 1000
+
+
+def check_pull_request_events_read(data) -> dict | None:
+    """The body of POST /v1/bus/pull-requests: {"schema": 1, "after",
+    "limit", "since"}; `since` (an ISO time) is where a read with no cursor
+    starts, at most 8 days back, 2 days back by default."""
+    if not isinstance(data, dict) or set(data) - {"schema", "after", "limit", "since"} or data.get("schema") != 1:
+        return None
+    after, limit = data.get("after", 0), data.get("limit", MAX_PR_EVENTS_READ)
+    if not _whole(after) or not 0 <= after < 2 ** 62 or not _whole(limit) or not 1 <= limit <= MAX_PR_EVENTS_READ:
+        return None
+    now = datetime.now(timezone.utc)
+    since = parse_time(data["since"]) if "since" in data else now - timedelta(days=2)
+    if since is None:
+        return None
+    return {"after": after, "limit": limit, "since": max(since, now - timedelta(days=8))}
+
+
 def check_runs_read(data) -> dict | None:
     """The body of POST /v1/runs/read: {"schema": 1, "repo", "ids": [run ids]}
     for those runs, or {"schema": 1, "repo", "after", "limit"} for every one
@@ -11295,6 +17201,294 @@ def check_runs_read(data) -> dict | None:
             "since": since}
 
 
+# ---------------------------------------------------------------- live checks
+
+# A pull request's GitHub Actions runs and their jobs while they run
+# (docs/sessions.md, "Live checks"): the account broker's checks watcher
+# reads them for the open pull requests of each company's work and sends the
+# whole set every pass; the store keeps the newest set in memory and serves
+# it to the screens. Live state, not a record: a restart forgets it, and the
+# watcher's next pass (two minutes) sends it again.
+LIVE_MAX_PRS, LIVE_MAX_RUNS, LIVE_MAX_JOBS, LIVE_MAX_OTHER = 20, 20, 60, 40
+LIVE_MAX_ALL_JOBS = 600         # every job of a set, all its runs together
+LIVE_STALE_SECONDS = 10 * 60       # a set older than this is marked stale
+LIVE_DROP_SECONDS = 30 * 60        # and older than this, its runs are not shown
+LIVE_WANTED_DAYS = 14
+LIVE_RUNNING = ("in_progress", "queued", "waiting", "pending", "requested")
+_LIVE_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+_LIVE_DISPLAY_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})")
+_LIVE_PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})")
+_LIVE_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9._~/-]{1,300}")
+# A pull request of a repository that lives on the lab forge: `https://<the forge>/<org>/<repo>/pulls/<n>`.
+_LIVE_FORGE_PR_URL_RE = re.compile(r"https://[A-Za-z0-9.-]{1,200}(?::[0-9]{1,5})?/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})/pulls/([1-9][0-9]{0,9})")
+# A run of a repository that lives on the lab forge links to the forge's own web address, which the body names (`forge`).
+_LIVE_FORGE_RE = re.compile(r"https://[A-Za-z0-9.-]{1,200}(?::[0-9]{1,5})?")
+_LIVE_FORGE_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]{1,300}")
+_LIVE_UNREAD_RE = re.compile(r"[a-z_]{1,40}")
+LIVE_MAX_UNREAD = 500           # as many as a tick may name (the broker's homes.py)
+
+
+def _live_time(value) -> str | None:
+    """A time as GitHub sends it, or None for null; False when it is off."""
+    if value is None:
+        return None
+    return value if parse_time(value) is not None else False
+
+
+def check_live_job(job) -> dict | None:
+    """One job of a live run, every field checked; None when anything is off."""
+    if not isinstance(job, dict) or set(job) - {"name", "status", "conclusion", "started_at", "completed_at", "steps_done", "steps_total", "runner"}:
+        return None
+    name = _run_text(job.get("name"), 200)
+    if name is None or not isinstance(job.get("status"), str) or not _RUN_WORD_RE.fullmatch(job["status"]):
+        return None
+    if job.get("conclusion") is not None and not (isinstance(job["conclusion"], str) and _RUN_WORD_RE.fullmatch(job["conclusion"])):
+        return None
+    out = {"name": name, "status": job["status"], "conclusion": job.get("conclusion")}
+    for key in ("started_at", "completed_at"):
+        at = _live_time(job.get(key))
+        if at is False:
+            return None
+        out[key] = at
+    done, total = job.get("steps_done", 0), job.get("steps_total", 0)
+    if not _whole(done) or not _whole(total) or not 0 <= done <= total <= 500:
+        return None
+    out.update(steps_done=done, steps_total=total)
+    runner = job.get("runner")
+    if runner is not None:
+        runner = _run_text(runner, 100)
+        if runner is None:
+            return None
+    out["runner"] = runner
+    return out
+
+
+def check_live_run(run, forge: str | None = None) -> dict | None:
+    """One run of a pull request's head, as the checks watcher sends it; None when anything is off.
+    `forge`: the lab forge's web address the body names, whose runs link there."""
+    keys = {"id", "name", "workflow", "status", "conclusion", "attempt", "event", "created_at", "started_at", "updated_at", "url", "jobs", "branch",
+            "display_title"}
+    if not isinstance(run, dict) or set(run) - keys:
+        return None
+    if not _whole(run.get("id")) or not 0 < run["id"] < 2 ** 62 or not _whole(run.get("attempt")) or not 1 <= run["attempt"] < 2 ** 31:
+        return None
+    name = _run_text(run.get("name"), 120)
+    workflow = run.get("workflow")
+    if name is None or not isinstance(workflow, str) or not _RUN_PATH_RE.fullmatch(workflow):
+        return None
+    for key in ("status", "event"):
+        if not isinstance(run.get(key), str) or not _RUN_WORD_RE.fullmatch(run[key]):
+            return None
+    if run.get("conclusion") is not None and not (isinstance(run["conclusion"], str) and _RUN_WORD_RE.fullmatch(run["conclusion"])):
+        return None
+    url = run.get("url")
+    on_forge = bool(forge) and isinstance(url, str) and url.startswith(forge + "/") and _LIVE_FORGE_PATH_RE.fullmatch(url[len(forge):]) is not None
+    if not isinstance(url, str) or not (_LIVE_URL_RE.fullmatch(url) or on_forge) or ".." in url:
+        return None
+    branch = run.get("branch")
+    if branch is not None and not (isinstance(branch, str) and _RUN_PATH_RE.fullmatch(branch)):
+        return None
+    title = run.get("display_title")
+    if title is not None:
+        title = _run_text(title, 300)
+        if title is None:
+            return None
+    out = {"id": run["id"], "name": name, "workflow": workflow, "status": run["status"], "conclusion": run.get("conclusion"),
+           "attempt": run["attempt"], "event": run["event"], "url": url, "branch": branch,
+           "display_title": title}
+    for key in ("created_at", "started_at", "updated_at"):
+        at = _live_time(run.get(key))
+        if at is False:
+            return None
+        out[key] = at
+    if out["created_at"] is None or out["updated_at"] is None:
+        return None
+    jobs = run.get("jobs", [])
+    if not isinstance(jobs, list) or len(jobs) > LIVE_MAX_JOBS:
+        return None
+    checked = [check_live_job(job) for job in jobs]
+    if any(job is None for job in checked):
+        return None
+    out["jobs"] = checked
+    return out
+
+
+def check_live_checks(data) -> dict | None:
+    """The body of POST /v1/checks/live: {"schema": 1, "read_at", "prs":
+    [{"repo", "number", "head_sha", "runs": [run]}], "other": [run with
+    "repo", "branch" and "head_sha"]}: the runs on pull requests, by pull
+    request, and the company's other runs (a push to the default branch, a
+    schedule, a deploy). The envelope or a pull request that is off refuses
+    the whole body; a run that is off is left out alone and counted in
+    `refused`. A repository that lives on the lab forge has its runs read
+    there: `forge` names the forge's web address their links are on, and
+    `unread` the repositories that could not be read, with why
+    ([{"repo", "why"}]), so a screen says so instead of showing nothing."""
+    if not isinstance(data, dict) or set(data) - {"schema", "read_at", "prs", "other", "forge", "unread"} or data.get("schema") != 1:
+        return None
+    forge = data.get("forge")
+    if forge is not None and not (isinstance(forge, str) and _LIVE_FORGE_RE.fullmatch(forge)):
+        return None
+    unread = data.get("unread", [])
+    if (not isinstance(unread, list) or len(unread) > LIVE_MAX_UNREAD
+            or not all(isinstance(u, dict) and set(u) == {"repo", "why"} and isinstance(u["repo"], str) and _LIVE_REPO_RE.fullmatch(u["repo"])
+                       and isinstance(u["why"], str) and _LIVE_UNREAD_RE.fullmatch(u["why"]) for u in unread)):
+        return None
+    read_at = parse_time(data.get("read_at"))
+    prs, other = data.get("prs"), data.get("other", [])
+    if read_at is None or not isinstance(prs, list) or len(prs) > LIVE_MAX_PRS or not isinstance(other, list) or len(other) > LIVE_MAX_OTHER:
+        return None
+    out, refused, seen, jobs = [], 0, set(), 0
+    for pr in prs:
+        if not isinstance(pr, dict) or set(pr) - {"repo", "number", "head_sha", "runs"}:
+            return None
+        repo, number, sha, runs = pr.get("repo"), pr.get("number"), pr.get("head_sha"), pr.get("runs")
+        if not isinstance(repo, str) or not _LIVE_REPO_RE.fullmatch(repo) or not _whole(number) or not 0 < number < 10 ** 10:
+            return None
+        if not isinstance(sha, str) or not _RUN_SHA_RE.fullmatch(sha) or not isinstance(runs, list) or len(runs) > LIVE_MAX_RUNS:
+            return None
+        if (repo.lower(), number) in seen:
+            return None
+        seen.add((repo.lower(), number))
+        kept = []
+        for run in runs:
+            record = check_live_run(run, forge)
+            if record is None:
+                refused += 1
+                continue
+            jobs += len(record["jobs"])
+            kept.append(record)
+        out.append({"repo": repo, "number": number, "head_sha": sha, "runs": kept})
+    others, ids = [], set()
+    for run in other:
+        record = None
+        if isinstance(run, dict):
+            repo, sha = run.get("repo"), run.get("head_sha")
+            record = check_live_run({k: v for k, v in run.items() if k not in ("repo", "head_sha")}, forge)
+            # GitHub's run ids and the forge's are each their own: one of each may share a number.
+            key = (record["id"], bool(forge) and record["url"].startswith(forge + "/")) if record is not None else None
+            if record is not None and (not isinstance(repo, str) or not _LIVE_REPO_RE.fullmatch(repo) or not isinstance(sha, str)
+                                       or not _RUN_SHA_RE.fullmatch(sha) or record["branch"] is None or key in ids):
+                record = None
+        if record is None:
+            refused += 1
+            continue
+        ids.add(key)
+        jobs += len(record["jobs"])
+        others.append({**record, "repo": repo, "head_sha": sha})
+    if jobs > LIVE_MAX_ALL_JOBS:
+        return None
+    return {"read_at": read_at, "prs": out, "other": others, "refused": refused, "forge": forge,
+            "unread": [{"repo": u["repo"], "why": u["why"]} for u in unread]}
+
+
+class LiveChecks:
+    """Each company's newest live set, in memory: {slug: (received, read_at, prs, other, forge, unread)}."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sets: dict = {}
+
+    def keep(self, slug: str, batch: dict, now: datetime) -> int:
+        with self.lock:
+            self.sets[slug] = (now, batch["read_at"], batch["prs"], batch.get("other", []), batch.get("forge"), batch.get("unread", []))
+        return sum(len(pr["runs"]) for pr in batch["prs"]) + len(batch.get("other", []))
+
+    def get(self, slug: str):
+        with self.lock:
+            return self.sets.get(slug)
+
+
+def _live_pr_of(payload: dict) -> tuple | None:
+    """(org/repo, number) of a pr.opened payload: its `display`, else its `url` (GitHub's, or the lab forge's)."""
+    for pattern, value in ((_LIVE_DISPLAY_RE, payload.get("display")), (_LIVE_PR_URL_RE, payload.get("url")), (_LIVE_FORGE_PR_URL_RE, payload.get("url"))):
+        match = pattern.fullmatch(value) if isinstance(value, str) else None
+        if match:
+            return match.group(1), int(match.group(2))
+    return None
+
+
+def live_wanted_rows(conn, tenant_id: str, now: datetime) -> list:
+    """The open pull requests of the company's work, newest first: [(repo, number, session_id, opened_at, short, kind, title, ghost)]."""
+    rows = conn.execute("SELECT DISTINCT ON (e.session_id) e.session_id, e.type, e.payload, e.occurred_at, s.short_id, s.kind, w.title, s.ghost "
+                        "FROM event e JOIN session s ON s.tenant_id = e.tenant_id AND s.id = e.session_id "
+                        "JOIN work w ON w.tenant_id = s.tenant_id AND w.id = s.work_id "
+                        "WHERE e.tenant_id = %s AND e.type IN ('pr.opened', 'pr.merged', 'pr.closed') AND e.occurred_at >= %s AND s.kind = ANY(%s) "
+                        "ORDER BY e.session_id, e.seq DESC",
+                        (tenant_id, now - timedelta(days=LIVE_WANTED_DAYS), list(stats.WORK_KINDS))).fetchall()
+    out, seen = [], set()
+    for session_id, kind, payload, at, short, session_kind, title, ghost in sorted(rows, key=lambda r: r[3], reverse=True):
+        found = _live_pr_of(payload or {}) if kind == "pr.opened" else None
+        if found is None or (found[0].lower(), found[1]) in seen:
+            continue
+        seen.add((found[0].lower(), found[1]))
+        out.append((found[0], found[1], session_id, at, short, session_kind, title, ghost))
+    return out[:LIVE_MAX_PRS]
+
+
+def live_wanted(store, tenant, now: datetime) -> dict:
+    """GET /v1/checks/wanted: what the checks watcher reads for the company."""
+    with store.pool.connection() as conn, conn.transaction():
+        overview.as_tenant(conn, tenant.id)
+        rows = live_wanted_rows(conn, tenant.id, now)
+    return {"schema": 1, "prs": [{"repo": r[0], "number": r[1], "session_id": r[2]} for r in rows]}
+
+
+def _live_row(company: str, repo: str, number, sha: str, run: dict, session, forge: str | None = None) -> dict:
+    """One run as the screens read it: the pull request (or none), and the
+    work it belongs to when a session of the company opened that pull request."""
+    session_id = short = kind = title = ghost = None
+    if session is not None:
+        _repo, _number, session_id, _at, short, kind, title, ghost = session
+    done = sum(1 for job in run["jobs"] if job["status"] == "completed")
+    # A run on the lab forge: its pull request is the forge's too.
+    at_forge = bool(forge) and run["url"].startswith(forge + "/")
+    pr_url = (f"{forge}/{repo}/pulls/{number}" if at_forge else f"https://github.com/{repo}/pull/{number}") if number else None
+    return {"company": company, "repo": repo, "pr": number, "pr_url": pr_url,
+            "branch": run.get("branch"), "head_sha": sha[:7], "session_id": session_id, "short_id": f"GS-{short}" if session_id else None,
+            "title": (title or overview.untitled(kind, short)) if session_id else None,
+            "ghost": {"id": ghost["id"]} if session_id and isinstance(ghost, dict) and ghost.get("id") else None,
+            "open": f"/c/{company}/s/{session_id}" if session_id else None, "run_id": run["id"],
+            **{k: run[k] for k in ("name", "display_title", "workflow", "status", "conclusion", "attempt", "event", "created_at", "started_at", "updated_at", "url")},
+            "jobs": run["jobs"], "jobs_done": done, "jobs_total": len(run["jobs"])}
+
+
+def live_checks_answer(store, tenants: list, now: datetime) -> dict:
+    """GET /v1/checks (and /v1/svc/checks): each company's live runs, with
+    the work whose pull request each runs on when a session of the company
+    opened it. A company whose set is older than LIVE_DROP_SECONDS shows no
+    runs; one older than LIVE_STALE_SECONDS is marked stale."""
+    by_company, runs = [], []
+    held = getattr(store, "live_checks", None)
+    for tenant, _role in tenants:
+        found = held.get(tenant.slug) if held is not None else None
+        if found is None:
+            continue
+        received, _read_at, prs, other, forge, unread = found
+        age = max(0, int((now - received).total_seconds()))
+        # `unread`: the repositories whose checks could not be read where they live, with why: never shown as having none.
+        by_company.append({"company": tenant.slug, "as_of": iso(received), "age_s": age, "stale": age > LIVE_STALE_SECONDS, "unread": list(unread)})
+        if age > LIVE_DROP_SECONDS or not (prs or other):
+            continue
+        wanted = {}
+        if prs:
+            with store.pool.connection() as conn, conn.transaction():
+                overview.as_tenant(conn, tenant.id)
+                wanted = {(r[0].lower(), r[1]): r for r in live_wanted_rows(conn, tenant.id, now)}
+        for pr in prs:
+            session = wanted.get((pr["repo"].lower(), pr["number"]))
+            runs.extend(_live_row(tenant.slug, pr["repo"], pr["number"], pr["head_sha"], run, session, forge) for run in pr["runs"])
+        runs.extend(_live_row(tenant.slug, run["repo"], None, run["head_sha"], run, None, forge) for run in other)
+    runs.sort(key=lambda r: r["updated_at"] or "", reverse=True)
+    runs.sort(key=lambda r: r["status"] not in LIVE_RUNNING)
+    answer = {"schema": 1, "generated_at": iso(now), "companies": overview.company_rows(tenants),
+              "state": "ok" if by_company else "unavailable", "by_company": by_company, "runs": runs}
+    if not by_company:
+        answer["reason"] = ("No company's live runs have reached the store yet: the account broker's checks watcher sends them for each "
+                            "company with an events App, every two minutes.")
+    return answer
+
+
 def cap_diff(record: dict) -> dict:
     """The record as one answer gives it: at most DIFF_FILE_LINES lines a
     file and DIFF_ANSWER_LINES in all; a file's hunks left out are counted in
@@ -11314,8 +17508,38 @@ def cap_diff(record: dict) -> dict:
     return {**record, "files": files, "truncated": truncated}
 
 
+def say_omitted(record: dict) -> dict:
+    """The answer with how much of the change it leaves out (`omitted`), whoever cut it (the tick before it sent the
+    diff, GitHub, or this answer's own caps): changed lines and files against the change's totals, and hunks."""
+    files = record.get("files") or []
+    shown = sum(1 for item in files for hunk in item.get("hunks") or [] for line in hunk["lines"] if line["t"] != " ")
+    totals = record["totals"]
+    return {**record, "omitted": {"files": max(0, totals["files"] - len(files)), "hunks": sum(int(item.get("hunks_omitted") or 0) for item in files),
+                                  "lines": max(0, totals["added"] + totals["removed"] - shown)}}
+
+
+# A job post's pictures (control#6185): the design pick's option set, by its path in the control repository.
+MAX_JOB_PICTURES = 6
+_PICTURE_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){1,7}")
+_PICTURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _job_picture(item) -> dict | None:
+    """One picture a job post carries, checked: {kind: picture, path, option?}, a plain repository path to an image
+    file (no `..`, no leading slash, nothing else in it); None for any other shape."""
+    if not isinstance(item, dict) or set(item) - {"kind", "path", "option"} or item.get("kind") != "picture":
+        return None
+    path, option = item.get("path"), item.get("option")
+    if (not isinstance(path, str) or len(path) > 300 or not _PICTURE_PATH_RE.fullmatch(path) or ".." in path.split("/")
+            or not path.lower().endswith(_PICTURE_SUFFIXES)):
+        return None
+    if option is not None and (not isinstance(option, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", option)):
+        return None
+    return {"kind": "picture", "path": path, **({"option": option} if option is not None else {})}
+
+
 def check_job_posts(data) -> list | None:
-    """The tick's job posts: [{key, schedule, text, page?, links?: [{href: /c/…, title}]}]."""
+    """The tick's job posts: [{key, schedule, text, page?, links?: [{href: /c/…, title}], attachments?: [picture]}]."""
     if not isinstance(data, dict) or set(data) - {"schema", "posts"} or data.get("schema") != 1:
         return None
     posts = data.get("posts")
@@ -11323,7 +17547,14 @@ def check_job_posts(data) -> list | None:
         return None
     out = []
     for post in posts:
-        if not isinstance(post, dict) or set(post) - {"key", "schedule", "text", "page", "links"}:
+        if not isinstance(post, dict) or set(post) - {"key", "schedule", "text", "page", "links", "attachments"}:
+            return None
+        # Absent means none; any other value that is not a list ({}, false, 0, "") refuses the batch.
+        pictures = post.get("attachments", [])
+        if not isinstance(pictures, list) or len(pictures) > MAX_JOB_PICTURES:
+            return None
+        pictures = [_job_picture(item) for item in pictures]
+        if any(item is None for item in pictures):
             return None
         key, schedule_id, text = post.get("key"), post.get("schedule"), _words(post.get("text"), MAX_POST_CHARS)
         links = post.get("links") or []
@@ -11332,7 +17563,7 @@ def check_job_posts(data) -> list | None:
                 or not all(isinstance(l, dict) and set(l) <= {"href", "title"} and isinstance(l.get("href"), str) and _APP_LINK_RE.fullmatch(l["href"])
                            and (l.get("title") is None or _words(l["title"], 80) is not None) for l in links)):
             return None
-        out.append({"key": key, "schedule": schedule_id, "text": text, "page": post.get("page") is True, "links": links})
+        out.append({"key": key, "schedule": schedule_id, "text": text, "page": post.get("page") is True, "links": links, "pictures": pictures})
     return out
 
 
@@ -11352,37 +17583,177 @@ def check_answer(data) -> dict | None:
     return {"key": key, "text": text, "did": did}
 
 
-# The public roster's callsigns (ghosts/public-index.json, copied into the
-# image beside this file as ghosts-index.json): how a ghost is named on every
-# screen ("DYNAMO", "Revolver Lynx"). Read once; never required.
-GHOST_INDEX_FILES = (os.path.join(_HERE, "ghosts-index.json"), os.path.join(os.path.dirname(_HERE), "ghosts", "public-index.json"))
+# The cast (agents ghosts/cast.json, copied into the image beside this file
+# as ghosts-cast.json): how a ghost is named on every screen ("Builder · Max");
+# an old roster id reads as the cast ghost of its old role. Read once.
+GHOST_INDEX_FILES = (os.path.join(_HERE, "ghosts-cast.json"), os.path.join(os.path.dirname(_HERE), "ghosts", "cast.json"))
 _CALLSIGNS: dict | None = None
+_CAST: dict | None = None
+
+
+def cast() -> dict:
+    """The cast (agents ghosts/cast.json, baked into the image): {ghosts: {id: entry}, kinds, legacy, by_role}."""
+    global _CAST
+    if _CAST is None:
+        _CAST = {"ghosts": {}, "kinds": {}, "legacy": {}, "by_role": {}, "version": "unknown"}
+        for path in GHOST_INDEX_FILES:
+            try:
+                with open(path, "rb") as handle:
+                    raw = handle.read(256 * 1024)
+                data = json.loads(raw)
+            except (OSError, ValueError):
+                continue
+            _CAST["version"] = hashlib.sha1(raw).hexdigest()
+            if not isinstance(data, dict):
+                continue
+            for entry in data.get("ghosts") or []:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("display"), str):
+                    _CAST["ghosts"][entry["id"]] = entry
+                    for role in entry.get("roles") or []:
+                        _CAST["by_role"][role] = entry["id"]
+            _CAST["kinds"] = {k: v for k, v in (data.get("kinds") or {}).items() if v in _CAST["ghosts"]}
+            _CAST["legacy"] = {k: v for k, v in (data.get("legacy") or {}).items() if v in _CAST["ghosts"]}
+            break
+    return _CAST
 
 
 def callsigns() -> dict:
+    """{id: "Builder · Max"} for every ghost of the cast, and every old roster id as its new ghost."""
     global _CALLSIGNS
     if _CALLSIGNS is None:
-        _CALLSIGNS = {}
-        for path in GHOST_INDEX_FILES:
+        found = cast()
+        _CALLSIGNS = {g: e["display"][:60] for g, e in found["ghosts"].items()}
+        for old, new in found["legacy"].items():
+            _CALLSIGNS.setdefault(old, _CALLSIGNS[new])
+    return _CALLSIGNS
+
+
+def cast_id(ghost_id: str | None) -> str | None:
+    """The cast's id for an id of the cast or of the old roster (`legacy`), else the id as it is."""
+    if not ghost_id:
+        return ghost_id
+    found = cast()
+    return ghost_id if ghost_id in found["ghosts"] else found["legacy"].get(ghost_id, ghost_id)
+
+
+# The old roster's callsigns, frozen (agents ghosts/legacy-callsigns.json, copied
+# into the image as ghosts-legacy-callsigns.json): {old callsign: old id}. The
+# stored history keeps them; every read renders them as the new ghost.
+LEGACY_CALLSIGN_FILES = (os.path.join(_HERE, "ghosts-legacy-callsigns.json"), os.path.join(os.path.dirname(_HERE), "ghosts", "legacy-callsigns.json"))
+_LEGACY_TEXT: tuple | None = None
+# Where a bare old callsign is clearly an author tag (what the engine wrote: "FANDROID on the shift.",
+# "Redline asks …", "question from SIBYL about …"); anywhere else a bare word ("Sage", "Lynx") is left alone.
+_TAG_AFTER = r"(?= on the shift| picked this up| asks | takes it| noticed it| \()"
+
+
+def _legacy_text_rules() -> tuple:
+    global _LEGACY_TEXT
+    if _LEGACY_TEXT is None:
+        found: dict = {}
+        for path in LEGACY_CALLSIGN_FILES:
             try:
                 with open(path, encoding="utf-8") as handle:
                     data = json.load(handle)
             except (OSError, ValueError):
                 continue
-            for entry in data.get("ghosts") or [] if isinstance(data, dict) else []:
-                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("callsign"), str):
-                    _CALLSIGNS[entry["id"]] = entry["callsign"][:60]
+            found = {c: old for c, old in ((data or {}).get("callsigns") or {}).items()
+                     if isinstance(c, str) and c and isinstance(old, str) and old in cast()["legacy"]}
             break
-    return _CALLSIGNS
+        if not found:
+            _LEGACY_TEXT = (None, {})
+        else:
+            # The longest first, so "Revolver Lynx" goes before "Lynx".
+            names = "|".join(re.escape(c) for c in sorted(found, key=len, reverse=True))
+            pattern = re.compile(rf"(?:(?<![\w.]@)(?<=@)|(?<![\w@])(?=(?:{names}){_TAG_AFTER})|(?<=\bfrom )(?=(?:{names}) about\b))(?:{names})(?![\w-]|\.\w)")
+            _LEGACY_TEXT = (pattern, {c: callsigns()[cast()["legacy"][old]] for c, old in found.items()})
+    return _LEGACY_TEXT
 
 
-def ghost_name(ghost_id: str | None) -> str:
-    """A ghost in words: its callsign from the public roster ("DYNAMO"), else
-    its roster id in words (`master_flint`: "Master Flint")."""
+def legacy_text(text):
+    """A post's text as read: an old roster callsign where it is clearly a
+    ghost's tag ("@FANDROID I narrowed …", "Redline asks …") reads as the new
+    ghost ("@Builder · Max I narrowed …"). The stored text stays as written."""
+    if not isinstance(text, str) or not text:
+        return text
+    pattern, names = _legacy_text_rules()
+    if pattern is None:
+        return text
+    return pattern.sub(lambda m: names.get(m.group(0), m.group(0)), text)
+
+
+# Payload fields that name a ghost by id, and fields of words, in the events a session's timeline reads.
+_GHOST_ID_FIELDS = ("ghost", "from", "to_ghost", "writer", "author_ghost")
+_TEXT_FIELDS = ("text", "note", "summary", "body", "question", "answer")
+
+
+def legacy_event(event: dict) -> dict:
+    """An event as read: an old roster id (actor, ghost.assigned `id`, a
+    payload's ghost fields) reads as its cast ghost, and old callsigns in its
+    words as the new names. The stored event stays as written."""
+    actor = event.get("actor")
+    if isinstance(actor, dict) and actor.get("kind") == "ghost" and isinstance(actor.get("id"), str):
+        event["actor"] = dict(actor, id=cast_id(actor["id"]))
+    payload = event.get("payload")
+    if isinstance(payload, dict):
+        payload = dict(payload)
+        if event.get("type") in ("schedule.registered", "schedule.changed"):
+            payload.pop("page_title", None)
+            if "last_run" in payload:
+                payload["last_run"] = overview.run_output(payload["last_run"])
+        if event.get("type") == "ghost.assigned" and isinstance(payload.get("id"), str):
+            payload["id"] = cast_id(payload["id"])
+        for key in _GHOST_ID_FIELDS:
+            if isinstance(payload.get(key), str):
+                payload[key] = cast_id(payload[key])
+        for key in _TEXT_FIELDS:
+            if isinstance(payload.get(key), str):
+                payload[key] = legacy_text(payload[key])
+        event["payload"] = payload
+    return event
+
+
+def kind_ghost(kind: str | None) -> str | None:
+    """The ghost a session of this kind wears when nothing more specific names one (cast.json `kinds`)."""
+    return cast()["kinds"].get(kind or "")
+
+
+# The kinds whose sessions the tick names a ghost for itself (a start line, a schedule's catalog): every other
+# kind the cast names (`kinds`: a call, the tracker, a release...) wears its ghost from the moment it opens.
+TICK_GHOST_KINDS = ("fleet_task", "schedule")
+
+
+def standing_ghost(kind: str | None) -> dict | None:
+    """The `ghost` a new session of this kind opens with (docs/ghosts.md, "Never a nameless ghost"), or None:
+    a line, an interactive session and a machine job are a place or a person's own work, and the fleet's
+    tasks and schedules are named by the tick."""
+    found = kind_ghost(kind) if kind not in TICK_GHOST_KINDS else None
+    if not found:
+        return None
+    return {"id": found, "roster": "public", "assigned_by": "role", "identity_version": cast()["version"]}
+
+
+def ghost_name(ghost_id: str | None, role: str | None = None, tenant=None) -> str:
+    """A ghost in words: "Builder · Max" from the cast (an old roster id
+    reads as its new ghost). Never "a ghost": an id the cast does not know,
+    or none, is a bug, logged, and reads as the role's job ("Reviewer") when
+    one is given, else as the id in words. With `tenant`, a lead that tenant's
+    business renamed reads by its own name ("Lead · Sam", waitwords.lead_callsign)."""
+    if tenant is not None and cast_id(ghost_id) == "vector":
+        own = waitwords.lead_callsign(getattr(tenant, "slug", None))
+        if own:
+            return own
     found = callsigns().get(ghost_id or "")
     if found:
         return found
-    return " ".join(w.capitalize() for w in (ghost_id or "a ghost").split("_"))
+    log_line(event="ghost_unnamed", ghost=str(ghost_id or "")[:60], role=str(role or "")[:40])
+    by_role = cast()["by_role"].get(role or "")
+    if by_role:
+        return cast()["ghosts"][by_role]["job"]
+    if role:
+        return role.replace("_", " ").replace(".", " ").capitalize()
+    if ghost_id:
+        return " ".join(w.capitalize() for w in ghost_id.split("_"))
+    return "Builder"
 
 
 def job_name(job: str | None) -> str:
@@ -11397,7 +17768,8 @@ def _scope_of(config: Config, method: str, parts: list) -> str:
         return config.answer_scope
     if len(parts) >= 3 and parts[0] == "t":
         rest = parts[2:]
-        if rest == ["own", "append"]:
+        if (rest in (["own", "append"], ["own", "transcript"])
+                or (method == "POST" and (rest in (["own", "handoff-keys"], ["own", "ghost-owner-keys"]) or rest[:2] == ["own", "history"]))):
             return config.send_scope
         # Making or changing a page: a member's ghosts:send, as a note is.
         if ((rest in (["pages"], ["page-groups"]) and method == "POST") or (len(rest) == 3 and rest[0] == "pages" and rest[2] in ("items", "undo"))
@@ -11414,18 +17786,25 @@ def _scope_of(config: Config, method: str, parts: list) -> str:
                 # A company's own emoji and packs (docs/sessions.md, "Custom emoji"): as a note is.
                 or (rest in (["emoji"], ["emoji-packs"]) and method == "POST") or (len(rest) == 3 and rest[0] == "emoji" and rest[2] == "remove")
                 # A link in the company's graph (docs/sessions.md, "Links"): as a note is.
-                or (rest in (["links"], ["links", "remove"]) and method == "POST")):
+                or (rest in (["links"], ["links", "remove"]) and method == "POST")
+                # A person's group or mark in Company Files (docs/sessions.md, "Company Files"): as a note is. A file's
+                # preview is a read, as `GET /v1/files` is.
+                or (rest[:1] == ["files"] and rest[1:2] != ["thumb"])):
             return config.send_scope
         # The owner's feedback and direction (and which names are the company's
         # own, and who may do what to a page): an interactive sign-in's
         # ghosts:answer, which a personal access token never carries.
         if ((rest == ["pages", "names"] and method == "POST") or (rest == ["people", "policy"] and method == "POST") or rest == ["notify", "company"]
-                or (rest == ["icon"] and method == "POST") or rest == ["mail", "undo"] or rest == ["desk", "requests"]
+                or (rest[:1] == ["yeses"] and method == "POST") or (rest == ["lead-questions"] and method == "PUT") or (rest == ["icon"] and method == "POST") or rest == ["mail", "undo"] or rest == ["mail", "send"] or rest[:2] == ["imports", "claude"] or rest == ["desk", "requests"] or rest[:1] == ["calendar"]
                 or (len(rest) == 3 and rest[0] == "lines" and rest[2] in ("lead", "audience"))
                 or (len(rest) == 3 and rest[0] == "pages" and rest[2] == "rights")
                 or (rest == ["page-shares", "policy"] and method == "POST") or (len(rest) == 3 and rest[0] == "page-shares" and rest[2] == "invite")) \
-                or (rest == ["direction"] or (rest == ["feedback"] and method == "POST") or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("decide", "orders"))
+                or (rest == ["direction"] or (rest == ["feedback"] and method == "POST")
+                or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("decide", "orders", *DIRECT_CONTROLS))
                 or (len(rest) == 3 and ((rest[0] == "intake" and rest[2] == "decide") or (rest[0] == "schedules" and rest[2] in ("run", "pause"))))
+                or (len(rest) == 3 and rest[0] == "cards" and rest[2] == "close") or rest in (["seat", "tracker"], ["vector", "switch"])
+                or (len(rest) == 3 and rest[0] == "tickets" and rest[2] == "order")
+                or (rest[:1] == ["builders"] and method == "POST")
                 or (len(rest) == 3 and rest[0] == "schedules" and rest[2] in schedact.ROUTES) or rest in (["schedules", "add"], ["schedules", "describe"])):
             return config.answer_scope
         if len(rest) == 2 and rest[0] == "learning":
@@ -11461,6 +17840,19 @@ class _Reads:
         role = who.get("role")
         if rest[:1] in (["pages"], ["page-groups"], ["page-shares"]):
             return self._page_reads(who, tenant, rest, query, remote, path)
+        if rest == ["search"]:
+            # The company's memory searched in one go (docs/sessions.md, "Searching transcripts"): what its pages say,
+            # and beside them what its runs' kept transcripts said. People only: a service reader never reads a transcript.
+            q = _query(query, {"q", "limit"})
+            limit = _number((q or {}).get("limit"), 1, 50, 20)
+            if who.get("kind") != "person":
+                self._audit(remote, path, "refused", "search_people_only", who=self._who(who), tenant=tenant.slug)
+                return NOT_FOUND
+            if q is None or limit is None or not 1 <= len((q.get("q") or "").strip()) <= 80:
+                return BAD_REQUEST
+            found = self.store.search_transcripts(tenant, q["q"], role, sub, limit)
+            self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug, rows=len(found["sessions"]))
+            return 200, {**pages.search(self.store, tenant, role, q["q"], limit), "transcripts": found}
         if rest == ["icon"]:
             # The company's icon, for screens to draw where the company shows (docs/sessions.md, "The company's icon"): members.
             if query:
@@ -11480,6 +17872,13 @@ class _Reads:
             if query:
                 return BAD_REQUEST
             return 200, self.store.people(tenant, sub, datetime.now(timezone.utc))
+        if rest == ["founder-items"]:
+            # What a call gave each founder to do (docs/sessions.md, "The founders' own items"), for the company's page: members.
+            if query:
+                return BAD_REQUEST
+            if role not in ("owner", "member"):
+                return NOT_FOUND
+            return 200, self.store.founder_items(tenant, sub, datetime.now(timezone.utc))
         if rest[:1] == ["lines"] and len(rest) == 3 and rest[2] == "shared":
             # What was shared in a line's channel, for its Files tab (docs/sessions.md, "A channel's shared items").
             q = _query(query, {"kind", "limit"})
@@ -11490,6 +17889,14 @@ class _Reads:
             answer = self.store.line_shared(tenant, role, target["ref"], q.get("kind") or None, limit)
             self._audit(remote, path, "served" if answer[0] == 200 else "refused", str(answer[0]), who=self._who(who), tenant=tenant.slug)
             return answer
+        if rest == ["vector"]:
+            # What VECTOR did here on its rounds (docs/sessions.md, "VECTOR's rounds"), for any member.
+            q = _query(query, {"before"})
+            before = _number((q or {}).get("before"), 1, 2 ** 53, None)
+            if q is None or (q.get("before") is not None and before is None):
+                return BAD_REQUEST
+            self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug)
+            return 200, rounds.view(self.store, tenant, role, before)
         if rest[:1] == ["lines"] and len(rest) == 3 and rest[2] == "status":
             # A line of work's Status (docs/sessions.md, "A line's Status"): a repository's line, `repo:<name>`.
             repo = linestatus.repo_of_key(urllib.parse.unquote(rest[1]))
@@ -11545,7 +17952,11 @@ class _Reads:
                 return BAD_REQUEST
             if who.get("kind") != "person" or role not in ("owner", "member"):
                 return NOT_FOUND
-            answer = self.store.links_of(tenant, node)
+            answer = self.store.links_of(tenant, node, role)
+            if answer is None:
+                # A Dossier this person may not open, or none: its links are not shown.
+                self._audit(remote, path, "not_found", "ok", who=self._who(who), tenant=tenant.slug)
+                return NOT_FOUND
             self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug, rows=len(answer["out"]) + len(answer["in"]))
             return 200, answer
         if rest == ["graph"]:
@@ -11559,12 +17970,17 @@ class _Reads:
                 return BAD_REQUEST
             if who.get("kind") != "person" or role not in ("owner", "member") or not hasattr(self, "_download"):
                 return NOT_FOUND
-            answer = self.store.render_file(tenant, rest[1])
+            answer = self.store.render_file(tenant, rest[1], role)
             self._audit(remote, path, "served" if answer[0] == 200 else "not_found", str(answer[0]), who=self._who(who), tenant=tenant.slug)
             return self._download(answer[1], headers.get("range")) if answer[0] == 200 else answer
         if rest == ["sessions"]:
-            q = _query(query, {"lane", "kind", "q", "updated_after", "limit", "cursor"})
+            q = _query(query, {"lane", "kind", "q", "updated_after", "limit", "cursor", "ids"})
             if q is None:
+                return BAD_REQUEST
+            # `ids`: only these sessions (comma-separated, at most LIST_IDS), so a screen re-reads the
+            # cards a change named, not the whole list (docs/sessions.md, "Reading less").
+            only = q["ids"].split(",") if "ids" in q else None
+            if only is not None and (len(only) > LIST_IDS or not all(ids.ID_RE.fullmatch(i) and i.startswith("ses_") for i in only)):
                 return BAD_REQUEST
             limit = _number(q.get("limit"), 1, 200, 50)
             updated_after = parse_time(q["updated_after"]) if q.get("updated_after") else None
@@ -11581,7 +17997,7 @@ class _Reads:
                         raise ValueError
                 except (ValueError, TypeError, binascii.Error):
                     return BAD_REQUEST
-            answer = self.store.sessions(tenant, q.get("lane"), q.get("kind"), q.get("q"), updated_after, limit, cursor, role)
+            answer = self.store.sessions(tenant, q.get("lane"), q.get("kind"), q.get("q"), updated_after, limit, cursor, role, only, sub)
             counts, cursors = self.store.people_extras(tenant, [r["session_id"] for r in answer["sessions"]], sub)
             # Each card's edges (docs/sessions.md, "Card edges"): what it waits on, blocks, is part of, came from.
             edges = self.store.card_edges(tenant, [r["session_id"] for r in answer["sessions"]])
@@ -11590,7 +18006,7 @@ class _Reads:
                 row["open_requests"] = counts.get(row["session_id"], 0)
                 row["seen_seq"] = cursors.get(row["session_id"], 0) if sub else None
             self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug, rows=len(answer["sessions"]))
-            return 200, answer
+            return _conditional(answer, headers)
         if len(rest) == 2 and rest[0] == "calls":
             # What came out of one founders' call (docs/sessions.md, "Where
             # work came from"): its tracker items and the work they became.
@@ -11632,7 +18048,7 @@ class _Reads:
                 return BAD_REQUEST
             answer = self.store.requests(tenant, state, q.get("session"), limit, cursor, sub, role)
             self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug, rows=len(answer["requests"]))
-            return 200, answer
+            return _conditional(answer, headers)
         if len(rest) == 2 and rest[0] == "requests":
             if query or not re.fullmatch(r"req_[0-9a-hjkmnp-tv-z]{26}|Q-[1-9][0-9]{0,15}", rest[1]):
                 return BAD_REQUEST
@@ -11646,6 +18062,13 @@ class _Reads:
             if q is None or not overview.ID_RE.fullmatch(rest[1]) or (q.get("tz") and viewer_tz is None):
                 return BAD_REQUEST
             found = schedboard.job_page(self.store.pool, tenant, role, rest[1], datetime.now(timezone.utc), viewer_tz, sub)
+            self._audit(remote, path, "served" if found else "not_found", "ok", who=self._who(who), tenant=tenant.slug)
+            return (200, found) if found else NOT_FOUND
+        if len(rest) == 4 and rest[0] == "schedules" and rest[2] == "runs":
+            # One run of a job by its GitHub run id, every attempt of it, at any age (docs/sessions.md, "One run by its GitHub run id").
+            if query or not overview.ID_RE.fullmatch(rest[1]) or not schedboard.GITHUB_RUN_RE.fullmatch(rest[3]):
+                return BAD_REQUEST
+            found = schedboard.job_run(self.store.pool, tenant, role, rest[1], int(rest[3]), datetime.now(timezone.utc))
             self._audit(remote, path, "served" if found else "not_found", "ok", who=self._who(who), tenant=tenant.slug)
             return (200, found) if found else NOT_FOUND
         if len(rest) >= 2 and rest[0] == "sessions":
@@ -11709,6 +18132,20 @@ class _Reads:
         return NOT_FOUND
 
     def _overview(self, route: str, query: str, tenants: list, sub: str | None, remote: str, path: str, who: str):
+        """One of the Command Center's screens; a heavy one asked again meanwhile is worked out once for all who ask
+        (Shared). The question is the screen, its query, who asks, and the companies with that reader's role in each."""
+        if route not in OVERVIEW_HEAVY:
+            answer = self._overview_answer(route, query, tenants, sub, who)
+        else:
+            key = (route, query, who, sub, tuple((t.slug, role) for t, role in tenants))
+            answer = self.store.screens.get(key, lambda: self._overview_answer(route, query, tenants, sub, who), OVERVIEW_WAIT_SECONDS)
+        if answer[0] == 200:
+            named = _query(query, OVERVIEW_QUERY[route]).get("companies")
+            self._audit(remote, path, "served", "ok", who=who,
+                        companies=sum(1 for t, _role in tenants if not named or t.slug in named.split(",")))
+        return answer
+
+    def _overview_answer(self, route: str, query: str, tenants: list, sub: str | None, who: str):
         """/v1/command, /schedules, /calendar, /crew, /tracker, /stats: each company the caller
         may read, one at a time under its own row-level security, side by
         side. `companies` narrows; a company that is not the caller's is
@@ -11737,7 +18174,6 @@ class _Reads:
                 if start is None or end is None or not start < end <= start + timedelta(days=schedboard.MAX_RUN_DAYS):
                     return BAD_REQUEST
                 answer = schedboard.runs(self.store.pool, tenants, start, end, now, viewer_tz, sub)
-            self._audit(remote, path, "served", "ok", who=who, companies=len(tenants))
             return 200, answer
         if route == "connections":
             answer = connection_feed.view(self.store.pool, tenants, now, overview.as_tenant, self.config.tenants.get)
@@ -11767,6 +18203,16 @@ class _Reads:
             answer = wakes.wakes(self.store.pool, tenants, now)
         elif route == "plans":
             answer = plans.plans(self.store.pool, tenants, now)
+        elif route == "checks":
+            # Live checks (docs/sessions.md, "Live checks"): the runs on the open pull requests of the companies' work.
+            answer = live_checks_answer(self.store, tenants, now)
+        elif route == "line":
+            # The merge line (docs/sessions.md, "The merge line"): read from the merge queue, kept a few seconds.
+            def wanted(tenant):
+                with self.store.pool.connection() as conn, conn.transaction():
+                    overview.as_tenant(conn, tenant.id)
+                    return live_wanted_rows(conn, tenant.id, now)
+            answer = mergeline.answer(self.config.merge_line, tenants, wanted, now)
         elif route == "progress":
             # Larger pieces of work (docs/sessions.md, "Progress"): owners and members only, kept a minute like the statistics.
             days = _number(q.get("days"), progress_mod.MIN_DAYS, progress_mod.MAX_DAYS, progress_mod.DEFAULT_DAYS)
@@ -11776,6 +18222,21 @@ class _Reads:
             answer = self.stats_cache.get(key)
             if answer is None:
                 answer = progress_mod.progress(self.store.pool, tenants, now, days)
+                self.stats_cache.put(key, answer)
+        elif route == "improving":
+            # How we're improving (docs/sessions.md, "How we're improving"): eight weeks, kept ten minutes.
+            key = ("improving", who, tuple((t.slug, role) for t, role in tenants), improving_mod.cache_slot(now))
+            answer = self.stats_cache.get(key, improving_mod.CACHE_SECONDS)
+            if answer is None:
+                answer = improving_mod.improving(self.store.pool, tenants, now, self.config.lab_weeks)
+                self.stats_cache.put(key, answer)
+        elif route == "evaluation":
+            # Evaluate the system (docs/sessions.md, "Evaluate the system"): a day and a week, kept ten minutes.
+            key = ("evaluation", who, tuple((t.slug, role) for t, role in tenants), improving_mod.cache_slot(now))
+            answer = self.stats_cache.get(key, evaluation_mod.CACHE_SECONDS)
+            if answer is None:
+                answer = evaluation_mod.evaluation(self.store.pool, tenants, now, self._requests_of(sub), STALE_AFTER_SECONDS,
+                                                   self.config.lab_weeks, self.config.merge_line)
                 self.stats_cache.put(key, answer)
         elif route == "stats":
             days = _number(q.get("days"), stats.MIN_DAYS, stats.MAX_DAYS, stats.DEFAULT_DAYS)
@@ -11787,7 +18248,7 @@ class _Reads:
             key = (who, tuple((t.slug, role) for t, role in tenants), days, bucket)
             answer = self.stats_cache.get(key)
             if answer is None:
-                answer = stats.stats(self.store.pool, tenants, sub, now, days, bucket, self._requests_of(sub))
+                answer = stats.stats(self.store.pool, tenants, sub, now, days, bucket, self._requests_of(sub), self.config.lab_pools)
                 self.stats_cache.put(key, answer)
         else:
             days, done_limit = _number(q.get("days"), 1, 31, 7), _number(q.get("done_limit"), 1, 100, 30)
@@ -11801,7 +18262,6 @@ class _Reads:
             answer = overview.command(self.store.pool, tenants, sub, now, days, done_limit, self._requests_of(sub), STALE_AFTER_SECONDS)
             if q.get("view") == "counts":
                 answer = overview.counts_only(answer)
-        self._audit(remote, path, "served", "ok", who=who, companies=len(tenants))
         return 200, answer
 
     def _page_reads(self, who: dict, tenant: Tenant, rest: list, query: str, remote: str, path: str):
@@ -11835,7 +18295,7 @@ class _Reads:
             self._audit(remote, path, "served", "ok", who=self._who(who), tenant=tenant.slug)
             return 200, pages.templates(self.store, tenant, role, q.get("line") or None, q.get("series") or None)
         if rest == ["pages", "search"]:
-            # What pages say, searched (docs/pages.md, "Searching what pages say"; the related change): the reader's own access.
+            # What pages say, searched (docs/pages.md, "Searching what pages say"): the reader's own access.
             q = _query(query, {"q", "limit"})
             limit = _number((q or {}).get("limit"), 1, 50, 20)
             if q is None or limit is None or not 1 <= len((q.get("q") or "").strip()) <= 80:
@@ -11883,6 +18343,16 @@ class _Reads:
                 return BAD_REQUEST
             return pages.diagram_drawing(self.store, tenant, role, rest[1], rest[3], q.get("look", pages.diagram.DEFAULT_LOOK), q.get("theme", "dark"),
                                          int(q["version"]) if q.get("version") else None, q.get("detail", "route"))
+        if len(rest) == 4 and rest[0] == "pages" and rest[2] == "pictures":
+            if role not in ("owner", "member") or not hasattr(self, "_download"):
+                return NOT_FOUND
+            q = _query(query, {"version"})
+            version = _number((q or {}).get("version"), 1, pages.MAX_VERSIONS, 0)
+            if q is None or version is None or not pages.PAGE_ID_RE.fullmatch(rest[1]) or not channelwork.ART_RE.fullmatch(rest[3]):
+                return BAD_REQUEST
+            answer = pages.picture_file(self.store, tenant, role, rest[1], rest[3], version or None)
+            self._audit(remote, path, "served" if answer[0] == 200 else "not_found", str(answer[0]), who=self._who(who), tenant=tenant.slug)
+            return self._download(answer[1], None, max_bytes=pages.MAX_PICTURE_BYTES) if answer[0] == 200 else answer
         if len(rest) < 2 or not pages.PAGE_ID_RE.fullmatch(rest[1]) or query or role == "viewer":
             return NOT_FOUND if role == "viewer" else BAD_REQUEST
         if len(rest) == 2:
@@ -11908,7 +18378,7 @@ class _Reads:
             # A copy as shown: drawn from what was kept, never read again.
             return pages.shown_one(self.store, tenant, role, rest[1], int(rest[3]))
         if rest[2:] == ["live"]:
-            answer = self._or_tombstone(pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, who.get("sub")), now),
+            answer = self._or_tombstone(pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, who.get("sub")), now, sub=who.get("sub")),
                                         tenant, role, rest[1])
             self._audit(remote, path, "served" if answer[0] == 200 else "not_found", "ok", who=self._who(who), tenant=tenant.slug)
             return answer
@@ -11942,7 +18412,7 @@ class _Reads:
         """The store's own page sources, read for one company with the
         overview's code (and the statistics' minute cache)."""
         return page_compute(self.store, self.stats_cache, tenant, None if role == "service" else role, sub,
-                            self._requests_of(sub) if role != "service" else (lambda _t, _r: []))
+                            self._requests_of(sub) if role != "service" else (lambda _t, _r: []), self.config.lab_pools)
 
     def _requests_of(self, sub: str | None):
         """The open requests a person may answer, per company (none for a
@@ -12042,7 +18512,7 @@ class _Reads:
             after = _number(headers["last-event-id"], 0, 2 ** 62, 0)
         if q is None or after is None or limit is None:
             return BAD_REQUEST
-        first = self.store.transcript(tenant, session_id, after, 1 if follow else limit, body)
+        first = self.store.transcript(tenant, session_id, after, 1 if follow else limit, body, who.get("sub"))
         if first is None:
             self._audit(remote, path, "not_found", "ok", who=self._who(who), tenant=tenant.slug)
             return NOT_FOUND
@@ -12065,7 +18535,7 @@ class _Reads:
                     return
                 flag.clear()
                 try:
-                    page = self.store.transcript(tenant, session_id, last, 200, body)
+                    page = self.store.transcript(tenant, session_id, last, 200, body, who.get("sub"))
                 except Busy:
                     page = {"lines": [], "state": said}
                 if page is None:
@@ -12110,7 +18580,17 @@ class _Reads:
                 self.notifier.unsubscribe(tenant.id, Notifier.ANY, flag, "ses_notices")
 
     def _audit(self, remote: str, path: str, decision: str, reason: str, **more) -> None:
-        """One line per request: never a token, never an event."""
+        """One line per request: never a token, never an event. VECTOR's account's lines say `by: vector`,
+        and `asked_by` when a person's request started the act (docs/sessions.md, "VECTOR's seat")."""
+        config = getattr(self, "config", None)
+        if (via := _VIA.get()) is not None:
+            more.setdefault("via", via)
+        if (ghost := _BY_GHOST.get()) is not None:
+            more.setdefault("by_ghost", ghost["session"])
+        if more.get("sub") and config is not None and any(more["sub"] in t.coordinators for t in config.tenants.values()):
+            more.setdefault("by", BY_SEAT)
+            if (asked := _ASKED.get()) is not None:
+                more.setdefault("asked_by", asked["sub"])
         route = re.sub(r"(ses|req)_[0-9a-hjkmnp-tv-z]{26}", "{id}", path)[:200]
         self.log(event="read", route=route, decision=decision, reason=reason, remote=remote, port=self.port_name, **more)
 
@@ -12136,6 +18616,8 @@ class ReaderPort(_Reads):
     port_name: str = "people"
     # Slice 2b: personal access tokens, through the account system.
     introspector: Introspector | None = None
+    # A person's delegation: each DPoP proof is used once (docs/sessions.md, "A person's VECTOR (delegation)").
+    dpop_replay: DpopReplay = field(default_factory=DpopReplay)
     # /v1/stats: each answer kept a minute per person and company set.
     stats_cache: stats.Cache = field(default_factory=stats.Cache)
 
@@ -12145,22 +18627,45 @@ class ReaderPort(_Reads):
         path = target.partition("?")[0]
         if path.endswith("/own/append"):
             return 65536
+        if path.endswith("/own/history"):
+            return history.MAX_PART_BYTES
+        if path.endswith("/own/transcript"):
+            return MAX_TRANSCRIPT_BODY_BYTES
+        if path.endswith("/imports/claude"):
+            return claudeimports.MAX_ITEM_BYTES
+        if path.endswith("/imports/claude/check"):
+            return 1024 * 1024
         if path.endswith("/pages"):
             return pages.MAX_DECLARATION_BYTES + 16384
         if path.endswith("/messages") or path.endswith("/editions") or path.endswith("/direction"):
             return 16384
+        if path.endswith("/steer"):
+            return 32768  # 2,000 characters may each take twelve bytes of JSON.
         # A company's own emoji: one image, or a pack's images, sent as base64 (docs/sessions.md, "Custom emoji").
         if path.endswith("/emoji"):
             return (emoji_mod.MAX_BYTES * 4) // 3 + 4096
         if path.endswith("/emoji-packs"):
             return emoji_mod.MAX_PACK_IMAGES * ((emoji_mod.MAX_BYTES * 4) // 3 + 512) + 8192
+        if path.endswith("/calendar/requests"):
+            return meetingrequests.MAX_ASK_BYTES
+        if re.search(r"/requests/[^/]+/answer$", path):
+            return 8192          # a note of MAX_ANSWER_NOTE characters, escaped
         return 4096
 
     def handle(self, method: str, target: str, headers: dict, remote: str = "", body: bytes = b""):
+        answer = self._handle(method, target, headers, remote, body)
+        # What a person just did is on their next screen. A refused request changed nothing: nobody without a sign-in
+        # empties what is kept.
+        if method != "GET" and not (isinstance(answer, tuple) and answer[0] >= 400):
+            self.store.screens.changed()
+        return answer
+
+    def _handle(self, method: str, target: str, headers: dict, remote: str = "", body: bytes = b""):
         path, _, query = target.partition("?")
         parts = path.split("/")
         if parts[:2] != ["", "v1"] or len(parts) < 3 or parts[2] not in ("me", "t", "keys", "command", "schedules", "calendar", "crew", "tracker",
-                                                                            "stats", "connections", "schedule-templates", "wakes", "plans", "documents", "progress"):
+                                                                            "stats", "connections", "schedule-templates", "wakes", "plans", "documents", "files", "progress", "checks",
+                                                                            "line", "improving", "evaluation"):
             return NOT_FOUND
         wanted = _route_method(parts[2:])
         if wanted is None:
@@ -12174,10 +18679,13 @@ class ReaderPort(_Reads):
                 return 200, {"schema": SCHEMA, "resolution": self.store.signer.public_keys()}
             except NoKey:
                 return UNAVAILABLE
+        _VIA.set(None)   # this request's own: never one left from an earlier request on this thread
+        _BY_GHOST.set(None)
         authorization = headers.get("authorization") or ""
         match = _BEARER_JWT_RE.fullmatch(authorization)
-        pat = _BEARER_PAT_RE.fullmatch(authorization) if match is None else None
-        if match is None and pat is None:
+        dpop = _DPOP_JWT_RE.fullmatch(authorization) if match is None else None
+        pat = _BEARER_PAT_RE.fullmatch(authorization) if match is None and dpop is None else None
+        if match is None and pat is None and dpop is None:
             self._audit(remote, path, "refused", "no_bearer_token")
             return UNAUTHORIZED
         try:
@@ -12186,12 +18694,16 @@ class ReaderPort(_Reads):
                     raise Refused("pats_off")
                 claims = self.introspector.check(pat.group(1))
             else:
-                claims = verify_reader(match.group(1), self.jwks, self.config, self.clock())
+                token = (match or dpop).group(1)
+                claims = verify_reader(token, self.jwks, self.config, self.clock())
+                self._bound(token, claims, dpop is not None, method, path, headers)
         except Refused as refused:
             self._audit(remote, path, "refused", refused.reason)
-            return UNAUTHORIZED
-        except Unavailable:
-            self._audit(remote, path, "unavailable", "signing_keys_unavailable")
+            if refused.reason in ("delegation_revoked", "delegation_off"):
+                return DELEGATION_ENDED
+            return UNAUTHORIZED_DPOP if dpop is not None or refused.reason.startswith("dpop_") else UNAUTHORIZED
+        except Unavailable as down:
+            self._audit(remote, path, "unavailable", str(down) or "signing_keys_unavailable")
             return UNAVAILABLE
         sub = claims["sub"]
         try:
@@ -12199,6 +18711,32 @@ class ReaderPort(_Reads):
         except Busy:
             self._audit(remote, path, "unavailable", "database", sub=sub)
             return UNAVAILABLE
+
+    def _bound(self, token: str, claims: dict, dpop: bool, method: str, path: str, headers: dict) -> None:
+        """A token bound to a key (`cnf.jkt`) is good only with a DPoP proof of
+        that key for this very request; a person's delegation (a DELEGATES
+        client's token) must be bound, and is checked live at the account
+        system on every call. Then the token is the person, nothing added and
+        nothing narrowed: the request records that it came through their
+        VECTOR (`_VIA`). Refused / Unavailable otherwise (docs/sessions.md,
+        "A person's VECTOR (delegation)")."""
+        jkt = cnf_jkt(claims)
+        client = claims.get("client_id")
+        delegate = isinstance(client, str) and client in DELEGATES
+        if jkt is None:
+            if delegate:
+                raise Refused("delegation_unbound")
+            if dpop:
+                raise Refused("dpop_unbound_token")
+            return
+        if not dpop:
+            raise Refused("dpop_required")
+        verify_dpop(headers.get("dpop") or "", token, method, path, headers.get("host"), jkt, self.config, self.clock(), self.dpop_replay)
+        if delegate:
+            if self.introspector is None:
+                raise Refused("delegation_off")
+            self.introspector.delegated(token, claims, jkt)
+            _VIA.set(client)
 
     def _body(self, body: bytes) -> dict | None:
         try:
@@ -12345,6 +18883,262 @@ class ReaderPort(_Reads):
 
         return Stream(chunks(), close)
 
+    def _seat_read(self, tenant: Tenant, sub: str, role: str, body: bytes, remote: str, path: str):
+        """POST /v1/t/{t}/seat/read (seatqueue.py; docs/sessions.md, "The seat's reads"): one read of the
+        company's calls, documents or one ticket's description for VECTOR's seat, answered by the
+        company's broker from its Google or tracker connection, read only. Recorded `by: vector` with the op and the outcome, never a word."""
+        # VECTOR's account, a member of this company: the seat in some company (`seat: vector`),
+        # a plain member here too (NORTHWIND's row: its seat's extra powers stay its own config; reading is a member's).
+        seat_account = role == "member" and any(coordinator_seat(t, sub, "member") for t in self.config.tenants.values())
+        if not seat_account:
+            self._audit(remote, path, "refused", "not_the_seat", sub=sub, tenant=tenant.slug)
+            return 403, error("forbidden", "VECTOR's seat's reads; a person reads the company's Google directly")
+        asked = seatqueue.check_read(self._body(body))
+        if asked is None:
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, by=BY_SEAT)
+            return BAD_REQUEST
+        op, args = asked
+        reads, ticket = self.store.seat_reads, None
+        if op == "ticket":
+            # Which item, from the store's own list (never an owners-only one): the broker reads its description live.
+            refusal, ticket = self.store.seat_ticket(tenant, args["ref"])
+            if refusal is not None:
+                self._audit(remote, path, "refused", str(refusal[0]), sub=sub, tenant=tenant.slug, by=BY_SEAT, op=op)
+                return refusal
+        if not reads.reading(tenant.id):
+            self._audit(remote, path, "refused", "no_reader", sub=sub, tenant=tenant.slug, by=BY_SEAT, op=op)
+            return 503, error("no_reader", "the company's broker is not reading for the seat now: no Google or tracker connection, or not this version")
+        read_id = reads.ask(tenant.id, op, args if ticket is None else {k: ticket[k] for k in ("tracker", "project", "item", "ref")})
+        if read_id is None:
+            self._audit(remote, path, "refused", "too_many", sub=sub, tenant=tenant.slug, by=BY_SEAT, op=op)
+            return 429, error("too_many", f"{seatqueue.MAX_OPEN} reads already wait for this company: ask again when they are answered")
+        result = reads.wait(read_id)
+        if result is None:
+            self._audit(remote, path, "failed", "no_answer", sub=sub, tenant=tenant.slug, by=BY_SEAT, op=op)
+            return 504, error("no_answer", "the company's broker did not answer in time")
+        if ticket is not None and result["status"] == "ok":
+            result = _ticket_answer(ticket, result["data"], args.get("offset", 1))
+        self._audit(remote, path, "served" if result["status"] == "ok" else result["status"], result.get("why", "ok")[:60], sub=sub,
+                    tenant=tenant.slug, by=BY_SEAT, op=op)
+        if result["status"] == "refused":
+            return 422, error("refused", result["why"])
+        if result["status"] == "failed":
+            return 502, error("lab" if op in seatqueue.LAB_OPS else "google" if ticket is None else "tracker", result["why"])
+        return 200, {"schema": SCHEMA, "op": op, "by": BY_SEAT, "data": result["data"]}
+
+    def _seat_tracker(self, tenant: Tenant, sub: str, role: str, body: bytes, remote: str, path: str):
+        """POST /v1/t/{t}/seat/tracker (seattracker.py; docs/sessions.md, "The seat's tracker writes"):
+        VECTOR's seat labels an item, links a GitHub issue to it, or files a new one, through the
+        company's broker and its Plane or Linear client, keyed by the seat's key. The seat of this
+        company only; never an owners-only item or one a founder question is open on. Recorded
+        `by: vector` with the op, the ref and the outcome, never a label, an address or a word."""
+        if not coordinator_seat(tenant, sub, role):
+            self._audit(remote, path, "refused", "not_the_seat", sub=sub, tenant=tenant.slug)
+            return 403, error("forbidden", "VECTOR's seat's tracker writes; a person edits the tracker directly")
+        by = vector_by()
+        asked = seattracker.check_write(self._body(body))
+        if asked is None:
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **by)
+            return BAD_REQUEST
+        op, ref = asked["op"], asked.get("ref")
+        named = {"op": op, **({"ref": ref} if ref else {})}
+        reserved = [name for name in seattracker.labels_of(asked) if seattracker.reserved_label(name)]
+        if reserved:
+            self._audit(remote, path, "refused", "reserved_label", sub=sub, tenant=tenant.slug, **by, **named)
+            return 403, error("forbidden", f"`{reserved[0]}` starts or holds work: the tick's and the founders' label, never the seat's")
+        try:
+            for name in ("reason", "title"):
+                if asked.get(name):
+                    asked[name] = _clean_line(asked[name], seattracker.MAX_REASON if name == "reason" else seattracker.MAX_TITLE, name)
+            if asked.get("text"):
+                asked["text"] = redact(asked["text"])
+        except Invalid:
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **by, **named)
+            return BAD_REQUEST
+        refusal, target = self.store.seat_tracker_target(tenant, asked)
+        if refusal is not None:
+            self._audit(remote, path, "refused", str(refusal[0]), sub=sub, tenant=tenant.slug, **by, **named)
+            return refusal
+        accept, gaps = asked.pop("accept", False), []
+        if op == "file":
+            gaps = seattracker.filing_gaps(asked, self.store.ticket_repos(tenant))
+            if accept and target["tracker"] != "plane":
+                gaps.append("Only a ticket in Plane can be accepted when it is filed; this company's are in another tracker.")
+            if accept and gaps:
+                self._audit(remote, path, "refused", "not_ready", sub=sub, tenant=tenant.slug, **by, **named)
+                return 422, {**error("not_ready", "nothing was filed: " + " ".join(gaps)), "missing": gaps}
+        writes = self.store.seat_writes
+        if not writes.reading(tenant.id):
+            self._audit(remote, path, "refused", "no_writer", sub=sub, tenant=tenant.slug, **by, **named)
+            return 503, error("no_writer", "the company's broker is not taking the seat's tracker writes now: no tracker, or not this version")
+        args = {**{k: v for k, v in asked.items() if k != "op"}, **target}
+        write_id = writes.ask(tenant.id, op, args)
+        if write_id is None:
+            self._audit(remote, path, "refused", "too_many", sub=sub, tenant=tenant.slug, **by, **named)
+            return 429, error("too_many", f"{seatqueue.MAX_OPEN} writes already wait for this company: send again when they are done")
+        result = writes.wait(write_id)
+        if result is None:
+            self._audit(remote, path, "failed", "no_answer", sub=sub, tenant=tenant.slug, **by, **named)
+            return 504, error("no_answer", "the company's broker did not answer in time: the same key again is the same write")
+        self._audit(remote, path, "done" if result["status"] == "ok" else result["status"], result.get("why", "ok")[:60], sub=sub,
+                    tenant=tenant.slug, tracker=target["tracker"], **by, **named)
+        if result["status"] == "refused":
+            return 422, error("refused", result["why"])
+        if result["status"] == "failed":
+            return 502, error("tracker", result["why"])
+        said = {"missing": gaps} if op == "file" else {}
+        new = result["data"].get("ref") if accept else None
+        if accept:
+            status, answer = (self.store.accept_filed(tenant, sub, asked["key"], new, target)
+                              if isinstance(new, str) and seattracker.REF_RE.fullmatch(new) else (409, error("no_ref", "the tracker gave no number for it")))
+            said["accepted"] = status == 202
+            if status != 202:
+                said["not_accepted"] = answer["error"]["message"]
+            self._audit(remote, path, "accepted" if status == 202 else "not_accepted", "filed", sub=sub, tenant=tenant.slug, **by, op=op,
+                        **({"ref": new} if isinstance(new, str) else {}))
+        return 200, {"schema": SCHEMA, "op": op, "by": BY_SEAT, "tracker": target["tracker"], "project": target["project"],
+                     **({"ref": ref} if ref else {}), "data": result["data"], **said}
+
+    def _ledger_revoke(self, tenant: Tenant, sub: str, role: str, body: bytes, remote: str, path: str):
+        """POST /v1/t/{t}/ledger/revoke (docs/sessions.md, "Taking a line back"): a founder, or VECTOR's seat, takes one ledger
+        line back, by its key, with a reason: {"schema": 1, "ledger", "key", "why", "repository"?}. Nobody brings it back: only a new line."""
+        seat = coordinator_seat(tenant, sub, role)
+        ask = check_ledger_revoke(self._body(body), relayed=False)
+        if ask is None:
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug)
+            return BAD_REQUEST
+        named = {"ledger": ask["ledger"], "key": ask["key"], **({"repository": ask["repository"]} if "repository" in ask else {}), **(vector_by() if seat else {})}
+        if role != "owner" and not seat:
+            self._audit(remote, path, "refused", "not_an_owner", sub=sub, tenant=tenant.slug, **named)
+            return 403, error("forbidden", "an owner takes a line back")
+        answer = self.store.revoke_ledger_line(tenant, {**ask, "by": "vector" if seat else "founder", "who": sub[:255]})
+        done = answer["result"] in ("revoked", "same")
+        self._audit(remote, path, "done" if done else "refused", answer["result"], sub=sub, tenant=tenant.slug, **named)
+        if done:
+            return 200, answer
+        words = {"no_such_line": (404, "there is no such line here"), "too_many": (429, f"{LEDGER_REVOKES_PER_DAY} lines were taken back in a day already"),
+                 "on_github": (409, "this ledger is still kept on GitHub: edit its comment there"),
+                 "a_founders": (403, "a founder wrote that line: only a founder takes it back"),
+                 "reserved": (403, "that line is about something only the founders decide: only a founder takes it back")}
+        status, said = words[answer["result"]]
+        return status, error(answer["result"], said)
+
+    def _ticket_order(self, tenant: Tenant, sub: str, role: str, ref: str, body: bytes, remote: str, path: str):
+        """POST /v1/t/{t}/tickets/{ref}/order (docs/sessions.md, "This first, not now"): an owner says when a ticket goes,
+        in one action. The company's broker makes it at once, keyed by the surface's key, and the next tick
+        orders by it. Recorded with the ref and the word, never the reason."""
+        asked = seattracker.check_order(self._body(body))
+        if asked is None or not seattracker.REF_RE.fullmatch(ref):
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug)
+            return BAD_REQUEST
+        named = {"op": "order", "ref": ref, "order": asked["order"]}
+        if role != "owner":
+            self._audit(remote, path, "refused", "not_an_owner", sub=sub, tenant=tenant.slug, **named)
+            return 403, error("forbidden", "an owner says what goes first")
+        try:
+            asked["reason"] = _clean_line(redact(asked["reason"]), seattracker.MAX_REASON, "reason") if asked["reason"] else ""
+        except Invalid:
+            self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **named)
+            return BAD_REQUEST
+        decision, why, answer = self.store.order_ticket(tenant, sub, ref, asked)
+        self._audit(remote, path, decision, why, sub=sub, tenant=tenant.slug, **named)
+        return answer
+
+    def _builders(self, method: str, tenant: Tenant, sub: str, role: str | None, rest: list, query: str, body: bytes, remote: str, path: str,
+                  ghost: str | None = None):
+        """VECTOR's builders (builders.py; docs/sessions.md, "VECTOR's builders"). Asks: VECTOR's seat or an owner.
+        The list: owners and members. The host's routes (take the asks, answer one, a builder's state): VECTOR's seat.
+        `ghost`: the `Ghost-Owner` header, the owner's own ghost's signature on this ask (ghostowner.py)."""
+        seat = coordinator_seat(tenant, sub, role)
+        by = vector_by() if seat else {}
+        if rest == ["builders"] and method == "GET":
+            if role == "viewer":
+                return VIEWER
+            q = _query(query, {"open", "card", "limit"})
+            limit = _number((q or {}).get("limit"), 1, 200, 50)
+            if q is None or limit is None or q.get("open", "true") not in ("true", "false", "all") or (
+                    q.get("card") is not None and not builders_mod.CARD_RE.fullmatch(q["card"])):
+                return BAD_REQUEST
+            open_only = {"true": True, "false": False, "all": None}[q.get("open", "true")]
+            answer = self.store.builders(tenant, open_only, q.get("card"), limit)
+            self._audit(remote, path, "served", "ok", sub=sub, tenant=tenant.slug, **by)
+            return 200, answer
+        if not tenant.builders_owner:
+            self._audit(remote, path, "refused", "not_enabled", sub=sub, tenant=tenant.slug, **by)
+            return builders_mod.NOT_ENABLED
+        if rest == ["builders"]:
+            if role != "owner" and not seat:
+                self._audit(remote, path, "refused", "not_vector", sub=sub, tenant=tenant.slug)
+                return 403, {**error("forbidden", "asking for a builder is VECTOR's or an owner's"),
+                             "say": "Only VECTOR or an owner asks for a builder: tell VECTOR what you need."}
+            asked = builders_mod.check_ask(self._body(body))
+            if asked is None or query:
+                self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **by)
+                return BAD_REQUEST
+            if asked.get("text"):
+                asked["text"] = redact(asked["text"])
+            # Who asked: the owner, or the person VECTOR's seat names (`Session-Asked-By`); never the seat's own account.
+            asker = (_ASKED.get() or {}).get("sub") if seat else sub
+            by_word = "vector" if seat else "owner"
+            if ghost is not None:
+                # The owner's own ghost (docs/sessions.md, "From the owner's ghost"): its signature names the owner,
+                # and the store checks it against the keys his `ghost login` registered.
+                if not seat:
+                    self._audit(remote, path, "refused", "ghost_owner_not_seat", sub=sub, tenant=tenant.slug)
+                    return ghostowner.NOT_SEAT
+                proof = ghostowner.parse(ghost)
+                if proof is None:
+                    self._audit(remote, path, "refused", "ghost_owner_bad", sub=sub, tenant=tenant.slug, **by)
+                    return ghostowner.BAD_PROOF
+                named = (_ASKED.get() or {}).get("sub")
+                if named is not None and named != proof["payload"]["sub"]:
+                    # The seat says one person asked and ghost's signature another: neither is taken.
+                    self._audit(remote, path, "refused", "ghost_owner_conflict", sub=sub, tenant=tenant.slug, **by)
+                    return ghostowner.CONFLICT
+                asked["ghost"] = proof         # its evidence is kept once the store has checked it (builder_ask)
+                asker, by_word = proof["payload"]["sub"], ghostowner.VIA
+            if _VIA.get() is not None:
+                # The owner's VECTOR, by delegation: only with a message the bridge vouched for (`_vouch_refusal`).
+                asked["vouch"] = _VOUCH.get()
+            answer = self.store.builder_ask(tenant, asker, role, by_word, asked)
+            if answer[0] == 202 and asked.get("vouch"):
+                answer = (202, {**answer[1], "via": builders_mod.VOUCH_VIA})
+            if answer[0] == 202 and asked.get("ghost"):
+                answer = (202, {**answer[1], "via": ghostowner.VIA})
+            self._audit(remote, path, answer[1].get("status", "refused") if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=tenant.slug,
+                        op=asked["op"], **by)
+            return answer
+        if not seat:
+            self._audit(remote, path, "refused", "not_the_seat", sub=sub, tenant=tenant.slug)
+            return 403, error("forbidden", "the builder host's routes are VECTOR's seat's")
+        if rest == ["builders", "asks"]:
+            q = _query(query, {"wait"})
+            wait = _number((q or {}).get("wait"), 0, builders_mod.MAX_WAIT, 0)
+            if q is None or wait is None or body:
+                return BAD_REQUEST
+            answer = self.store.builder_asks_take(tenant, f"seat:{str(sub)[:58]}", wait)
+            if answer[0] != 200 or answer[1]["asks"]:
+                self._audit(remote, path, "taken" if answer[0] == 200 else "refused", str(len(answer[1]["asks"])) if answer[0] == 200 else "not_enabled",
+                            sub=sub, tenant=tenant.slug, **by)
+            return answer
+        if len(rest) == 4 and rest[3] == "result":
+            result = builders_mod.check_result(self._body(body))
+            if result is None or query or not builders_mod.ASK_ID_RE.fullmatch(rest[2]):
+                self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **by)
+                return BAD_REQUEST
+            answer = self.store.builder_result(tenant, rest[2], result)
+            self._audit(remote, path, result["state"] if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=tenant.slug, **by)
+            return answer
+        if len(rest) == 3 and rest[2] == "state":
+            fields = builders_mod.check_state(self._body(body))
+            if fields is None or query or not builders_mod.BUILDER_ID_RE.fullmatch(rest[1]):
+                self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=tenant.slug, **by)
+                return BAD_REQUEST
+            answer = self.store.builder_state(tenant, rest[1], fields)
+            self._audit(remote, path, fields["state"] if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=tenant.slug, **by)
+            return answer
+        return NOT_FOUND
+
     def _live_person(self, query: str, headers: dict, sub: str, claims: dict, remote: str, path: str):
         """GET /v1/me/stream: the changes of every company the person
         belongs to (or those `companies` names), one stream, one cursor."""
@@ -12376,7 +19170,49 @@ class ReaderPort(_Reads):
             return self.store.member_role(tenant, sub) == "owner"
         return self._live(sources, kinds, None, float(claims["exp"]), False, self.streams.release, role_of, owner_of=owner_of, resumed=vector is not None)
 
+    def _in_person(self, sub: str, claims: dict) -> bool:
+        """Whether this is the person, signed in themselves: not a personal access token (a script's), not their
+        VECTOR by delegation, not VECTOR's seat."""
+        return claims.get("token_type") != "pat" and _VIA.get() is None and not self._is_vector(sub)
+
+    def _is_vector(self, sub: str | None) -> bool:
+        """VECTOR's account: the one a member row names as the seat in any company (`seat: vector`).
+        Where a company made it a plain member, it is still VECTOR there: reserved acts stay refused."""
+        return bool(sub) and any(sub in t.coordinators for t in self.config.tenants.values())
+
+    def _vouch_refusal(self, tenant: Tenant, method: str, rest: list, headers: dict) -> tuple | None:
+        """A delegated builder request: None when it may go on as the owner's own ask (an ask, `Vector-Evidence` well
+        formed, the company's `builders.delegation` not `never`), the message noted in `_VOUCH` for the store to check
+        against the bridge's vouch; else its refusal, saying what is missing. The host's routes are never a delegation's."""
+        if method != "POST" or rest != ["builders"]:
+            return needs_person("builders")
+        if tenant.builders_delegation == "never":
+            return builders_mod.DELEGATION_OFF
+        evidence = builders_mod.evidence_header(headers.get("vector-evidence"))
+        if evidence is None:
+            return builders_mod.NO_EVIDENCE
+        _VOUCH.set(evidence)
+        return None
+
+    def _asked_by(self, tenant: Tenant, sub: str, headers: dict) -> tuple[bool, dict | None]:
+        """`Session-Asked-By: <account id>` on VECTOR's request: the person whose request started this act
+        (a thread turn, a ticket's origin). Only VECTOR's account sends it; it names an owner or a member of
+        this company who is a person (not VECTOR's seat). It grants nothing: VECTOR acts with its own role,
+        and the record says who asked. (ok, {"sub", "name"} or None)."""
+        said = headers.get("session-asked-by")
+        if said is None:
+            return True, None
+        if (not self._is_vector(sub) or not _SUB_RE.fullmatch(said) or said == sub or said in tenant.coordinators
+                or dict(tenant.members).get(said) not in ("owner", "member")):
+            return False, None
+        return True, {"sub": said, "name": self.store.person_name(tenant, said)}
+
     def _route(self, method: str, parts: list, query: str, headers: dict, sub: str, claims: dict, remote: str, path: str, body: bytes):
+        _ASKED.set(None)   # this request's own: never one left from an earlier request on this thread
+        _VOUCH.set(None)
+        if _VIA.get() is not None and method == "POST" and len(parts) == 3 and parts[0] == "t" and parts[2] == "direction":
+            # A message a person's VECTOR carries may name the one it comes from (docs/sessions.md, "The owner's own words, carried").
+            _VOUCH.set(builders_mod.evidence_header(headers.get("vector-evidence")))
         if _scope_of(self.config, method, parts) not in scopes_of(claims):
             self._audit(remote, path, "refused", "scope_missing", sub=sub)
             return SCOPE_MISSING
@@ -12409,6 +19245,22 @@ class ReaderPort(_Reads):
             answer = documents_mod.view(self.store.pool, tenants, wanted, datetime.now(timezone.utc), as_tenant)
             self._audit(remote, path, "served", "ok", sub=sub, companies=len(tenants), documents=answer["shown"])
             return 200, answer
+        if parts == ["files"]:
+            # Company Files (docs/sessions.md, "Company Files"): a person's, across their companies, as /v1/documents.
+            q = _query(query, {"companies", "q", "group", "place", "view", "limit", "folder"})
+            wanted = companyfiles.check_query(q)
+            if wanted is None:
+                return BAD_REQUEST
+            mine = {t["slug"]: t["role"] for t in self.store.tenants_of(sub)}
+            tenants = [(tenant, mine[slug]) for slug, tenant in self.config.tenants.items() if slug in mine]
+            if q.get("companies"):
+                named = q["companies"].split(",")
+                if len(named) > 20 or not all(_NAME_RE.fullmatch(w) for w in named):
+                    return BAD_REQUEST
+                tenants = [(t, role) for t, role in tenants if t.slug in named]
+            answer = companyfiles.view(self.store.pool, tenants, wanted, datetime.now(timezone.utc), as_tenant)
+            self._audit(remote, path, "served", "ok", sub=sub, companies=len(tenants), files=answer["shown"])
+            return 200, answer
         if parts == ["me", "page-items"]:
             # A person's page items across their companies (docs/pages.md, "Assignment and hand-overs").
             if query:
@@ -12429,6 +19281,21 @@ class ReaderPort(_Reads):
             if until is None:
                 return VIEWER
             return 200, {"schema": SCHEMA, "active_until": iso(until.replace(microsecond=0))}
+        if parts == ["me", "gateway"]:
+            # The model gateway for this person's own computer (owndevices.py): its address and its key, only to an
+            # account the configuration names, signed in themselves. Everyone else gets the same 404.
+            own = self.config.own_gateway
+            if query or self._body(body or b"{}") != {}:
+                return BAD_REQUEST
+            if own is None or sub not in own.subs or not self._in_person(sub, claims) or self.config.send_scope not in scopes_of(claims):
+                self._audit(remote, path, "refused", "not_for_this_account", sub=sub)
+                return NOT_FOUND
+            key = read_token(own.key_file)
+            if key is None:
+                self._audit(remote, path, "failed", "no_key", sub=sub)
+                return UNAVAILABLE
+            self._audit(remote, path, "served", "gateway_key", sub=sub)
+            return 200, {"schema": SCHEMA, "gateway": {"url": own.url, "key": key.decode("ascii")}}
         if parts == ["me", "notify"]:
             if method == "GET":
                 return 200, self.store.prefs(sub)
@@ -12467,18 +19334,170 @@ class ReaderPort(_Reads):
         if role is None:
             self._audit(remote, path, "refused", "not_a_member_or_unknown", sub=sub)
             return NOT_FOUND
+        if rest == ["lead-questions"] and tenant.slug not in self.config.lead_questions:
+            return NOT_FOUND           # off, to everyone the same
+        if headers.get("ghost-owner") is not None and rest[:1] != ["builders"]:
+            # A person's own ghost acts as them (docs/sessions.md, "The owner's ghost acts as them"), on three routes and
+            # no other. From here on the request is that person's, with their role.
+            refused, person, role = self._ghost_acts(method, tenant, sub, role, rest, query, headers, body, remote, path)
+            if refused is not None:
+                return refused
+            _BY_GHOST.set(ghostowner.act_evidence(person))
+            plain = {k: v for k, v in headers.items() if k not in ("ghost-owner", "session-asked-by", "vector-evidence")}
+            answer = self._company(method, tenant, person["payload"]["sub"], role, rest, query, plain, claims, remote, path, body)
+            self.store.ghost_act_answered(tenant, person["payload"]["jti"], answer[0])
+            return answer[0], {**answer[1], "as": {"name": self.store.person_name(tenant, person["payload"]["sub"]), "by_ghost": True}}
+        return self._company(method, tenant, sub, role, rest, query, headers, claims, remote, path, body)
+
+    def _ghost_acts(self, method: str, tenant: Tenant, sub: str, role: str, rest: list, query: str, headers: dict, body: bytes, remote: str,
+                    path: str) -> tuple:
+        """(refusal, None, None), or (None, the signed act, the person's role) for a request that VECTOR's seat sends with
+        a person's ghost's signature."""
+        def no(refusal: tuple, why: str) -> tuple:
+            self._audit(remote, path, "refused", why, sub=sub, tenant=tenant.slug)
+            return refusal, None, None
+
+        if not coordinator_seat(tenant, sub, role):
+            return no(ghostowner.NOT_SEAT, "ghost_owner_not_seat")
+        if method != "POST" or query or not (rest == ["direction"] or (len(rest) == 3 and (rest[0], rest[2]) in (("sessions", "orders"), ("tickets", "order")))):
+            return no(ghostowner.ACT_NOT_HERE, "ghost_owner_not_here")
+        if not tenant.ghost_owner_acts:
+            return no(ghostowner.ACTS_OFF, "ghost_acts_off")
+        proof, asked = ghostowner.parse_act(headers["ghost-owner"]), ghostowner.act_asked(rest, self._body(body))
+        if proof is None or asked is None:
+            return no(ghostowner.ACT_BAD, "ghost_owner_bad")
+        named = headers.get("session-asked-by")
+        if named is not None and named.strip() != proof["payload"]["sub"]:
+            return no(ghostowner.CONFLICT, "ghost_owner_conflict")
+        refusal, theirs = self.store.ghost_act(tenant, proof, asked)
+        if refusal is not None:
+            return no(refusal, refusal[1]["error"]["code"])
+        return None, proof, theirs
+
+    def _company(self, method: str, tenant: Tenant, sub: str, role: str, rest: list, query: str, headers: dict, claims: dict, remote: str, path: str,
+                 body: bytes):
+        """A company's routes, for one of its people."""
+        slug = tenant.slug
         who = {"kind": "person", "sub": sub, "role": role}
+        seat = self._is_vector(sub)
+        if seat or _VIA.get() is not None:
+            # VECTOR's account (docs/sessions.md, "VECTOR's seat"), or a person's own VECTOR by delegation ("A person's
+            # VECTOR (delegation)"): reserved acts stay the person's, whatever the role here.
+            kind = vector_refusal(method, rest) if seat else delegate_refusal(method, rest)
+            if kind is None and len(rest) == 3 and rest[0] == "requests" and rest[2] == "answer" and method == "POST":
+                kind = "reserved" if self.store.request_category(tenant, rest[1]) in RESERVED else "yes" if self.store.yes_request(tenant, rest[1]) else None
+            if kind == "builders" and not seat:
+                # The owner's VECTOR may ask for a builder for a message the owner sent from a verified device
+                # (docs/sessions.md, "From a verified device"); the store checks the bridge's vouch with the ask.
+                refused = self._vouch_refusal(tenant, method, rest, headers)
+                if refused is None:
+                    kind = None
+                else:
+                    self._audit(remote, path, "refused", "needs_person", sub=sub, tenant=slug, kind=kind)
+                    return refused
+            if kind is not None:
+                self._audit(remote, path, "refused", "needs_person", sub=sub, tenant=slug, kind=kind, **({"by": BY_SEAT} if seat else {}))
+                return needs_person(kind)
+        if seat:
+            ok, asked = self._asked_by(tenant, sub, headers)
+            if not ok:
+                self._audit(remote, path, "refused", "bad_asked_by", sub=sub, tenant=slug, by=BY_SEAT)
+                return 400, error("bad_request", "Session-Asked-By names an owner or a member of this company, a person, by account id")
+            _ASKED.set(asked)
+        elif headers.get("session-asked-by") is not None:
+            return 400, error("bad_request", "only VECTOR's account says who asked it")
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] in DIRECT_CONTROLS:
+            if role != "owner" or seat or _VIA.get() is not None:
+                self._audit(remote, path, "refused", "owner_in_person_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "only an owner signed in as themselves can steer or stop work directly")
+            action = rest[2]
+            data = self._body(body)
+            fields = {"schema", "key", "text"} if action == "steer" else {"schema", "key", "device", "reason"}
+            if query or data is None or set(data) - fields:
+                return BAD_REQUEST
+            # Reuse the mailbox and order handlers, with the action fixed by the URL.
+            field, route = ("kind", "messages") if action == "steer" else ("order", "orders")
+            body = dumps({**data, field: action})
+            rest = [*rest[:2], route]
         if len(rest) >= 2 and rest[0] == "sessions" and not overview.owner_sees(role) and rest[1] in self.store.hidden_sessions(tenant, role):
             # An owners-only job's session: nothing of it, read or written, for anyone but an owner (docs/schedules.md, "Owners only").
             self._audit(remote, path, "refused", "owners_only", sub=sub, tenant=slug)
             return NOT_FOUND
+        if rest == ["vector", "switch"]:
+            # An owner turns VECTOR's rounds off here, or back on (docs/sessions.md, "VECTOR's rounds").
+            if role != "owner" or not self._in_person(sub, claims):
+                self._audit(remote, path, "refused", "owner_in_person_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner turns VECTOR's rounds on or off, signed in themselves")
+            data = self._body(body)
+            if query or data is None or set(data) != {"schema", "off"} or data["schema"] != SCHEMA or not isinstance(data["off"], bool):
+                return BAD_REQUEST
+            answer = rounds.switch(self.store, tenant, sub, data["off"])
+            self._audit(remote, path, "off" if data["off"] else "on", "ok", sub=sub, tenant=slug)
+            return 200, answer
+        if rest == ["own", "handoff-keys"]:
+            # The machines that may hand a ghost session to this company's fleet (owndevices.py): an owner's, in person.
+            if role != "owner" or not self._in_person(sub, claims):
+                self._audit(remote, path, "refused", "owner_in_person_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner registers a machine's hand-off key, signed in themselves")
+            if query:
+                return BAD_REQUEST
+            if method == "GET":
+                return 200, {"schema": SCHEMA, "keys": self.store.handoff_keys(tenant)}
+            wanted = owndevices.check_key(self._body(body))
+            if wanted is None:
+                return BAD_REQUEST
+            status = self.store.handoff_key_change(tenant, sub, wanted)
+            self._audit(remote, path, status, "ok", sub=sub, tenant=slug)
+            if status == "full":
+                return 409, error("full", f"{owndevices.MAX_KEYS} machines may hand off already: remove one first")
+            return 200, {"schema": SCHEMA, "status": status}
+        if rest == ["own", "ghost-owner-keys"]:
+            # The owner's own ghost's computer keys (ghostowner.py; docs/sessions.md, "From the owner's ghost"): an owner's,
+            # in person. `ghost login` registers its computer's; BRODEC's devices list shows them and removes one.
+            if role != "owner" or not self._in_person(sub, claims):
+                self._audit(remote, path, "refused", "owner_in_person_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner registers their own ghost's computer key, signed in themselves")
+            if query:
+                return BAD_REQUEST
+            if method == "GET":
+                return 200, {"schema": SCHEMA, "keys": self.store.ghost_owner_keys(tenant, sub)}
+            wanted = ghostowner.check_key(self._body(body))
+            if wanted is None:
+                return BAD_REQUEST
+            status = self.store.ghost_owner_key_change(tenant, sub, wanted)
+            self._audit(remote, path, status, "ok", sub=sub, tenant=slug)
+            if status == "full":
+                return 409, error("full", f"{ghostowner.MAX_KEYS} computers' ghosts are registered for you already: remove one first")
+            if status == "taken":
+                return 409, error("taken", "another account registered this computer's key")
+            return 200, {"schema": SCHEMA, "status": status}
         if rest[:1] in (["own"], ["messages"]) or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("messages", "mailbox", "editions")):
             return self._slice2b(method, tenant, rest, query, sub, role, remote, path, body)
         if rest == ["inbox"]:
             if query:
                 return BAD_REQUEST
             self._audit(remote, path, "served", "ok", sub=sub, tenant=slug)
-            return 200, self.store.inbox(tenant, sub, role)
+            # A person's VECTOR by delegation reads the rest of the inbox as the person, never the founder's brief.
+            return 200, self.store.inbox(tenant, sub, role, briefs=_VIA.get() is None)
+        if rest[:1] == ["briefs"] and len(rest) <= 2:
+            # The founder's brief (docs/sessions.md, "The founder's brief"): the caller's own, never anyone else's,
+            # and only signed in themselves: a delegated VECTOR finds nothing.
+            if method != "GET":
+                return NOT_ALLOWED
+            if query or (len(rest) == 2 and not BRIEF_ID_RE.fullmatch(rest[1])):
+                return BAD_REQUEST
+            if _VIA.get() is not None:
+                self._audit(remote, path, "refused", "founder_signed_in_only", sub=sub, tenant=slug)
+                return NOT_FOUND
+            if len(rest) == 1:
+                self._audit(remote, path, "served", "ok", sub=sub, tenant=slug)
+                return 200, {"schema": SCHEMA, "briefs": self.store.briefs_for(tenant, sub, 30)}
+            found = self.store.brief_of(tenant, sub, rest[1])
+            if found is None:
+                self._audit(remote, path, "refused", "not_found", sub=sub, tenant=slug)
+                return NOT_FOUND
+            self._audit(remote, path, "served", "ok", sub=sub, tenant=slug)
+            return 200, {"schema": SCHEMA, **found}
         if len(rest) == 3 and rest[0] == "pages" and rest[2] == "undo":
             # Undo one run of VECTOR's, or one person's edit, as a unit (docs/pages.md, "Recall and edit").
             data = self._body(body)
@@ -12559,12 +19578,14 @@ class ReaderPort(_Reads):
         if rest == ["pages"] and method == "POST":
             # Make a page, or its next version (docs/pages.md).
             clean = pages.cleaner(self.store, tenant, redact, self.config.ghost_ids)
+            sent = None
             try:
-                data = pages.check_save(json_object(body, depth=12), clean)
+                sent = json_object(body, depth=12)
+                data = pages.check_save(sent, clean)
             except ValueError:
                 return BAD_REQUEST
             except pages.Invalid as invalid:
-                return 400, error("bad_request", invalid.reason)
+                return 400, {**error("bad_request", invalid.reason), "say": pages.refused_say(sent, invalid.reason)}
             answer = pages.save(self.store, tenant, {"kind": "person", "id": sub, "role": role}, data, datetime.now(timezone.utc).replace(microsecond=0))
             self._audit(remote, path, "saved" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
             return pages.screened(answer, clean, True)
@@ -12584,7 +19605,7 @@ class ReaderPort(_Reads):
             else:
                 if self.config.answer_scope not in scopes_of(claims):
                     return SCOPE_MISSING
-                live = pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, sub), now)
+                live = pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, sub), now, sub=sub)
                 if live[0] != 200:
                     return live
                 if not pages.share_policy(self.store, tenant)["enabled"]:
@@ -12695,7 +19716,7 @@ class ReaderPort(_Reads):
             except pages.Invalid as invalid:
                 return 400, error("bad_request", invalid.reason)
             now = datetime.now(timezone.utc).replace(microsecond=0)
-            answer = pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, sub), now)
+            answer = pages.live(self.store, tenant, role, rest[1], self._page_compute(tenant, role, sub), now, sub=sub)
             if answer[0] != 200:
                 return answer
             answer = pages.keep_shown(self.store, tenant, {"kind": "person", "id": sub, "role": role}, answer[1], "kept", None, label, data["key"], now)
@@ -12726,9 +19747,9 @@ class ReaderPort(_Reads):
             self._audit(remote, path, "line" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
             return answer
         if rest == ["desk", "grant"]:
-            # VECTOR's desk in the app (docs/sessions.md, "VECTOR's desk in the app"): a 5-minute grant for the desk viewer,
-            # signed under its own context, so the app's sign-in never reaches the viewer. `view` for members; `wheel` (the
-            # keyboard and mouse, a separate grant asked for each time) for owners.
+            # VECTOR's desk in the app (docs/sessions.md, "VECTOR's desk in the app"): a grant for the desk viewer, signed
+            # under its own context, so the app's sign-in never reaches the viewer. `view` for members, a link to watch for
+            # 12 hours; `wheel` (the keyboard and mouse, a separate grant asked for each time, once, 5 minutes) for owners.
             data = self._body(body)
             if query or data is None or set(data) != {"kind"} or data["kind"] not in DESK_GRANT_KINDS:
                 return BAD_REQUEST
@@ -12755,11 +19776,72 @@ class ReaderPort(_Reads):
             self._audit(remote, path, answer[1].get("status", "refused") if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug,
                         kind=data["action"])
             return answer
+        if rest == ["calendar", "new"] or rest[:2] == ["calendar", "requests"]:
+            # A founder's new meeting on their own Google calendar (docs/google.md, "A new meeting from the app"): only the
+            # person themselves, signed in: never a script's token, their VECTOR, or VECTOR's seat.
+            if role not in ("owner", "member"):
+                return NOT_FOUND
+            if not self._in_person(sub, claims):
+                self._audit(remote, path, "refused", "not_in_person", sub=sub, tenant=slug)
+                return 403, error("not_in_person", "a meeting on a person's own calendar is asked for by that person, signed in themselves")
+            if query:
+                return BAD_REQUEST
+            if rest == ["calendar", "new"]:
+                return 200, self.store.meeting_view(tenant, sub, role)
+            if len(rest) == 3:
+                found = self.store.meeting_request(tenant, rest[2], sub) if meetingrequests.REQUEST_RE.fullmatch(rest[2]) else None
+                return (200, found) if found else NOT_FOUND
+            data, now = self._body(body), datetime.now(timezone.utc)
+            wrong = "body" if data is None else meetingrequests.check_ask(data, now)
+            if wrong is not None:
+                return 400, error("bad_request", wrong)
+            answer = self.store.meeting_ask(tenant, sub, role, data, now)
+            self._audit(remote, path, answer[1].get("status", "refused") if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug,
+                        kind=data["kind"])
+            return answer
         if len(rest) == 3 and rest[:2] == ["desk", "requests"] and method == "GET":
             if query or not deskrequests.REQUEST_RE.fullmatch(rest[2]) or role not in ("owner", "member"):
                 return NOT_FOUND if role not in ("owner", "member") else BAD_REQUEST
             found = self.store.desk_request(tenant, rest[2])
             return (200, found) if found else NOT_FOUND
+        if rest == ["lead-questions"]:
+            # What another company's lead may ask of this one (docs/lead-questions.md): an owner reads it and says it.
+            if role != "owner":
+                self._audit(remote, path, "refused", "owners_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner says what another company's lead may ask")
+            asked = _query(query, {"page"} if method == "GET" else set())
+            page = leadquestions.check_page(asked.get("page")) if asked is not None else None
+            if page is None:
+                return BAD_REQUEST
+            if method == "PUT":
+                if not self._in_person(sub, claims):          # whatever scope the switch asks for, a script's token never has it
+                    self._audit(remote, path, "refused", "in_person", sub=sub, tenant=slug)
+                    return needs_person("facts")
+                wanted = leadquestions.check_switch(self._body(body))
+                if wanted is None or wanted[0] == slug or wanted[0] not in self.config.lead_questions:
+                    self._audit(remote, path, "refused", "bad_request", sub=sub, tenant=slug)
+                    return 400, error("bad_request", "`company` is another company of this store that takes part, `facts` some of " + ", ".join(leadquestions.FACTS) + ", `was` what it is changed from")
+                changed = self.store.lead_facts_switch(tenant, *wanted, sub)
+                if changed == "meanwhile":
+                    self._audit(remote, path, "refused", "meanwhile", sub=sub, tenant=slug, company=wanted[0])
+                    return 409, error("changed", "another owner changed what that company may ask just now; look again")
+                self._audit(remote, path, changed, ",".join(wanted[1]) or "none", sub=sub, tenant=slug, company=wanted[0])
+            return 200, {"schema": SCHEMA, **self.store.lead_questions_listed(tenant, page)}
+        if rest[:1] == ["yeses"]:
+            # An owner's yes for what goes outside (docs/sessions.md, "A yes that lasts"): the list, one given with no card, one taken back.
+            if role != "owner":
+                self._audit(remote, path, "refused", "owners_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner says what may go outside the company")
+            if method == "GET":
+                return (200, {"schema": SCHEMA, **self.store.yes_list(tenant)}) if not query else BAD_REQUEST
+            if len(rest) == 3:
+                if not yeses.YES_RE.fullmatch(rest[1]) or body.strip() not in (b"", b"{}"):
+                    return BAD_REQUEST
+                answer = self.store.yes_take_back(tenant, sub, rest[1])
+            else:
+                answer = self.store.yes_give(tenant, sub, self._body(body))
+            self._audit(remote, path, answer[1].get("status", "refused"), str(answer[0]), sub=sub, tenant=slug)
+            return answer[0], {"schema": SCHEMA, **answer[1]}
         if rest == ["mail", "undo"] and method == "POST":
             # An owner's Undo of one of the mail keeper's acts (docs/sessions.md, "The mailbox"): owners alone, as the mailbox is theirs.
             if role != "owner":
@@ -12767,6 +19849,19 @@ class ReaderPort(_Reads):
                 return 403, error("forbidden", "an owner undoes what the mail keeper did")
             answer = self.store.mail_undo(tenant, sub, self._body(body))
             self._audit(remote, path, "mail_undo" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
+            return answer
+        if rest[:2] == ["imports", "claude"]:
+            # A founder's Claude Team export, one item at a time (docs/sessions.md, "A Claude Team export"): owners alone,
+            # as the company's documents they become are written through its own Google sign-in; and each their own.
+            if role != "owner":
+                self._audit(remote, path, "refused", "owners_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner hands the lab the company's Claude export")
+            if method == "GET":
+                return self.store.claude_whose(tenant, sub)
+            if rest == ["imports", "claude", "check"]:
+                return self.store.claude_check(tenant, self._body(body))
+            answer = self.store.claude_offer(tenant, sub, self._body(body))
+            self._audit(remote, path, answer[1].get("status", "refused") if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
             return answer
         if rest == ["mail", "decide"] and method == "POST":
             # An owner's answer to the mail keeper's "Make this a filter?" (docs/sessions.md, "The mailbox"): owners alone.
@@ -12776,6 +19871,26 @@ class ReaderPort(_Reads):
             answer = self.store.mail_decide(tenant, sub, self._body(body))
             self._audit(remote, path, "mail_decide" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
             return answer
+        if rest == ["mail", "send"] and method == "POST":
+            # An owner's Send or Not now on a mail ask (docs/mail.md, "Sending"): owners alone, from an interactive
+            # sign-in (ghosts:answer). The broker sends only if the founder's own switch for the mailbox allows it.
+            if role != "owner":
+                self._audit(remote, path, "refused", "owners_only", sub=sub, tenant=slug)
+                return 403, error("forbidden", "an owner sends what the mail keeper drafted")
+            answer = self.store.mail_send(tenant, sub, self._body(body))
+            self._audit(remote, path, "mail_send" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
+            return answer
+        if rest == ["mail", "asks"] and method == "GET":
+            # The asks waiting on the founder, for `bromigos mail sends`: owners alone. Ids, counts and links only.
+            if role != "owner":
+                return 403, error("forbidden", "the mailbox is the owners'")
+            return 200, self.store.mail_asks(tenant)
+        if rest == ["mail"] and method == "GET":
+            # The mailbox as the page shows it, for `bromigos mail triage` (docs/sessions.md, "The mailbox"):
+            # owners alone. What came in, what was done and why, what needs the founder: ids, codes, counts and links.
+            if role != "owner":
+                return 403, error("forbidden", "the mailbox is the owners'")
+            return 200, {"schema": SCHEMA, **self.store.mail_view(tenant), "outside": self.store.yes_of(tenant, "mail")}
         if rest == ["icon"] and method == "POST":
             # An owner sets the company's icon, or takes it off (docs/sessions.md, "The company's icon").
             if role != "owner":
@@ -12866,7 +19981,7 @@ class ReaderPort(_Reads):
             # A new job: from a template, or described to VECTOR.
             data = self._body(body)
             device = (data or {}).get("device")
-            allowed = ({"from_template", "new_id", "name", "when", "model"} if rest[1] == "add" else {"text", "from_session", "when"}) | {"schema", "key", "device"}
+            allowed = ({"from_template", "new_id", "name", "when", "model", "confirm"} if rest[1] == "add" else {"text", "from_session", "when"}) | {"schema", "key", "device"}
             if (data is None or set(data) - allowed or data.get("schema") != SCHEMA or isinstance(data.get("schema"), bool)
                     or not (isinstance(data.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", data["key"]))
                     or not isinstance(device, dict) or set(device) - {"id", "surface"} or device.get("surface") not in SURFACES):
@@ -12890,6 +20005,19 @@ class ReaderPort(_Reads):
             device = (data or {}).get("device")
             allowed = {"decide": {"schema", "key", "choice", "reason", "device"}, "run": {"schema", "key", "device"},
                        "pause": {"schema", "key", "paused", "reason", "device"}}[rest[2]]
+            if rest[0] == "intake":
+                refused = body_why(data, allowed, ("key",))
+                if refused is None and not re.fullmatch(r"[A-Za-z]{1,8}-[0-9]{1,9}", rest[1]):
+                    refused = bad_field("ref", "the card's number looks like PROJ-12")
+                if refused is None and data.get("choice") not in ITEM_CHOICE_KINDS:
+                    refused = bad_field("choice", "`choice` is accept or decline")
+                if refused is None and data.get("reason") is not None and not isinstance(data["reason"], str):
+                    refused = bad_field("reason", "`reason` must be plain text")
+                if refused is None and len(data.get("reason") or "") > 300:
+                    refused = bad_field("reason", f"a reason is at most 300 characters; this one is {len(data['reason'])}", limit=300)
+                if refused is not None:
+                    self._audit(remote, path, "refused", "400", sub=sub, tenant=slug)
+                    return say_why(refused)
             if (data is None or set(data) - allowed or data.get("schema") != SCHEMA or isinstance(data.get("schema"), bool)
                     or not (isinstance(data.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", data["key"]))
                     or (data.get("reason") is not None and not (isinstance(data["reason"], str) and len(data["reason"]) <= 300))
@@ -12906,7 +20034,34 @@ class ReaderPort(_Reads):
                     return BAD_REQUEST
                 kind = "run_again" if rest[2] == "run" else ("pause_job" if data["paused"] else "resume_job")
                 answer = self.store.make_job_choice(tenant, sub, role, rest[1], kind, data, device["surface"])
-            self._audit(remote, path, "queued" if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug)
+            by = vector_by() if role != "owner" and coordinator_seat(tenant, sub, role) else {}
+            self._audit(remote, path, "queued" if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug, **by)
+            return say_why(answer) if rest[0] == "intake" else answer
+        if rest == ["seat", "read"]:
+            return self._seat_read(tenant, sub, role, body, remote, path)
+        if rest == ["seat", "tracker"]:
+            return self._seat_tracker(tenant, sub, role, body, remote, path)
+        if rest == ["ledger", "revoke"]:
+            return self._ledger_revoke(tenant, sub, role, body, remote, path)
+        if len(rest) == 3 and rest[0] == "tickets" and rest[2] == "order":
+            return self._ticket_order(tenant, sub, role, rest[1], body, remote, path)
+        if rest[:1] == ["builders"]:
+            return self._builders(method, tenant, sub, role, rest, query, body, remote, path, ghost=headers.get("ghost-owner"))
+        if len(rest) == 3 and rest[0] == "cards" and rest[2] == "close":
+            # Close a card: a ghost's ticket or a tracker item, done or not planned, with a reason.
+            data = self._body(body)
+            device = (data or {}).get("device")
+            if (data is None or set(data) - {"schema", "key", "outcome", "reason", "device"} or data.get("schema") != SCHEMA
+                    or isinstance(data.get("schema"), bool) or not (isinstance(data.get("key"), str) and re.fullmatch(r"[0-9a-f]{32}", data["key"]))
+                    or data.get("outcome") not in CLOSE_KINDS or not isinstance(data.get("reason"), str) or len(data["reason"]) > 300
+                    or not data["reason"].strip() or not isinstance(device, dict) or set(device) - {"id", "surface"} or device.get("surface") not in SURFACES
+                    or not (CARD_SESSION_RE.fullmatch(rest[1]) or CARD_ITEM_RE.fullmatch(rest[1])
+                            or (ids.ID_RE.fullmatch(rest[1]) and rest[1].startswith("ses_")))):
+                return BAD_REQUEST
+            data["reason"] = _clean_line(redact(data["reason"]), 300, "reason")
+            answer = self.store.close_card(tenant, sub, role, rest[1], data, device["surface"])
+            by = vector_by() if role != "owner" and coordinator_seat(tenant, sub, role) else {}
+            self._audit(remote, path, "queued" if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug, **by)
             return answer
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "seen":
             if role == "viewer":
@@ -12922,23 +20077,88 @@ class ReaderPort(_Reads):
         if len(rest) == 3 and rest[0] == "requests" and rest[2] == "answer":
             data = self._body(body)
             device = (data or {}).get("device")
-            if (data is None or set(data) - {"schema", "version", "choice", "note", "answer_key", "device"} or data.get("schema") != SCHEMA
-                    or isinstance(data.get("schema"), bool) or not isinstance(device, dict) or set(device) - {"id", "surface"}
-                    or device.get("surface") not in SURFACES):
-                return BAD_REQUEST
-            fields = _answer_fields(data)
-            if fields is None:
-                return BAD_REQUEST
-            answer = self.store.answer(tenant, rest[1], sub, role, *fields, via=device["surface"])
+            refused = (body_why(data, {"schema", "version", "choice", "choices", "note", "answer_key", "device"}, ("answer_key",)) or _note_too_long(data))
+            fields, choices = (None, None) if refused else (_answer_fields(data), _answer_choices(data))
+            if refused is None and fields is None:
+                refused = (bad_field("version", "`version` is the number the question shows") if not _whole(data.get("version")) or data["version"] < 1 else
+                           bad_field("choice", "`choice` is the id of one of the question's options")
+                           if not isinstance(data.get("choice"), str) or not _OPTION_ID_RE.fullmatch(data["choice"]) else
+                           bad_field("note", "`note` must be plain text") if data.get("note") is not None and not isinstance(data["note"], str) else
+                           bad_field("device", "`device.id` is at most 64 letters, digits and . _ : -"))
+            if refused is None and choices is False:
+                refused = bad_field("choices", "`choices` lists one to five option ids, the first being `choice`")
+            if refused is not None:
+                self._audit(remote, path, "refused", "400", sub=sub, tenant=slug)
+                return say_why(refused)
+            answer = self.store.answer(tenant, rest[1], sub, role, *fields, via=device["surface"], choices=choices)
             self._audit(remote, path, "answered" if answer[0] == 200 else "refused", str(answer[0]), sub=sub, tenant=slug)
-            return answer
+            return say_why(answer)
         if rest[:1] == ["links"]:
             return self._links(method, tenant, rest, query, sub, role, remote, path, body)
+        if rest[:2] == ["files", "thumb"]:
+            return self._file_thumb(method, tenant, rest, query, headers, sub, role, remote, path, body)
+        if rest[:1] == ["files"]:
+            return self._files(tenant, rest, query, sub, role, remote, path, body)
         return self._tenant_reads(who, tenant, rest, query, headers, remote, path, float(claims["exp"]))
+
+    def _file_thumb(self, method: str, tenant: Tenant, rest: list, query: str, headers: dict, sub: str, role: str, remote: str, path: str, body: bytes):
+        """A Drive file's preview in Company Files (docs/sessions.md,
+        "Previews"): `GET /v1/t/{company}/files/thumb/{account}/{file id}`,
+        the bytes the broker fetched with the company's own connection, for
+        whoever may see the file's row in `GET /v1/files`. `?v=` is the
+        apps' cache key only."""
+        if method != "GET" or body or len(rest) != 4 or (query and not re.fullmatch(r"v=[0-9a-f]{1,64}", query)):
+            return BAD_REQUEST
+        if role not in ("owner", "member", "viewer"):
+            return NOT_FOUND
+        with self.store.pool.connection() as conn, conn.transaction():
+            as_tenant(conn, tenant.id)
+            found = companyfiles.thumb(conn, tenant, role, rest[2], rest[3])
+        if found is None:
+            return NOT_FOUND
+        kind, data, sha = found
+        etag = f'"{sha[:32]}"'
+        if headers.get("if-none-match") == etag:
+            return 304, b"", {"ETag": etag, "Cache-Control": "private, max-age=604800"}
+        return 200, data, {"Content-Type": kind, "ETag": etag, "Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff",
+                           "Content-Disposition": "inline"}
+
+    def _files(self, tenant: Tenant, rest: list, query: str, sub: str, role: str, remote: str, path: str, body: bytes):
+        """A person's group or mark in Company Files (docs/sessions.md,
+        "Company Files"): owners and members; an item only owners see takes
+        an owner's mark alone. Read through `GET /v1/files`."""
+        slug = tenant.slug
+        if role not in ("owner", "member"):
+            self._audit(remote, path, "refused", "owners_and_members", sub=sub, tenant=slug)
+            return VIEWER if role == "viewer" else NOT_FOUND
+        if query:
+            return BAD_REQUEST
+        try:
+            data = json_object(body or b"{}")
+        except ValueError:
+            return BAD_REQUEST
+        if data.get("schema", SCHEMA) != SCHEMA:
+            return BAD_REQUEST
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        try:
+            with self.store.pool.connection() as conn, conn.transaction():
+                as_tenant(conn, tenant.id)
+                if rest == ["files", "groups"]:
+                    answer = companyfiles.group_new(conn, tenant, data, sub, now)
+                elif rest == ["files", "items"]:
+                    answer = companyfiles.item_mark(conn, tenant, role, data, sub, now)
+                else:
+                    answer = companyfiles.group_change(conn, tenant, rest[2], data, sub, now)
+        except companyfiles.Refused as refused:
+            self._audit(remote, path, "refused", refused.reason, sub=sub, tenant=slug)
+            return refused.status, error("not_found" if refused.status == 404 else "bad_request", refused.reason)
+        self.store.after_commit(tenant.id)
+        self._audit(remote, path, "changed", "ok", sub=sub, tenant=slug)
+        return 200, {"schema": SCHEMA, **answer}
 
     def _links(self, method: str, tenant: Tenant, rest: list, query: str, sub: str, role: str, remote: str, path: str, body: bytes):
         """A person's own links in the company's graph (docs/sessions.md,
-        "Links"; the related change), made and taken back: the company's owners and
+        "Links"), made and taken back: the company's owners and
         members. Read through `GET /graph?node=`."""
         slug = tenant.slug
         if role not in ("owner", "member"):
@@ -13109,7 +20329,7 @@ class ReaderPort(_Reads):
             return answer
         data = self._body(body)
         device = (data or {}).get("device")
-        if (data is None or set(data) - {"schema", "key", "text", "voice", "device", "target", "to", "links"} or data.get("schema") != SCHEMA
+        if (data is None or set(data) - {"schema", "key", "text", "voice", "device", "target", "to", "links", "carry_to"} or data.get("schema") != SCHEMA
                 or isinstance(data.get("schema"), bool) or not isinstance(data.get("key"), str) or not re.fullmatch(r"[0-9a-f]{32}", data["key"])
                 or not isinstance(device, dict) or set(device) - {"id", "surface"} or device.get("surface") not in SURFACES
                 or not isinstance(data.get("voice", False), bool)):
@@ -13118,7 +20338,21 @@ class ReaderPort(_Reads):
         to = data.get("to")
         if target is None or links is None or text is None or (to is not None and to not in self.config.ghost_ids):
             return BAD_REQUEST
-        answer = self.store.give_direction(tenant, sub, role, {**data, "text": text, "target": target, "links": links, "to": to,
+        carry = None
+        if "carry_to" in data:
+            # Carrying a fact between companies (docs/sessions.md, "Carrying a fact between companies"): through the person's
+            # own VECTOR only, to a company they also belong to; the answer goes there as information.
+            carry = check_carry(data["carry_to"], tenant.slug)
+            if carry is None:
+                return BAD_REQUEST
+            other = self.config.tenants.get(carry["company"])
+            if _VIA.get() is None:
+                self._audit(remote, path, "refused", "carry_not_delegated", sub=sub, tenant=slug)
+                return 403, error("forbidden", "a fact is carried between companies by the person's own VECTOR (`bromigos vector connect`)")
+            if other is None or self.store.member_role(other, sub) not in ("owner", "member"):
+                self._audit(remote, path, "refused", "carry_not_in_both", sub=sub, tenant=slug)
+                return 403, error("forbidden", "a fact is carried only to a company the person is also an owner or a member of")
+        answer = self.store.give_direction(tenant, sub, role, {**data, "text": text, "target": target, "links": links, "to": to, "carry_to": carry, "own_words": True,
                                                                "screened": secrets_in(data.get("text"))}, device["surface"])
         self._audit(remote, path, "queued" if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug)
         return answer
@@ -13180,7 +20414,7 @@ class ReaderPort(_Reads):
         text = redact(text.strip())
         if not text or len(text) > MAX_DIRECTION_CHARS or _CONTROL_RE.search(text):
             return BAD_REQUEST
-        answer = self.store.give_direction(tenant, sub, role, {**data, "text": text, "screened": screened}, device["surface"])
+        answer = self.store.give_direction(tenant, sub, role, {**data, "text": text, "own_words": True, "screened": screened}, device["surface"])
         self._audit(remote, path, "queued" if answer[0] == 202 else "refused", str(answer[0]), sub=sub, tenant=slug)
         return answer
 
@@ -13208,6 +20442,28 @@ class ReaderPort(_Reads):
                 counts[receipt["status"]] = counts.get(receipt["status"], 0) + 1
             self._audit(remote, path, "appended", "ok", sub=sub, tenant=slug, **counts)
             return (409 if counts.get("conflict") else 200), {"schema": SCHEMA, "receipts": receipts}
+        if rest == ["own", "transcript"]:
+            # A person's own ghost session's lines (docs/sessions.md, "Your own sessions' transcripts"):
+            # `{"anchor", "run", "lines"}`, for a `ghost:` anchor this account opened, so it can be continued
+            # on another of their computers. Read back only by that account.
+            if len(body) > MAX_TRANSCRIPT_BODY_BYTES:
+                return TOO_LARGE
+            try:
+                data = json_object(body, depth=4)
+            except ValueError:
+                return BAD_REQUEST
+            anchor = data.pop("anchor", None) if isinstance(data, dict) else None
+            checked = transcripts.check_batch(data, transcripts.OWN_KINDS) if isinstance(anchor, str) and anchor.startswith("ghost:") \
+                and ids.valid_anchor(anchor) else None
+            if checked is None:
+                self._audit(remote, path, "refused", "not_a_batch", sub=sub, tenant=slug)
+                return BAD_REQUEST
+            run, lines = checked
+            answer = self.store.own_transcript_append(tenant, sub, ids.session_id(tenant.id, anchor), run, lines)
+            self._audit(remote, path, "served", str(answer[0]), sub=sub, tenant=slug, lines=len(lines))
+            return answer
+        if rest[:2] == ["own", "history"]:
+            return self._own_history(method, tenant, rest[2:], query, sub, remote, path, body)
         if len(rest) == 3 and rest[0] == "messages":
             if not _MSG_ID_RE.fullmatch(rest[1]) or query:
                 return BAD_REQUEST
@@ -13329,12 +20585,57 @@ class ReaderPort(_Reads):
         self._audit(remote, path, "served", str(answer[0]), sub=sub, tenant=tenant.slug)
         return answer
 
-    def _download(self, item: dict, byte_range: str | None):
+    def _own_history(self, method: str, tenant: Tenant, rest: list, query: str, sub: str, remote: str, path: str, body: bytes):
+        """A person's own sessions' full history (docs/sessions.md, "Your own
+        sessions' history"): theirs alone, signed in themselves. Not an
+        owner's, and not their VECTOR's by delegation."""
+        slug = tenant.slug
+        if _VIA.get() is not None:
+            self._audit(remote, path, "refused", "history_person_only", sub=sub, tenant=slug)
+            return NOT_FOUND
+        histories = self.store.histories()
+        if histories is None:
+            self._audit(remote, path, "refused", "not_enabled", sub=sub, tenant=slug)
+            return 409, error("not_enabled", "this lab keeps no full histories yet")
+        q = None
+        try:
+            if not rest and method == "POST":
+                q = _query(query, {"anchor", "stream", "epoch", "part", "first_turn", "turns", "sha256"})
+                if q is None:
+                    return BAD_REQUEST
+                answer = histories.put(tenant.id, sub, q, body)
+            elif query or (rest and (not ids.ID_RE.fullmatch(rest[0]) or not rest[0].startswith("ses_"))):
+                return BAD_REQUEST
+            elif not rest:
+                answer = 200, histories.mine(tenant.id, sub)
+            elif len(rest) == 1:
+                answer = 200, histories.manifest(tenant.id, sub, rest[0])
+            elif len(rest) == 2:
+                answer = histories.forget(tenant.id, sub, rest[0]) if rest[1] == "forget" and not body else NOT_FOUND
+            else:
+                part = _number(rest[2], 1, history.MAX_PARTS, None)
+                if part is None or not history.STREAM_RE.fullmatch(rest[1]):
+                    return BAD_REQUEST
+                connection, response = histories.open(tenant.id, sub, rest[0], rest[1], part)
+                heads = {"Content-Type": "application/gzip"}
+                if re.fullmatch(r"[0-9]{1,12}", response.getheader("Content-Length") or ""):
+                    heads["Content-Length"] = response.getheader("Content-Length")
+                self._audit(remote, path, "served", "ok", sub=sub, tenant=slug)
+                return Download(200, heads, iter(lambda: response.read(65536), b""), connection.close)
+        except history.Refused as refused:
+            self._audit(remote, path, "refused", refused.code, sub=sub, tenant=slug, **(history.told(q, refused) if q else {}))
+            return refused.answer()
+        self._audit(remote, path, "served", str(answer[0]), sub=sub, tenant=slug)
+        return answer
+
+    def _download(self, item: dict, byte_range: str | None, *, max_bytes: int | None = None):
         """Stream one stored file from the agent-media bucket (the store's
         read-only user), passing one byte range on for seeking."""
         media = self.config.media
         if media is None:
             return 503, error("unavailable", "company storage is not set up for this lab"), {"Retry-After": "60"}
+        if max_bytes is not None and item["bucket"] != media.bucket:
+            return NOT_FOUND
         if byte_range is not None and not re.fullmatch(r"bytes=[0-9]{1,12}-[0-9]{0,12}", byte_range):
             byte_range = None
         try:
@@ -13348,6 +20649,10 @@ class ReaderPort(_Reads):
             connection.close()
             self.log(event="item", result="unavailable", reason=f"storage_{response.status}")
             return NOT_FOUND if response.status == 404 else UNAVAILABLE
+        if max_bytes is not None and (response.status != 200 or response.chunked or response.length is None
+                                      or not 0 < response.length <= max_bytes):
+            connection.close()
+            return NOT_FOUND
         name = item["name"]
         heads = {"Content-Type": CONTENT_TYPES.get(name.rsplit(".", 1)[-1], "application/octet-stream"),
                  "Content-Disposition": f'inline; filename="{name}"', "Accept-Ranges": "bytes"}
@@ -13370,6 +20675,8 @@ class ReaderPort(_Reads):
 CONTENT_TYPES = {
     "mp4": "video/mp4", "webm": "video/webm", "gif": "image/gif", "webp": "image/webp", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
     "wav": "audio/wav", "srt": "application/x-subrip", "vtt": "text/vtt", "txt": "text/plain; charset=utf-8", "json": "application/json",
+    # A card's diff: text, never a type a browser runs.
+    "diff": "text/plain; charset=utf-8", "patch": "text/plain; charset=utf-8",
 }
 
 
@@ -13459,7 +20766,7 @@ class ServicePort(_Reads):
             if slug not in reader.tenants:
                 self._audit(remote, path, "refused", "tenant_not_for_this_reader", who=f"reader:{reader.name}")
                 return NOT_FOUND
-            if rest in (["resolve"], ["inbox"]) or rest[:1] in (["editions"], ["messages"], ["own"]):
+            if rest in (["resolve"], ["inbox"]) or rest[:1] in (["editions"], ["messages"], ["own"], ["briefs"]):
                 return NOT_FOUND
             if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("messages", "mailbox"):
                 return NOT_FOUND
@@ -13480,7 +20787,9 @@ class ServicePort(_Reads):
 @dataclass
 class HealthPort:
     """8093: /healthz (the process: every listener alive) and /readyz (the
-    database answers). Nothing else."""
+    database answers). Nothing else. Liveness never touches the database or
+    the pool: a busy pool once made it miss its timeout and the kubelet
+    killed a working store in a loop (2026-12-12)."""
     alive: object
     store: Store
 
@@ -13492,12 +20801,14 @@ class HealthPort:
             return NOT_FOUND
         if method != "GET":
             return NOT_ALLOWED
-        schema = self.store.ping()
         if target == "/healthz":
             if not self.alive():
                 return 503, {"status": "a listener has stopped"}
-            return 200, {"status": "ok", "database": "ok" if schema is not None else "down", "schema": schema}
-        return (200, {"status": "ok", "schema": schema}) if schema is not None else (503, {"status": "the database does not answer"})
+            return 200, {"status": "ok"}
+        schema, busy = self.store.readiness()
+        if schema is None:
+            return 503, {"status": "the database does not answer"}
+        return 200, {"status": "ok", "schema": schema, "pool": "busy" if busy else "ok"}
 
 
 # --------------------------------------------------------------------- main
@@ -13544,19 +20855,35 @@ def main() -> int:
                 log_line(event="start", result="failed", reason=f"database unreachable: {type(error).__name__}")
                 return 3
             time.sleep(3)
+    pool = Pool(connect, alone=connect_factory(conninfo, PING_CONNECT_SECONDS, PING_STATEMENT_MS, "session-store-probe"))
+    store = Store(config, pool)
     try:
         check_roles(conn)
         version = migrate(conn)
-        seed(conn, config)
+        seed(conn, config, store=store)
     except Exception as error:  # noqa: BLE001
         log_line(event="start", result="failed", reason=str(error)[:300])
         return 3
     finally:
         conn.close()
-    pool = Pool(connect)
-    store = Store(config, pool)
     notices = NoticeMaker(config, pool)
     store.after_commit = notices.poke
+    # The bundled emoji packs, for each company that lacks them (docs/sessions.md, "Custom emoji").
+    # A pack that may not ship stops none of the store: it is logged, and the tests refuse it first.
+    try:
+        packs = emoji_mod.bundled()
+    except (OSError, emoji_mod.PackError) as error:
+        packs = []
+        log_line(event="emoji_packs", result="failed", reason=str(error)[:300])
+    for tenant in config.tenants.values() if packs else ():
+        try:
+            installed = emoji_mod.install_bundled(store, tenant, datetime.now(timezone.utc).replace(microsecond=0), packs)
+        except Exception as error:  # noqa: BLE001
+            log_line(event="emoji_packs", result="failed", tenant=tenant.slug, reason=type(error).__name__)
+            continue
+        if installed:
+            store.after_commit(tenant.id)
+            log_line(event="emoji_packs", result="installed", tenant=tenant.slug, packs=installed)
     # The wheel's terminals lived in the memory of the store before this
     # one: every lease it left live ends now, and each run is told so on its
     # next poll (docs/sessions.md, "The wheel").
@@ -13570,7 +20897,7 @@ def main() -> int:
     reaper = wheels.Reaper(store, log=log_line)
     clock = Clock(store, connect)
     jwks = Jwks(lambda: fetch_url(config.jwks_url), config.jwks_ttl_seconds, config.jwks_max_stale_seconds, config.jwks_refetch_seconds, log=log_line)
-    notifier = Notifier(connect)
+    notifier = Notifier(connect, changed=store.screens.changed)
     import coordination
     writer_port = WriterPort(store, config, notifier=notifier)
     coordinator = coordination.Worker(writer_port)
@@ -13597,6 +20924,7 @@ def main() -> int:
         thread.start()
     threading.Thread(target=health.serve_forever, name="health", daemon=True).start()
     threading.Thread(target=notifier.run, name="listen", daemon=True).start()
+    threading.Thread(target=keep_search_index, args=(connect, stop), name="search-index", daemon=True).start()
     log_line(event="start", result="listening", ports=list(ports), schema=version, tenants=sorted(config.tenants),
              writers=sorted(w.name for w in config.writers), readers=sorted(r.name for r in config.readers), ghosts=len(config.ghost_ids),
              pats=bool(introspector), media=bool(config.media), publish=bool(config.publish_base))

@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -75,6 +76,30 @@ class Checks(unittest.TestCase):
         self.assertEqual(commit["commit"], "e4f5a6b7c8")
         self.assertEqual(summary["totals"]["files"], 6)
 
+    def test_one_bad_diff_is_refused_by_name_and_the_others_are_taken(self):
+        source = {"adapter": "gh-ledger", "key": "6060/1"}
+        wide = record(lines_per_hunk=300, hunks=3)
+        for hunk in wide["files"][0]["hunks"]:
+            hunk["lines"] = [{"t": "+", "s": "\U0001f47b" * 200}] * 300                    # 2.1 MB as the store counts it
+        body = {"schema": 1, "diffs": [{"source": source, "record": record()}, {"source": {**source, "key": "6060/2"}, "record": wide},
+                                       {"source": {**source, "key": "6060/3"}, "record": {**record(), "repo": "no slash"}},
+                                       {"source": {**source, "key": "6060/4"}, "record": record(lines_per_hunk=S.MAX_DIFF_KEPT_LINES + 1)},
+                                       {"source": {"adapter": "gh-ledger"}, "record": record()}, "x", {"source": source, "record": record(), "more": 1},
+                                       {"source": {**source, "url": "https://github.com/example-org/control/issues/1#issuecomment-1"}, "record": record()}]}
+        found = S.check_diffs(body)
+        self.assertEqual([(f["source"] and f["source"]["key"], f.get("why")) for f in found],
+                         [("6060/1", None), ("6060/2", "too_large"), ("6060/3", "bad_record"), ("6060/4", "too_many_lines"), (None, "bad_source"),
+                          (None, "bad_source"), ("6060/1", "bad_record"), ("6060/1", None)])
+        self.assertEqual(found[-1]["source"], source, "an older tick's `url` is let go, not refused")
+        for shape in ([], {"schema": 2, "diffs": body["diffs"]}, {"schema": 1, "diffs": []}, {"schema": 1, "diffs": [body["diffs"][0]] * (S.MAX_DIFFS + 1)}):
+            self.assertIsNone(S.check_diffs(shape))
+
+    def test_an_answer_says_how_much_it_leaves_out(self):
+        self.assertEqual(S.say_omitted(record(lines_per_hunk=46))["omitted"], {"files": 0, "hunks": 0, "lines": 0})
+        cut = record(lines_per_hunk=6)
+        cut["files"][0]["hunks_omitted"], cut["totals"]["files"], cut["truncated"] = 4, 3, True
+        self.assertEqual(S.say_omitted(cut)["omitted"], {"files": 2, "hunks": 4, "lines": 40})
+
     def test_the_writers_route(self):
         self.assertIn("/v1/diffs", S.WRITER_ROUTES)
         self.assertEqual(S.WRITER_BODY_LIMITS["/v1/diffs"], S.MAX_DIFFS_BODY_BYTES)
@@ -116,6 +141,33 @@ class DiffsTest(T.DatabaseCase):
         self.assertEqual(len(whole["files"][0]["hunks"]), 3)
         self.assertEqual(self.read(f"/v1/t/bromigos/sessions/{session_id}/diffs/{seq + 999}")[0], 404)
         self.assertEqual(self.read(f"/v1/t/bromigos/sessions/{session_id}/diffs/{seq}?all=yes")[0], 400)
+
+    def test_one_over_the_size_beside_small_ones(self):
+        payload = {"repo": "app", "issue": 7400, "reviewer": "gate", "verdict": "approve"}
+        status, answer = self.post([fleet_event(type_="review.verdict", key=f"7401/{n}", anchor=self.anchor, payload=payload) for n in (1, 2, 3)])
+        self.assertEqual(status, 200, answer)
+        wide = record(lines_per_hunk=300, hunks=3)
+        for hunk in wide["files"][0]["hunks"]:
+            hunk["lines"] = [{"t": "+", "s": "\U0001f47b" * 200}] * 300
+        page = "https://github.com/example-org/control/issues/7400#issuecomment-3"
+        lines = []
+        with mock.patch.object(self.writer, "log", side_effect=lambda **fields: lines.append(fields)):
+            status, answer = self.send([{"source": {"adapter": "gh-ledger", "key": "7401/1"}, "record": record()},
+                                        {"source": {"adapter": "gh-ledger", "key": "7401/2"}, "record": wide},
+                                        {"source": {"adapter": "gh-ledger", "key": "7401/3", "url": page}, "record": record()}])
+        self.assertEqual((status, [r["result"] for r in answer["results"]]), (200, ["kept", "refused", "kept"]))
+        self.assertEqual(answer["results"][1], {"source": {"adapter": "gh-ledger", "key": "7401/2"}, "result": "refused", "why": "too_large"})
+        (line,) = [entry for entry in lines if entry.get("event") == "diffs"]
+        self.assertEqual((line["kept"], line["refused"]), (2, [{"key": "7401/2", "why": "too_large"}]))
+        kept = answer["results"][2]
+        status, whole = self.read(f"/v1/t/bromigos/sessions/{kept['session_id']}/diffs/{kept['seq']}")
+        self.assertEqual((status, whole["omitted"]), (200, {"files": 0, "hunks": 0, "lines": 43}), "46 lines changed, 3 shown")
+
+    def test_a_body_that_is_refused_whole_says_why_in_the_log(self):
+        lines = []
+        with mock.patch.object(self.writer, "log", side_effect=lambda **fields: lines.append(fields)):
+            self.assertEqual(self.send([])[0], 400)
+        self.assertEqual([(l["decision"], l["reason"]) for l in lines if l.get("event") == "diffs"], [("refused", "bad_shape")])
 
     def test_no_event_and_a_step_that_carries_no_code(self):
         status, answer = self.send([{"source": {"adapter": "gh-pr", "key": "pr/42/999/opened"}, "record": record()}])

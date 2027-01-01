@@ -1,5 +1,5 @@
 """The control repository's completed runs, kept once in the session store
-(docs/sessions.md, "Runs kept once"; EXAMPLE-732 follow-up).
+(docs/sessions.md, "Runs kept once"; ticket 732 follow-up).
 
 What these tests hold:
 
@@ -17,6 +17,8 @@ No network: GitHub and the broker are fakes."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -117,6 +119,56 @@ class Copy(Fixture):
         self.assertTrue(forward["created"].startswith(">="), forward)
 
 
+    def test_a_run_asked_of_github_is_kept_for_the_next_run(self):
+        """2026-12-14: the store kept runs back to 11-28 only, and the older lines' 238 runs were asked of
+        GitHub one by one on every run. A run `ok` had to ask is kept with this run's copy."""
+        def copy_with(asked):
+            reader = session_tick.Reader(self.gh, fg.cfg(), fg.NOW, False)
+            reader.asked_records.update(asked)
+            with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+                    mock.patch.object(session_tick.brokerclient, "answer", side_effect=self.store.answer):
+                return session_tick.copy_runs(reader, BROKER)
+        old = dict(run(70, hours=24 * 30), html_url="https://github.com/acme/control/actions/runs/70")
+        said = copy_with({70: old})
+        self.assertIn(70, [i for i, _a, _u in self.store.runs], "kept beside the listed ones")
+        self.assertNotIn("html_url", self.store.newest(70))
+        self.assertIn("3 new", said)
+        self.assertNotIn(70, [i for i, _a in self.store.jobs], "an old run asked of GitHub: kept, its jobs not read")
+        old_work = dict(run(80, ".github/workflows/work.yml", hours=24 * 30))
+        self.asks.clear()
+        copy_with({80: old_work})
+        self.assertFalse([p for p, q in self.asks if p.endswith("/80/jobs")], "no jobs read for an asked work run")
+        # And `ok` puts there only a completed run GitHub gave for that id.
+        reader = session_tick.Reader(self.gh, fg.cfg(), fg.NOW, False)
+        with mock.patch.object(self.gh, "workflow_run", side_effect=lambda o, r, i: {71: dict(run(71)), 72: dict(run(72, status="in_progress"))}.get(i)):
+            for number in (71, 72, 73):
+                reader.ok(number, ("tick.yml",), None)
+        self.assertEqual(sorted(reader.asked_records), [71])
+
+    def test_a_run_that_stops_at_the_cap_keeps_what_it_asked(self):
+        """2026-12-14: the store lacked 238 runs and the cap is 150: each run asked the same first
+        150 and stopped before its copy. What it asked goes into the store before it stops."""
+        reader = session_tick.Reader(self.gh, fg.cfg(), fg.NOW, False)
+        with mock.patch.object(self.gh, "workflow_run", side_effect=lambda o, r, i: dict(run(i, hours=24 * 30))):
+            with self.assertRaises(session_tick.Unchecked):
+                for number in range(1000, 1000 + session_tick.RUN_ASKS_MOST + 1):
+                    reader.ok(number, ("tick.yml",), None)
+        with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+                mock.patch.object(session_tick.brokerclient, "answer", side_effect=self.store.answer), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(session_tick.keep_asked(reader, BROKER), session_tick.RUN_ASKS_MOST)
+        self.assertEqual(len({i for i, _a, _u in self.store.runs}), session_tick.RUN_ASKS_MOST)
+        self.assertNotIn("html_url", self.store.newest(1000))
+        # The store away: nothing kept, and the stop still goes on (the caller re-raises).
+        with mock.patch.object(session_tick.brokerclient, "identity_token", return_value="a.b.c"), \
+                mock.patch.object(session_tick.brokerclient, "answer", return_value=(503, {})):
+            self.assertEqual(session_tick.keep_asked(reader, BROKER), 0)
+
+    def test_run_keeps_the_asked_runs_when_the_cap_stops_it(self):
+        src = open(os.path.join(ROOT, "scripts", "session_tick.py"), encoding="utf-8").read()
+        body = src.split("    stored = reader.use_store(broker)", 1)[1].split("    # The Runs ledger into the store", 1)[0]
+        self.assertLess(body.index("except Unchecked:"), body.index("keep_asked(reader, broker)"))
+        self.assertLess(body.index("keep_asked(reader, broker)"), body.index("raise"))
+
     def test_a_re_run_is_kept_again_with_its_jobs_and_read_as_the_newest(self):
         self.listed = [run(5, ".github/workflows/work.yml", hours=72, conclusion="failure")]
         self.copy()
@@ -168,7 +220,7 @@ class Fetch(unittest.TestCase):
         self.addCleanup(github.KEPT_JOBS.clear)
         asked = []
 
-        def read(broker, path, ask):
+        def read(broker, path, ask, end=None, waits=None):
             asked.append(ask)
             if "ids" in ask:
                 return {"runs": [run(i) for i in ask["ids"]], "jobs": {}}
@@ -189,6 +241,62 @@ class Fetch(unittest.TestCase):
             self.assertEqual(ledgerread.use_runs(path, run=5, job="ledgers"), 4)
         self.assertIn(("control", 4601), github.KEPT_RUNS)
         self.assertEqual(github.KEPT_JOBS[("control", 77)], {"run_attempt": 1, "jobs": [{"id": 1, "name": "Agent", "labels": ["acme-lab"]}]})
+
+
+class JobsTooLarge(unittest.TestCase):
+    """2026-12-12: the jobs read asked 1,000 runs with their jobs, the broker
+    refused an answer over 1 MB (503, answer_too_large), and the run checks lost
+    every run the reads by id had brought: each Plan asked ~1,700 runs of GitHub
+    and ran past the job's 15 minutes."""
+
+    def test_the_jobs_read_is_paged_small_and_its_failure_keeps_the_runs(self):
+        asked = []
+
+        def read(broker, path, ask, end=None, waits=None):
+            asked.append(ask)
+            if "ids" in ask:
+                return {"runs": [run(i) for i in ask["ids"]], "jobs": {}}
+            raise ledgers_fetch.NotDone("the store's runs could not be read (the account broker answered 503)")
+
+        parts = {"runs": {"lines": [{"body": "<!-- agent-run kind=start repo=app issue=7 epoch=0 run=4601 -->"}]}}
+        with mock.patch.object(ledgers_fetch, "_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as said:
+            runs = ledgers_fetch.fetch_runs(BROKER, "control", parts, fg.NOW, with_jobs=True)
+        self.assertEqual([r["id"] for r in runs["records"]], [4601])
+        self.assertEqual(runs["jobs"], {})
+        self.assertEqual(asked[1]["limit"], ledgers_fetch.JOBS_A_READ)
+        self.assertLessEqual(ledgers_fetch.JOBS_A_READ, 200)
+        self.assertIn("the runs' jobs were not fetched", said.getvalue())
+
+    def test_a_read_by_ids_the_store_cut_is_followed_and_a_failure_keeps_what_was_read(self):
+        """control#2870: the store cuts a read by ids under its page's bytes and
+        says which runs it left (`rest`); those are asked next. A read that
+        fails after others keeps the runs already read."""
+        asked = []
+        ids = list(range(5001, 5008))
+
+        def read(broker, path, ask, end=None, waits=None):
+            asked.append(list(ask["ids"]))
+            first, rest = ask["ids"][:3], ask["ids"][3:]
+            return {"runs": [run(i) for i in first], "jobs": {}, "more": bool(rest), **({"rest": rest} if rest else {})}
+
+        parts = {"runs": {"lines": [{"body": f"<!-- agent-run kind=start repo=app issue=7 epoch=0 run={i} -->"} for i in ids]}}
+        with mock.patch.object(ledgers_fetch, "_read", side_effect=read):
+            runs = ledgers_fetch.fetch_runs(BROKER, "control", parts, fg.NOW, with_jobs=False)
+        self.assertEqual(sorted(r["id"] for r in runs["records"]), ids, "every run, three to a page")
+        self.assertEqual(asked, [ids, ids[3:], ids[6:]])
+
+        calls = []
+
+        def failing(broker, path, ask, end=None, waits=None):
+            calls.append(1)
+            if len(calls) > 1:
+                raise ledgers_fetch.NotDone("the store's runs could not be read (the account broker answered 503)")
+            return read(broker, path, ask)
+
+        with mock.patch.object(ledgers_fetch, "_read", side_effect=failing), contextlib.redirect_stdout(io.StringIO()) as said:
+            runs = ledgers_fetch.fetch_runs(BROKER, "control", parts, fg.NOW, with_jobs=False)
+        self.assertEqual([r["id"] for r in runs["records"]], ids[:3], "the page read before the failure is kept")
+        self.assertIn("4 run(s) were not read from the store", said.getvalue())
 
 
 class Doctor(unittest.TestCase):

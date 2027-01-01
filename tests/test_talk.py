@@ -16,6 +16,7 @@ import ghosts_mcp
 import work
 from agentlib import config, sessions
 from test_ghosts_mcp import GRANT, Broker
+from scratch import tearDownModule  # noqa: E402,F401  (removes the temp folders the helpers it uses made)
 
 NOTE = "msg_" + "a" * 26
 

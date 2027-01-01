@@ -2,7 +2,7 @@ name: Desk
 
 # VECTOR's desk (docs/desk.md): VECTOR's own machine for a founders' call.
 # A desktop with a real browser and a terminal on a virtual display, live on
-# the lab's private network (the live view: helm/deskview in the infrastructure
+# the lab's private network (the live view: helm/deskview in the lab-infra
 # repository), driven by VECTOR's brain as one session.
 #
 #   prepare  the lane, no model: one call at a time; the call's page (an
@@ -27,9 +27,16 @@ name: Desk
 # Started by a person in allowed_actors (Actions > Desk > Run workflow, or
 # `gh workflow run desk.yml`), or by an owner from the app (the account
 # broker dispatches it with the business's events App, naming the owner's
-# signed start request); never by a workflow's own token. To end the call
+# signed start request), or by the calendar when VECTOR's seat is invited to
+# a Meet call (the broker dispatches it a few minutes before, input `join`);
+# never by a workflow's own token. To end the call
 # early: an owner's Stop in the app, or cancel the run; the finish job still
 # records what was stored.
+#
+# `mode: sign-in` (the CLI's `desk sign-in`; docs/desk.md, "Signing the seat
+# in"): a desk with no call, no call's page, no records and no session. Its
+# Chrome opens the seat's Google Account page for an owner to sign VECTOR's
+# seat in over the live view's wheel; it closes once the seat is signed in.
 
 on:
   workflow_dispatch:
@@ -49,6 +56,12 @@ on:
         required: false
         type: string
         default: ""
+      mode:
+        description: "call: a founders' call. sign-in: no call, for signing VECTOR's seat in to Google (the CLI's desk sign-in)"
+        required: false
+        type: choice
+        options: [call, sign-in]
+        default: call
       hours:
         description: "How long the desk stays up, at most desk.yml's `hours`"
         required: false
@@ -68,8 +81,17 @@ on:
         required: false
         type: string
         default: ""
+      # VECTOR joins by the calendar (docs/desk.md, "Joining by the calendar"):
+      # the account broker dispatches with the business's events App when a
+      # Meet event has VECTOR's seat among its guests, naming its own id of
+      # that event, spent at the ticket once. Empty for a person's run.
+      join:
+        description: "Set by the lab when VECTOR joins a call it is invited to (leave empty)"
+        required: false
+        type: string
+        default: ""
 
-run-name: desk ${{ inputs.date || 'today' }}
+run-name: desk ${{ inputs.mode == 'sign-in' && 'sign-in' || inputs.date || 'today' }}
 
 permissions: {}
 
@@ -127,6 +149,9 @@ jobs:
           CALL_DATE: ${{ inputs.date }}
           DESK_REQUEST: ${{ inputs.request }}
           DESK_REQUEST_SIG: ${{ inputs.request_sig }}
+          DESK_JOIN: ${{ inputs.join }}
+          DESK_MEET_URL: ${{ inputs.meet }}
+          DESK_MODE: ${{ inputs.mode }}
           DESK_IN: ${{ runner.temp }}/desk-in
           # The live view's address: the call's page for the company's people, which VECTOR says in the Meet chat on joining.
           DESK_VIEW_URL: ${{ vars.AGENT_DESK_VIEW }}
@@ -181,14 +206,17 @@ jobs:
       # This job may have the permission because it runs no model and has
       # nothing of a target repository on its machine.
       id-token: write
+    # The records go on in this job's sealed file (scripts/desk_records.py,
+    # agentlib/sealed.py), never as job outputs: a job output is printed in
+    # the `env:` of the step that takes it, and these are the call's words
+    # (docs/security.md, "Nothing sensitive in a step's env"). Its id and hash.
     outputs:
-      r0: ${{ steps.records.outputs.r0 }}
-      r1: ${{ steps.records.outputs.r1 }}
-      r2: ${{ steps.records.outputs.r2 }}
-      r3: ${{ steps.records.outputs.r3 }}
-      r4: ${{ steps.records.outputs.r4 }}
-      r5: ${{ steps.records.outputs.r5 }}
-      r6: ${{ steps.records.outputs.r6 }}
+      # This run's pass: the sealed file's id and hash, and what opens it.
+      pass_id: ${{ steps.upload_pass.outputs.artifact-id }}
+      pass_sha256: ${{ steps.pass.outputs.sha256 }}
+      pass_pad: ${{ steps.pass.outputs.pad }}
+      sealed_id: ${{ steps.upload_sealed.outputs.artifact-id }}
+      sealed_sha256: ${{ steps.records.outputs.sealed_sha256 }}
     defaults:
       run:
         shell: bash
@@ -207,6 +235,42 @@ jobs:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
           DESK_DATES: ${{ needs.prepare.outputs.dates }}
         run: python3 scripts/desk_records.py fetch
+
+      # The call records, as an artifact of this run kept a day, never as job
+      # outputs (agentlib/sealed.py; docs/security.md, "Nothing sensitive in a step's env").
+      - name: Seal the call records for the desk
+        id: upload_sealed
+        if: steps.records.outputs.sealed_sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-records-${{ steps.records.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
+      # For the one job of this run that writes its ledger lines and may not
+      # prove itself: docs/security.md, "A run's pass". The artifact and the
+      # output each say nothing without the other. None: that job writes as before.
+      - name: Ask for this run's pass
+        id: pass
+        if: vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledger_pass.py ask
+
+      - name: Seal the pass for the job that writes the ledgers
+        id: upload_pass
+        if: steps.pass.outputs.sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: ledger-pass-${{ steps.pass.outputs.suffix }}
+          path: ${{ runner.temp }}/ledger-pass/pass.sealed
+          retention-days: 1
+          if-no-files-found: ignore
 
   # accounts.source: broker. Gets the one-time ticket that the `desk` job
   # exchanges for its account's Claude token. No model runs here, and nothing
@@ -229,10 +293,18 @@ jobs:
       contents: read
       # Asking GitHub for the identity token the broker checks.
       id-token: write
-    # Not a secret: good for one exchange, at the broker, from inside the
-    # lab, for a few hours. The model's job masks it before it uses it.
+    # Never the ticket itself: a job output is printed in the `env:` of the
+    # step that takes it. The ticket goes in this job's sealed file
+    # (agentlib/sealed.py), handed on as an artifact of this run; these are
+    # its id and hash (docs/security.md, "Nothing sensitive in a step's env").
     outputs:
-      ticket: ${{ steps.ticket.outputs.ticket }}
+      ticket: ${{ steps.upload_sealed.outputs.artifact-id }}
+      ticket_sha256: ${{ steps.ticket.outputs.ticket_sha256 }}
+      # The records job's sealed file, by name only. The desk's job takes it from here and never
+      # needs the records job itself, whose outputs open this run's pass (docs/security.md, "A
+      # run's pass"): the runner sends a job every output of the jobs it needs, and the desk runs a model.
+      records_id: ${{ needs.records.outputs.sealed_id }}
+      records_sha256: ${{ needs.records.outputs.sealed_sha256 }}
     defaults:
       run:
         shell: bash
@@ -258,10 +330,21 @@ jobs:
           DESK_REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
         run: python3 scripts/account_ticket.py
 
+      # The ticket goes on as a file of this run, never as a job output
+      # (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Hand the ticket on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-ticket-${{ steps.ticket.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
   desk:
     name: VECTOR's desk
-    needs: [prepare, records, ticket]
-    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.records.result == 'success' && needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''
+    needs: [prepare, ticket]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''
     runs-on: ${{ vars.AGENT_DESK }}
     # desk.yml's `hours` is at most 5; the dispatch's `hours` cuts it shorter.
     # Room for the install and the wrap-up.
@@ -291,20 +374,56 @@ jobs:
           tar -xf "$RUNNER_TEMP/in/desk-in.tar" -C "$RUNNER_TEMP/desk-area"
           rm -rf "$RUNNER_TEMP/in"
 
+      # The records job's sealed file (the call records): a file of this run,
+      # by the id that job announced, read only after its hash matched. Never
+      # through a step's env, which GitHub prints in the log (agentlib/sealed.py;
+      # docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch what the records job sealed
+        if: needs.ticket.result == 'success' && needs.ticket.outputs.records_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ticket.outputs.records_id }}
+          path: ${{ runner.temp }}/sealed-records
+
+      - name: Check what the records job sealed
+        if: needs.ticket.result == 'success' && needs.ticket.outputs.records_id != ''
+        env:
+          EXPECTED_SHA256: ${{ needs.ticket.outputs.records_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/sealed-records/sealed.json" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/sealed-records"
+          chmod 600 "$RUNNER_TEMP/sealed-records/sealed.json"
+
       - name: Put the call records on the machine
         env:
           DESK_CALLS: ${{ runner.temp }}/desk-area/calls
-          DESK_RECORD_0: ${{ needs.records.outputs.r0 }}
-          DESK_RECORD_1: ${{ needs.records.outputs.r1 }}
-          DESK_RECORD_2: ${{ needs.records.outputs.r2 }}
-          DESK_RECORD_3: ${{ needs.records.outputs.r3 }}
-          DESK_RECORD_4: ${{ needs.records.outputs.r4 }}
-          DESK_RECORD_5: ${{ needs.records.outputs.r5 }}
-          DESK_RECORD_6: ${{ needs.records.outputs.r6 }}
         run: python3 "$RUNNER_TEMP/desk-area/control/scripts/desk_records.py" write
 
+      # The model runs as a user of its own, desk-model, which reads nothing of
+      # the runner's (docs/desk.md, "The model's own user"): a copy of the
+      # desk's code for its tools (DESK_CODE) and the kit go where it can read
+      # them (/opt/desk, /opt/desk-kit, as in the desk's image); deskd itself
+      # runs from the prepared archive, and the grants, the profile and
+      # deskd's folder stay the runner's.
       - name: Install the desk's machine
-        run: bash "$RUNNER_TEMP/desk-area/control/desk/ensure-desk.sh" "$RUNNER_TEMP/desk-kit"
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /opt/desk /opt/desk-kit
+          cp -a "$RUNNER_TEMP/desk-area/control/." /opt/desk/
+          chmod -R a+rX,go-w /opt/desk
+          bash /opt/desk/desk/ensure-desk.sh /opt/desk-kit
+          chmod -R a+rX,go-w /opt/desk-kit
+
+      # accounts.source: broker. The ticket job's sealed file, by the id it
+      # announced: the ticket never comes through a step's env, which GitHub
+      # prints in the log (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch this job's ticket
+        id: ticket_in
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ticket.outputs.ticket }}
+          path: ${{ runner.temp }}/sealed-ticket
 
       # accounts.source: broker. This job's one-time ticket (the `ticket` job
       # got it; no model ran there) is exchanged at the account broker in the
@@ -315,7 +434,8 @@ jobs:
         id: account
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-          ACCOUNT_TICKET: ${{ needs.ticket.outputs.ticket }}
+          # The sealed file's hash, which the ticket job announced: never the ticket.
+          ACCOUNT_TICKET_SHA256: ${{ needs.ticket.outputs.ticket_sha256 }}
         run: python3 "$RUNNER_TEMP/desk-area/control/scripts/account_token.py"
 
       # The brain runs with every tool and `bypassPermissions`, as an
@@ -330,14 +450,15 @@ jobs:
           DESK_SETTINGS: ${{ runner.temp }}/desk-area/control/desk.yml
           DESK_HOURS: ${{ inputs.hours }}
           DESK_MEET_URL: ${{ inputs.meet }}
-          # The desk pod's own volume (infrastructure helm/business `desk`): Chrome's
+          # The desk pod's own volume (lab-infra helm/business `desk`): Chrome's
           # profile, so VECTOR's seat stays signed in from call to call.
           DESK_PROFILE: /home/runner/desk-profile/chrome
           DESK_SESSION_GRANT_FILE: ${{ runner.temp }}/agent-session/grant.json
           DESK_MEDIA_GRANT_FILE: ${{ runner.temp }}/agent-media/grant.json
           # The model-gateway key, when the broker gave one (scripts/account_token.py): the live pass (docs/desk.md, "Heard in the call").
           DESK_GATEWAY_KEY_FILE: ${{ runner.temp }}/agent-gateway/key
-          DESK_KIT: ${{ runner.temp }}/desk-kit
+          DESK_KIT: /opt/desk-kit
+          DESK_CODE: /opt/desk
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.account.outputs.token }}
         run: python3 "$RUNNER_TEMP/desk-area/control/scripts/desk_run.py"
 
@@ -373,7 +494,7 @@ jobs:
 
   finish:
     name: What the call leaves behind
-    needs: [prepare, desk]
+    needs: [prepare, records, desk]
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success'
     runs-on: ${{ vars.AGENT_LANE }}
     environment: agents
@@ -384,6 +505,9 @@ jobs:
       # Starting a tick at once when the call ends, so its wrap-up runs now
       # (docs/meetings.md, "The wrap-up"), not at the next tick.
       actions: write
+    outputs:
+      # The Runs lines this job could write nowhere.
+      ledger_lost: ${{ steps.ledger_lost.outputs.lost }}
     defaults:
       run:
         shell: bash
@@ -392,6 +516,25 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # This run's pass, for the ledger lines below (docs/security.md, "A run's pass").
+      - name: Fetch this run's pass
+        if: always() && needs.records.result == 'success' && needs.records.outputs.pass_id != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.records.outputs.pass_id }}
+          path: ${{ runner.temp }}/ledger-pass
+
+      - name: Open this run's pass
+        if: always() && needs.records.result == 'success' && needs.records.outputs.pass_id != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PASS_SHA256: ${{ needs.records.outputs.pass_sha256 }}
+          PASS_PAD: ${{ needs.records.outputs.pass_pad }}
+        run: python3 scripts/ledger_pass.py take
 
       # Read as hostile data by the script: the three files it knows, from
       # the archive, in memory (scripts/desk_finish.py).
@@ -402,20 +545,73 @@ jobs:
           artifact-ids: ${{ needs.desk.outputs.out_id }}
           path: ${{ runner.temp }}/out
 
+      # Both modes: where VECTOR's seat stood, a line on the Runs ledger for the
+      # shift doctor's `desk_seat` check. Decides nothing here: a line
+      # written nowhere fails the run at its end (`ledgerlines`).
+      - name: Where VECTOR's seat stands, for the shift doctor
+        if: needs.desk.result == 'success' && needs.desk.outputs.out_id != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESK_RESULT_TAR: ${{ runner.temp }}/out/desk-out.tar
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
+        run: python3 scripts/desk_seat.py
+
+      # A sign-in desk (mode sign-in) had no call: nothing of a call to record.
       - name: Record what the desk showed, made and decided
+        if: inputs.mode != 'sign-in'
         env:
           GH_TOKEN: ${{ github.token }}
           DESK_RESULT_TAR: ${{ runner.temp }}/out/desk-out.tar
           DESK_VIEW_URL: ${{ vars.AGENT_DESK_VIEW }}
           CALL_ISSUE: ${{ needs.prepare.outputs.issue }}
           CALL_DATE: ${{ needs.prepare.outputs.date }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 60
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
         run: python3 scripts/desk_finish.py
+
+      - name: Remove this run's pass
+        if: always()
+        run: |
+          chmod -R u+w "$RUNNER_TEMP/ledger-pass" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/ledger-pass" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
 
       # The call is over: a tick now, which starts the call's wrap-up
       # (agentlib/planner.py `call_ended`). Never a failure: without it the
       # next tick does the same within ten minutes.
       - name: Start a tick for the call's wrap-up
+        if: inputs.mode != 'sign-in'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run tick.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f by=desk
+
+      # A line of the Runs ledger that is written nowhere fails the run, in a job of its own after this one,
+      # so nothing this job still had to do is lost with it (scripts/ledger_lost.py).
+      - name: Say which ledger lines were lost
+        id: ledger_lost
+        if: always()
+        run: python3 scripts/ledger_lost.py out
+
+  ledgerlines:
+    name: Ledger lines were lost
+    needs: [prepare, finish]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.finish.outputs.ledger_lost != ''
+    runs-on: ${{ vars.AGENT_LANE }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out this repository's scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Fail the run, naming them
+        env:
+          LOST: ${{ needs.finish.outputs.ledger_lost }}
+        run: python3 scripts/ledger_lost.py fail

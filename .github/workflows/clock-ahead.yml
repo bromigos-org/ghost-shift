@@ -1,0 +1,60 @@
+name: Clock ahead
+
+# Every test suite with the clock 30 days ahead, once a week
+# (docs/clock-ahead.md). A test with a fixed date passes until the day the
+# date is too old, and then fails on main and on every branch at once
+# (2026-12-17 04:00 UTC: the mail store's tests, dated 3 December, against a
+# 14-day window). This names such a test a month early: the job says what it
+# found in one note on its own run, and the shift doctor's `clock_ahead` check
+# files the ticket from it.
+#
+# It runs our own tests in containers on the docker pool. Its token can only
+# read this repository; no secret, no environment, no model, nothing handed
+# to another job.
+run-name: clock ahead
+
+on:
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: agents-clock-ahead
+  cancel-in-progress: false
+
+jobs:
+  suites:
+    name: Suites with the clock ahead
+    # The kill switch, and the engine's own repository alone: never in a business's copy.
+    if: vars.AGENTS_ENABLED == 'true' && vars.ENGINE_BUILDS == 'true'
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The suites read this repository's own history.
+          fetch-depth: 500
+
+      # 3: some test fails for its date, which the note below says: not a red run.
+      - name: Run every suite 30 days ahead
+        env:
+          CLOCK_CPUS: "4"
+        run: |
+          code=0
+          tests/clock_ahead/suites.sh 30 "$RUNNER_TEMP/clock-ahead" | tee -a "$GITHUB_STEP_SUMMARY" || code=${PIPESTATUS[0]}
+          [ "$code" = 3 ] || exit "$code"
+
+      - name: Say what was found
+        if: ${{ !cancelled() }}
+        run: python3 tests/clock_ahead/say.py "$RUNNER_TEMP/clock-ahead/found.jsonl"

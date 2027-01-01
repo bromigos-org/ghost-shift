@@ -1,0 +1,573 @@
+{
+ "failed": {
+  "generated_at": "2026-12-02T23:00:00Z",
+  "layout": "grid",
+  "page": {
+   "audience": "owners",
+   "state": "final",
+   "title": "Company hub",
+   "version": 1
+  },
+  "schema": 1,
+  "widgets": [
+   {
+    "every": 3600,
+    "id": "mrr",
+    "kind": "number",
+    "options": {
+     "cents": true,
+     "currency": "USD",
+     "format": "money"
+    },
+    "reading": {
+     "age_s": 300,
+     "as_of": "2026-12-02T22:55:00Z",
+     "data": {
+      "delta": 32300,
+      "previous": 380000,
+      "value": 412300
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "failed",
+     "tried_at": "2026-12-02T23:00:00Z",
+     "why": "the admin route timed out"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "MRR"
+   },
+   {
+    "every": 600,
+    "id": "paying",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 300,
+     "as_of": "2026-12-02T22:55:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 87
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "failed",
+     "tried_at": "2026-12-02T23:00:00Z",
+     "why": "the admin route timed out"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "Paying customers"
+   },
+   {
+    "every": 60,
+    "id": "waiting",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 0,
+     "as_of": "2026-12-02T23:00:00Z",
+     "data": null,
+     "stale": false,
+     "state": "failed",
+     "why": "the store could not read it"
+    },
+    "size": "compact",
+    "source": {
+     "name": "store.stats",
+     "params": {
+      "days": 7
+     }
+    },
+    "title": "Waiting on a founder"
+   },
+   {
+    "every": 3600,
+    "id": "followers",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": null,
+     "as_of": null,
+     "data": null,
+     "stale": false,
+     "state": "not_listed",
+     "why": "this company's broker lists no such source"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.follower_counts",
+     "params": {}
+    },
+    "title": "Followers"
+   }
+  ]
+ },
+ "fresh": {
+  "generated_at": "2026-12-02T22:00:00Z",
+  "layout": "grid",
+  "page": {
+   "audience": "owners",
+   "state": "final",
+   "title": "Company hub",
+   "version": 1
+  },
+  "schema": 1,
+  "widgets": [
+   {
+    "every": 3600,
+    "id": "mrr",
+    "kind": "number",
+    "options": {
+     "cents": true,
+     "currency": "USD",
+     "format": "money"
+    },
+    "reading": {
+     "age_s": 1200,
+     "as_of": "2026-12-02T21:40:00Z",
+     "data": {
+      "delta": 32300,
+      "previous": 380000,
+      "value": 412300
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T21:40:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "MRR"
+   },
+   {
+    "every": 600,
+    "id": "paying",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 1200,
+     "as_of": "2026-12-02T21:40:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 87
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T21:40:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "Paying customers"
+   },
+   {
+    "every": 60,
+    "id": "waiting",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 0,
+     "as_of": "2026-12-02T22:00:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 0
+     },
+     "stale": false,
+     "state": "ok",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "store.stats",
+     "params": {
+      "days": 7
+     }
+    },
+    "title": "Waiting on a founder"
+   },
+   {
+    "every": 3600,
+    "id": "followers",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": null,
+     "as_of": null,
+     "data": null,
+     "stale": false,
+     "state": "not_listed",
+     "why": "this company's broker lists no such source"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.follower_counts",
+     "params": {}
+    },
+    "title": "Followers"
+   }
+  ]
+ },
+ "sources": {
+  "generated_at": "2026-12-02T20:00:00Z",
+  "layout": "grid",
+  "page": {
+   "audience": "owners",
+   "state": "final",
+   "title": "Company hub",
+   "version": 1
+  },
+  "schema": 1,
+  "widgets": [
+   {
+    "every": 3600,
+    "id": "mrr",
+    "kind": "number",
+    "options": {
+     "cents": true,
+     "currency": "USD",
+     "format": "money"
+    },
+    "reading": {
+     "age_s": 120,
+     "as_of": "2026-12-02T19:58:00Z",
+     "data": {
+      "delta": 32300,
+      "previous": 380000,
+      "value": 412300
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T19:58:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "MRR"
+   },
+   {
+    "every": 600,
+    "id": "paying",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 120,
+     "as_of": "2026-12-02T19:58:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 87
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T19:58:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "Paying customers"
+   },
+   {
+    "every": 60,
+    "id": "waiting",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 0,
+     "as_of": "2026-12-02T20:00:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 0
+     },
+     "stale": false,
+     "state": "ok",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "store.stats",
+     "params": {
+      "days": 7
+     }
+    },
+    "title": "Waiting on a founder"
+   },
+   {
+    "every": 3600,
+    "id": "followers",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": null,
+     "as_of": null,
+     "data": null,
+     "stale": false,
+     "state": "not_listed",
+     "why": "this company's broker lists no such source"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.follower_counts",
+     "params": {}
+    },
+    "title": "Followers"
+   }
+  ]
+ },
+ "stale": {
+  "generated_at": "2026-12-02T21:00:00Z",
+  "layout": "grid",
+  "page": {
+   "audience": "owners",
+   "state": "final",
+   "title": "Company hub",
+   "version": 1
+  },
+  "schema": 1,
+  "widgets": [
+   {
+    "every": 3600,
+    "id": "mrr",
+    "kind": "number",
+    "options": {
+     "cents": true,
+     "currency": "USD",
+     "format": "money"
+    },
+    "reading": {
+     "age_s": 1500,
+     "as_of": "2026-12-02T20:35:00Z",
+     "data": {
+      "delta": 32300,
+      "previous": 380000,
+      "value": 412300
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T20:35:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "MRR"
+   },
+   {
+    "every": 600,
+    "id": "paying",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 1500,
+     "as_of": "2026-12-02T20:35:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 87
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": true,
+     "state": "ok",
+     "tried_at": "2026-12-02T20:35:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "Paying customers"
+   },
+   {
+    "every": 60,
+    "id": "waiting",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 0,
+     "as_of": "2026-12-02T21:00:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 0
+     },
+     "stale": false,
+     "state": "ok",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "store.stats",
+     "params": {
+      "days": 7
+     }
+    },
+    "title": "Waiting on a founder"
+   },
+   {
+    "every": 3600,
+    "id": "followers",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": null,
+     "as_of": null,
+     "data": null,
+     "stale": false,
+     "state": "not_listed",
+     "why": "this company's broker lists no such source"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.follower_counts",
+     "params": {}
+    },
+    "title": "Followers"
+   }
+  ]
+ },
+ "zero": {
+  "generated_at": "2026-12-03T00:00:00Z",
+  "layout": "grid",
+  "page": {
+   "audience": "owners",
+   "state": "final",
+   "title": "Company hub",
+   "version": 1
+  },
+  "schema": 1,
+  "widgets": [
+   {
+    "every": 3600,
+    "id": "mrr",
+    "kind": "number",
+    "options": {
+     "cents": true,
+     "currency": "USD",
+     "format": "money"
+    },
+    "reading": {
+     "age_s": 120,
+     "as_of": "2026-12-02T23:58:00Z",
+     "data": {
+      "delta": 32300,
+      "previous": 380000,
+      "value": 412300
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T23:58:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "MRR"
+   },
+   {
+    "every": 600,
+    "id": "paying",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 120,
+     "as_of": "2026-12-02T23:58:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 0
+     },
+     "source_link": "https://admin.northwind.ai/reports?window=30#money",
+     "stale": false,
+     "state": "ok",
+     "tried_at": "2026-12-02T23:58:00Z",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.money_counts",
+     "params": {}
+    },
+    "title": "Paying customers"
+   },
+   {
+    "every": 60,
+    "id": "waiting",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": 0,
+     "as_of": "2026-12-03T00:00:00Z",
+     "data": {
+      "delta": null,
+      "previous": null,
+      "value": 0
+     },
+     "stale": false,
+     "state": "ok",
+     "why": null
+    },
+    "size": "compact",
+    "source": {
+     "name": "store.stats",
+     "params": {
+      "days": 7
+     }
+    },
+    "title": "Waiting on a founder"
+   },
+   {
+    "every": 3600,
+    "id": "followers",
+    "kind": "number",
+    "options": {},
+    "reading": {
+     "age_s": null,
+     "as_of": null,
+     "data": null,
+     "stale": false,
+     "state": "not_listed",
+     "why": "this company's broker lists no such source"
+    },
+    "size": "compact",
+    "source": {
+     "name": "admin.follower_counts",
+     "params": {}
+    },
+    "title": "Followers"
+   }
+  ]
+ }
+}

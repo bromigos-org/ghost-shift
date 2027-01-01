@@ -1,4 +1,4 @@
-"""The work start check reads only new ledger lines on a retry (EXAMPLE-1276).
+"""The work start check reads only new ledger lines on a retry.
 
 When the run ledger does not show this run's start line yet, the start
 check looks again (start_check.LOOK_AGAIN_SECONDS). Each look read the

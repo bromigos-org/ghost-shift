@@ -126,6 +126,13 @@ class FakeGmail:
             start = int(query["startHistoryId"][0])
             records = [r for r in self.history if int(r["id"]) > start]
             return self.ok({"history": records, "historyId": str(self.history_id)})
+        if path in ("messages", "threads"):
+            # The lists (mail_desk.py `_list`): under one label when asked, newest first.
+            label = (query.get("labelIds") or [None])[0]
+            ids = [i for i, found in sorted(self.messages.items(), reverse=True) if label is None or label in found["labelIds"]]
+            if path == "messages":
+                return self.ok({"messages": [{"id": i, "threadId": self.messages[i]["threadId"]} for i in ids]})
+            return self.ok({"threads": [{"id": t, "historyId": "7"} for t in dict.fromkeys(self.messages[i]["threadId"] for i in ids)]})
         if path.startswith("messages/"):
             found = self.messages.get(path.split("/")[1])
             if found is None:
@@ -186,8 +193,8 @@ class Config(unittest.TestCase):
                 self.assertEqual(caught.exception.reason, "host_not_allowed")
 
     def test_the_mail_desks_writes_are_drafts_and_reversible_acts(self):
-        self.assertEqual(md.READS, ("mail_changes", "mail_message", "mail_thread", "mail_labels", "mail_filters", "mail_conversations"))
-        self.assertEqual(md.ACTS, ("draft_create", "draft_delete", "draft_send") + md.REVERSIBLE + ("undo",),
+        self.assertEqual(md.READS, ("mail_changes", "mail_message", "mail_thread", "mail_labels", "mail_filters", "mail_conversations", "mail_marked"))
+        self.assertEqual(md.ACTS, ("draft_create", "draft_delete", "send_request") + md.REVERSIBLE + ("undo",),
                          "a reply draft and taking it back (test_mail_drafts.py); reversible acts and their undo (test_mail_acts.py)")
         self.assertFalse(set(md.READS + md.ACTS) & set(gd.ACTS) | set(md.READS + md.ACTS) & set(gd.READS), "nothing of mail on the Google desk's")
         with open(md.__file__, encoding="utf-8") as handle:
@@ -373,6 +380,35 @@ class Desk(unittest.TestCase):
             self.desk.wait("example", 0.05)
 
 
+class Marked(unittest.TestCase):
+    """The threads a founder marked `Ghosts/Work` (docs/mail.md, "Mail to work"): ids and links only, handed to the keeper."""
+
+    def test_marked_threads(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mailbox(tmp.name)
+        fake = FakeGmail()
+        desk = make(tmp.name, fake)
+        box = lambda found: (found.get("mailboxes") or [found])[0]  # noqa: E731
+        self.assertEqual(box(desk.read("example", "mail_marked", {}))["marked"], [], "no Ghosts/Work label yet: nothing marked")
+        fake.labels.append({"id": "Label_99", "name": "Ghosts/Work", "type": "user"})
+        real = fake.__call__
+
+        def listing(method, url, headers, body, timeout):
+            parts = urllib.parse.urlsplit(url)
+            if parts.path.endswith("/users/me/threads"):
+                fake.calls.append((method, url, dict(headers), body))
+                assert urllib.parse.parse_qs(parts.query)["labelIds"] == ["Label_99"]
+                return fake.ok({"threads": [{"id": "a000000000000001", "snippet": "words never passed on"}, {"id": "../x"}]})
+            return real(method, url, headers, body, timeout)
+        desk.google.send = listing
+        found = box(desk.read("example", "mail_marked", {}))
+        self.assertEqual(found["marked"], [{"thread_id": "a000000000000001", "link": "https://mail.google.com/mail/u/0/#all/a000000000000001"}])
+        self.assertIn("a000000000000001", desk._handed["example"], "handed: the keeper may act on it")
+        with self.assertRaises(gd.Refusal):
+            desk.read("example", "mail_marked", {"label": "INBOX"})
+
+
 class LeadPortMail(LeadCase):
     """Served on the lead's port, with the lead's token, and written nowhere."""
 
@@ -400,6 +436,13 @@ class LeadPortMail(LeadCase):
         self.assertEqual(self.lead("GET", "/v1/lead/mail/wait?seconds=99")[0], 400)
         self.port.mail = None
         self.assertEqual(self.mail("mail_labels")[0], 404, "no mail desk: no route, as before")
+
+    def test_googles_own_reason_is_in_the_log(self):
+        self.port.mail.google.send = lambda *a, **k: (403, {}, b'{"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Mail is off for x@y.example"}}') \
+            if "/gmail/" in a[1] else self.fake(*a, **k)
+        self.assertEqual(self.mail("mail_labels"), (502, {"error": "unavailable", "reason": "forbidden"}))
+        line = [entry for entry in self.lines if entry.get("op") == "mail_labels"][-1]
+        self.assertEqual((line["reason"], line["status"], line["detail"]), ("forbidden", 403, "PERMISSION_DENIED: Mail is off for <address>"))
 
     def test_no_subject_or_body_is_written_anywhere(self):
         """Reads with distinctive words, then: no log line, no file the
@@ -459,8 +502,10 @@ class StateFiles:
 
 
 class NowhereElse(SessionCase):
-    """Mail is never on a ghost's session grant, the observe job's route,
-    the main port, the readers' port or any other listener."""
+    """Mail is never on the main port, the readers' port or any other
+    listener; on a ghost's session grant only the guest reads, and only
+    once the founder recorded a read scope (test_mail_scope.py): with none
+    recorded, as here, a ghost reads nothing."""
 
     def setUp(self):
         super().setUp()
@@ -483,8 +528,16 @@ class NowhereElse(SessionCase):
         for op in md.READS:
             status, answer = grants.handle("POST", "/v1/session/google", {"authorization": f"Bearer {grant}"}, "192.0.2.30",
                                            json.dumps({"op": op, "args": {"message_id": "a000000000000001"}, "key": "k1"}).encode())
-            self.assertEqual((status, answer.get("why")), (422, "op: not an act"), f"a ghost's grant never reads mail: {op}")
+            self.assertEqual((status, answer.get("why")), (422, "op: not an act"), f"a ghost's grant never reads mail without the mail desk: {op}")
             self.assertEqual(grants.handle("POST", "/v1/lead/mail/read", {"authorization": f"Bearer {grant}"}, "192.0.2.30", body)[0], 404)
+        gport.mail = self.broker.mail
+        for op in md.READS:
+            status, answer = grants.handle("POST", "/v1/session/google", {"authorization": f"Bearer {grant}"}, "192.0.2.30",
+                                           json.dumps({"op": op, "args": {"message_id": "a000000000000001"}, "key": "k1"}).encode())
+            if op in md.GUEST_READS:
+                self.assertEqual((status, answer.get("reason")), (404, "no_mailbox"), f"no read scope recorded: a ghost reads nothing ({op})")
+            else:
+                self.assertEqual((status, answer.get("why")), (422, "op: not an act"), f"the keeper's reads are never a ghost's: {op}")
         self.assertNotIn("gmail.googleapis.com", json.dumps([c[1] for c in self.fake.calls]), "Gmail was never called")
         for port in (broker.WakePort(broker=self.broker), broker.StopPort(broker=self.broker, token_file="")):
             self.assertIn(port.handle("POST", "/v1/lead/mail/read", auth, "192.0.2.5", body)[0], (403, 404), type(port).__name__)

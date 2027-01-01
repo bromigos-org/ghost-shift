@@ -173,6 +173,20 @@ def read_wrote(body: str) -> str | None:
     return found.group(1) if found else None
 
 
+# The ledgers a run had no copy of while it worked, for the shift doctor (`silent_schedules`): the run is green all the same.
+_LOST = re.compile(r"<!-- agent-schedule-lost ledgers=([a-z_]{1,40}(?:,[a-z_]{1,40}){0,99}) -->")
+
+
+def lost_marker(names) -> str:
+    names = sorted({name for name in names if re.fullmatch(r"[a-z_]{1,40}", str(name))})[:100]
+    return f"<!-- agent-schedule-lost ledgers={','.join(names)} -->" if names else ""
+
+
+def read_lost(body: str) -> list[str]:
+    found = _LOST.search(body or "")
+    return found.group(1).split(",") if found else []
+
+
 def checked_marker(run: int, at: str) -> str:
     return f"<!-- agent-schedule-checked run={int(run)} at={at} -->"
 

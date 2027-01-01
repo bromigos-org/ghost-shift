@@ -1,4 +1,4 @@
-"""What GitHub costs us each week (EXAMPLE-756; docs/shift-doctor.md, "What
+"""What GitHub costs us each week (ticket 756; docs/shift-doctor.md, "What
 GitHub costs us"): four figures, each with its source, counted by the shift
 doctor, in the retro and on the fleet plan's page, and a ticket for the
 coordinator past 4 hours. The fixture is githubstatus.com's incident history
@@ -7,8 +7,10 @@ Actions" (16:26 to 20:51 UTC), which must appear in the week's report."""
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -42,6 +44,7 @@ def _schedules() -> str:
     if os.path.isfile(os.path.join(ours, "retro.md")):
         return ours
     made = tempfile.mkdtemp(prefix="ghcost-schedules-")
+    atexit.register(shutil.rmtree, made, True)      # made once, at import
     with open(os.path.join(made, "retro.md"), "w", encoding="utf-8") as handle:
         handle.write("---\nname: Retro\nwhen: daily 08:00\ntools: [github-read]\n---\nA prompt long enough to count as a prompt for the loader.\n")
     return made
@@ -190,6 +193,33 @@ def collected(gh=None, fixture=FIXTURE):
 def week_report():
     cost, _gh = collected()
     return doctor.run_checks({"github_cost": cost, "taken_at": iso(TAKEN), "control_repo": "control", "checks": ["github_cost"]}, None)
+
+
+@mock.patch.dict("agentlib.ledgerread.AWAY")       # what a ledger missed here is for no later test
+class ALedgerTheConfigurationMoves(unittest.TestCase):
+    def cost(self, source, held):
+        """github_cost with Plan cost's source named, and the job's store file holding `held` (None: the job has none)."""
+        import dataclasses
+        from agentlib import config as config_mod
+        cfg = dataclasses.replace(config_mod.load(need_timezone=False), ledger_sources={"plan_cost": source})
+        asked = []
+
+        def kept(_gh, _cfg, base, *_args, **_kw):
+            asked.append(base)
+            return held
+        with mock.patch.object(config_mod, "load", return_value=cfg), \
+                mock.patch.object(doctor_steps.runtime, "STORE_LEDGERS", None if held is None else {}), \
+                mock.patch.object(doctor_steps.runtime, "ledger_comments", kept):
+            return collected()[0], asked
+
+    def test_it_is_read_through_the_reader_that_knows_the_store(self):
+        cost, asked = self.cost("store", [plan_line(at("2026-12-02T15:10:00Z"))])
+        self.assertEqual(asked, ["Plan cost"])
+        self.assertNotIn("the Plan cost ledger", cost["unread"])
+
+    def test_with_no_copy_it_is_unread_and_never_githubs_part(self):
+        self.assertIn("the Plan cost ledger", self.cost("store", None)[0]["unread"])
+        self.assertNotIn("the Plan cost ledger", self.cost("dual", None)[0]["unread"])
 
 
 class TheStatusPagesHistory(unittest.TestCase):

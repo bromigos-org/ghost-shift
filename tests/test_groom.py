@@ -11,7 +11,7 @@ from unittest import mock
 import fake_github as fx
 from fake_github import NOW, FakeGitHub
 
-from agentlib import config, groom, planner, policy as policies, task as tasks, trackers
+from agentlib import config, groom, guardwords, planner, policy as policies, task as tasks, trackers
 
 import test_plane as tp
 import test_triage as tt
@@ -23,6 +23,7 @@ GOOD = ("<h3>What this is</h3><p>The parser drops the last line of a file that h
         "<h3>Size and risk</h3><p>Small: about 30 lines. Low risk.</p>"
         "<h3>Details for whoever does the work</h3><p>Repository: app. Kind: fix. Done when: a test reads a file without a final newline "
         "and gets every line.</p>")
+HANDOFF = "<p>app#7 needs .github/workflows/ci.yml changed, and no ghost may change it (a workflow file). A builder does it.</p>"
 GROOM = """
 groom:
   enabled: true
@@ -39,7 +40,8 @@ def pol(extra: str = GROOM, lead: bool = True):
 def row(n=21, **over) -> dict:
     base = {"id": tp.uid(n), "sequence_id": n, "name": "Stop the parser from dropping a file's last line", "labels": [],
             "state": {"name": "Todo", "group": "unstarted"}, "priority": "none", "created_at": fx.ago(days=3), "updated_at": fx.ago(days=2),
-            "assignees": [], "system": False, "description_html": GOOD, "truncated": False, "written_by": MEMBERS}
+            "assignees": [], "system": False, "description_html": GOOD, "truncated": False, "written_by": MEMBERS,
+            "comments": {"list": [], "left_out": 0}}
     base.update(over)
     return base
 
@@ -62,6 +64,28 @@ class Decisions(unittest.TestCase):
         self.assertTrue(f["if_declined"].startswith("Files without"))
         plain = groom.parse_text("t", "## What this is\nA thing.\n\n**Why it matters.** Because.\n")
         self.assertEqual((plain["what"], plain["why"]), ("A thing.", "Because."))
+
+    def test_the_ways_people_name_a_repository_are_read(self):
+        ours = ["app", "site", "agents"]
+        for text, found in (("Size. 3 days \u00b7 Repository. example-co/app (desktop) \u00b7 Needs. The stream client.", ["app"]),
+                            ("Machine text: repo: example-co/agents \u00b7 event: opened", ["agents"]),
+                            ("Size: medium. Repos: agents (the store, the run) and app (the card draws it). Design: as approved.", ["agents", "app"]),
+                            ("Size: M. Repos: site, agents. Waits for a go.", ["agents", "site"]),
+                            ("It is all in one repo. Agents then read it.", []),
+                            ("Repos: to be found", [])):
+            self.assertEqual(groom.declared_repos(text, ours), found, text)
+            self.assertEqual(groom.guess_repo(groom.parse_text("Do the thing", text), ours),
+                             (found[0], "") if len(found) == 1 else ("", "repo-ambiguous" if found else "no-repo"), text)
+        signs = groom.repo_signs(groom.parse_text("Show it in the app", "See site#12 and src/run.py."), ours, lambda repo, path: repo == "agents")
+        self.assertEqual(signs, ["agents", "app", "site"])
+
+    def test_a_part_is_read_by_its_own_words(self):
+        """The whole ticket goes with each part: its "Not yet", its other command and what it waits for are not the part's."""
+        text = ("<h3>What this is</h3><p>The app shows it.</p><ul><li>Repository: app</li><li>Done when: a test shows it.</li>"
+                f"<li>{groom.WHOLE}: Who can start it: Not yet. Depends on ACME-5. Check: `othertool run now` prints it.</li></ul>")
+        f = groom.parse_text("Show it", text)
+        self.assertEqual((f["not_yet"], f["depends"], groom.acceptance(f).rstrip("- ")), (False, [], "a test shows it."))
+        self.assertIn("othertool", f["plain"], "it is still there to read")
 
     def test_a_decision_ready_item_has_no_reason(self):
         repo = {"name": "app", "private": True}
@@ -302,6 +326,26 @@ class SizePass(unittest.TestCase):
             self.assertEqual(len(p["size_queue"]), 1)
 
 
+class EachPullRequestReadOnce(unittest.TestCase):
+    """2026-12-17: grooming read every pull request's text again for every open
+    item: 2,100 items and 500 pull requests took over a minute of each tick."""
+
+    def test_more_items_cost_no_more_readings(self):
+        pulls = [{"repo": "app", "number": n, "title": f"Change {n} (ACME-{n})" if n % 2 else f"Change {n} (ACME-{n}, part)",
+                  "body": f"What it does, the {n}th.", "merged_at": f"2026-11-{n:02d}T00:00:00Z", "created_at": "2026-10-01T00:00:00Z"} for n in range(1, 21)]
+        groom._claims.cache_clear()
+        groom._parts.cache_clear()
+        for item in range(1, 201):
+            done, part = groom.done_by(f"ACME-{item}", "2026-10-01T00:00:00Z", pulls), groom.part_by(f"ACME-{item}", pulls)
+            self.assertEqual((done or {}).get("number"), item if item <= 20 and item % 2 else None)
+            self.assertEqual((part or {}).get("number"), item if item <= 20 and item % 2 == 0 else None)
+        self.assertEqual((groom._claims.cache_info().misses, groom._parts.cache_info().misses), (20, 20))
+
+    def test_a_callers_change_to_the_answer_never_reaches_the_next(self):
+        groom.claims("Fix it (ACME-1)", "").append("ACME-2")
+        self.assertEqual(groom.claims("Fix it (ACME-1)", ""), ["ACME-1"])
+
+
 class Request(unittest.TestCase):
     def test_the_backlog_is_asked_for_only_with_grooming_on(self):
         import tickets_tick
@@ -324,9 +368,9 @@ class Planned(tp.Base):
     def note(self, p) -> str:
         return next(n["why"] for n in p["plane_notes"] if n["ref"] == "backlog")
 
-    def test_system_builder_handoffs_reach_the_coordinator_without_starting_work(self):
-        handoffs = [row(21, system=True, key="builder/app/7", name="Builder: Fix the workflow"),
-                    row(22, system=True, key="unstick/app/8/follow", name="Builder: Fix the workflow")]
+    def test_a_builder_handoff_waits_for_its_closed_file_without_starting_work(self):
+        handoffs = [row(21, system=True, key="builder/app/7", name="Builder: Fix the workflow", description_html=HANDOFF),
+                    row(22, system=True, key="unstick/app/8/follow", name="Builder: Fix the workflow", description_html=HANDOFF)]
         controls = [row(23, key="builder/app/9", name="Builder: A manual card"),
                     row(24, system=True, key="ghost/app/9", name="Builder: Another proposal"),
                     row(25, system=True, key="unstick/app/10/follow", name="A ghost can do this"),
@@ -343,19 +387,24 @@ class Planned(tp.Base):
             entry["labels"] = ["for:coordinator", "repo:app"]
         again = self.plan(*handoffs, autostart=False, policy=pol(GROOM + "\nkeep:\n  enabled: true\n"))
         self.assertEqual([u for u in again["plane_updates"] if u["key"].startswith("handoff/")], [])
-        self.assertEqual({c["card"] for c in again["keeper_queue"]}, {"ACME-21", "ACME-22"})
+        self.assertEqual({c["card"] for c in again["keeper_queue"]}, set(), "code asks about its file every tick, no reading does")
+        self.assertEqual([(w["ref"], w["waits"], "to change a workflow file" in w["lines"][0]) for w in again["waiting_on"]],
+                         [("ACME-21", ["permission"], True), ("ACME-22", ["permission"], True)])
+        self.assertEqual([u for u in again["plane_updates"] if u.get("lane")], [], "said once")
         self.assertEqual(self.filed(again), [])
 
     def test_builder_handoff_recovery_keeps_the_existing_lane_budget(self):
-        rows = [row(100 + n, system=True, key=f"builder/app/{n + 1}", name="Builder: Fix the workflow")
+        rows = [row(100 + n, system=True, key=f"builder/app/{n + 1}", name="Builder: Fix the workflow", description_html=HANDOFF)
                 for n in range(planner.GROOM_LANES_PER_TICK + 1)]
         first = self.plan(*rows)
         recovered = [u for u in first["plane_updates"] if u["key"].startswith("handoff/")]
         self.assertEqual(len(recovered), planner.GROOM_LANES_PER_TICK)
-        for entry in rows[:planner.GROOM_LANES_PER_TICK]:
-            entry["labels"] = ["for:coordinator", "repo:app"]
+        moved = {u["item"] for u in recovered}
+        for entry in rows:
+            if entry["id"] in moved:
+                entry["labels"] = ["for:coordinator", "repo:app"]
         second = self.plan(*rows)
-        self.assertEqual([u["item"] for u in second["plane_updates"] if u["key"].startswith("handoff/")], [rows[-1]["id"]])
+        self.assertEqual({u["item"] for u in second["plane_updates"] if u["key"].startswith("handoff/")}, {r["id"] for r in rows} - moved)
         self.assertEqual(self.filed(second), [])
 
     def test_a_decision_ready_item_is_promoted_through_the_take_path(self):
@@ -400,7 +449,7 @@ class Planned(tp.Base):
         self.assertEqual([a["item"]["ref"] for a in self.filed(p)], ["ACME-21", "ACME-22"], "per_tick, oldest first")
         queued = [u for u in p["plane_updates"] if u.get("lane") == "queued"]
         self.assertEqual([u["item"] for u in queued], [tp.uid(23)], "the third is next")
-        self.assertIn("Promoted: ACME-21 to app; ACME-22 to app (decision-ready under policy.yml; best first: what waits on it, then priority, then age).",
+        self.assertIn("Promoted: ACME-21 to app; ACME-22 to app (decision-ready under policy.yml; best first: a live alarm, what was asked for first, a date that must start now, then priority, then age).",
                       p["groom_report"])
         self.assertIn("Decision-ready, waiting for room: ACME-23 (room this tick 2: per_tick 2, per_day 8 with 0 promoted in 24 hours, open_at_once 3 "
                       "with 0 ready and unstarted, LEAD_AUTOSTART on).", p["groom_report"])
@@ -414,21 +463,23 @@ class Planned(tp.Base):
 
     def test_not_promoted_items_are_counted_and_asked_about_once(self):
         rows = [row(21, description_html=GOOD.replace("Repository: app. ", "")), row(22, description_html=GOOD.replace("Done when:", "Then:")),
-                row(23, labels=["for:coordinator"]), row(24, description_html=None), row(25, system=True),
+                row(23, labels=["for:lead"]), row(24, description_html=None), row(25, system=True),
                 row(26, description_html=GOOD.replace("A ghost fixes the parser", "A ghost buys a parser licence for $40 and fixes the parser"))]
         p = self.plan(*rows)
         self.assertEqual(self.filed(p), [])
         keys = {u["item"]: u["key"] for u in p["plane_updates"]}
-        self.assertTrue(keys[tp.uid(21)].startswith("askrepo/"))
+        self.assertNotIn(tp.uid(21), keys, "no question: the lead reads which repository it is in")
+        self.assertEqual([(w["key"], w["repos"]) for w in p["groom_parts"]], [(f"plane/{tp.uid(21)}", [])])
         self.assertNotIn(tp.uid(22), keys, "no question: the lead writes the missing Done when")
         self.assertEqual([w["key"] for w in p["groom_words"]], [f"plane/{tp.uid(22)}"])
         self.assertTrue(keys[tp.uid(26)].startswith("lane/owner/"))
         owner = next(u for u in p["plane_updates"] if u["item"] == tp.uid(26))
         self.assertEqual(owner["lane"], "needs-owner")
         self.assertIn("about money", owner["text"])
-        self.assertEqual(self.note(p), "Backlog: 6 open item(s); 0 promoted this tick. Not promoted: 1 waits on the lead, the coordinator or the owner; "
-                                       "1 does not say when it is done; 1 does not say which repository; 1 its text was not read this tick; 1 is the "
-                                       "owner's to decide; 1 is the system's own proposal (it follows its own path).")
+        self.assertEqual(self.note(p), "Backlog: 6 open item(s); 0 promoted this tick. Not promoted: 1 waits on the lead or the owner; "
+                                       "1 does not say when it is done; 1 its text was not read this tick; 1 is the owner's to decide; 1 names no "
+                                       "repository, or several, and the lead is asked to name it or split it, one part per repository; 1 is the system's own "
+                                       "proposal (it follows its own path).")
 
     def test_the_repository_its_words_name_is_labelled(self):
         text = GOOD.replace("Repository: app. ", "").replace("The parser drops", "The app's parser drops")
@@ -462,6 +513,7 @@ class Planned(tp.Base):
         self.assertIs(action["public"], True)
         self.assertIn("### What this is", action["body"])
         self.assertIn("Let a reader pick the parser's language", action["body"])
+        self.assertIn("### Done when\n\nthe upload page has a language menu", action["body"], "a public issue says when it is done, whatever the lead added")
 
     def test_an_item_with_a_long_title_is_restructured_and_filed_under_a_shorter_one(self):
         """2 Dec 2026: 9 of 10 owner's asks the watchdog named had titles over
@@ -546,10 +598,10 @@ class Planned(tp.Base):
         # Still propose: it stays where it is.
         p = self.plan(row(description_html=text, labels=["for:coordinator"]), policy=self.public("propose"))
         self.assertEqual(self.filed(p), [])
-        # A coordinator's lane a person gave (no draft line of the lead's) is left alone.
+        # Whoever put it there: nothing waits on a session (2026-12-21), so it is read like any item.
         self.ledger()
         p = self.plan(row(description_html=text, labels=["for:coordinator"]), policy=self.public("start"))
-        self.assertEqual(self.filed(p), [])
+        self.assertEqual([a["item"]["ref"] for a in self.filed(p)], ["ACME-21"])
 
     def test_a_public_item_whose_shown_text_names_something_private_is_held(self):
         # Built from parts: the repository's own scan refuses these written out.
@@ -581,7 +633,7 @@ class Planned(tp.Base):
         p = self.plan(row(description_html=text), policy=self.public("start"))
         self.assertEqual(self.filed(p), [])
         (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
-        self.assertEqual((lane["lane"], lane["key"][:13]), ("for:coordinator", "lane/private/"))
+        self.assertEqual((lane["lane"], lane["key"][:13]), ("for:lead", "lane/private/"))
         self.assertIn("a security finding", lane["text"])
 
     def test_nothing_goes_to_the_coordinator_by_its_words_alone(self):
@@ -598,8 +650,12 @@ class Planned(tp.Base):
         p = self.plan(*rows)
         self.assertEqual(self.filed(p), [])
         lanes = {u["item"]: u for u in p["plane_updates"] if u.get("lane")}
-        self.assertEqual(set(lanes), {tp.uid(23)}, "no coordinator's lane by words")
         self.assertEqual((lanes[tp.uid(23)]["lane"], lanes[tp.uid(23)]["key"][:15]), ("needs-owner", "lane/owner-act/"))
+        # Since 2026-12-16 "not a ghost ticket" is no longer held on no one's
+        # list (ticket 639 waited 13 days). The lead reads it: such a line ages.
+        # Lab words alone still move nothing.
+        self.assertEqual({k: (u["lane"], u["key"][:13]) for k, u in lanes.items() if k != tp.uid(23)},
+                         {tp.uid(21): ("for:lead", "lane/notghost"), tp.uid(22): ("for:lead", "lane/notghost")})
         self.assertIn("2 says it is not a ghost ticket", self.note(p))
 
     def test_an_open_blocker_in_the_tracker_keeps_an_item_on_the_coordinators_lane(self):
@@ -626,29 +682,93 @@ class Planned(tp.Base):
         self.assertIn("The coordinator's lane: 1 item(s) wait on a line code checks (1 on owner-step), oldest first: ACME-22 (owner-step "
                       "r2-bucket-token). By itself this tick: 1 handed back to the ghosts (ACME-21), 0 closed by a merged pull request.", p["groom_report"])
 
+    def test_a_ticket_wait_holds_once_the_tracker_lists_its_blocker_closed_without_the_whole_open_list(self):
+        """2026-12-10: with ~1,700 open items the broker never lists every one
+        (`backlog_more`), so a `ticket X done` line never held and ticket 66
+        (on ticket 63, Done) and ticket 137 (on ticket 132, Live) stayed parked.
+        The tracker's list of what closed lately (`keep.closed`) is enough."""
+        lane = ["for:coordinator"]
+        rows = [row(21, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-163 done</code></p>"),
+                row(22, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-99 done</code></p>", created_at=fx.ago(days=9)),
+                row(23, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-65 done</code></p>", created_at=fx.ago(days=8)),
+                row(65, labels=["for:lead"])]
+        doc = document(*rows)
+        doc["keep"] = True
+        doc["projects"][0]["backlog_more"] = 1700
+        doc["projects"][0]["keep"] = {"closed": [{"id": tp.uid(163), "ref": "ACME-163", "group": "completed", "updated_at": fx.ago(days=2)},
+                                                 {"id": tp.uid(65), "ref": "ACME-65", "group": "completed", "updated_at": fx.ago(days=1)}]}
+        p = self.plan(doc=doc)
+        (back,) = [u for u in p["plane_updates"] if u["key"].startswith("waitsmet/")]
+        self.assertEqual((back["item"], back["lane"]), (tp.uid(21), "none"))
+        self.assertIn("ticket ACME-163 done", back["text"])
+        self.assertEqual([w["ref"] for w in p["waiting_on"]], ["ACME-22", "ACME-23"],
+                         "ACME-99: not listed either way and past the listed backlog's last number, so not known done; "
+                         "ACME-65: listed open this tick, which wins")
+        # Without `keep` (an older broker) nothing is known closed: the wait holds as before.
+        doc.pop("keep")
+        p = self.plan(doc=doc)
+        self.assertEqual([u for u in p["plane_updates"] if u["key"].startswith("waitsmet/")], [])
+
+    def test_a_ticket_wait_holds_for_a_blocker_closed_long_ago_below_the_listed_backlogs_last_number(self):
+        """2026-12-11: `keep.closed` names only the last days' closes, so
+        ticket 66 (on ticket 63, Done 11 days) stayed on the coordinator's lane
+        after control#2487, and grooming kept parking every item with such a
+        line there (the watchdog's "promoting nothing", top reason `lane`).
+        The broker lists the open items oldest first, so a ref numbered below
+        the highest one listed and not listed open is closed; one past it, a
+        ready item held back (`more`) or one in the intake is not known."""
+        lane = ["for:coordinator"]
+        rows = [row(21, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-3 done</code></p>"),
+                row(22, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-99 done</code></p>", created_at=fx.ago(days=9)),
+                row(23, labels=lane, description_html=GOOD + "<p><code>waits-on: ticket ACME-7 done</code></p>", created_at=fx.ago(days=8)),
+                row(7, labels=["for:lead"]), row(65, labels=["for:lead"])]
+        doc = document(*rows)
+        doc["keep"] = True
+        doc["projects"][0]["backlog_more"] = 1700
+        doc["projects"][0]["keep"] = {"closed": []}
+        p = self.plan(doc=doc)
+        (back,) = [u for u in p["plane_updates"] if u["key"].startswith("waitsmet/")]
+        self.assertEqual((back["item"], back["lane"]), (tp.uid(21), "none"))
+        self.assertIn("ticket ACME-3 done", back["text"])
+        self.assertEqual([w["ref"] for w in p["waiting_on"]], ["ACME-22", "ACME-23"],
+                         "ACME-99: past the listed backlog's last number; ACME-7: listed open")
+        # Grooming parks an ordinary item on such a line no longer: it is decided as any other.
+        fresh = row(24, description_html=GOOD + "<p><code>waits-on: ticket ACME-3 done</code></p>")
+        p = self.plan(doc=dict(document(fresh, row(65, labels=["for:lead"])), keep=True))
+        self.assertEqual([u for u in p["plane_updates"] if u["key"].startswith("lane/waits/")], [])
+        # A ready item held back, or the ref waiting in the intake: not known closed.
+        for extra in ({"more": 3}, {"intake_refs": {"ghost/x/1": "ACME-3"}}):
+            doc = document(*rows)
+            doc["projects"][0].update(extra, backlog_more=1700)
+            p = self.plan(doc=doc)
+            self.assertEqual([u for u in p["plane_updates"] if u["key"].startswith("waitsmet/")], [], extra)
+
     def test_with_the_gate_a_ghost_builds_in_the_control_repository_but_never_what_decides_what_it_may_do(self):
         """2026-12-01: `scope.control_repo: gated`. A ticket there is a
-        ghost's, unless it names code closed to ghosts (config.CONTROL_CLOSED):
-        then it needs a builder."""
+        ghost's, unless it names a file only a person opens to a ghost
+        (controlpaths `person_opens`, `shut`): then it waits for them."""
         self.cfg = config.parse(fx.BUSINESS.replace("scope:\n  include_public: true\n", "scope:\n  include_public: true\n  control_repo: gated\n")
                                 + tp.PLANE)
         self.gh.add_repo(self.cfg.control_repo)
         engine = GOOD.replace("Repository: app.", f"Repository: {self.cfg.control_repo}.")
         (action,) = self.filed(self.plan(row(description_html=engine)))
         self.assertEqual(action["repo"], self.cfg.control_repo, "the rest of the engine is a ghost's")
-        for named in ("It is in broker/broker.py.", "It changes scripts/agentlib/github.py."):
+        closed = engine.replace("People upload such files every day", "It is in broker/broker.py. People upload such files")
+        self.assertEqual(len(self.filed(self.plan(row(description_html=closed)))), 1, "a closed file too (2026-12-22): a person merges it")
+        for named in ("It is in prompts/house-rules.md.", "It changes .github/dependabot.yml."):
             p = self.plan(row(description_html=engine.replace("People upload such files every day", f"{named} People upload such files")))
             self.assertEqual(self.filed(p), [], named)
             (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
-            self.assertIn("needs a builder", lane["text"])
+            self.assertIn("waits for a person, for a file ghosts cannot open", lane["text"])
+            self.assertEqual([w["waits"] for w in p["waiting_on"]], [["closed-file"]], named)
 
-    def test_engine_work_in_the_control_repository_is_a_builders(self):
+    def test_engine_work_waits_while_the_control_repository_is_closed_to_ghosts(self):
         control = self.cfg.control_repo
         p = self.plan(row(description_html=GOOD.replace("Repository: app.", f"Repository: {control}.")))
         self.assertEqual(self.filed(p), [])
         (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
         self.assertEqual((lane["lane"], lane["key"][:13]), ("for:coordinator", "lane/control/"))
-        self.assertIn("which no ghost ever changes", lane["text"])
+        self.assertIn("to be opened to ghosts", lane["text"])
 
     def relations_doc(self, *rows):
         doc = document(*rows)
@@ -674,14 +794,57 @@ class Planned(tp.Base):
         p = self.plan(row(21, description_html=text), row(22, labels=["for:lead"]), row(23, labels=["for:lead"]))
         self.assertEqual([u for u in p["plane_updates"] if u.get("blocked_by")], [], "a broker that does not say `relations`: nothing is sent")
 
-    def test_this_week_s_cycle_goes_first_and_is_counted(self):
-        """Blockers first, then this week's cycle, then next, then
-        priority, then age; the tick says how much of the week is promoted."""
+    def test_this_week_s_cycle_breaks_a_tie_and_is_counted(self):
+        """Priority first (agentlib/workorder.py), then this week's cycle,
+        then next, then age; the tick says how much of the week is promoted."""
         rows = [row(21, created_at=fx.ago(days=9), priority="high"), row(22, created_at=fx.ago(days=1), cycle="next"),
                 row(23, created_at=fx.ago(days=2), cycle="current")]
         p = self.plan(*rows)
-        self.assertEqual([a["item"]["ref"] for a in self.filed(p)], ["ACME-23", "ACME-22"], "per_tick 2: this week, then next, before priority")
+        self.assertEqual([a["item"]["ref"] for a in self.filed(p)], ["ACME-21", "ACME-23"], "per_tick 2: the priority, then this week before next")
         self.assertIn("This week's cycle: 1 of its 1 open item(s) promoted (1 this tick).", p["groom_report"])
+
+    def test_an_item_in_no_module_gets_its_line_of_work(self):
+        """ticket 365: grooming adds a read item in no module to the one its
+        own `Module:` line or its repository names, as it adds a missing
+        repository; one already in a module, a broker that does not say
+        `modules`, or two modules naming the repository: nothing."""
+        catalog = {"modules": [{"name": "Parser", "about": "The parser (acme/app)."}, {"name": "Engine", "about": "The tick."}],
+                   "cycles": [], "labels": [], "estimates": [], "refs": []}
+
+        def run(*rows, modules=True, cat=catalog):
+            doc = document(*rows)
+            doc["projects"][0]["catalog"] = cat
+            if modules:
+                doc["modules"] = True
+            return [u for u in self.plan(doc=doc)["plane_updates"] if u.get("module")]
+        (added,) = run(row(21, module=None), row(22, module="Engine"), row(23))
+        self.assertEqual((added["item"], added["module"]), (tp.uid(21), "Parser"))
+        self.assertTrue(added["key"].startswith("module/"))
+        (named,) = run(row(21, module=None, description_html=GOOD + "<p>Module: Engine</p>"))
+        self.assertEqual(named["module"], "Engine", "its own Module: line first")
+        self.assertEqual(run(row(21, module=None), modules=False), [], "a broker from before modules")
+        both = dict(catalog, modules=catalog["modules"] + [{"name": "Other", "about": "repo:app too"}])
+        self.assertEqual(run(row(21, module=None), cat=both), [], "never a guess between two")
+
+    def test_module_for(self):
+        modules = [{"name": "Ghost engine & store", "about": "The tick, lead and broker (example-org/control)."},
+                   {"name": "Desktop", "about": "repo:brodec and the shell"}, {"name": "Agents talk", "about": "about agents in general"}]
+        self.assertEqual(groom.module_for("x", "agents", modules), "Ghost engine & store")
+        self.assertEqual(groom.module_for("x", "brodec", modules), "Desktop")
+        self.assertEqual(groom.module_for("- **Module:** desktop", "agents", modules), "Desktop")
+        self.assertEqual(groom.module_for("Module: nothing like it", "lab-infra", modules), "")
+        self.assertEqual(groom.module_for("x", "", modules), "")
+
+    def test_a_filed_item_carries_its_module(self):
+        """ticket 365: every tracker item the tick files names a module when
+        its text or its repository settles one (`Planner.with_module`)."""
+        from types import SimpleNamespace
+        fake = SimpleNamespace(catalog_modules=lambda kind, project: [{"name": "Parser", "about": "acme/app"}] if kind == "plane" else [])
+        made = {"key": "k", "project": "ACME", "title": "t", "text": "x", "labels": ["repo:app"]}
+        self.assertEqual(planner._Planner.with_module(fake, "plane", made)["fields"], {"module": "Parser"})
+        self.assertEqual(planner._Planner.with_module(fake, "plane", dict(made, fields={"module": "Mine"}))["fields"], {"module": "Mine"})
+        self.assertNotIn("fields", planner._Planner.with_module(fake, "plane", dict(made, labels=[])))
+        self.assertNotIn("fields", planner._Planner.with_module(fake, "linear", made))
 
     def test_a_parent_with_an_open_part_is_never_promoted(self):
         """Its parts are done first; once none is open, it is an
@@ -692,21 +855,36 @@ class Planned(tp.Base):
         (action,) = self.filed(self.plan(row(21)))
         self.assertEqual(action["item"]["ref"], "ACME-21", "no open part: promoted")
 
+    def test_never_promoted_while_what_blocks_it_was_not_read(self):
+        """2026-12-22: a text the broker read whose tracker blockers it did not reach says so (`blockers_read`); grooming
+        reads its text but never promotes it on a guess that nothing blocks it. Read (or a broker from before): as ever."""
+        p = self.plan(row(21, blockers_read=False))
+        self.assertEqual(self.filed(p), [])
+        self.assertIn("1 what blocks it in the tracker was not read this tick", self.note(p))
+        (action,) = self.filed(self.plan(row(21, blockers_read=True, blocked_by=[])))
+        self.assertEqual(action["item"]["ref"], "ACME-21")
+        (action,) = self.filed(self.plan(row(21)))
+        self.assertEqual(action["item"]["ref"], "ACME-21", "a broker from before says nothing: as before")
+
     def test_engine_and_lab_words_decide_nothing(self):
         p = self.plan(row(name="Stop the lab cluster's ghost sessions from timing out in the engine",
                           description_html=GOOD.replace("The parser drops", "The engine's session parser in the lab drops")))
         (action,) = self.filed(p)
         self.assertEqual((action["item"]["ref"], action["repo"]), ("ACME-21", "app"), "it names its repository and passes every check")
 
-    def test_waits_on_lines_hold_an_item_on_the_coordinators_lane_until_they_hold(self):
+    def test_waits_on_lines_hold_an_item_until_they_hold(self):
         def text(line):
             return GOOD + f"<p><code>waits-on: {line}</code></p>"
         self.gh.pulls[("app", 7)] = fx.pull(7, 0, "app")
         p = self.plan(row(description_html=text("pr app#7 merged")))
-        (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
-        self.assertEqual((lane["lane"], lane["key"][:11]), ("for:coordinator", "lane/waits/"))
-        self.assertIn("pr app#7 merged", lane["text"])
+        self.assertEqual([u for u in p["plane_updates"] if u.get("lane")], [], "code checks the line: it is on no one's list")
+        self.assertIn("1 waits on", self.note(p))
         self.assertEqual(self.filed(p), [])
+        for line, whose, key in (("coordinator lab-hands", "for:lead", "lane/access"), ("owner-step sign-in", "for:coordinator", "lane/waits/")):
+            p = self.plan(row(description_html=text(line)))
+            (lane,) = [u for u in p["plane_updates"] if u.get("lane")]
+            self.assertEqual((lane["lane"], lane["key"][:11]), (whose, key), "a person clears this one, or the lead reads it")
+            self.assertIn(line, lane["text"])
         self.gh.pulls[("app", 7)]["merged_at"] = fx.ago(hours=1)
         (action,) = self.filed(self.plan(row(description_html=text("pr app#7 merged"))))
         self.assertEqual(action["item"]["ref"], "ACME-21", "once it holds, an ordinary item")
@@ -714,6 +892,28 @@ class Planned(tp.Base):
                             ("ticket ACME-99 done", True), ("ticket ACME-22 done", False)):
             rows = [row(description_html=text(line))] + ([row(22, labels=["for:lead"])] if line.endswith("ACME-22 done") else [])
             self.assertEqual(bool(self.filed(self.plan(*rows))), ready, line)
+
+    def test_a_verified_line_holds_once_the_lab_verified_the_merge(self):
+        """ticket 415: `waits-on: verified <repo>#<n>` holds when the merge commit
+        carries a success `lab/verify` from the lab's own workflow (lab-infra
+        lab-verify.yml), never one anybody else wrote, and clears by code."""
+        def text(line):
+            return GOOD + f"<p><code>waits-on: {line}</code></p>"
+        sha = "d" * 40
+        self.gh.pulls[("lab-infra", 704)] = dict(fx.pull(704, 0, "lab-infra"), merged_at=fx.ago(hours=1), merge_commit_sha=sha)
+        run_url = f"https://github.com/{self.cfg.org}/lab-infra/actions/runs/5"
+
+        def status(state, login="github-actions[bot]"):
+            return [{"context": "lab/verify", "state": state, "description": "x", "creator": {"login": login}, "target_url": run_url}]
+        self.gh.status_lists = {}
+        line = "verified lab-infra#704"
+        self.assertIn("1 waits on", self.note(self.plan(row(description_html=text(line)))))
+        for found, ready in ((status("pending"), False), (status("success", "someone"), False), (status("failure"), False),
+                             (status("success"), True)):
+            self.gh.status_lists = {("lab-infra", sha): found}
+            self.assertEqual(bool(self.filed(self.plan(row(description_html=text(line))))), ready, found)
+        self.gh.pulls[("lab-infra", 704)]["merged_at"] = None   # not merged: never verified
+        self.assertEqual(self.filed(self.plan(row(description_html=text(line)))), [])
 
     def test_the_repository_from_the_code(self):
         self.gh.trees = {"app": ["src/parser.py", "tests/test_parser.py"], "paused": ["src/other.py"]}
@@ -838,6 +1038,17 @@ class Words(tp.Base):
     def test_a_line_for_an_item_no_longer_open(self):
         p = self.plan(row(n=22), requests=[self.request(n=21)])
         self.assertIn("words.gone", [r["rule"] for r in p["lead_results"]])
+
+
+class NarrowedInPlace(unittest.TestCase):
+    TEXT = ("Narrowed by VECTOR from app#12: Keep a file's last line\n\nThe rest waits.\n\nDone when: The parser test passes.\n\n"
+            "What it asked before:\n\nWire the payout bank account.\n\nDone when: everything works.")
+
+    def test_the_narrower_done_when_is_the_one_read_and_the_old_words_still_guard(self):
+        self.assertEqual(groom.done_line({"plain": self.TEXT}), "The parser test passes.")
+        own = guardwords.own_words(self.TEXT)
+        self.assertIn("payout bank account", own, "a founder's matter in the older words still holds it")
+        self.assertNotIn("everything works", own)
 
 
 if __name__ == "__main__":
