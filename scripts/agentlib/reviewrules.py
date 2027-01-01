@@ -23,7 +23,7 @@ follow-up. The weekly retro lists each rule's record, and proposes:
   with a catch, that no rule and no numbered check of the rubric covers.
 
 The file is on the stricter path (agentlib/controlpaths.py CONTROL_GATED):
-each change of state is a reviewed pull request that a person merges, never
+each change of state is a pull request two model families reviewed, never
 the learner's own write. Standard library only.
 """
 
@@ -48,7 +48,7 @@ _HEADING = re.compile(r"[A-Z][^\n:]{2,79}")
 _DAY = re.compile(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}")
 # The rubric's own numbered checks that already name a heading
 # (prompts/review.md), and the design judge's: never proposed as new rules.
-RUBRIC_HEADINGS = ("Stand-in more generous than the real thing", "Fix without a failing reproduction")
+RUBRIC_HEADINGS = ("Stand-in more generous than the real thing", "Fix without a failing reproduction", "Swallowed error")
 NOT_RULES = ("Design judge", "Medium severity on unchanged lines", "High severity on unchanged lines")
 
 

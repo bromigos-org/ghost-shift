@@ -147,14 +147,14 @@ class Planned(tp.Base):
         self.assertIn("1 refused: repo-public", held)
 
     def test_the_owners_line_is_on_the_ready_line(self):
-        p = self.plan(tg.row(21), tg.row(22, labels=["for:coordinator"]))
-        self.assertIn("Plane: 2 open item(s); 1 promoted this tick; waiting: 1 on a lane (1 the coordinator's)", p["ready_held"]["line"])
-        self.assertEqual(p["ready_held"]["plane"], "Plane: 2 open item(s); 1 promoted this tick; waiting: 1 on a lane (1 the coordinator's). "
+        p = self.plan(tg.row(21), tg.row(22, labels=["for:lead"]))
+        self.assertIn("Plane: 2 open item(s); 1 promoted this tick; waiting: 1 on a lane (1 the lead's)", p["ready_held"]["line"])
+        self.assertEqual(p["ready_held"]["plane"], "Plane: 2 open item(s); 1 promoted this tick; waiting: 1 on a lane (1 the lead's). "
                                                    "Plane ready items: 1 filed.")
 
     def test_the_watchdog_counts_the_owners_asks_that_wait_and_why(self):
         """The watchdog's `grooming` condition counts what the owner asked for, not the whole backlog."""
-        owners_on_a_lane = tg.row(22, name="Make the Overnight page lead with numbers", labels=["for:coordinator"], description_html=OWNER_SHORT)
+        owners_on_a_lane = tg.row(22, name="Make the Overnight page lead with numbers", labels=["for:lead"], description_html=OWNER_SHORT)
         p = self.plan(tg.row(21), owners_on_a_lane)
         self.assertEqual((p["watch"]["backlog"], p["watch"]["asked"]), (2, 1))
         self.assertEqual(p["watch"]["askwhy"], {"lane": 1}, "only the owner's ask's reason, not the other item's")

@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -14,9 +13,11 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
+import fake_github as fx  # noqa: E402
 import schedule as sched  # noqa: E402
 from agentlib import projecthealth, projects, schedules  # noqa: E402
 from agentlib.github import GitHubError  # noqa: E402
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 NOW = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
 KEEPER = """---
@@ -197,7 +198,7 @@ class FakeGitHub:
         return [{"number": 5, "author_association": "MEMBER", "user": {"login": "a"}},
                 {"number": 9, "author_association": "NONE", "user": {"login": "stranger"}}]
 
-    def closed_items(self, owner, repo, since):
+    def closed_items(self, owner, repo, since, pulls=True, issue_bodies=0):
         return [{"number": 3, "author_association": "NONE", "user": {"login": "bromigos-agent[bot]"}}]
 
     def file_text(self, owner, repo, path, ref):
@@ -220,7 +221,7 @@ class Fetch(unittest.TestCase):
 
 class Prepare(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
 
     def test_todays_slot_and_the_health_file(self):
@@ -239,7 +240,7 @@ class Prepare(unittest.TestCase):
             json.dump(SNAPSHOT, handle)
         with open(os.path.join(self.dir, "index.md"), "w") as handle:
             handle.write("# Snapshot\n")
-        cfg = mock.Mock(org="o", tz=timezone.utc, bot_login="bromigos-agent[bot]")
+        cfg = mock.Mock(org="o", tz=timezone.utc, bot_login="bromigos-agent[bot]", opened_by_ours=fx.cfg().opened_by_ours)
         gh = FakeGitHub()
         gh_get = gh.get
 
@@ -258,6 +259,34 @@ class Prepare(unittest.TestCase):
         self.assertEqual(data["projects"][0]["line"], projecthealth.line(records[0]))
         with open(os.path.join(self.dir, "index.md")) as handle:
             self.assertIn(projecthealth.FILE, handle.read())
+
+
+# A made-up policy.yml with triage (business-neutral: never this business's own file).
+TRIAGE_POLICY = """
+lead:
+  owner: alice
+  review_by: "2099-01-01"
+start_alone:
+  kinds: [fix, test, docs, chore, ci-fix, research]
+  provenance: [owner_verified, ghost_filed, schedule_filed]
+  exclude_repos: [infra]
+always_ask:
+  kinds: [feature-large, release, ops]
+never:
+  kinds: [money]
+triage:
+  roles:
+    coordinator:
+      kinds: [release, ops]
+      repos: [infra]
+  lead:
+    enabled: true
+"""
+
+
+def triage_policy():
+    from agentlib import policy as policies
+    return policies.parse(TRIAGE_POLICY)
 
 
 class FileJob(unittest.TestCase):
@@ -295,7 +324,7 @@ class FileJob(unittest.TestCase):
             {"number": 1, "author_association": "MEMBER", "user": {"login": "a"}},
             {"number": 2, "author_association": "NONE", "user": {"login": "stranger"}},
             {"number": 3, "author_association": "NONE", "user": {"login": "bromigos-agent[bot]"}},
-        ], ("bromigos-agent[bot]",)), {"own": [1, 3], "outsider": [2]})
+        ], ("bromigos-agent[bot]",), fx.cfg()), {"own": [1, 3], "outsider": [2]})
 
     def test_only_a_proposal_resting_on_our_own_evidence_may_start(self):
         keeper = schedules.parse("project-keeper", KEEPER)
@@ -305,16 +334,58 @@ class FileJob(unittest.TestCase):
                                                                lambda made: sources(made)[0] == projecthealth.OWN)
         self.assertEqual([m["title"] for m in started], ["Unknown subcommands exit 0 with shell code", "Document the preview command's flags"])
         self.assertEqual([i["title"] for i in items], ["Crash reported by a user on startup", "Release v0.2.7 with the waiting fixes"])
-        with mock.patch.object(sched.ticketshape, "goal_ids", return_value=None):
+        with mock.patch.object(sched.ticketshape, "goal_ids", return_value=None), mock.patch.object(sched.policies, "load", triage_policy):
             out, health = sched.keeper_items(self.RAW, items, mock.Mock(org="o"), self.entries(), started)
         outsider, release = out
         self.assertIn("Evidence source: outsider (tool#9: opened by someone outside the organisation)", outsider["text"])
         self.assertIn("a person reads it and hands it over", outsider["text"])
         self.assertEqual(outsider["labels"], ["repo:tool"])
-        self.assertIn("Needs you", release["text"])
-        self.assertEqual(release["labels"], ["repo:tool", "needs-owner"])
+        # A release is the coordinator's (policy.yml triage.roles.coordinator), never the owner's Needs you.
+        self.assertIn("For the lead", release["text"])
+        self.assertNotIn("Needs you", release["text"])
+        self.assertEqual(release["labels"], ["repo:tool", "for:coordinator"])
         self.assertTrue(health["table"].startswith("## Health (computed by code)"))
         self.assertEqual((health["summaries"][0]["project"], health["summaries"][0]["docs_gaps"]), ("tool", 1))
+
+    def test_an_item_that_waits_for_a_person_gets_triages_lane_not_the_owners(self):
+        """2026-12-14: "Verify world keeper can file after the rate limit
+        resets" (an ops item) and "Verify the heartbeat and sign-up docs match
+        what shipped" (research in a repository ghosts don't start in alone)
+        sat in the owner's Needs you as `needs-owner`; policy.yml made both
+        the coordinator's."""
+        raw = [
+            {"title": "Verify world keeper can file after the rate limit resets", "why": "Its digest did not file.",
+             "acceptance": "Done when the next run's filing step is linked.", "kind": "ops", "repo": "tool", "size": 1,
+             "evidence": ["https://github.com/o/tool/actions/runs/9"]},
+            {"title": "Verify the heartbeat and sign-up docs match what shipped", "why": "The docs were edited with the change.",
+             "acceptance": "Done when each passage is compared.", "kind": "research", "repo": "infra", "size": 1,
+             "evidence": ["https://github.com/o/infra/pull/91"]},
+        ]
+        keeper = schedules.parse("project-keeper", KEEPER)
+        with mock.patch.object(sched.ticketshape, "goal_ids", return_value=None):
+            # Both are looks to take once, which are not filed now (tests/test_not_tickets.py): `filing.notes: file` here, for the lane.
+            items, _notes, started = sched.shaped_tracker_items(raw, keeper, mock.Mock(filing=mock.Mock(keeps_notes=False)), ())
+            with mock.patch.object(sched.policies, "load", triage_policy):
+                out, _health = sched.keeper_items(raw, items, mock.Mock(org="o"), self.entries(), started)
+        self.assertEqual(len(out), 2)
+        for item in out:
+            with self.subTest(item["title"]):
+                self.assertNotIn("needs-owner", item["labels"])
+                self.assertIn("for:coordinator", item["labels"])
+                self.assertIn("For the lead", item["text"])
+                self.assertNotIn("Needs you", item["text"])
+
+    def test_keeper_lane_follows_triage_and_stays_the_owners_without_it(self):
+        made = {"title": "Release v0.2.7", "kind": "release", "repo": "tool"}
+        self.assertEqual(sched.keeper_lane(None, made), "owner")
+        self.assertEqual(sched.keeper_lane(mock.Mock(triage=None), made), "owner")
+        policy = triage_policy()
+        self.assertEqual(sched.keeper_lane(policy, made), "coordinator")
+        self.assertEqual(sched.keeper_lane(policy, {"title": "Check the guide", "kind": "research", "repo": "infra"}), "coordinator")
+        self.assertEqual(sched.keeper_lane(policy, {"title": "A big new screen", "kind": "feature-large", "repo": "tool"}), "owner",
+                         "an always_ask kind the coordinator's list does not name stays the owner's")
+        # A kind only the owner ever decides stays his.
+        self.assertEqual(sched.keeper_lane(policy, {"title": "Pay for a bigger plan", "kind": "money", "repo": "tool"}), "owner")
 
     def test_without_schedule_filed_everything_goes_to_the_tracker_with_its_source(self):
         keeper = schedules.parse("project-keeper", KEEPER)
@@ -346,7 +417,7 @@ class PlanningPaths(unittest.TestCase):
             seen.update(raw=raw, entries=entries, scheduled=scheduled)
             return items, {}
 
-        tmp = tempfile.mkdtemp()
+        tmp = mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         with mock.patch.object(sched, "setup", lambda: (mock.Mock(people=["alice"]), keeper, 0)), \
                 mock.patch.object(sched.runtime, "require_actor", lambda cfg: None), \
@@ -370,7 +441,7 @@ class PlanningPaths(unittest.TestCase):
             self.assertEqual((seen["entries"], seen["scheduled"]), ([{"project": "tool"}], []), name)
 
     def test_a_crash_in_planning_is_said_as_ours_by_its_type(self):
-        tmp = tempfile.mkdtemp()
+        tmp = mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         with mock.patch.object(sched, "plan_tickets", mock.Mock(side_effect=UnboundLocalError("cannot access local variable 'entries'"))), \
                 mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
@@ -381,5 +452,5 @@ class PlanningPaths(unittest.TestCase):
         self.assertEqual(said, {"type": "UnboundLocalError"}, "the type, never the text")
         self.assertIn("the engine's own planning step failed (UnboundLocalError)", told["error"])
         self.assertNotIn("before Claude answered", told["error"])
-        with mock.patch.dict(os.environ, {"RUNNER_TEMP": tempfile.mkdtemp()}):
+        with mock.patch.dict(os.environ, {"RUNNER_TEMP": mkdtemp()}):
             self.assertIn("before Claude answered", sched.planned_result({})["error"], "with no crash, as before")

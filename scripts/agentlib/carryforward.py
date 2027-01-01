@@ -14,14 +14,22 @@ the model's:
   by title: the item whose text carries `key meeting/<date>/L0123` (the
   wrap-up's proposals end with that line), or the ticket ref the wrap-up
   already found. Where it stands is the tracker's state, with the item as
-  evidence. An item the snapshot does not show has **no evidence**. That
-  is never "done": the snapshot holds open items, so a finished item is
-  missing from it as much as one nobody filed.
+  evidence. The snapshot holds the open items and those closed in its
+  window (`closed`, each with its key when the system made it), so an item
+  done since the call is "done". An item the snapshot does not show has
+  **no evidence**: never "done", for one closed before the window is
+  missing from it as much as one nobody filed. An item the call already
+  gave a ticket ref keeps that ref in the brief: it is never said to have
+  no ticket, and nothing promises to file one.
 - From `follow_through_days` after the call, every item with no movement is
   listed as such. No movement means:
   - no ticket at all;
   - a ticket not started, and not updated since the call;
   - no evidence.
+
+- An item the call gave one founder (`founder`, `day`: filed for them by the
+  wrap-up) has a line of its own under "The founders' own": done, or not
+  done and how late, with the tracker item as its evidence.
 
 Standard library only.
 """
@@ -33,7 +41,7 @@ from datetime import date as Date, datetime, timedelta
 
 from . import wrapup
 
-__all__ = ["FILE", "find", "standing", "render", "dashboard", "DASHBOARD_RE"]
+__all__ = ["FILE", "find", "standing", "own_line", "render", "dashboard", "DASHBOARD_RE"]
 
 FILE = "_carry.json"
 _STARTED = ("started", "in progress", "in review")
@@ -58,7 +66,9 @@ def find(digests: list[dict], bot: str) -> dict | None:
 
 
 def _items(snapshot: dict | None) -> list[dict]:
-    return [i for t in (snapshot or {}).get("trackers") or [] for p in t.get("projects") or [] for i in p.get("items") or [] if isinstance(i, dict)]
+    """The snapshot's open items, then those closed in its window."""
+    return [i for t in (snapshot or {}).get("trackers") or [] for p in t.get("projects") or [] for field in ("items", "closed")
+            for i in p.get(field) or [] if isinstance(i, dict)]
 
 
 # Linear's Markdown escapes every punctuation character the broker writes
@@ -93,7 +103,7 @@ def standing(carry: dict, snapshot: dict | None, today: Date, days: int) -> dict
     tracked = _items(snapshot)
     rows = []
     for entry in call["items"]:
-        hit = next((i for i in tracked if _has_key(i.get("text") or "", entry["identity"])), None)
+        hit = next((i for i in tracked if i.get("key") == entry["identity"] or _has_key(i.get("text") or "", entry["identity"])), None)
         if hit is None and entry["ticket"]:
             hit = next((i for i in tracked if i.get("ref") == entry["ticket"]), None)
         group = ((hit or {}).get("group") or (hit or {}).get("state") or "").lower()
@@ -116,11 +126,33 @@ def standing(carry: dict, snapshot: dict | None, today: Date, days: int) -> dict
         rows.append(dict(entry, state=state, evidence={"ref": hit.get("ref"), "url": hit.get("url"), "state": hit.get("state")} if hit else None,
                          still=due and state in ("not started", "no evidence", "said, no ticket")))
     return {"rows": rows, "untracked": [r for r in rows if r["state"] == "said, no ticket"], "still": [r for r in rows if r["still"]], "due": due,
-            "due_on": due_on.isoformat() if due_on else None}
+            "due_on": due_on.isoformat() if due_on else None, "today": today.isoformat()}
+
+
+def own_line(row: dict, today: str) -> str:
+    """A founder's own item in the brief: done or not done, how late it is,
+    and the tracker item that says so. One the snapshot does not show is
+    neither: no evidence is never "done"."""
+    day = _day(row.get("day"))
+    late = (Date.fromisoformat(today) - day).days if day else 0
+    when = f"due {day.isoformat()}" if day else "no due day"
+    if row["state"] in ("done", "declined"):
+        said = "done" if row["state"] == "done" else "dropped"
+    elif row["evidence"] is None:
+        said = "not known"
+    else:
+        said = "not done" + (f", {late} day{'' if late == 1 else 's'} late" if late > 0 else ", due today" if late == 0 and day else
+                             ", under way" if row["state"] == "moving" else "")
+    return f"- {row['title']} [{row['founder']}, {when}]: **{said}**, {_evidence(row)}."
 
 
 def _evidence(row: dict) -> str:
     ev = row["evidence"]
+    if not ev and row.get("ticket"):
+        # The call already tied this item to a ticket: keep its ref. A ticket
+        # the snapshot doesn't show (closed before its window, or in a project
+        # it doesn't read) is not a missing one, and nothing is filed again.
+        return f"{row['ticket']}, carried from the call; the tracker snapshot does not show it, which is not the same as missing"
     if not ev:
         return "no evidence in the tracker snapshot"
     where = ev["ref"] or "the tracker item"
@@ -145,6 +177,10 @@ def render(carry: dict | None, result: dict | None, schedule_id: str) -> str:
     out += ["", f"{len(result['rows'])} item(s) from the call. Where each stands, from the tracker snapshot; an item the snapshot doesn't show has no "
             "evidence, which is not the same as done.", ""]
     out += [_line(r, call["date"]) for r in result["rows"]] or ["- Nothing was carried: the wrap-up listed no action, automation ask or open question."]
+    own = [r for r in result["rows"] if r.get("founder")]
+    if own:
+        out += ["", "### The founders' own", ""]
+        out += [own_line(r, result["today"]) for r in sorted(own, key=lambda r: (r["founder"], r.get("day") or ""))]
     out += ["", "### Said in the call, still no ticket", ""]
     out += [_line(r, call["date"]) for r in result["untracked"]] or ["- None."]
     out += ["", "### No movement since the call", ""]

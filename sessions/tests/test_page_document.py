@@ -1,4 +1,4 @@
-"""A written document (docs/pages.md, "A written document"; EXAMPLE-615, part):
+"""A written document (docs/pages.md, "A written document"):
 a page whose layout is `document`, read as prose in one column, with live
 numbers in its words: `{{id}}` in a note names a number widget on the page,
 and the note's reading carries that widget's value now. A name that is no

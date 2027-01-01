@@ -7,6 +7,8 @@ import os
 import sys
 import time
 import unittest
+import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +51,7 @@ class IndexPlane(FakePlane):
                                 "state": DONE, "updated_at": stamp(now - 86400)}
         self.items.append(self.closed_recently)
         self.intake_status = 200
+        self.proposals = {}                # an item's status in the intake; none: not a proposal
         self.now = now
 
     def __call__(self, method, url, headers, body, timeout):
@@ -81,6 +84,10 @@ class IndexPlane(FakePlane):
                           "total_issues": 20, "completed_issues": 4, "lead": MEMBER}])
         if route == f"projects/{PROJECT}/modules/{MODULE}/module-issues/":
             return page([{"id": ITEM_A}, {"id": ITEM_B}])
+        if route.startswith(f"projects/{PROJECT}/intake-issues/") and route.count("/") == 4:
+            self.calls.append((method, url, dict(headers), body))
+            status = self.proposals.get(route.split("/")[3])
+            return (404, b'{"error": "The requested resource does not exist."}') if status is None else (200, json.dumps({"status": status}).encode())
         if route == f"projects/{PROJECT}/intake-issues/":
             if self.intake_status != 200:
                 self.calls.append((method, url, dict(headers), body))
@@ -89,6 +96,9 @@ class IndexPlane(FakePlane):
                           "created_at": "2026-11-29T10:00:00Z", "issue_detail": {"id": PROPOSAL, "name": "Proposal: cache the index", "sequence_id": 40,
                                                                                 "description_html": "<p>body</p>"}},
                          {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab", "issue": PROPOSAL, "status": 7}])
+        if method == "GET" and "fields=id,name," in path and route.startswith(f"projects/{PROJECT}/work-items/") and route.count("/") == 4:
+            self.calls.append((method, url, dict(headers), body))
+            return 200, json.dumps(next(i for i in self.items if i["id"] == route.split("/")[3])).encode()
         if route == f"projects/{PROJECT}/work-items/":
             assert "description" not in path, "the index never asks for a description"
             return page(self.items)
@@ -183,6 +193,20 @@ class PlaneIndex(test_broker.Case):
         self.assertEqual((proposal["item"], proposal["ref"], proposal["status"], proposal["title"], proposal["by"]["ghost"]),
                          (PROPOSAL, "ACME-40", "pending", "Proposal: cache the index", "deepwire"))
 
+    def test_a_project_carries_its_display_name(self):
+        [project] = self.document()["projects"]
+        self.assertEqual((project["identifier"], project["name"]), ("ACME", "Acme"))
+        self.assertEqual(len([url for _m, url, _h, _b in self.fake.calls if "/projects/?" in url]), 1, "read with the project's id, no call more")
+
+    def test_a_project_without_a_name_has_no_such_key(self):
+        # The store takes the key only since control#5446, and an empty name is no name.
+        for said in ("  ", None, 42):
+            fake = IndexPlane(self.now)
+            projects = json.dumps({"results": [{"id": PROJECT, "identifier": "ACME", "name": said}], "next_page_results": False}).encode()
+            answers = lambda method, url, *rest, fake=fake: (200, projects) if "/projects/?" in url else fake(method, url, *rest)  # noqa: E731
+            with mock.patch.object(self.broker.plane, "_send", answers), mock.patch.object(self.broker.plane, "_cache", {}):
+                self.assertNotIn("name", self.document()["projects"][0], said)
+
     def test_a_hub_mirror_says_which_external_ticket(self):
         linear_id = "9d6b7a3e-1f2a-4b5c-9d8e-7f6a5b4c3d2e"
         self.fake.items[0].update(external_source="linear", external_id=linear_id)
@@ -192,6 +216,30 @@ class PlaneIndex(test_broker.Case):
         self.assertIs(items["ACME-7"]["link_only"], False, "no link-only label")
         self.assertNotIn("mirror_of", items["ACME-8"])
         self.assertTrue(any("external_source" in call[1] for call in self.fake.calls), "the index asks Plane for the mirror's fields")
+
+    def test_each_item_says_the_day_it_was_filed(self):
+        self.fake.items[0]["created_at"] = "2026-12-08T23:10:00.123456Z"
+        self.fake.items[1]["created_at"] = None
+        project = self.document()["projects"][0]
+        items = {item["ref"]: item for item in project["items"]}
+        self.assertEqual((items["ACME-7"]["filed"], items["ACME-8"]["filed"]), ("2026-12-08", None))
+        self.assertEqual(project["intake"][0]["filed"], "2026-11-29")
+
+    def test_a_parent_says_how_many_of_its_parts_are_done(self):
+        """GS-909: "2 of 4 parts done" on the parent's card. Its parts are its
+        sub-items from the whole listing (one done long ago counts too); a
+        cancelled one is no part."""
+        from test_broker import ITEM_A, ITEM_C
+        for n in (1, 3):
+            self.fake.items[n]["parent"] = ITEM_A
+        self.fake.items[2]["parent"] = ITEM_A                     # done 40 days ago: not listed, still counted
+        self.fake.closed_recently["parent"] = ITEM_A
+        self.fake.items.append({"id": "66666666-6666-4666-8666-66666666666f", "name": "Dropped", "sequence_id": 12, "labels": [], "parent": ITEM_A,
+                                "state": ITEM_C, "updated_at": stamp(self.now - 60)})   # no state the project has: not counted
+        items = {item["ref"]: item for item in self.document()["projects"][0]["items"]}
+        self.assertEqual(items["ACME-7"]["parts"], {"total": 4, "done": 2})
+        self.assertNotIn("parts", items["ACME-8"], "an item with no sub-items says nothing")
+        self.assertTrue(any("parent" in call[1] for call in self.fake.calls if "work-items/?" in call[1]), "the index asks Plane for the parent")
 
     def test_never_a_description_a_comment_or_an_address(self):
         status, payload = self.index()
@@ -219,6 +267,115 @@ class PlaneIndex(test_broker.Case):
             broker.MAX_INDEX_ITEMS = broker_cap
         self.assertEqual((len(project["items"]), project["complete"]), (2, False))
 
+    def test_a_long_list_is_read_whole_and_then_only_what_changed(self):
+        """2026-12-16: BROMI passed 2,500 items. Five pages were read and called
+        `complete`, so the store took the older open items for deleted."""
+        row = {**self.fake.items[0], "assignees": [], "labels": []}
+        rows = [{**row, "id": f"66666666-6666-4666-8666-{n:012d}", "sequence_id": n, "created_at": stamp(self.now - 40000 + 10 * n), "updated_at": stamp(self.now - 40000 + 10 * n)}
+                for n in range(1, 3201)]
+        asked, plain = [], self.fake.__class__.__call__
+
+        def paged(fake, method, url, headers, body, timeout):
+            if f"projects/{PROJECT}/work-items/?" not in url:
+                return plain(fake, method, url, headers, body, timeout)
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(url.split("?", 1)[1]).items()}
+            size, at = int(query["per_page"]), int(query.get("cursor", "0:0:0").split(":")[1])
+            asked.append(size)
+            listed = sorted(rows, key=lambda r: r[query["order_by"].lstrip("-")], reverse=query["order_by"].startswith("-"))
+            more = (at + 1) * size < len(listed)
+            return 200, json.dumps({"results": listed[at * size:(at + 1) * size], "total_count": len(listed), "next_page_results": more,
+                                    "next_cursor": f"{size}:{at + 1}:0"}).encode()
+
+        with mock.patch.object(self.fake.__class__, "__call__", paged):
+            [project] = self.document()["projects"]
+            self.assertEqual((len(project["items"]), project["listed"], project["complete"]), (3200, 3200, True))
+            self.assertEqual(asked, [500] * 7)
+            rows[5]["updated_at"], rows[5]["name"] = stamp(self.now), "Renamed"
+            asked.clear()
+            [project] = self.document()["projects"]
+            self.assertEqual((project["items"][0]["title"], len(project["items"]), project["complete"]), ("Renamed", 3200, True))
+            self.assertEqual(asked, [100], "one page: what changed since")
+
+    def test_the_hourly_whole_read_is_beside_the_request(self):
+        """2026-12-22: the company's 10 pages took 35 to 45 seconds, and every hour's first
+        read failed on the 60-second deadline. Past the hour a request still reads only
+        what changed; the whole list is read again beside it, on its own time."""
+        row = {**self.fake.items[0], "assignees": [], "labels": []}
+        rows = [{**row, "id": f"66666666-6666-4666-8666-{n:012d}", "sequence_id": n, "created_at": stamp(self.now - 40000 + 10 * n), "updated_at": stamp(self.now - 40000 + 10 * n)}
+                for n in range(1, 1201)]
+        asked, plain, spawned = [], self.fake.__class__.__call__, []
+        self.broker.plane._spawn = spawned.append
+
+        def paged(fake, method, url, headers, body, timeout):
+            if f"projects/{PROJECT}/work-items/?" not in url:
+                return plain(fake, method, url, headers, body, timeout)
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(url.split("?", 1)[1]).items()}
+            size, at = int(query["per_page"]), int(query.get("cursor", "0:0:0").split(":")[1])
+            asked.append(size)
+            listed = sorted(rows, key=lambda r: r[query["order_by"].lstrip("-")], reverse=query["order_by"].startswith("-"))
+            more = (at + 1) * size < len(listed)
+            return 200, json.dumps({"results": listed[at * size:(at + 1) * size], "total_count": len(listed), "next_page_results": more,
+                                    "next_cursor": f"{size}:{at + 1}:0"}).encode()
+
+        with mock.patch.object(self.fake.__class__, "__call__", paged):
+            self.document()
+            self.assertEqual(asked, [500] * 3, "the first read, with none held: whole")
+            self.mono += broker.PLANE_LIST_REFRESH_SECONDS + 1
+            asked.clear()
+            rows[5]["updated_at"], rows[5]["name"] = stamp(self.now), "Renamed"
+            [project] = self.document()["projects"]
+            self.assertEqual((project["items"][0]["title"], asked), ("Renamed", [100]), "past the hour: only what changed, on the request")
+            self.assertEqual(len(spawned), 1, "and the whole read beside it")
+            self.document()
+            self.assertEqual(len(spawned), 1, "once at a time")
+            asked.clear()
+            spawned.pop()()
+            self.assertEqual(asked, [500] * 3)
+            asked.clear()
+            self.document()
+            self.assertEqual((asked, spawned), ([100], []), "the list held is new again")
+            # Held too long (the reads beside failing for hours): whole, on the request.
+            self.mono += broker.PLANE_LIST_KEEP_SECONDS + 1
+            asked.clear()
+            self.document()
+            self.assertEqual(asked[:3], [500] * 3)
+
+    def test_a_whole_read_beside_never_takes_the_held_list_back(self):
+        """A request's read of what changed lands while the whole read beside it
+        runs: the newer row stays."""
+        desk = self.broker.plane
+        key = ("example", PROJECT, "id,updated_at")
+        old_row = {"id": ITEM_A, "updated_at": stamp(self.now - 600)}
+        new_row = {"id": ITEM_A, "updated_at": stamp(self.now - 5)}
+        before = {"at": self.mono, "newest": 0.0, "rows": {ITEM_A: old_row}}
+        desk._lists[key] = before
+
+        def results(site, token, path, deadline, pages=5):
+            desk._lists[key] = {**before, "rows": {ITEM_A: new_row}}      # the request's read, meanwhile
+            return [old_row]
+        with mock.patch.object(desk, "_all_pages", results):
+            listed = desk._whole(key, desk.sites["example"], PLANE_TOKEN, PROJECT, "id,updated_at", self.mono + 60)
+        self.assertEqual(desk._lists[key]["rows"][ITEM_A], new_row)
+        self.assertEqual(listed, [new_row], "and the read's own answer is the newer row too")
+
+    def test_a_pass_cut_at_the_cap_carries_the_newest_changes_closes_too(self):
+        """2026-12-14: with more open items than the cap, open came first and
+        no close reached the store: the owner's Needs you held 90 cards Plane
+        had cancelled days before. The newest change goes first, open or
+        closed, so a close is never starved."""
+        broker_cap = broker.MAX_INDEX_ITEMS
+        broker.MAX_INDEX_ITEMS = 2
+        self.fake.items[3].update(updated_at=stamp(self.now - 20 * 86400))   # open, untouched for weeks
+        self.fake.items[1].update(updated_at=stamp(self.now - 10 * 86400))   # open, untouched for days
+        self.fake.items[0].update(updated_at=stamp(self.now - 5 * 86400))
+        self.fake.closed_recently.update(updated_at=stamp(self.now - 60))   # cancelled a minute ago
+        try:
+            [project] = self.document()["projects"]
+        finally:
+            broker.MAX_INDEX_ITEMS = broker_cap
+        self.assertEqual([i["ref"] for i in project["items"]], ["ACME-11", "ACME-7"], "the close first, then the newest open change")
+        self.assertFalse(project["complete"])
+
     def test_only_the_ticks_identity(self):
         self.assertEqual(self.index(token=sign(observe_claims(iat=self.now - 5, nbf=self.now - 300, exp=self.now + 295)))[0], 403)
         self.assertEqual(self.index(authorization="Bearer nope")[0], 403)
@@ -235,6 +392,38 @@ class PlaneIndex(test_broker.Case):
     def test_a_request_is_strict(self):
         for body in ({"projects": []}, {"projects": ["acme"]}, {"projects": ["ACME"], "label": "x"}, {"projects": ["ACME", "ACME"]}, {}):
             self.assertEqual(self.index(body)[0], 400, body)
+
+    def test_one_card_by_its_number_is_what_the_index_says_of_it(self):
+        """seatreads.py `card`: read for a builder asked for on a card filed since the last pass."""
+        self.fake.items[0].update(labels=[])
+        listed = next(i for i in self.document()["projects"][0]["items"] if i["item"] == ITEM_A)
+        self.fake.calls.clear()
+        found = self.broker.plane.card("example", listed["ref"])
+        self.assertEqual(found, {**listed, "cycle": None, "modules": []}, "all but what only a pass counts")
+        self.assertFalse([c for c in self.fake.calls if "/work-items/?" in c[1]], "never the project's whole list")
+        self.assertNotIn("secret body", json.dumps(found))
+        self.assertEqual({c[0] for c in self.fake.calls}, {"GET"})
+
+    def test_a_card_that_is_no_open_card_of_this_company_is_none(self):
+        ref = next(i for i in self.document()["projects"][0]["items"] if i["item"] == ITEM_A)["ref"]
+        for other in ("ACME-9999", "OPS-1"):
+            self.assertIsNone(self.broker.plane.card("example", other), other)
+        self.assertIsNone(self.broker.plane.card("example", "ACME-11"), "closed")
+        for status in (-2, -1, 0, 2, 7):
+            self.fake.proposals = {ITEM_A: status}
+            self.assertIsNone(self.broker.plane.card("example", ref), f"nobody accepted this proposal ({status})")
+        self.fake.proposals = {ITEM_A: 1}
+        self.assertEqual(self.broker.plane.card("example", ref)["ref"], ref)
+        self.fake.items[0].update(external_source="linear", external_id=ITEM_B)
+        self.assertIsNone(self.broker.plane.card("example", ref), "another tracker's ticket: the pass knows how it is shown")
+
+    def test_a_card_with_a_label_made_since_the_names_were_read_is_not_told(self):
+        """That label may be the one that says a founder decides it."""
+        ref = next(i for i in self.document()["projects"][0]["items"] if i["item"] == ITEM_A)["ref"]
+        self.fake.items[0]["labels"] = ["dddddddd-dddd-4ddd-8ddd-dddddddddddd"]
+        with self.assertRaises(broker.PlaneError) as caught:
+            self.broker.plane.card("example", ref)
+        self.assertEqual(caught.exception.reason, "label_not_known")
 
     def test_no_plane_no_index(self):
         os.remove(os.path.join(self.plane_dir, "example", broker.PLANE_TOKEN_FILE))

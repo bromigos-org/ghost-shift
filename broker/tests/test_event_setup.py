@@ -1,5 +1,5 @@
 """The event bus's alerting policies, wired by the system (eventsetup.py;
-docs/events.md, "What the system sets up"; EXAMPLE-1188): with the topic,
+docs/events.md, "What the system sets up"): with the topic,
 subscription and channel that `bromigos connect gcloud` made, every enabled
 alerting policy gets the channel and a kind, through the company's own
 identity and only with what it already holds; it never creates, deletes or

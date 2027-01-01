@@ -5,6 +5,7 @@ never restarting it on the same lane, out of memory going one size up,
 business.yml's `environment`, and the shift doctor's `lane_needs` check."""
 
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import fake_github as fx
@@ -48,6 +49,9 @@ class Needs(unittest.TestCase):
         self.assertEqual(envfit.text_needs("x", "Fetch https://github.com/livekit/rust-sdks/releases/download/v1/webrtc.zip"), {"github_downloads"})
         self.assertEqual(envfit.text_needs("Check it on a real phone", "adb install the build"), {"device"})
         self.assertEqual(envfit.text_needs("Say a GPU is optional", "The page mentions GPU support."), set(), "a mention in passing holds nothing")
+        self.assertEqual(envfit.text_needs("Render the ship", "The final needs a GPU."), set(), "the broker renders on the lab's GPUs")
+        self.assertEqual(envfit.text_needs("Badge the models", "Say which packs need GPU memory."), set())
+        self.assertEqual(envfit.text_needs("Port the kernel", "The benchmark needs CUDA."), {"gpu"})
 
     def test_a_stop_says_what_the_machine_lacked(self):
         need, why = envfit.stop_need(BRODEC_579)
@@ -68,6 +72,7 @@ class Config(unittest.TestCase):
         for bad in ({"lacks": ["wings"]}, {"lacks": "gpu"}, {"fixed_since": "yesterday"}, {"fixed_since": "2026-11-27T18:00:00"}, {"other": 1}):
             with self.assertRaises(config.ConfigError, msg=bad):
                 env_cfg(**bad)
+
 
 
 class Planned(unittest.TestCase):
@@ -100,6 +105,12 @@ class Planned(unittest.TestCase):
         self.assertEqual(wait["kind"], "needs-lane")
         self.assertIn("its last run stopped on its machine", wait["why"])
         self.assertIn("403 Forbidden", wait["why"])
+
+    def test_a_refused_github_address_still_holds_when_downloads_are_not_listed(self):
+        self.stopped()
+        (wait,) = waits(plan(self.gh, cfg=env_cfg(lacks=["gpu", "device"])), 7)
+        self.assertEqual(wait["kind"], "needs-lane")
+        self.assertIn("a GitHub address the shell's egress refuses", wait["why"])
 
     def test_once_the_lab_changed_the_shell_it_starts_again_by_itself(self):
         self.stopped()
@@ -142,6 +153,28 @@ class LaneNeedsCheck(unittest.TestCase):
         self.assertEqual(github.fingerprint, doctor.check_lane_needs({"lab_repo": "infra", "agent_stops": [self.stop("x", 1, "github_downloads")]})[0].fingerprint,
                          "one ticket per need while the stops go on")
         self.assertEqual(doctor.check_lane_needs({"agent_stops": [self.stop("x", 1, "tool")]})[0].action, "none", "no lab repository: reported only")
+
+    def test_one_ticket_per_missing_program(self):
+        data = {"lab_repo": "infra", "agent_stops": [self.stop("app", 3, "tool", "pnpm: command not found", ) | {"tool": "pnpm"},
+                                                     self.stop("brodec", 9, "tool", "`flutter` is not installed") | {"tool": "flutter"},
+                                                     self.stop("brodec", 10, "tool", "flutter: command not found") | {"tool": "flutter"},
+                                                     self.stop("x", 1, "tool", "a tool is missing")]}
+        found = {f.key: f for f in doctor.check_lane_needs(data)}
+        self.assertEqual(sorted(found), ["lane_needs:tool", "lane_needs:tool:flutter", "lane_needs:tool:pnpm"])
+        flutter = found["lane_needs:tool:flutter"]
+        self.assertEqual(flutter.facts, {"need": "tool", "tool": "flutter"})
+        self.assertIn("lacks `flutter`: 2 ticket(s)", flutter.title)
+        self.assertIn("images/agent-shell", flutter.ticket_body)
+
+    def test_the_stop_names_its_program(self):
+        for text, tool in (("pnpm: command not found, so the tests could not run.", "pnpm"),
+                           ("bash: helm: command not found", "helm"),
+                           ("`promtool` is not installed on this shell", "promtool"),
+                           ("there is no `flutter` in the sandbox", "flutter"),
+                           ("/opt/x/bin/thing: command not found", ""),
+                           ("The issue asks for two things that contradict each other.", "")):
+            with self.subTest(text=text):
+                self.assertEqual(envfit.stop_tool(envfit.STOP_HEADING + "\n\n> " + text), tool)
 
     def test_it_is_a_doctor_check(self):
         from agentlib import schedules

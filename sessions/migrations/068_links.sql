@@ -1,4 +1,4 @@
--- The link graph (docs/sessions.md, "Card edges" and "Links"; the related change).
+-- The link graph (docs/sessions.md, "Card edges" and "Links").
 --
 -- One graph per company, `card_edge` (063), grown to hold every link, not
 -- only a card's: a Dossier made from a call's line, a pull request that

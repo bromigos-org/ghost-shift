@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """An ordinary gcloud read command, as the company's own cloud identity
-(docs/gcp.md; the related change).
+(docs/gcp.md).
 
 In a ghost's shell, or a scheduled job's, that holds a session grant whose
 company has a Google Cloud identity (the grant file says `gcp: true`):

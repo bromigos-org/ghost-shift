@@ -42,6 +42,24 @@ class Pure(unittest.TestCase):
         self.assertEqual(P.plan_of_model("hive", ["copilot-plan"]), "lab-model")
         self.assertIsNone(P.plan_of_model("", ["copilot-plan"]))
 
+    def test_the_week_s_readings_hour_by_hour(self):
+        from datetime import datetime, timezone
+        utc = timezone.utc
+        now = datetime(2026, 12, 21, 21, 15, tzinfo=utc)
+        reset = "2026-12-22T17:00:00Z"  # the window began on the 15th at 17:00
+        pt = timezone(timedelta(hours=-8))
+        history = [(datetime(2026, 12, 15, 16, 30, tzinfo=utc), 99),   # the window before: left out
+                   (datetime(2026, 12, 21, 13, 0, tzinfo=pt), 96),     # 21:00 UTC, an hour shared with the next: earlier, so dropped
+                   (datetime(2026, 12, 15, 17, 5, tzinfo=utc), 0),
+                   (datetime(2026, 12, 18, 9, 10, tzinfo=utc), 50),
+                   (datetime(2026, 12, 18, 9, 50, tzinfo=utc), 52),    # the same hour: the later one
+                   (datetime(2026, 12, 21, 21, 0, tzinfo=utc), 97),
+                   (datetime(2026, 12, 21, 22, 0, tzinfo=utc), 98)]    # after now: left out
+        self.assertEqual(P.readings_of(history, reset, now), [
+            {"at": "2026-12-15T17:05:00Z", "used_pct": 0}, {"at": "2026-12-18T09:50:00Z", "used_pct": 52},
+            {"at": "2026-12-21T21:00:00Z", "used_pct": 97}])
+        self.assertEqual(P.readings_of(history, None, now), [], "no reset time: no window to place them in")
+
     def test_the_page_source(self):
         self.assertIn("store.plans", pages.STORE_SOURCES)
         self.assertEqual(pages.source_audience("store.plans", []), "members")
@@ -82,6 +100,8 @@ class PlansTest(StatsCase):
         now = cls.now
         a, n = Scene(cls.example, REPO_A, "app"), Scene(cls.night, REPO_N, "site", org="night-org")
         test_stats.StatsTest._post(cls, [
+            # an earlier reading of account 1 this week, for its pace
+            reading(cls.example, "claude", "1", now - timedelta(hours=3), used_pct=28, resets_at=iso(now + timedelta(days=2))),
             reading(cls.example, "claude", "1", now - timedelta(hours=1), used_pct=30, resets_at=iso(now + timedelta(days=2)), five_hour_pct=42,
                     five_hour_resets_at=iso(now + timedelta(hours=2))),
             {**reading(cls.example, "claude", "2", now - timedelta(hours=1), used_pct=100), "payload": {
@@ -122,6 +142,11 @@ class PlansTest(StatsCase):
         one = found["claude-account-1"]
         self.assertEqual((one["name"], one["state"]), ("Claude, account 1", "available"))
         self.assertEqual([(w["kind"], w["used_pct"]) for w in one["windows"]], [("week", 31)], "the newest reading, from the other company's tick")
+        # both companies' readings of the same account, the last of each hour, oldest first: three hours ago in
+        # this company, then the other company's newest (an hour ago, 30, shares its hour with it or not)
+        week = [r["used_pct"] for r in one["windows"][0]["readings"]]
+        self.assertEqual((week[0], week[-1]), (28, 31))
+        self.assertIn(week, ([28, 30, 31], [28, 31]))
         two = found["claude-account-2"]
         self.assertEqual((two["state"], two["until"]), ("benched", iso(self.now + timedelta(hours=5))))
         gpt = found["chatgpt-plan"]

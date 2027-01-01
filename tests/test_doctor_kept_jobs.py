@@ -1,5 +1,5 @@
 """The shift doctor reads finished runs' jobs from the session store
-(EXAMPLE-1276; control#1270, docs/sessions.md "Runs kept once").
+(ticket 1276; control#1270, docs/sessions.md "Runs kept once").
 
 What these tests hold:
 

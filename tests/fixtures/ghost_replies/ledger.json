@@ -1,0 +1,145 @@
+[
+ {
+  "id": 1,
+  "node_id": "IC_fixture0001",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/1",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-1",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-24T17:49:10Z",
+  "updated_at": "2026-12-24T17:49:10Z",
+  "body": "<!-- agent-ghost-message key=msg/9001/1 outcome=send rule=to-ticket run=70001 -->\n```json\n{\"about\":\"lab-infra#2242\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"handoff\",\"project\":\"\",\"target\":\"lab-infra#2242\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"ops\",\"to_session\":\"ses_bbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n```\nBuilder \u00b7 Max to someone: send"
+ },
+ {
+  "id": 2,
+  "node_id": "IC_fixture0002",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/2",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-2",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-24T17:49:11Z",
+  "updated_at": "2026-12-24T17:49:11Z",
+  "body": "<!-- agent-ghost-message key=msg/9001/1 outcome=send rule=to-ticket run=70002 -->\n```json\n{\"about\":\"lab-infra#2242\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"handoff\",\"project\":\"\",\"target\":\"lab-infra#2242\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"ops\",\"to_session\":\"ses_bbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n```\nBuilder \u00b7 Max to someone: send"
+ },
+ {
+  "id": 3,
+  "node_id": "IC_fixture0003",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/3",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-3",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-25T13:03:33Z",
+  "updated_at": "2026-12-25T13:03:33Z",
+  "body": "<!-- agent-ghost-message key=msg/9002/1 outcome=send rule=ok run=70003 -->\n```json\n{\"about\":\"control#5438\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"fyi\",\"project\":\"\",\"target\":\"control#5438\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"builder\",\"to_session\":\"ses_cccccccccccccccccccccccccc\"}\n```\nBuilder \u00b7 Max to someone: send"
+ },
+ {
+  "id": 4,
+  "node_id": "IC_fixture0004",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/4",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-4",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-25T13:03:34Z",
+  "updated_at": "2026-12-25T13:03:34Z",
+  "body": "<!-- agent-ghost-message key=msg/9002/1 outcome=send rule=ok run=70004 -->\n```json\n{\"about\":\"control#5438\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"fyi\",\"project\":\"\",\"target\":\"control#5438\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"builder\",\"to_session\":\"ses_cccccccccccccccccccccccccc\"}\n```\nBuilder \u00b7 Max to someone: send"
+ },
+ {
+  "id": 5,
+  "node_id": "IC_fixture0005",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/5",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-5",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-26T02:23:52Z",
+  "updated_at": "2026-12-26T02:23:52Z",
+  "body": "<!-- agent-ghost-message key=msg/9003/1 outcome=never rule=to-self run=70005 -->\n```json\n{\"about\":\"control#6447\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"handoff\",\"project\":\"\",\"target\":\"control#6447\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"builder\",\"to_session\":\"\"}\n```\nBuilder \u00b7 Max to someone: never"
+ },
+ {
+  "id": 6,
+  "node_id": "IC_fixture0006",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/6",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-6",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-26T02:23:53Z",
+  "updated_at": "2026-12-26T02:23:53Z",
+  "body": "<!-- agent-ghost-message key=msg/9003/1 outcome=never rule=to-self run=70006 -->\n```json\n{\"about\":\"control#6447\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"handoff\",\"project\":\"\",\"target\":\"control#6447\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"builder\",\"to_session\":\"\"}\n```\nBuilder \u00b7 Max to someone: never"
+ },
+ {
+  "id": 7,
+  "node_id": "IC_fixture0007",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/7",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-7",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-28T18:57:52Z",
+  "updated_at": "2026-12-28T18:57:52Z",
+  "body": "<!-- agent-ghost-message key=msg/9004/1 outcome=never rule=no-session run=70007 -->\n```json\n{\"about\":\"ticket 59\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"question\",\"project\":\"\",\"target\":\"ticket 59\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"\",\"to_session\":\"\"}\n```\nBuilder \u00b7 Max to someone: never"
+ },
+ {
+  "id": 8,
+  "node_id": "IC_fixture0008",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/8",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-8",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-28T18:57:53Z",
+  "updated_at": "2026-12-28T18:57:53Z",
+  "body": "<!-- agent-ghost-message key=msg/9004/1 outcome=never rule=no-session run=70008 -->\n```json\n{\"about\":\"ticket 59\",\"from\":\"builder\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"question\",\"project\":\"\",\"target\":\"ticket 59\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"\",\"to_session\":\"\"}\n```\nBuilder \u00b7 Max to someone: never"
+ },
+ {
+  "id": 9,
+  "node_id": "IC_fixture0009",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/9",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-9",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-20T10:00:00Z",
+  "updated_at": "2026-12-20T10:00:00Z",
+  "body": "<!-- agent-ghost-message key=msg/9000/1 outcome=send rule=ok run=70009 -->\n```json\n{\"about\":\"lab-infra#1972\",\"from\":\"ops\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"handoff\",\"project\":\"\",\"target\":\"lab-infra#1972\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"ops\",\"to_session\":\"ses_dddddddddddddddddddddddddd\"}\n```\nBuilder \u00b7 Max to someone: send"
+ },
+ {
+  "id": 10,
+  "node_id": "IC_fixture0010",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/10",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-10",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "someone"
+  },
+  "created_at": "2026-12-27T00:00:00Z",
+  "updated_at": "2026-12-27T00:00:00Z",
+  "body": "<!-- agent-ghost-message key=msg/9005/1 outcome=send rule=ok run=1 -->\n```json\n{\"about\":\"control#1\",\"from\":\"x\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"question\",\"project\":\"\",\"target\":\"control#1\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"y\",\"to_session\":\"ses_bbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n```\nx"
+ },
+ {
+  "id": 11,
+  "node_id": "IC_fixture0011",
+  "url": "https://api.github.com/repos/example-org/control/issues/comments/11",
+  "html_url": "https://github.com/example-org/control/issues/9000#issuecomment-11",
+  "issue_url": "https://api.github.com/repos/example-org/control/issues/9000",
+  "user": {
+   "login": "github-actions[bot]"
+  },
+  "created_at": "2026-12-27T00:00:00Z",
+  "updated_at": "2026-12-27T05:00:00Z",
+  "body": "<!-- agent-ghost-message key=msg/9006/1 outcome=send rule=ok run=1 -->\n```json\n{\"about\":\"control#2\",\"from\":\"x\",\"from_anchor\":\"plane:x\",\"item\":\"\",\"kind\":\"question\",\"project\":\"\",\"target\":\"control#2\",\"text\":\"Fixture words that must never reach the report.\",\"to\":\"y\",\"to_session\":\"ses_bbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n```\nx"
+ }
+]

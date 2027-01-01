@@ -1,0 +1,855 @@
+[
+ {
+  "event_id": "evt_00000000000000000000000025",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 25,
+  "tenant_seq": 25,
+  "type": "message.state",
+  "occurred_at": "2026-12-26T00:00:00Z",
+  "recorded_at": "2026-12-26T00:00:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_12aaaaaaaaaaaaaaaaaaaaaaaa/read"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_12aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "read",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000024",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 24,
+  "tenant_seq": 24,
+  "type": "message.sent",
+  "occurred_at": "2026-12-29T21:00:00Z",
+  "recorded_at": "2026-12-29T21:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_11aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_11aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 11,
+   "kind": "note",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 2,
+   "thread_root": "msg_10aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": "msg_10aaaaaaaaaaaaaaaaaaaaaaaa",
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000023",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 23,
+  "tenant_seq": 23,
+  "type": "message.sent",
+  "occurred_at": "2026-12-29T20:00:00Z",
+  "recorded_at": "2026-12-29T20:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_10aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_10aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 10,
+   "kind": "ask",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 1,
+   "thread_root": "msg_10aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task",
+   "holder": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000022",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 22,
+  "tenant_seq": 22,
+  "type": "message.state",
+  "occurred_at": "2026-12-28T01:45:00Z",
+  "recorded_at": "2026-12-28T01:45:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_09aaaaaaaaaaaaaaaaaaaaaaaa/answered"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_09aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "answered",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000021",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 21,
+  "tenant_seq": 21,
+  "type": "message.state",
+  "occurred_at": "2026-12-28T01:20:00Z",
+  "recorded_at": "2026-12-28T01:20:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_09aaaaaaaaaaaaaaaaaaaaaaaa/delivered/103.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_09aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "delivered",
+   "reason": null,
+   "by": "hook"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000020",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 20,
+  "tenant_seq": 20,
+  "type": "message.sent",
+  "occurred_at": "2026-12-28T01:00:00Z",
+  "recorded_at": "2026-12-28T01:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "tester"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_09aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_09aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 9,
+   "kind": "note",
+   "from_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "tester"
+   },
+   "to_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hop": 1,
+   "thread_root": "msg_09aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "builder",
+   "to_kind": "fleet_task",
+   "from_ghost": "tester",
+   "from_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000019",
+  "session_id": "ses_dddddddddddddddddddddddddd",
+  "seq": 19,
+  "tenant_seq": 19,
+  "type": "message.state",
+  "occurred_at": "2026-12-27T14:00:00Z",
+  "recorded_at": "2026-12-27T14:00:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_07aaaaaaaaaaaaaaaaaaaaaaaa/answered"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_07aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "answered",
+   "reason": null,
+   "by": "store"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000018",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 18,
+  "tenant_seq": 18,
+  "type": "message.sent",
+  "occurred_at": "2026-12-27T14:00:00Z",
+  "recorded_at": "2026-12-27T14:00:00Z",
+  "actor": {
+   "kind": "vector",
+   "id": "lead"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_08aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_08aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 8,
+   "kind": "note",
+   "from_session": null,
+   "from_short": null,
+   "from_actor": {
+    "kind": "vector",
+    "id": "lead"
+   },
+   "to_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hop": 2,
+   "thread_root": "msg_07aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": "msg_07aaaaaaaaaaaaaaaaaaaaaaaa",
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "builder",
+   "to_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000017",
+  "session_id": "ses_dddddddddddddddddddddddddd",
+  "seq": 17,
+  "tenant_seq": 17,
+  "type": "message.sent",
+  "occurred_at": "2026-12-27T12:00:00Z",
+  "recorded_at": "2026-12-27T12:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_07aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_07aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 7,
+   "kind": "ask",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_dddddddddddddddddddddddddd",
+   "hop": 1,
+   "thread_root": "msg_07aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": null,
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task",
+   "holder": "lead"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000016",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 16,
+  "tenant_seq": 16,
+  "type": "message.state",
+  "occurred_at": "2026-12-27T09:00:00Z",
+  "recorded_at": "2026-12-27T09:00:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_06aaaaaaaaaaaaaaaaaaaaaaaa/expired"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_06aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "expired",
+   "reason": null,
+   "by": "store"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000015",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 15,
+  "tenant_seq": 15,
+  "type": "message.sent",
+  "occurred_at": "2026-12-26T09:00:00Z",
+  "recorded_at": "2026-12-26T09:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_06aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_06aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 6,
+   "kind": "note",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_cccccccccccccccccccccccccc",
+   "hop": 1,
+   "thread_root": "msg_06aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2026-12-27T09:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "ops",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000014",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 14,
+  "tenant_seq": 14,
+  "type": "message.state",
+  "occurred_at": "2026-12-25T08:11:00Z",
+  "recorded_at": "2026-12-25T08:11:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_05aaaaaaaaaaaaaaaaaaaaaaaa/read/102.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_05aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "read",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000013",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 13,
+  "tenant_seq": 13,
+  "type": "message.state",
+  "occurred_at": "2026-12-25T08:10:00Z",
+  "recorded_at": "2026-12-25T08:10:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_05aaaaaaaaaaaaaaaaaaaaaaaa/delivered/102.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_05aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "delivered",
+   "reason": null,
+   "by": "hook"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000013",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 13,
+  "tenant_seq": 13,
+  "type": "message.state",
+  "occurred_at": "2026-12-25T08:10:00Z",
+  "recorded_at": "2026-12-25T08:10:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_05aaaaaaaaaaaaaaaaaaaaaaaa/delivered/102.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_05aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "delivered",
+   "reason": null,
+   "by": "hook"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000012",
+  "session_id": "ses_cccccccccccccccccccccccccc",
+  "seq": 12,
+  "tenant_seq": 12,
+  "type": "message.sent",
+  "occurred_at": "2026-12-25T08:00:00Z",
+  "recorded_at": "2026-12-25T08:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_05aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_05aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 5,
+   "kind": "note",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_cccccccccccccccccccccccccc",
+   "hop": 1,
+   "thread_root": "msg_05aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "ops",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000011",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 11,
+  "tenant_seq": 11,
+  "type": "message.state",
+  "occurred_at": "2026-12-24T09:12:00Z",
+  "recorded_at": "2026-12-24T09:12:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_04aaaaaaaaaaaaaaaaaaaaaaaa/answered"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_04aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "answered",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000010",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 10,
+  "tenant_seq": 10,
+  "type": "message.state",
+  "occurred_at": "2026-12-24T09:05:00Z",
+  "recorded_at": "2026-12-24T09:05:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_04aaaaaaaaaaaaaaaaaaaaaaaa/delivered/101.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_04aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "delivered",
+   "reason": null,
+   "by": "hook"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000009",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 9,
+  "tenant_seq": 9,
+  "type": "message.sent",
+  "occurred_at": "2026-12-24T09:00:00Z",
+  "recorded_at": "2026-12-24T09:00:00Z",
+  "actor": {
+   "kind": "person",
+   "id": "github:1"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_04aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_04aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 4,
+   "kind": "note",
+   "from_session": null,
+   "from_short": null,
+   "from_actor": {
+    "kind": "person",
+    "id": "github:1"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 1,
+   "thread_root": "msg_04aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000008",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 8,
+  "tenant_seq": 8,
+  "type": "message.state",
+  "occurred_at": "2026-12-24T10:30:00Z",
+  "recorded_at": "2026-12-24T10:30:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_02aaaaaaaaaaaaaaaaaaaaaaaa/answered"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "answered",
+   "reason": null,
+   "by": "store"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000007",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 7,
+  "tenant_seq": 7,
+  "type": "message.sent",
+  "occurred_at": "2026-12-24T10:30:00Z",
+  "recorded_at": "2026-12-24T10:30:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "tester"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_03aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_03aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 3,
+   "kind": "note",
+   "from_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "tester"
+   },
+   "to_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hop": 2,
+   "thread_root": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "builder",
+   "to_kind": "fleet_task",
+   "from_ghost": "tester",
+   "from_kind": "fleet_task"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000006",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 6,
+  "tenant_seq": 6,
+  "type": "message.state",
+  "occurred_at": "2026-12-24T10:06:00Z",
+  "recorded_at": "2026-12-24T10:06:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_02aaaaaaaaaaaaaaaaaaaaaaaa/read/100.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "read",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000005",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 5,
+  "tenant_seq": 5,
+  "type": "message.state",
+  "occurred_at": "2026-12-24T10:05:00Z",
+  "recorded_at": "2026-12-24T10:05:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_02aaaaaaaaaaaaaaaaaaaaaaaa/delivered/100.1"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "delivered",
+   "reason": null,
+   "by": "hook"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000004",
+  "session_id": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "seq": 4,
+  "tenant_seq": 4,
+  "type": "message.sent",
+  "occurred_at": "2026-12-24T10:00:00Z",
+  "recorded_at": "2026-12-24T10:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_02aaaaaaaaaaaaaaaaaaaaaaaa/out"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 2,
+   "kind": "ask",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 1,
+   "thread_root": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task",
+   "holder": "ghost",
+   "out": true
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000003",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 3,
+  "tenant_seq": 3,
+  "type": "message.sent",
+  "occurred_at": "2026-12-24T10:00:00Z",
+  "recorded_at": "2026-12-24T10:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_02aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 2,
+   "kind": "ask",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 1,
+   "thread_root": "msg_02aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task",
+   "holder": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000002",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 2,
+  "tenant_seq": 2,
+  "type": "message.state",
+  "occurred_at": "2026-12-23T01:00:00Z",
+  "recorded_at": "2026-12-23T01:00:00Z",
+  "actor": {
+   "kind": "system",
+   "id": "store"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_01aaaaaaaaaaaaaaaaaaaaaaaa/read"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_01aaaaaaaaaaaaaaaaaaaaaaaa",
+   "state": "read",
+   "reason": null,
+   "by": "ghost"
+  }
+ },
+ {
+  "event_id": "evt_00000000000000000000000001",
+  "session_id": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "seq": 1,
+  "tenant_seq": 1,
+  "type": "message.sent",
+  "occurred_at": "2026-12-20T10:00:00Z",
+  "recorded_at": "2026-12-20T10:00:00Z",
+  "actor": {
+   "kind": "ghost",
+   "id": "builder"
+  },
+  "source": {
+   "adapter": "store",
+   "key": "message/msg_01aaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "class": "work",
+  "payload": {
+   "message_id": "msg_01aaaaaaaaaaaaaaaaaaaaaaaa",
+   "number": 1,
+   "kind": "note",
+   "from_session": "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "from_short": "GS-1",
+   "from_actor": {
+    "kind": "ghost",
+    "id": "builder"
+   },
+   "to_session": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hop": 1,
+   "thread_root": "msg_01aaaaaaaaaaaaaaaaaaaaaaaa",
+   "reply_to": null,
+   "refs": [],
+   "expires_at": "2027-01-05T00:00:00Z",
+   "state": "queued",
+   "reason": null,
+   "bound_generation": null,
+   "to_short": "GS-2",
+   "to_ghost": "tester",
+   "to_kind": "fleet_task",
+   "from_ghost": "builder",
+   "from_kind": "fleet_task"
+  }
+ }
+]

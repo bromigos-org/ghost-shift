@@ -80,9 +80,15 @@ class Wakes:
     relay.py; docs/events.md). `take` answers at once; `wait` holds the
     heartbeat's question until a ring can be handed out or the time is up,
     so a ring reaches the tick in about a second instead of at the next
-    ask."""
+    ask.
+
+    Each ring is kept for every listener apart (LISTENERS): the heartbeat's,
+    the shift controller's (docs/shift-controller.md) and the clock's of a
+    tick on the forge (tickclock.py), so a ring one of
+    them takes is never one the other misses."""
 
     REASONS = ("plane", "lead", "choice", "desk", "event")
+    LISTENERS = ("heartbeat", "controller", "clock")
 
     def __init__(self, clock=time.time, min_seconds: float = WAKE_MIN_SECONDS):
         self._clock = clock
@@ -96,37 +102,42 @@ class Wakes:
         if why not in self.REASONS:
             raise ValueError(f"not a reason: {why!r}")
         with self._lock:
-            self._rung.setdefault(business, self._clock())
-            self._why.setdefault(business, set()).add(why)
+            now = self._clock()
+            for listener in self.LISTENERS:
+                self._rung.setdefault((business, listener), now)
+                self._why.setdefault((business, listener), set()).add(why)
             self._lock.notify_all()
 
-    def _take(self, business: str, now: float) -> tuple:
+    def _take(self, business: str, now: float, listener: str = "heartbeat") -> tuple:
         """(True, reasons) once for a ring, never twice within the minimum;
         (False, (), seconds until it could be) otherwise. Under the lock."""
-        rung = self._rung.get(business)
+        if listener not in self.LISTENERS:
+            raise ValueError(f"not a listener: {listener!r}")
+        key = (business, listener)
+        rung = self._rung.get(key)
         if rung is None or now - rung > WAKE_KEEP_SECONDS:
-            self._rung.pop(business, None)
-            self._why.pop(business, None)
+            self._rung.pop(key, None)
+            self._why.pop(key, None)
             return False, (), None
-        left = self._min - (now - self._given.get(business, -math.inf))
+        left = self._min - (now - self._given.get(key, -math.inf))
         if left > 0:
             return False, (), left
-        del self._rung[business]
-        self._given[business] = now
-        return True, tuple(sorted(self._why.pop(business, ()))), None
+        del self._rung[key]
+        self._given[key] = now
+        return True, tuple(sorted(self._why.pop(key, ()))), None
 
-    def take(self, business: str) -> bool:
+    def take(self, business: str, listener: str = "heartbeat") -> bool:
         """True once for a ring, and never twice within WAKE_MIN_SECONDS."""
         with self._lock:
-            return self._take(business, self._clock())[0]
+            return self._take(business, self._clock(), listener)[0]
 
-    def wait(self, business: str, seconds: float, monotonic=time.monotonic) -> tuple:
+    def wait(self, business: str, seconds: float, monotonic=time.monotonic, listener: str = "heartbeat") -> tuple:
         """(woken, reasons): as `take`, but waits up to `seconds` for a ring
         that can be handed out."""
         deadline = monotonic() + max(0.0, seconds)
         with self._lock:
             while True:
-                woken, why, later = self._take(business, self._clock())
+                woken, why, later = self._take(business, self._clock(), listener)
                 left = deadline - monotonic()
                 if woken or left <= 0:
                     return woken, why
@@ -179,6 +190,9 @@ class WebhookPort:
     log: object
     clock: object = time.time
     deliveries: Deliveries = field(default=None)
+    # The lab's alerts (labalerts.py): POST /v1/alertmanager/<business>, from
+    # Alertmanager's pods (the lab's network policy). None: not served.
+    alerts: object = None
 
     def __post_init__(self):
         if self.deliveries is None:
@@ -202,6 +216,11 @@ class WebhookPort:
                  remote=remote, **more)
 
     def handle(self, method: str, target: str, headers: dict, remote: str = "", body: bytes = b"") -> tuple:
+        if self.alerts is not None:
+            from labalerts import ROUTE_RE as ALERTS_ROUTE_RE  # beside this file
+            alerts = ALERTS_ROUTE_RE.fullmatch(target.split("?", 1)[0])
+            if alerts is not None:
+                return self.alerts.handle(method, alerts.group(1), headers, remote, body)
         match = _ROUTE_RE.fullmatch(target.split("?", 1)[0])
         if match is None:
             return NOT_FOUND

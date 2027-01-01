@@ -204,6 +204,8 @@
               "note.md": "Nothing more to change here: the remaining finding asks for a workflow edit, which agents may not make and the issue puts out of scope."
             }
           },
+          "verify": "refused",
+          "verify_reason": "no change since commit",
           "expect_findings": [
             "Add the lint step beside the brodec.ai build in CI"
           ],

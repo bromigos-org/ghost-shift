@@ -173,7 +173,8 @@ class BoardTest(StatsCase):
         events.append(catalog("competitor-watch", "mon,wed,fri 08:20", PT, reg))
         last_fail = now - timedelta(hours=30)
         events.append(catalog("competitor-watch", "mon,wed,fri 08:20", PT, last_fail + timedelta(minutes=1),
-                              last={"at": iso(last_fail), "result": "failed", "words": "failed", "failed_step": "model"}))
+                              last={"at": iso(last_fail), "result": "failed", "words": "failed", "failed_step": "model",
+                                    "reason": "Failed at \u201cRun the model\u201d in Model: the model stopped at the run's token limit."}))
         # Its time is a few minutes ago, so today's run is still in its window
         # whenever the test runs.
         clock = (now - timedelta(minutes=5)).astimezone(B.whenwords.zone(PT))
@@ -278,6 +279,12 @@ class BoardTest(StatsCase):
         self.assertEqual(watch["state"], "failing")
         failed = [r for r in watch["strip"] if r["outcome"] == "failed"]
         self.assertEqual(failed[-1]["summary"], "Failed in the model step")
+        # Why, the engine's one line (scripts/agentlib/runreason.py), on the run and on the job's record.
+        why = "Failed at \u201cRun the model\u201d in Model: the model stopped at the run's token limit."
+        self.assertEqual(failed[-1].get("reason"), why)
+        status, listed = self.get("/v1/schedules")
+        self.assertEqual(status, 200, listed)
+        self.assertEqual(next(s for s in listed["schedules"] if s["id"] == "competitor-watch")["last_run"]["reason"], why)
         keeper = self.job(answer, "media-keeper")
         self.assertEqual(keeper["state"], "gone_quiet")
         self.assertRegex(keeper["state_words"], r"^Ran [0-9]+×, nothing new for [0-9]+ days$")

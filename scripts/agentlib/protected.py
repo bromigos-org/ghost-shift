@@ -20,13 +20,14 @@ in the wording of a task opens anything: not "fix the tests", not the
 mention of a file name. A line a reader of the rendered text would not see
 as plain text does not count.
 
-One narrow exception (the related change): when the ticket's own "Done when", in a
+One narrow exception: when the ticket's own "Done when", in a
 body whose lines count, names a behaviour change (`behaviour_change`), the
 run may EDIT existing test files by their name (`behaviour_opens`): never
 delete one, never test configuration, a snapshot, a build file's test parts
 or a file that steers agents. Those edits are judged apart by a reviewer of
 another model family than the writer (agentlib/testreview.py), whose
-refusal holds the change.
+refusal holds the change. With business.yml `existing_tests: judged`, any
+"Done when" in such a body counts (`done_when`), whatever its words.
 """
 
 from __future__ import annotations
@@ -34,10 +35,11 @@ from __future__ import annotations
 import json
 import re
 
-from . import globs, sanitizer
+from . import controlpaths, globs, sanitizer
 
-__all__ = ["opt_ins", "fenced", "DRAWN", "opted_in", "kind", "is_test_path", "is_test_config", "test_scripts", "content_checked", "test_parts", "assertion_lines",
-           "bad_path", "show_path", "OPT_IN", "behaviour_change", "behaviour_opens", "MAX_DONE_WHEN_CHARS"]
+__all__ = ["opt_ins", "fenced", "DRAWN", "opted_in", "opens", "kind", "is_test_path", "is_test_config", "test_scripts", "content_checked", "test_parts", "assertion_lines",
+           "swallowed_error_lines", "SWALLOWED_ERRORS_FACT",
+           "bad_path", "show_path", "OPT_IN", "behaviour_change", "done_when", "behaviour_opens", "MAX_DONE_WHEN_CHARS"]
 
 OPT_IN = "agent-may-edit:"
 _OPT_IN = re.compile(r"^ {0,3}agent-may-edit:[ \t]*`?([^`\n]*?)`?[ \t]*$")
@@ -246,14 +248,30 @@ def behaviour_change(text: str) -> str:
     never the rest of the ticket; who wrote the text is the caller's question
     (agentlib/task.py, as for `agent-may-edit:` lines)."""
     for passage in _done_when_passages(text):
-        if _BEHAVIOUR.search(passage):
+        if names_change(passage):
             return passage
     return ""
 
 
+def names_change(passage: str) -> bool:
+    """Do these words of a "Done when" name a behaviour change?"""
+    return bool(_BEHAVIOUR.search(passage))
+
+
+def done_when(text: str) -> str:
+    """The ticket's first "Done when", whatever its words, or '' when it has
+    none. What opens the existing tests with business.yml `existing_tests:
+    judged`: `behaviour_change` knows a change of behaviour by a list of
+    words, and a ticket that says the same in others was stopped at the test
+    it had to change (20 times from 8 to 22 December 2026). The test reviewer
+    judges those edits as it judges the others, against this text; a ticket
+    without one gives it nothing to judge by, so its tests stay read-only."""
+    return next(iter(_done_when_passages(text)), "")
+
+
 def behaviour_opens(path: str, status: str = "M") -> bool:
-    """May a run whose ticket names a behaviour change (`behaviour_change`)
-    edit this file? Only an existing test file by its name (`kind`
+    """May a run whose ticket names a behaviour change (`behaviour_change`,
+    or `done_when`) edit this file? Only an existing test file by its name (`kind`
     "tests"), only edited (status M: never deleted, never replaced by an
     added file), and never one whose content decides how tests run (a
     package.json, pyproject.toml, Makefile and the like under a test
@@ -265,6 +283,16 @@ def behaviour_opens(path: str, status: str = "M") -> bool:
 
 def opted_in(allowed: list[str], path: str) -> bool:
     return any(globs.match(glob, path) for glob in allowed)
+
+
+def opens(allowed, path: str, control: bool) -> bool:
+    """`opted_in`, and in the control repository (`control`) a closed file
+    only by its own exact name: a line such as `scripts/**`, written while no
+    line opened a closed file, opens none now, and a workflow's folder is
+    never open (controlpaths.shut)."""
+    if control and controlpaths.control_closed(path):
+        return not controlpaths.shut(path) and path in tuple(allowed or ())
+    return opted_in(allowed, path)
 
 
 def is_test_path(path: str) -> bool:
@@ -399,6 +427,55 @@ def assertion_lines(diff: str) -> int:
     return sum(1 for line in (diff or "").split("\n") if line.startswith("-") and not line.startswith("---") and _ASSERTION.search(line))
 
 
+# Error-swallowing constructs on an ADDED line (control#1126, GS-369):
+# an error that is caught and dropped, a command whose failure is ignored, a
+# step that may fail without failing its job. Agent-written code carries more
+# of them (GitClear 2026: error-masking constructs up 47%), and a reviewer
+# misses them in a long diff. One line each, so the count is a pointer, never
+# a verdict: some are right (a cleanup that may find nothing to clean).
+_SWALLOW_ONE_LINE = re.compile(
+    r"\bexcept\b[^:\n]*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$"                          # Python: except ...: pass
+    r"|\bsuppress\(\s*(?:Base)?Exception\s*\)"                                     # contextlib.suppress(Exception)
+    r"|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}"                                          # JS/TS/Java/C#/C++: catch (e) {}
+    r"|\.catch\(\s*(?:\(\s*\w*\s*\)|\w+)\s*=>\s*(?:\{\s*\}|null|undefined|void 0)\s*\)"  # .catch(() => {}) / null
+    r"|\|\|\s*(?:true|:)\s*(?:[;)#]|$)"                                                 # shell: cmd || true, cmd || :
+    r"|\bcontinue-on-error:\s*true\b"                                                  # a CI step that may fail unseen
+    r"|^\s*_\s*=\s*err\s*$"                                                           # Go: _ = err
+    r"|^\s*(?:on\s+error\s+resume\s+next)\b",                                         # VB/VBA
+    re.IGNORECASE,
+)
+# A handler that opens on one line and does nothing on the next: Python's
+# `except ...:` then `pass` or `...`, a brace language's `catch (...) {` then `}`.
+_SWALLOW_OPEN = re.compile(r"^\s*(?:except\b[^:\n]*:|\}?\s*catch\s*(?:\([^)]*\))?\s*\{)\s*(?:#.*|//.*)?$")
+_SWALLOW_BODY = re.compile(r"^\s*(?:pass|\.\.\.|\})\s*(?:#.*|//.*)?$")
+
+SWALLOWED_ERRORS_FACT = (
+    "{n} added line(s) look like they swallow an error (an except or catch that does nothing, `|| true`, `.catch(() => {{}})`, "
+    "`contextlib.suppress(Exception)`, `continue-on-error: true`, `_ = err`). Find each in the diff (lines starting with `+`): "
+    "it must keep the failure visible (handle, log, count or re-raise it) or the issue must ask for it; see the check on swallowed errors."
+)
+
+
+def swallowed_error_lines(diff: str) -> int:
+    """How many ADDED lines of a diff look like they swallow an error:
+    `_SWALLOW_ONE_LINE` on one line, or a handler opened on one added line
+    whose next added line is an empty body. Removed and context lines are
+    never counted: the change did not write them."""
+    lines = (diff or "").split("\n")
+    count = 0
+    for index, line in enumerate(lines):
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        code = line[1:]
+        if _SWALLOW_ONE_LINE.search(code):
+            count += 1
+        elif _SWALLOW_OPEN.match(code) and index + 1 < len(lines):
+            following = lines[index + 1]
+            if following.startswith("+") and not following.startswith("+++") and _SWALLOW_BODY.match(following[1:]):
+                count += 1
+    return count
+
+
 def kind(path: str, status: str) -> str:
     """Which protected set a changed path falls in ('' for none), from its
     name and whether it was added (A), modified (M) or deleted (D). The
@@ -428,7 +505,7 @@ def show_path(path: str) -> str:
     (letters, digits, `._-/+@` and spaces, also non-ASCII letters and digits)
     are shown as they are; anything else is shown escaped, in quotes, so a
     name cannot pass for a sentence or carry anything invisible."""
-    if _PLAIN.match(path) or (path and all(_PLAIN.match(c) or (ord(c) > 127 and c.isalnum()) for c in path)):
+    if _PLAIN.fullmatch(path) or (path and all(_PLAIN.fullmatch(c) or (ord(c) > 127 and c.isalnum()) for c in path)):
         return path
-    shown = "".join(c if _PLAIN.match(c) or (ord(c) > 127 and c.isalnum()) else f"\\u{{{ord(c):04X}}}" for c in path[:300])
+    shown = "".join(c if _PLAIN.fullmatch(c) or (ord(c) > 127 and c.isalnum()) else f"\\u{{{ord(c):04X}}}" for c in path[:300])
     return f'(escaped) "{shown}"'

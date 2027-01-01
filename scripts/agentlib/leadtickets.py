@@ -46,7 +46,7 @@ import json
 import re
 from datetime import datetime
 
-from . import globs, markers, policy as policies, prompts, protected, runtime, starts, task as tasks
+from . import globs, ledgerread, markers, policy as policies, prompts, protected, runtime, starts, task as tasks
 from .github import ACTIONS_BOT
 
 __all__ = ["TITLE", "BODY", "MONTHS", "marker", "comment", "lines", "scope_of", "ticket_title", "ticket_body", "FOOTER_START",
@@ -196,13 +196,13 @@ def trusted_start(gh, cfg, repo: str, issue: int, now: datetime | None = None, c
     Raises GitHubError when the ledger or a run cannot be read: the caller
     refuses then, it does not guess."""
     if comments is None:
-        comments = runtime.ledger_comments(gh, cfg, TITLE, now, MONTHS)
+        comments = ledgerread.of_repo(gh, cfg, TITLE, repo, now, MONTHS)
     branch = None
     for line in lines(comments, ACTIONS_BOT):
         if line["outcome"] != "start" or line["repo"] != repo or line["issue"] != int(issue):
             continue
         if branch is None:
-            branch = gh.repo(cfg.org, cfg.control_repo).get("default_branch") or "main"
+            branch = starts.own_branch(gh, cfg.org, cfg.control_repo)
         if starts.checked_run(gh, cfg.org, cfg.control_repo, line["run"],
                               gh.workflow_run(cfg.org, cfg.control_repo, line["run"]), (starts.TICK,), branch, at=line["at"]):
             return line
@@ -217,7 +217,16 @@ def scope_refusal(scope: dict | None, cfg, paths, changed_lines: int, binaries=(
     for. Refused: a block that cannot be read, a path outside the declared
     ones, a high-risk path (business.yml) or one the lead always asks about,
     any binary file (its size in lines is unknown, so the limit could not
-    hold), and more changed lines than the block allows."""
+    hold), and more changed lines than the block allows.
+
+    An alert's fix (`scope["alert"]`) starts by itself and names no files: the
+    event bus cannot know them (policy.py `Counters.alarm`, docs/events.md).
+    So it has no list to stay inside. A file no code may start work on
+    unasked (policy.py `reserved_glob`: payments, secrets, access,
+    migrations, CI, a licence), a binary file and the line limit refuse it as
+    before, and a high-risk path asks for the second reviewer as in any
+    change. Until 2026-12-25 every file was outside its empty list: none of
+    the three alert fixes that had started by themselves could be published."""
     if not scope:
         return "it is a ticket the lead started, and what it may touch cannot be read from its line in the Lead ledger"
     if binaries:
@@ -226,11 +235,15 @@ def scope_refusal(scope: dict | None, cfg, paths, changed_lines: int, binaries=(
     declared = scope["paths"]
     for path in paths:
         shown = protected.show_path(path)[:160]
+        if scope.get("alert"):
+            if policies.reserved_glob(path):
+                return f"it is an alert's fix the system started by itself, and it changes {shown}, a path no code may start work on unasked (payments, secrets, access rights, migrations, CI, CODEOWNERS, a licence)"
+            continue
         if not any(globs.match(pattern, path) for pattern in declared):
             return (f"it is a ticket the lead started, and it changes {shown}, which is outside the paths it declared "
                     f"({', '.join(declared) or 'none'}); stay inside them, or a person files a wider ticket")
         if policies.ask_path(cfg, path):
-            return f"it is a ticket the lead started, and it changes {shown}, a path the lead may never change alone (high-risk, CODEOWNERS, a licence or SQL)"
+            return f"it is a ticket the lead started, and it changes {shown}, a path the lead may never change alone (high-risk, payments, secrets, access rights, CODEOWNERS, a licence or SQL)"
     if changed_lines > scope["max_changed_lines"]:
         return (f"it is a ticket the lead started, and it changes {changed_lines} lines, more than the {scope['max_changed_lines']} "
                 "its line in the Lead ledger allows; make it smaller, or a person files a wider ticket")

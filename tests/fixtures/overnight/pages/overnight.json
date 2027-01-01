@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "title": "Overnight",
+  "pinned": true,
+  "time_zone": "America/Los_Angeles",
+  "layout": "grid",
+  "widgets": [
+    {
+      "id": "merged-24h",
+      "kind": "number",
+      "title": "Merges in the last 24 hours",
+      "size": "compact",
+      "source": {
+        "name": "store.prs",
+        "params": {
+          "days": 1
+        }
+      },
+      "map": {
+        "value": "merged"
+      }
+    },
+    {
+      "id": "working-now",
+      "kind": "number",
+      "title": "Working now",
+      "size": "compact",
+      "source": {
+        "name": "store.work",
+        "params": {
+          "days": 1
+        }
+      },
+      "map": {
+        "value": "counts.now"
+      }
+    },
+    {
+      "id": "waiting",
+      "kind": "number",
+      "title": "Waiting on a founder",
+      "source": {
+        "name": "store.stats",
+        "params": {
+          "days": 7
+        }
+      },
+      "map": {
+        "select": "waiting_on_you",
+        "value": "count"
+      },
+      "size": "compact"
+    },
+    {
+      "id": "stopped-count",
+      "kind": "number",
+      "title": "Stopped",
+      "size": "compact",
+      "source": {
+        "name": "store.work",
+        "params": {
+          "days": 1
+        }
+      },
+      "map": {
+        "value": "stopped_count"
+      }
+    },
+    {
+      "id": "merge-trend",
+      "kind": "series",
+      "title": "Daily merges in the last 14 days",
+      "size": "wide",
+      "source": {
+        "name": "store.stats",
+        "params": {
+          "days": 14
+        }
+      },
+      "map": {
+        "select": "landed.series",
+        "x": "at",
+        "y": "count"
+      },
+      "options": {
+        "limit": 14
+      }
+    },
+    {
+      "id": "merged-by-project",
+      "kind": "bars",
+      "title": "Merged this week, by project",
+      "hint": "Pull requests merged in the last 7 days, for each project",
+      "source": {
+        "name": "store.prs",
+        "params": {
+          "days": 7
+        }
+      },
+      "map": {
+        "select": "by_repo",
+        "label": "key",
+        "value": "merged"
+      }
+    },
+    {
+      "id": "accounts",
+      "kind": "bars",
+      "title": "Model accounts: this week used",
+      "hint": "How much of each model account's weekly limit is used; it resets on the day its account says",
+      "source": {
+        "name": "store.stats",
+        "params": {
+          "days": 7
+        }
+      },
+      "map": {
+        "select": "accounts.accounts",
+        "label": "label",
+        "value": "used_pct"
+      },
+      "options": {
+        "unit": "%",
+        "format": "number",
+        "lower_is_better": true
+      }
+    },
+    {
+      "id": "note",
+      "kind": "note",
+      "title": "The night, in words",
+      "size": "wide"
+    }
+  ]
+}

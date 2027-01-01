@@ -50,8 +50,8 @@ with mock.patch.object(sys, "path", [
 
 # What the live broker's items document holds (broker.py `PlaneDesk.items`),
 # and each project in it, with the backlog asked for.
-LIVE_KEYS = {"schema", "workspace", "web", "projects", "assignment", "renders", "triage", "lanes", "groom", "keep", "relations", "unlandable", "shipping"}   # `shipping`: takes an update's shipping label (docs/plane.md, "Shipping"); `keep`: the card keeper (docs/lead.md, "Keeping the cards true")
-LIVE_PROJECT_KEYS = {"identifier", "id", "label", "items", "more", "catalog", "backlog", "backlog_more", "parts_closed"}
+LIVE_KEYS = {"schema", "workspace", "web", "projects", "assignment", "renders", "triage", "lanes", "groom", "keep", "relations", "unlandable", "shipping", "modules", "add_labels", "order", "facts", "rescopes", "if_unchanged", "if_wanted", "refiles_left"}   # `rescopes`: takes an update's `rescope` (docs/lead.md, "One ticket stays one card"); `add_labels`: an update adds a handoff record's labels by name (docs/plane.md, "The handoff record"); `modules`: rows say their module and an update adds one; `shipping`: takes an update's shipping label (docs/plane.md, "Shipping"); `keep`: the card keeper (docs/lead.md, "Keeping the cards true")
+LIVE_PROJECT_KEYS = {"identifier", "id", "label", "items", "more", "catalog", "backlog", "backlog_more", "parts_closed", "refiles", "by_bot", "unlisted", "missing"}
 # More items than the broker reads in a tick, so the item asked about is not
 # read on every tick: with 60 texts a tick, 90 items (in turn: 61-90 and 1-30,
 # then 31-90, then 1-60, then 61-90 and 1-30 again).
@@ -131,9 +131,18 @@ class OneTick(tp.Base):
 
     # -------------------------------------------------------------- tests
 
+    def test_an_item_on_the_leads_lane_reaches_the_leads_queue(self):
+        """Broker and planner together. 2026-12-17: the planner listed only
+        items whose text the broker read, the broker read no `for:lead`
+        item's, and each side's own tests passed."""
+        item = self.plane.items[plane_standin.wid(N)]
+        item.update(labels=[plane_standin.LEAD_LANE], external_source="ghosts", external_id="finding/0123456789abcdef/20261201")
+        plan, _doc = self.tick(1)
+        self.assertEqual([e["key"] for e in plan["lead_queue"]], [f"plane/{plane_standin.wid(N)}"])
+
     def test_the_document_has_the_live_brokers_shape(self):
         doc = self.fetch(3)
-        self.assertEqual(set(doc), LIVE_KEYS)
+        self.assertEqual(set(doc), LIVE_KEYS | {"reopens"})     # it takes an update's `reopen` (docs/lead.md, "Taking a closed ticket back")
         project, unknown = doc["projects"]
         self.assertEqual(set(project), LIVE_PROJECT_KEYS)
         self.assertEqual(unknown, {"identifier": "OPS", "id": None, "label": False, "items": [], "more": 0}, "a project Plane does not have")
@@ -171,7 +180,7 @@ class OneTick(tp.Base):
         plan, doc = self.tick(4)
         self.assertIn("description_html", self.row(doc, TARGET))
         (filed,) = [a for a in plan["actions"] if a["type"] == "file_plane_ticket"]
-        self.assertIn(f"Promoted: ACME-{TARGET} to app (decision-ready under policy.yml; best first: what waits on it, then priority, then age).",
+        self.assertIn(f"Promoted: ACME-{TARGET} to app (decision-ready under policy.yml; best first: a live alarm, what was asked for first, a date that must start now, then priority, then age).",
                       plan["groom_report"])
         self.assertEqual((filed["item"]["ref"], filed["how"], filed["repo"]), (f"ACME-{TARGET}", "lead", "app"))
         self.assertTrue(any(line.startswith(f"Grooming: looked at {N} open item(s)") and "promoted 1" in line for line in plan["groom_report"]),

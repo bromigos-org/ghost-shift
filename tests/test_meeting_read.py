@@ -94,7 +94,8 @@ class MeetingRead(unittest.TestCase):
             return 200, {"schema": 1, "kind": "linear", "meeting": {k: v for k, v in record().items() if k != "kind"}, "why": ""}
 
         with mock.patch.object(config, "load", lambda *a, **k: cfg), mock.patch.object(brokerclient, "answer", answer), \
-             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)):
+             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
             doctor.meeting_record("http://broker:8080", lambda audience: "id-token")
         self.assertEqual(seen, [("http://broker:8080/v1/google/read", {"schema": 1, "reads": [{"op": "meeting", "args": {"date": ""}}]}, "Bearer id-token"),
                                 ("http://broker:8080/v1/linear/meeting", {"projects": ["ENG"], "documents": "Founders meetings", "date": ""}, "Bearer id-token")])

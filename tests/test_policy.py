@@ -87,7 +87,7 @@ class ParsesPolicy(unittest.TestCase):
         is one of business.yml's `allowed_actors`."""
         loaded = own_policy()
         self.assertIn(loaded.owner, own_business().allowed_actors)
-        self.assertIsInstance(loaded.review_by, date)
+        self.assertIsInstance(loaded.review_by, (date, type(None)))
 
     def test_a_business_policy_file_loads(self):
         loaded = policy.parse(POLICY)
@@ -279,6 +279,18 @@ class Decides(unittest.TestCase):
 
     def test_split_readings_never_start(self):
         self.assertEqual(self.check(request(agreement="split")), ("propose", "readings-split"))
+
+    def test_only_agreed_is_agreement(self):
+        """`one-reading` (the frontier's answer came from the local model's
+        family, docs/lead.md "One reading is not two") is a request's own
+        state, and like `split` it never starts, never files a tracker item
+        and never answers a question; any other value is not a request at all."""
+        self.assertEqual(policy.parse_request(request(agreement="one-reading"))["agreement"], "one-reading")
+        self.assertEqual(self.check(request(agreement="one-reading")), ("propose", "readings-split"))
+        self.assertEqual(self.check({**answered(), "agreement": "one-reading"}), ("propose", "readings-split"))
+        for unknown in ("Agreed", "agreed ", "agree", "one reading", "both", "", None, True):
+            with self.subTest(agreement=unknown), self.assertRaises(policy.RequestError):
+                policy.parse_request(request(agreement=unknown))
 
     def test_only_the_owners_verified_words_start(self):
         for provenance in ("owner_unverified", "guest", "web", "model"):

@@ -86,6 +86,9 @@ class Refusals(unittest.TestCase):
         self.assertIn("sign-in was refused", copilot.refusal(401))
         self.assertIn("sign-in was refused", copilot.refusal(500, "Failed to authenticate: token expired"))
         self.assertIn("rate limit", copilot.refusal(429, "slow down"))
+        for text in ("Rate limit exceeded, try again in 20 seconds", "Too Many Requests: rate-limit exceeded"):
+            self.assertEqual(copilot.refusal(429, text), "the Copilot plan's rate limit answered", "too many at once is no spent month")
+        self.assertIn("allowance is spent", copilot.refusal(429, "rate limited: you have exceeded your premium request allowance"))
         self.assertIn("refused the call", copilot.refusal(403, "key not allowed to access model"))
         self.assertEqual(copilot.refusal(400, "messages: field required"), "")
         self.assertEqual(copilot.refusal(502, "bad gateway"), "")

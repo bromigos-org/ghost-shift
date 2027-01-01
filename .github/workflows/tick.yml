@@ -24,7 +24,9 @@ name: Tick
 # Never add caching to this workflow: a cache written by one job would be
 # read by another, across the line between models and credentials.
 
-run-name: tick
+# A run about a repository's tickets (`way_back`) is no tick, and what looks for the
+# tick's runs knows it by this name (scripts/agentlib/starts.py `a_tick`).
+run-name: ${{ inputs.way_back && 'tickets' || 'tick' }}
 
 on:
   schedule:
@@ -48,10 +50,24 @@ on:
       act_proof:
         # A business with its own proof of the founders' stop
         # (scripts/act_proof.py, listed in its .engine-business; the
-        # sandbox's, infrastructure docs/sandbox.md "The founders' stop"): `yes`
+        # sandbox's, lab-infra docs/sandbox.md "The founders' stop"): `yes`
         # asks its broker for that one act. Leave it empty for an ordinary
         # tick; a business without the script ignores it.
         description: "yes: ask for the business's proof act (only where scripts/act_proof.py exists)"
+        required: false
+        default: ""
+        type: string
+      way_back:
+        # A repository that lives on the lab forge and is about to go back to
+        # GitHub (docs/forge-main.md, "The tickets, before it goes back"). With
+        # it this run is no tick: it takes that repository's tickets back and
+        # does nothing else. Only a person of `allowed_actors` may give it.
+        description: "OWNER/REPO, by hand only: say what became of its tickets on the forge, before it goes back to GitHub. No tick then"
+        required: false
+        default: ""
+        type: string
+      way_back_do:
+        description: "yes: put it down at GitHub. over: the other way, open its tickets on the forge now and not a part each tick. Anything else: only say it"
         required: false
         default: ""
         type: string
@@ -60,8 +76,11 @@ permissions: {}
 
 # Ticks never overlap. A tick that is still running holds the next one back;
 # GitHub keeps at most one waiting, which is all that is needed.
+# The way back (`way_back`) is no tick and runs while the ticks are stopped: in
+# this group it would wait behind one that has no runner, or take the place of
+# the one that waits. It has its own.
 concurrency:
-  group: agents-tick
+  group: ${{ inputs.way_back && 'agents-way-back' || 'agents-tick' }}
   cancel-in-progress: false
 
 jobs:
@@ -74,10 +93,22 @@ jobs:
     # The planner runs on the lab lane (free minutes). A workflow cannot read
     # business.yml before it has a runner, so the lane's label is also kept in
     # the repository variable AGENT_LANE; the first step checks that the two
-    # agree and stops otherwise.
-    runs-on: ${{ vars.AGENT_LANE }}
+    # agree and stops otherwise. The tick runs on the lane's own tick runner,
+    # `<lane>-tick` (lab-infra helm/business laneTick, 2026-12-19: one pod, the
+    # lane's, for every business), so a tick never waits behind the lane's
+    # other jobs. AGENT_TICK_LANE only overrides it; preflight refuses any value
+    # but `<lane>-tick` or the lane itself.
+    # With `way_back` the lane itself: the tick's own runner is at zero then.
+    runs-on: ${{ inputs.way_back && (vars.AGENT_LANE || 'ubuntu-latest') || vars.AGENT_TICK_LANE || (vars.AGENT_LANE && format('{0}-tick', vars.AGENT_LANE)) || 'ubuntu-latest' }}
     environment: agents
-    timeout-minutes: 15
+    # Before Plan about 2 minutes (the fetches); Plan at most 19.5 (its own
+    # 1100 s deadline and the alarm a minute later, scripts/plan.py
+    # PLAN_HARD_SECONDS); then Act, the Status issue, the session store's
+    # steps, the lead's and the trackers' (5 at most each). 15 cut the
+    # trackers' and the store's steps off on 2026-12-12; ticks never
+    # overlap (the concurrency group above queues the next one).
+    # A run about tickets works for 50 at most (scripts/reopen.py `OVER_SECONDS`).
+    timeout-minutes: ${{ inputs.way_back && 60 || 30 }}
     permissions:
       # accounts.source: broker. For the lead's jobs only (docs/lead.md,
       # "Jobs: the schedule kind"): Act commits the file of a job VECTOR
@@ -94,15 +125,17 @@ jobs:
       # The run ledger (the `Runs` issue here): every start is written down
       # before it is dispatched. And the `Status` issue.
       issues: write
-      # accounts.source: broker. For six steps, "Fetch the lead's
-      # requests", "Fetch the ready tracker items", "File the tracker
-      # items", "Mirror the status feed into the lab", "Tell the lead what
-      # became of its requests" and "Tell the trackers what the ghosts did":
+      # accounts.source: broker. For eight steps, "Fetch the lead's
+      # requests", "Fetch the ready tracker items", "File what was asked of
+      # the lead", "File the tracker items", "Mirror the status feed into the lab", "Tell the lead what
+      # became of its requests", "Tell the trackers what the ghosts did" and
+      # "Write the ledgers to the lab":
       # each asks GitHub for an identity token (OIDC) made
       # out to the account broker, which takes this job's status feed, hands it
       # this business's pending requests of the lead and its trackers' ready
-      # items, takes their outcomes for it, and tells each tracker what the
-      # tick says (it holds the trackers' tokens; this job never sees them).
+      # items, takes their outcomes for it, tells each tracker what the
+      # tick says (it holds the trackers' tokens; this job never sees them),
+      # and keeps the ledger lines this job wrote in the session store.
       # Nothing else comes of it: the broker
       # gives this job's identity no ticket and no account's token (its
       # workflow file and its environment are not a ticket job's). This job
@@ -124,7 +157,19 @@ jobs:
       # architectures"). The preflight checks its shape; the plan sends the
       # work and review runs of `arch: amd64` repositories there.
       AGENT_LANE_AMD64: ${{ vars.AGENT_LANE_AMD64 }}
+      # The file, under RUNNER_TEMP, where each step notes the ledger lines it
+      # wrote as comments, for "Write the ledgers to the lab" to send to the
+      # session store (agentlib/ledgerdirect.py). In both forms of this file;
+      # with no broker nobody sends it.
+      LEDGER_DIRECT_FILE: ledger-direct.json
     steps:
+      # The job's own clock, first of all: Act stops taking actions five
+      # minutes before `timeout-minutes` cuts the job, so the steps after it
+      # always run (scripts/act.py `stop_at`).
+      - name: Note when this job began
+        if: inputs.way_back == ''
+        run: echo "JOB_BEGAN=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out this repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,9 +184,50 @@ jobs:
       - name: Check the runner
         run: bash scripts/ensure-runner.sh --no-install
 
+      # The way back (input `way_back`): these three steps and the two above
+      # are then the whole run, and without it none of them runs. Every other
+      # step of this job is skipped by the input, by itself or because it needs
+      # what a skipped one gives (tests/test_way_back.py fails on one that isn't).
+      # First: did a person start it, and does a repository of that name live
+      # on the forge? What the token is for is never the input's own word.
+      - name: Which repository goes back
+        id: back
+        if: inputs.way_back != ''
+        env:
+          WAY_BACK: ${{ inputs.way_back }}
+          OVER: ${{ inputs.way_back_do == 'over' && 'over' || '' }}
+        run: python3 scripts/reopen.py which "$WAY_BACK" ${OVER:+over}
+
+      # That one repository's tickets: to read, and to write only when asked
+      # to. Less than the write token of a tick, which has the contents, pull
+      # requests and tickets of every repository in its plan.
+      - name: Mint a token for the tickets of the repository that goes back
+        id: back-token
+        if: inputs.way_back != '' && vars.AGENT_APP != 'none'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.back.outputs.repo }}
+          permission-issues: ${{ inputs.way_back_do == 'yes' && 'write' || 'read' }}
+          permission-pull-requests: read
+
+      - name: Take its tickets back to GitHub, or say what that would be
+        if: inputs.way_back != ''
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          GH_TOKEN: ${{ vars.AGENT_APP == 'none' && github.token || steps.back-token.outputs.token }}
+          REPO: ${{ steps.back.outputs.repo }}
+          DO: ${{ inputs.way_back_do == 'yes' && 'do' || '' }}
+          OVER: ${{ inputs.way_back_do == 'over' && 'over' || '' }}
+        run: python3 scripts/reopen.py "${OVER:-back}" "$REPO" ${DO:+do}
+
       - name: Preflight
+        if: inputs.way_back == ''
         env:
           AGENT_LANE: ${{ vars.AGENT_LANE }}
+          AGENT_TICK_LANE: ${{ vars.AGENT_TICK_LANE }}
           # Only checked for its shape, and only when business.yml says the
           # Claude tokens come from the account broker.
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
@@ -152,10 +238,24 @@ jobs:
       # .engine-business). The tick's own identity token is the one the
       # broker takes for an act; the act is the business's own stand-in.
       - name: Ask for the business's proof act
-        if: inputs.act_proof == 'yes' && hashFiles('scripts/act_proof.py') != ''
+        if: inputs.way_back == '' && inputs.act_proof == 'yes' && hashFiles('scripts/act_proof.py') != ''
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
         run: python3 scripts/act_proof.py
+
+      # accounts.source: broker. Where projects.yml says each repository
+      # lives, GitHub or the lab's forge (docs/security.md, "Where a
+      # repository lives"): the account broker has no checkout, and gives a
+      # run its repository at that place alone. Before anything this tick
+      # starts. The identity token GitHub signs for this job, and nothing
+      # else. Never a failed tick; two minutes at most.
+      - name: Tell the broker where the repositories live
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/lead_tick.py homes
 
       # accounts.source: broker. The start requests the lead left with the
       # account broker (docs/lead.md), for the plan to decide by policy.yml.
@@ -164,54 +264,68 @@ jobs:
       # without the lead's routes, or one that does not answer, is one
       # warning and no request: never a failed tick; two minutes at most.
       - name: Fetch the lead's requests
-        if: vars.AGENT_BROKER_URL != ''
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
         continue-on-error: true
         timeout-minutes: 2
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
         run: python3 scripts/lead_tick.py fetch "$RUNNER_TEMP/lead.json"
 
-      # accounts.source: broker, and tickets.plane or tickets.linear in
-      # business.yml. The ready items of the business's trackers, Plane's
-      # and Linear's (docs/tickets.md), for the plan to decide. The account
-      # broker holds each tracker's token and asks it; this step holds no
-      # token of any kind and shows the broker the identity token GitHub
-      # signs for this job. A tracker that business.yml does not name is
-      # not asked. Never a failed tick; five minutes at most.
-      - name: Fetch the ready tracker items
-        if: vars.AGENT_BROKER_URL != ''
+      # accounts.source: broker. Two fetches for the plan, side by side
+      # (scripts/fetch_before_plan.py; they ran one after the other until
+      # 2026-12-24, 100 to 160 s of every round before Plan):
+      # - the ready items of the business's trackers, Plane's and Linear's
+      #   (scripts/tickets_tick.py fetch, docs/tickets.md), with tickets.plane
+      #   or tickets.linear in business.yml; the account broker holds each
+      #   tracker's token and asks it; a tracker business.yml does not name is
+      #   not asked;
+      # - the ledgers' lines the session store holds (scripts/ledgers_fetch.py,
+      #   docs/sessions.md, "The ledgers in the store"), and its last complete
+      #   copy of each one's issues: Plan reads the store's lines up to that
+      #   copy and only the newer comments from GitHub, or a whole ledger from
+      #   GitHub when its part is missing or its copy is not current; up to
+      #   150 s of waiting for a broker that is restarting (LEDGERS_WAIT_SECONDS).
+      # This step holds no token of any kind and shows the broker the identity
+      # token GitHub signs for this job. Never a failed tick; five minutes at
+      # most, each fetch stopped after 270 s and Plan does without it.
+      - name: Fetch the ready tracker items and the ledgers from the lab
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
         continue-on-error: true
         timeout-minutes: 5
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-        run: python3 scripts/tickets_tick.py fetch "$RUNNER_TEMP"
+          LEDGERS_WAIT_SECONDS: "150"
+        run: python3 scripts/fetch_before_plan.py "$RUNNER_TEMP"
 
-      # accounts.source: broker. The ledgers' lines the session store holds
-      # (Runs, Reviews, Accounts; docs/sessions.md, "The ledgers in the
-      # store"), and its last complete copy of each one's issues, for the
-      # plan: it reads the store's lines up to that copy and only the newer
-      # comments from GitHub, or a whole ledger from GitHub when its part is
-      # missing or its copy is not current. Every line is held to the
-      # planner's checks either way. This step holds no token of any kind and
-      # shows the broker the identity token GitHub signs for this job. Never a
-      # failed tick; two minutes at most.
-      - name: Fetch the ledgers from the lab
-        if: vars.AGENT_BROKER_URL != ''
+      # accounts.source: broker, with the incremental Plan in `shadow` or `on`
+      # (business.yml plan.incremental, or the variable over it; the script
+      # asks). The engine branches' pull request events from the lab's bus,
+      # which judge the pull request reads' shadow (plan-bus-in.json); and in
+      # `on` (or with plan.incremental_pulls `on`), the answers the last ticks
+      # kept in the lab (docs/how-it-works.md, "The incremental Plan"), which
+      # Plan takes only when nothing of them moved since. They
+      # hold the company's issue text: files beside the plan, never an
+      # artifact; the last step removes them. No token of any kind; the
+      # identity token GitHub signs for this job. Never a failed tick; two
+      # minutes at most.
+      - name: Fetch the kept answers from the lab
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
         continue-on-error: true
         timeout-minutes: 2
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers.json"
+          AGENTS_PLAN_INCREMENTAL: ${{ vars.AGENTS_PLAN_INCREMENTAL }}
+        run: python3 scripts/plan_answers.py fetch "$RUNNER_TEMP/plan-answers-in.json"
 
       # Every repository the App is installed on, read-only. Used to plan,
       # never to change anything.
       - name: Mint a read-only token for the organisation
         id: read-token
         # A business with no GitHub App (the repository variable AGENT_APP
-        # is `none`: the sandbox, infrastructure docs/sandbox.md) mints nothing:
+        # is `none`: the sandbox, lab-infra docs/sandbox.md) mints nothing:
         # its Plan and Act use this workflow's own token, which GitHub
         # limits to this one repository.
-        if: vars.AGENT_APP != 'none'
+        if: inputs.way_back == '' && vars.AGENT_APP != 'none'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.AGENT_APP_ID }}
@@ -224,6 +338,71 @@ jobs:
           permission-checks: read
           permission-statuses: read
           permission-actions: read
+
+      # What was asked of the lead as a ticket, filed now and not after this
+      # tick's Plan and Act (docs/lead.md, "Tickets"): policy.yml decides an
+      # ask from the ask and the Tracker ledger alone, and a tick that runs
+      # no Plan files it too. The same code as Plan's, Act's and the steps'
+      # after them (scripts/asks_first.py), which asks first whether this tick
+      # counts. This workflow's own token puts down the ledger's line; the App's
+      # is not given to it. Nobody asked: no call at all. What it doesn't do,
+      # Plan does. Never a failed tick, and a lab that is away costs it 90 s.
+      - name: File what was asked of the lead
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+        run: python3 scripts/asks_first.py "$RUNNER_TEMP"
+
+      # A slot that freed since the last plan gets that plan's next ready
+      # start now, not after this tick's Plan (docs/how-it-works.md, "A slot
+      # that frees between two plans"). The last plan is a tick.yml run's own
+      # artifact `cycle-plan`, fetched with this workflow's own token and
+      # held to GitHub's digest (scripts/next_starts.py), which also asks
+      # whether this tick counts, as before Act below. Nothing to start, or
+      # a no: no output, and the two steps after it do not run. Never a
+      # failed tick.
+      - name: Fetch the last plan's next starts
+        id: next
+        if: inputs.way_back == '' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/next_starts.py "$RUNNER_TEMP"
+
+      # For the label and nothing else: less than Act's token below, for
+      # these tickets' repositories alone. No step but the next is given it.
+      - name: Mint a write token for the next starts
+        id: next-token
+        if: steps.next.outputs.repos != '' && vars.AGENT_APP != 'none'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.next.outputs.repos }}
+          permission-issues: write
+
+      # Act, with a plan that has no action but these starts: the free slots
+      # counted now, each ticket as the plan read it, GitHub's allowance
+      # (scripts/act.py `start_next`).
+      - name: Start the next ready tickets
+        if: steps.next.outputs.repos != ''
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          WRITE_TOKEN: ${{ vars.AGENT_APP == 'none' && github.token || steps.next-token.outputs.token }}
+          CONTROL_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ steps.read-token.outputs.token }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+        run: python3 scripts/act.py "$RUNNER_TEMP/next.json"
 
       # The answers the last tick's Plan kept for this one (agentlib/kept.py;
       # docs/how-it-works.md, "What Plan cost"): the ledgers and this
@@ -240,6 +419,7 @@ jobs:
       # read-only App token (3 Dec 2026: without it Plan read every run in
       # full on the App's budget). No App: no READ_TOKEN, no fallback.
       - name: Fetch what the last Plan kept
+        if: inputs.way_back == ''
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -249,6 +429,10 @@ jobs:
 
       - name: Plan
         id: plan
+        if: inputs.way_back == ''
+        # Plan's own deadline and its alarm (scripts/plan.py PLAN_HARD_SECONDS + PLAN_ALARM_MARGIN, a little over 19 minutes),
+        # and a little over: a Plan the alarm could not stop never takes the job's whole 30 minutes from Act.
+        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ vars.AGENT_APP == 'none' && github.token || steps.read-token.outputs.token }}
           # What woke this tick, for the pace (agentlib/pace.py): a word
@@ -258,6 +442,15 @@ jobs:
           # GitHub's own status page (agentlib/ghstatus.py): during an outage of
           # Actions and the rest, nothing starts and nothing is marked stuck.
           AGENTS_STATUS_PAGE: "on"
+          # The incremental Plan (agentlib/incremental.py): off, shadow or
+          # on, a word compared with fixed ones; off when unset.
+          AGENTS_PLAN_INCREMENTAL: ${{ vars.AGENTS_PLAN_INCREMENTAL }}
+          # A repository whose home is the lab forge (projects.yml `home`) is
+          # read through the broker, by this job's identity token
+          # (agentlib/forgeroute.py). While none is, nothing is asked.
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          # The lab forge's web address, for links to a moved repository's tickets (agentlib/ticketlinks.py).
+          AGENT_FORGE_WEB: ${{ vars.AGENT_FORGE_WEB }}
         # With the broker, the steps before left the lead's requests in
         # lead.json and the trackers' ready items in plane.json and
         # linear.json (or nothing); plan.py reads them only in that form.
@@ -269,11 +462,14 @@ jobs:
       # the Waits ledger is. After a failed Plan too. A measurement: never a
       # failed tick; the step removes the file.
       - name: Write down what Plan cost
-        if: (!cancelled())
+        if: inputs.way_back == '' && (!cancelled())
         continue-on-error: true
         timeout-minutes: 2
         env:
           CONTROL_TOKEN: ${{ github.token }}
+          # Where the line goes, a comment, the session store or both (docs/sessions.md, "The store as the ledgers' record").
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
         run: python3 scripts/plan_cost.py write "$RUNNER_TEMP/plan-cost.json"
 
       # What Plan read of this repository's ledgers and finished runs, with
@@ -283,7 +479,7 @@ jobs:
       # a full Plan leaves the file: a tick that yielded to the pace leaves
       # none, so this uploads nothing (if-no-files-found: ignore).
       - name: Keep what Plan read for the next tick
-        if: (!cancelled())
+        if: inputs.way_back == '' && (!cancelled())
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -294,11 +490,57 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
+      # This cycle's plan, kept a day, so "why did this not start?" has an
+      # answer (docs/how-it-works.md, "Each cycle's plan, kept a day";
+      # ticket 435). Only in the control repository, and only while it is
+      # private: the plan holds private text (the lead's requests, private
+      # titles). The script checks both and writes nothing otherwise, and
+      # replaces any credential-shaped string (the plan is made with none).
+      # A file this job wrote itself, out of the job; nothing comes back in.
+      # Never a failed tick.
+      - name: Keep this cycle's plan
+        if: (!cancelled()) && steps.plan.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          CONTROL_TOKEN: ${{ github.token }}
+        run: python3 scripts/cycle_plan.py "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/cycle-plan.json"
+
+      - name: Upload this cycle's plan
+        if: (!cancelled()) && steps.plan.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-plan
+          path: ${{ runner.temp }}/cycle-plan.json
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
+      # accounts.source: broker. Is this still the tick that counts
+      # (docs/security.md, "Whose tick counts")? A business that moves to
+      # the lab's forge has a tick there too, and only one may act. Asked
+      # before any token that writes is minted, with the identity token
+      # GitHub signs for this job and nothing else. The steps that change or
+      # start something run only on its yes; what a broker that does not answer means is
+      # business.yml `github_tick`. Asked after a Plan that failed too: the last
+      # step may start the session store's run. Never a failed tick.
+      - name: Ask whether this tick still counts
+        id: turn
+        if: inputs.way_back == '' && (!cancelled())
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/tick_turn.py
+
       # Only when the plan changes something, and only for the repositories it
       # names: labels, comments, merges.
       - name: Mint a write token for the repositories in the plan
         id: write-token
-        if: steps.plan.outputs.write_repos != '' && vars.AGENT_APP != 'none'
+        if: steps.plan.outputs.write_repos != '' && steps.turn.outputs.turn == 'yes' && vars.AGENT_APP != 'none'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.AGENT_APP_ID }}
@@ -311,15 +553,23 @@ jobs:
 
       - name: Act
         id: act
-        if: steps.plan.outputs.actions != '0'
+        if: steps.plan.outputs.actions != '0' && steps.turn.outputs.turn == 'yes'
         env:
           WRITE_TOKEN: ${{ vars.AGENT_APP == 'none' && github.token || steps.write-token.outputs.token }}
           # This workflow's own token: starts the other workflows.
           CONTROL_TOKEN: ${{ github.token }}
+          # Plan's read-only token: a commit's checks, statuses and workflow
+          # runs, read again just before a merge. The write token may not
+          # read them. No App: empty, and Act reads with the write token.
+          READ_TOKEN: ${{ steps.read-token.outputs.token }}
+          # Where its ledger lines go, a comment, the session store or both (docs/sessions.md, "The store as the ledgers' record");
+          # and who starts a run on the lab's forge (business.yml `forge_runs`), asked with this job's identity token.
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
         # What became of the lead's requests, and what to tell each tracker
         # about the items Act filed, for the steps that tell the broker
         # (with github-secrets nobody reads them).
-        run: python3 scripts/act.py "$RUNNER_TEMP/plan.json" --lead-results "$RUNNER_TEMP/lead-results.json" --tracker-create "$RUNNER_TEMP/tracker-create.json" --plane-results "$RUNNER_TEMP/plane-results.json" --linear-results "$RUNNER_TEMP/linear-results.json"
+        run: python3 scripts/act.py "$RUNNER_TEMP/plan.json" --lead-results "$RUNNER_TEMP/lead-results.json" --tracker-create "$RUNNER_TEMP/tracker-create.json" --ledgers "$RUNNER_TEMP/ledgers.json" --plane-results "$RUNNER_TEMP/plane-results.json" --linear-results "$RUNNER_TEMP/linear-results.json"
 
       # accounts.source: broker, and tickets.plane or tickets.linear in
       # business.yml. The items for the company's tracker (docs/tickets.md,
@@ -330,7 +580,7 @@ jobs:
       # identity token GitHub signs for this job. Never a failed tick; five
       # minutes at most.
       - name: File the tracker items
-        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        if: (!cancelled()) && steps.plan.outcome == 'success' && steps.turn.outputs.turn == 'yes' && vars.AGENT_BROKER_URL != ''
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -338,19 +588,140 @@ jobs:
         run: python3 scripts/tickets_tick.py create "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP"
 
       # The Status issue here: what the fleet is doing, for every screen
-      # (docs/status-feed.md). Written with this workflow's own token, the
-      # one the run ledger is written with: nothing new is granted. It runs
+      # (docs/status-feed.md): a short summary, never the data. Written with
+      # this workflow's own token, the one the run ledger is written with:
+      # nothing new is granted. It runs
       # after a failed Act too, and never fails the tick itself. It also
       # leaves the feed it built in a file beside the plan, which the
       # account broker's mirror step (when there is one) posts; the last
       # step removes it.
       - name: Update the Status issue
-        if: (!cancelled()) && steps.plan.outcome == 'success'
+        if: (!cancelled()) && steps.plan.outcome == 'success' && steps.turn.outputs.turn == 'yes'
         env:
           CONTROL_TOKEN: ${{ github.token }}
+          # The feed's reads: the read-only App token Plan read with, and this
+          # run's Plan's kept answers beside the plan (ETags of that token: a
+          # 304 costs nothing). Not the workflow's own token, which every job
+          # here shares and the tick's dispatches need (2026-12-14: 0 at 19:53Z).
+          # No App: no mint, empty, and the step reads with this workflow's own token.
+          READ_TOKEN: ${{ steps.read-token.outputs.token }}
           # For the feed's `driver`: a word, compared with one fixed word.
           TICK_BY: ${{ inputs.by }}
+          # What the feed reads of a repository that lives on the lab's forge (agentlib/homes.py).
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          # And its ledger lines (Findings, Tracker, the old grants' answers), where the ledgers are written now.
+          AGENT_LEDGER_PATIENCE: 40
+          # The lab forge's web address, for links to a moved repository's tickets (agentlib/ticketlinks.py).
+          AGENT_FORGE_WEB: ${{ vars.AGENT_FORGE_WEB }}
         run: python3 scripts/status.py --update "$RUNNER_TEMP/plan.json" --feed-out "$RUNNER_TEMP/feed.json" --ledgers "$RUNNER_TEMP/ledgers.json"
+
+      # What this run spent of GitHub's allowances, by job: one line in this repository's
+      # `GitHub spend` ledger, with this workflow's own token (agentlib/ghspend.py;
+      # docs/shift-doctor.md, "GitHub spend by consumer"), before the step below sends
+      # this job's ledger lines to the lab too. A measurement: never a failed tick.
+      - name: Write down what this run spent of GitHub's allowances
+        if: inputs.way_back == '' && (!cancelled())
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+        run: python3 scripts/github_spend.py write tick
+
+      # accounts.source: broker. Every ledger line this job wrote as a
+      # comment (Act, the Status step, what Plan cost; each noted in the
+      # job's file LEDGER_DIRECT_FILE), written to the session store too, as
+      # direct lines (docs/sessions.md, "Lines the engine writes here
+      # itself"). The shadow: no reader takes them yet; the session store's
+      # run compares them with the comments. This step holds no token of
+      # any kind and shows the broker the identity token GitHub signs for
+      # this job. Never a failed tick; two minutes at most.
+      - name: Write the ledgers to the lab
+        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledgers_direct.py send
+
+      # accounts.source: broker. Where the ledgers business.yml names in
+      # `ledger_sources` are written from now (docs/sessions.md, "The store as
+      # the ledgers' record"): one step a tick towards what it says, and
+      # nothing while it names none. After this job's own lines. The identity
+      # token GitHub signs for this job, no other. Never a failed tick.
+      - name: Move the ledgers the configuration names
+        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledger_sources.py move "$RUNNER_TEMP/ledgers.json"
+
+      # accounts.source: broker. What the session store needs of this tick
+      # (right after the feed it reads, before the tracker steps: 2026-12-12 a
+      # job cut short in those never kept it, the store's ledger copy went
+      # stale, and the next Plan read everything from GitHub and ran long)
+      # (docs/sessions.md, "The session store's run"): the plan's keys the
+      # store's events are made from, the whole feed and the word `by`, in
+      # one file this step writes from the two the steps above left. The
+      # next step keeps it a day as this run's artifact `sessions-input`;
+      # sessions-tick.yml reads it from tick runs it checked. Never a failed
+      # tick; a minute at most.
+      - name: Keep what the session store needs
+        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          # Whether this tick's Act went through, for the store's fleet row (`skipped`: nothing to do).
+          ACT_OUTCOME: ${{ steps.act.outcome }}
+        run: python3 scripts/session_tick.py --keep "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json" "$RUNNER_TEMP"
+
+      # accounts.source: broker. The file above, out of this job: a file it
+      # wrote itself, and nothing comes back in. Kept a day.
+      - name: Upload what the session store needs
+        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sessions-input
+          path: ${{ runner.temp }}/sessions-input.json
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
+      # accounts.source: broker. Starts the session store's run
+      # (sessions-tick.yml) with this tick's run id, by this workflow's own
+      # token, and ends: the tick does not wait for it, and the next tick
+      # is not queued behind it. A ring that is lost costs time, never an
+      # event: the next ring, or that workflow's schedule, covers this tick
+      # from the store's cursor. That run also copies the ledgers anew: a tick
+      # whose Plan did not go through starts one only when a copy this tick
+      # fetched is too old for a work run, and none is under way. Never a
+      # failed tick; a minute at most.
+      - name: Start the session store's run
+        if: (!cancelled()) && steps.turn.outputs.turn == 'yes' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          CONTROL_TOKEN: ${{ github.token }}
+          TICK_LEDGERS: ${{ runner.temp }}/ledgers.json
+          TICK_PLANNED: ${{ steps.plan.outcome == 'success' }}
+        run: python3 scripts/session_tick.py --ring
+
+      # accounts.source: broker. The answers Plan read this tick (it leaves
+      # them in `shadow` and `on` only), to the lab for the next tick (and
+      # nowhere else); the step removes the file. Never a failed tick; two
+      # minutes at most.
+      - name: Keep the answers in the lab
+        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/plan_answers.py keep "$RUNNER_TEMP/plan-answers.json"
 
       # accounts.source: broker. The feed again, for screens inside the lab
       # that hold no GitHub credential: the file the step above left (what
@@ -395,51 +766,35 @@ jobs:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
         run: python3 scripts/tickets_tick.py report "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP"
 
-      # accounts.source: broker. What the session store needs of this tick
-      # (docs/sessions.md, "The session store's run"): the plan's keys the
-      # store's events are made from, the whole feed and the word `by`, in
-      # one file this step writes from the two the steps above left. The
-      # next step keeps it a day as this run's artifact `sessions-input`;
-      # sessions-tick.yml reads it from tick runs it checked. Never a failed
-      # tick; a minute at most.
-      - name: Keep what the session store needs
-        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
+      # A repository whose home became the lab forge (projects.yml `home`): its
+      # open tickets are opened again there, once, and who wrote what is kept
+      # in the session store (docs/how-it-works.md, "When a repository moves").
+      # Last, so a long part of it costs this tick nothing else; the next tick
+      # goes on where it stopped. It reads GitHub with the tick's read-only
+      # token and writes through the account broker, by the identity token
+      # GitHub signs for this job. With no such repository it ends at once.
+      - name: Open the tickets of a repository that moved
+        if: (!cancelled()) && steps.plan.outcome == 'success' && steps.turn.outputs.turn == 'yes' && vars.AGENT_BROKER_URL != ''
         continue-on-error: true
-        timeout-minutes: 1
-        env:
-          # Whether this tick's Act went through, for the store's fleet row (`skipped`: nothing to do).
-          ACT_OUTCOME: ${{ steps.act.outcome }}
-        run: python3 scripts/session_tick.py --keep "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json" "$RUNNER_TEMP"
-
-      # accounts.source: broker. The file above, out of this job: a file it
-      # wrote itself, and nothing comes back in. Kept a day.
-      - name: Upload what the session store needs
-        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sessions-input
-          path: ${{ runner.temp }}/sessions-input.json
-          retention-days: 1
-          if-no-files-found: ignore
-          overwrite: true
-
-      # accounts.source: broker. Starts the session store's run
-      # (sessions-tick.yml) with this tick's run id, by this workflow's own
-      # token, and ends: the tick does not wait for it, and the next tick
-      # is not queued behind it. A ring that is lost costs time, never an
-      # event: the next ring, or that workflow's schedule, covers this tick
-      # from the store's cursor. Never a failed tick; a minute at most.
-      - name: Start the session store's run
-        if: (!cancelled()) && steps.plan.outcome == 'success' && vars.AGENT_BROKER_URL != ''
-        continue-on-error: true
-        timeout-minutes: 1
+        timeout-minutes: 10
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-          CONTROL_TOKEN: ${{ github.token }}
-        run: python3 scripts/session_tick.py --ring
+          GH_TOKEN: ${{ vars.AGENT_APP == 'none' && github.token || steps.read-token.outputs.token }}
+        run: python3 scripts/reopen.py
 
       - name: Remove the plan and the feed
-        if: always()
-        run: rm -f "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json" "$RUNNER_TEMP/sessions-input.json" "$RUNNER_TEMP/lead.json" "$RUNNER_TEMP/lead-results.json" "$RUNNER_TEMP/plane.json" "$RUNNER_TEMP/plane-results.json" "$RUNNER_TEMP/linear.json" "$RUNNER_TEMP/linear-results.json" "$RUNNER_TEMP/tracker-create.json" "$RUNNER_TEMP/tracker-results.json" "$RUNNER_TEMP/plan-kept-in.json" "$RUNNER_TEMP/plan-kept.json" "$RUNNER_TEMP/ledgers.json"
+        if: inputs.way_back == '' && always()
+        run: rm -f "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/feed.json" "$RUNNER_TEMP/sessions-input.json" "$RUNNER_TEMP/lead.json" "$RUNNER_TEMP/lead-results.json" "$RUNNER_TEMP/plane.json" "$RUNNER_TEMP/plane-results.json" "$RUNNER_TEMP/linear.json" "$RUNNER_TEMP/linear-results.json" "$RUNNER_TEMP/tracker-create.json" "$RUNNER_TEMP/tracker-results.json" "$RUNNER_TEMP/plan-kept-in.json" "$RUNNER_TEMP/plan-kept.json" "$RUNNER_TEMP/ledgers.json" "$RUNNER_TEMP/cycle-plan.json" "$RUNNER_TEMP/plan-answers-in.json" "$RUNNER_TEMP/plan-answers.json" "$RUNNER_TEMP/plan-bus-in.json" "$RUNNER_TEMP/next.json"
+
+      # The session store away: some ledger's lines are there and not all on
+      # GitHub, so Plan decided nothing that needs them. Said in one line that
+      # names the store, and the run ends red, after all it could do: three
+      # red ticks in a row, and the broker's tick keeper tells the founders
+      # (docs/sessions.md, "When the store is away").
+      - name: Say that the session store is away
+        if: (!cancelled()) && steps.plan.outputs.store_away != ''
+        env:
+          STORE_AWAY: ${{ steps.plan.outputs.store_away }}
+        run: |
+          echo "::error title=The session store is away::$STORE_AWAY"
+          exit 1

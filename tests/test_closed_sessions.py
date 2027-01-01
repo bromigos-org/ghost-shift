@@ -7,10 +7,11 @@ days, so the cards that were already stale when this shipped are cleared by
 the first tick."""
 
 import unittest
+from unittest import mock
 
 import fake_github as fx
 
-from agentlib import feed, sessions
+from agentlib import config, feed, sessions
 
 import test_status as ts
 
@@ -69,6 +70,28 @@ class Closed(unittest.TestCase):
                                       closed(8, ["agent-ready"])]                                # open again: the feed lists it
         self.assertEqual(closed_of(gh), [("app", 8, "completed")])
         self.assertEqual(states(gh)[("app", 8)]["lane"], "waiting", "the feed's state, not a closed one")
+
+    def test_a_change_the_merge_line_carried_from_the_forge_is_the_ghosts_merge(self):
+        """2026-12-23: the line's App opened 53 of the ghosts' changes; the board named none of them, so the store was told
+        of 103 merges of 156 and each ticket read "Closed on GitHub as done by" its own pull request."""
+        def carried(label="forge-shipped", body="Closes #3\n<!-- forge-ship {\"issue\":3} -->", login="the-line[bot]"):
+            gh = ts.fleet()
+            pull = {**ts.closed_pull(21, 3, "Carried", merged=fx.ago(hours=1), user=login), "labels": [{"name": label}], "body": body}
+            gh.closed_pull_map["app"] = [pull]
+            gh.closed_issue_map["app"] = [closed(3, ["agent-ready"], closer={"kind": "pull", "repo": "app", "number": 21, "author": "the-line", "branch": "agent/issue-3"})]
+            facts = ts.plan_of(gh)["status"]
+            return [m["pr"] for m in facts["merged"]], facts["closed"], gh
+        named = config.parse(fx.BUSINESS + 'merge_queue:\n  app: "the-line[bot]"\n')
+        with mock.patch.object(fx, "cfg", lambda: named):
+            merged, elsewhere, gh = carried()
+            self.assertEqual((merged, elsewhere), ([21], []))
+            ctx = sessions.Context("acme", "acme", ts.CONTROL, "https://github.com", {"app": 101, "web": 102})
+            told = [e["payload"]["pr"] for e in sessions.feed_events(ctx, ts.built(gh)) if e["type"] == "pr.merged"]
+            self.assertEqual(told, [21], "the store hears of it as a merge")
+            self.assertEqual(carried(label="other")[0], [], "the App's other pull requests carry no ghost's change")
+            self.assertEqual(carried(body="Closes #3")[0], [])
+            self.assertEqual(carried(login="another[bot]")[0], [])
+        self.assertEqual(carried()[0], [], "a business that names no merge line's App")
 
     def test_a_repository_that_cannot_be_read_waits(self):
         from agentlib.github import GitHubError

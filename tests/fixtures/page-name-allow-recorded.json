@@ -1,0 +1,8 @@
+{
+ "recorded": "2026-12-25, PostgreSQL 16.16 with psycopg 3.3.11, a throwaway local database: sessions/migrations/036_page_name_allow.sql applied over a one-column tenant table, rows ('t-example', 'otto') and ('t-other', 'jennifer'), read inside one transaction exactly as sessions/pages.py allowed_list reads them",
+ "set_local_role": {"produces_records": false, "fetchall_raises": "psycopg.ProgrammingError: the last operation didn't produce records (command status: SET)"},
+ "set_config": {"params": ["t-example"], "columns": ["set_config"], "rows": [["t-example"]]},
+ "allowed_same_tenant": {"params": ["t-example"], "rows": [{"name": "otto", "types": ["str", "dict", "datetime"], "allowed_at": "2026-12-01T00:00:00+00:00"}]},
+ "allowed_other_tenant": {"params": ["t-other"], "rows": []},
+ "allowed_no_tenant_set": {"rows": []}
+}

@@ -22,6 +22,7 @@ import doctor  # noqa: E402
 import ghosts_mcp  # noqa: E402
 from agentlib import googleread, schedules  # noqa: E402
 from test_ghosts_mcp import GRANT, Broker  # noqa: E402
+from scratch import tearDownModule  # noqa: E402,F401  (removes the temp folders the helpers it uses made)
 
 DOC_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
 JOB = ("---\nname: Brief\nwhen: weekdays 07:00\ntools: [tracker-read, calendar-read, drive-read]\n"
@@ -72,10 +73,10 @@ class ObserveAndModel(unittest.TestCase):
         seen, outputs = [], {}
 
         def post(broker, path, token, body):
-            seen.append((path, token, body))
+            seen.append((path, token(), body))
             return 200, answer_for(body["reads"])
 
-        with mock.patch("agentlib.brokerclient.post", post), mock.patch("agentlib.runtime.set_output", lambda n, v: outputs.__setitem__(n, v)):
+        with mock.patch("agentlib.brokerclient.post", post), mock.patch("agentlib.runtime.set_output", lambda n, v: outputs.__setitem__(n, v)), mock.patch.object(doctor, "hand_on", lambda n, v: outputs.__setitem__(n, v)):
             doctor.google_reads("http://broker:8080", lambda audience: "id-token", json.dumps(reads))
         self.assertEqual(seen, [("/v1/google/read", "id-token", {"schema": 1, "reads": reads})])
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +124,7 @@ class GhostTools(unittest.TestCase):
         return ghosts_mcp.tool_call(self.grant, name, arguments, sleep=lambda s: None)
 
     def test_offered_only_when_the_grant_says_google(self):
-        pages = [t["name"] for t in ghosts_mcp.PAGE_TOOLS + ghosts_mcp.CHANNEL_TOOLS + ghosts_mcp.EDGE_TOOLS]
+        pages = [t["name"] for t in ghosts_mcp.PAGE_TOOLS + ghosts_mcp.CHANNEL_TOOLS + ghosts_mcp.EDGE_TOOLS + ghosts_mcp.CALL_TOOLS]
         self.assertEqual([t["name"] for t in ghosts_mcp.tools_for(self.grant)], ["ask", "report", "tag", "send", "inbox", *pages, "google_read", "google_act"])
         self.assertEqual([t["name"] for t in ghosts_mcp.tools_for(dict(self.grant, google=False))], ["ask", "report", "tag", "send", "inbox", *pages])
         failed, text = ghosts_mcp.tool_call(dict(self.grant, google=False), "google_read", {"op": "calendar"})
@@ -189,7 +190,7 @@ class SeveralAccounts(unittest.TestCase):
             return (400, {"error": "bad_request"}) if "accounts" in body else (200, answer_for(body["reads"]))
 
         with mock.patch.dict(os.environ, {"GOOGLE_ACCOUNTS": '["nick"]'}), mock.patch("agentlib.brokerclient.post", post), \
-                mock.patch("agentlib.runtime.set_output", lambda n, v: outputs.__setitem__(n, v)):
+                mock.patch("agentlib.runtime.set_output", lambda n, v: outputs.__setitem__(n, v)), mock.patch.object(doctor, "hand_on", lambda n, v: outputs.__setitem__(n, v)):
             doctor.google_reads("http://broker:8080", lambda audience: "id-token", json.dumps(reads))
         self.assertEqual([b.get("accounts") for b in seen], [["nick"], None])
         self.assertIn("google", outputs)
@@ -201,6 +202,59 @@ class SeveralAccounts(unittest.TestCase):
         self.assertIn("`args.account`", act["description"])
         one = ghosts_mcp.tools_for({"grant": GRANT, "google": True, "google_accounts": ["default"]})
         self.assertEqual([t for t in one if t["name"] == "google_read"][0]["description"], ghosts_mcp.GOOGLE_TOOLS[0]["description"])
+
+
+class ClaudeImports(unittest.TestCase):
+    """`drive: [claude-imports]` (docs/google.md, "Turning them into work"):
+    the Claude documents taken in since the job's last digest, read once."""
+
+    def test_the_entry_is_a_read_of_its_own_and_starts_at_the_mark(self):
+        self.assertEqual(googleread.reads(["drive-read"], ["claude-imports"]), [{"op": "claude", "args": {}}])
+        self.assertEqual(googleread.reads(["drive-read"], ["claude-imports", DOC_ID], "2026-12-08T18:00:01Z"),
+                         [{"op": "claude", "args": {"since": "2026-12-08T18:00:01Z"}}, {"op": "file", "args": {"file_id": DOC_ID}}])
+        job = ("---\nname: Claude intake\nwhen: daily 07:10\ntools: [drive-read, tracker-read]\ndrive: [claude-imports]\n"
+               "may_file: 2\nfile_to: tracker\nshape: ticket\n---\nTurn what the founders made with Claude into work.\n")
+        self.assertEqual(schedules.parse("claude-intake", job).drive, ("claude-imports",))
+
+    def test_the_model_gets_each_document_numbered_and_the_mark_is_kept(self):
+        wanted = googleread.reads(["drive-read"], ["claude-imports"])
+        docs = [{"id": "1Conversation0000000000", "name": "Claude · 2026-11-30 · Funnel", "text": "# Funnel\nPlan: ship it", "read": True, "kind": "conversation",
+                 "taken": "2026-12-08T18:00:00Z", "call": {"date": "2026-11-30", "title": "Founders call"}, "url": "https://docs.google.com/document/d/x/edit"},
+                {"id": "1Artifacts0000000000000", "name": "Claude artifacts", "text": "- Q1 plan", "read": True, "kind": "artifacts", "taken": "2026-12-08T18:05:00Z"},
+                {"id": "1Unread00000000000000000", "read": False, "why": "customer data"}]
+        answer = {"results": [{"op": "claude", "status": "ok", "data": {"docs": docs, "waiting": 3}}]}
+        with tempfile.TemporaryDirectory() as data:
+            said = googleread.write_into(data, googleread.unpack(googleread.pack(answer)), wanted)
+            with open(os.path.join(data, "_drive", "1Conversation0000000000.md"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "L0001 | # Funnel\nL0002 | Plan: ship it\n")
+            with open(os.path.join(data, googleread.CLAUDE_FILE), encoding="utf-8") as handle:
+                kept = json.load(handle)
+        self.assertEqual([d["kind"] for d in kept["docs"]], ["conversation", "artifacts"], "an unread one is never written")
+        self.assertEqual(kept["marker"], "<!-- claude-read: 2026-12-08T18:05:00Z -->")
+        self.assertIn("from the call of 2026-11-30", said)
+        self.assertIn("3 more wait for the next run", said)
+        self.assertEqual(googleread.claude_marked(["no mark", "a\n" + kept["marker"], "<!-- claude-read: 2026-12-01T00:00:00Z -->"]), "2026-12-08T18:05:00Z")
+        self.assertEqual(googleread.claude_marker([]), "")
+
+    def test_the_next_run_starts_after_the_last_digest_s_mark(self):
+        import schedule as job  # noqa: E402 - scripts/schedule.py
+        cfg = mock.Mock(org="example-org", control_repo="agents")
+        intake = mock.Mock(id="claude-intake", drive=("claude-imports",))
+        bot, person = {"login": job.ACTIONS_BOT}, {"login": "someone"}
+        issues = [{"user": person, "body": "<!-- claude-read: 2026-12-09T00:00:00Z -->"},
+                  {"user": bot, "body": "digest\n<!-- claude-read: 2026-12-08T18:05:00Z -->"},
+                  {"user": bot, "body": "<!-- claude-read: 2026-12-01T00:00:00Z -->"}]
+        with mock.patch.object(job.runtime, "labelled_issues", return_value=issues):
+            self.assertEqual(job.claude_since(cfg, None, intake), "2026-12-08T18:05:01Z", "the bot's own digests alone")
+        with mock.patch.object(job.runtime, "labelled_issues", return_value=[]):
+            self.assertEqual(job.claude_since(cfg, None, intake), "", "every document, the first time")
+        self.assertEqual(job.claude_since(cfg, None, mock.Mock(id="brief", drive=(DOC_ID,))), "")
+        with tempfile.TemporaryDirectory() as area:
+            os.makedirs(os.path.join(area, "data"))
+            self.assertEqual(job.claude_read_of(area), "")
+            with open(os.path.join(area, "data", googleread.CLAUDE_FILE), "w", encoding="utf-8") as handle:
+                json.dump({"marker": "<!-- claude-read: 2026-12-08T18:05:00Z -->"}, handle)
+            self.assertEqual(job.claude_read_of(area), "2026-12-08T18:05:00Z")
 
 
 if __name__ == "__main__":

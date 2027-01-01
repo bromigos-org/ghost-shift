@@ -1,4 +1,4 @@
--- A step's diff (agents docs/sessions.md, "A step's diff"; the related change): the
+-- A step's diff (agents docs/sessions.md, "A step's diff"): the
 -- change a code-carrying step made (a `pr.opened`, an `attempt.finished`), as
 -- the desktop's diff component reads it (company-faction diff/RECORD-SHAPE.md):
 -- files, counts and hunks, screened like any store text, capped by the store

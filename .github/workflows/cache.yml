@@ -23,10 +23,23 @@
 # Artifacts: every one a later job reads is fetched by the id its uploading
 # step reported and checked against the SHA-256 that job announced.
 #
+# The `pip` ecosystem is the engine's own MCP kit (docs/caches.md, "The MCP
+# kit"): `repo` is this repository, its files are this checkout's
+# scripts/mcp-requirements.txt, scripts/mcp-pip.txt and scripts/media-requirements.txt
+# (the media kit's Playwright and greenlet), and `python` names
+# the Python its wheels are for. Its prepare job mints no token: it reads
+# nothing of another repository.
+#
+# The `sandbox` ecosystem is the company's sandbox snapshot (docs/caches.md,
+# "The company's sandbox snapshot"): `repo` is this repository,
+# its description is this checkout's sandbox.yml, and the build job
+# downloads its pinned tools (each checked against its SHA-256) and runs its
+# setup steps, with no credential, as for the other ecosystems.
+#
 # Never add caching to this workflow: a cache written by a model's job would
 # be read by jobs that hold credentials.
 
-run-name: cache ${{ inputs.repo }} ${{ inputs.ecosystem }} ${{ inputs.arch }}
+run-name: cache ${{ inputs.repo }} ${{ inputs.ecosystem }} ${{ inputs.arch }}${{ inputs.ecosystem == 'pip' && format(' python{0}', inputs.python) || '' }}
 
 on:
   workflow_dispatch:
@@ -36,7 +49,7 @@ on:
         required: true
         type: string
       ecosystem:
-        description: "go or pnpm (its `cache:` entry in projects.yml)"
+        description: "go or pnpm (its `cache:` entry in projects.yml), pip (this repository's MCP kit), or sandbox (this repository's sandbox.yml)"
         required: true
         type: string
       dir:
@@ -49,6 +62,11 @@ on:
         required: false
         default: amd64
         type: string
+      python:
+        description: "pip only: the Python version its wheels are for (3.10 to 3.14)"
+        required: false
+        default: "3.12"
+        type: string
       runner:
         description: "The lane's runner label (the trusted jobs)"
         required: true
@@ -57,7 +75,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: cache-${{ inputs.repo }}-${{ inputs.ecosystem }}-${{ inputs.arch }}
+  group: cache-${{ inputs.repo }}-${{ inputs.ecosystem }}-${{ inputs.arch }}-${{ inputs.ecosystem == 'pip' && inputs.python || '' }}
   cancel-in-progress: false
 
 env:
@@ -67,7 +85,7 @@ jobs:
   prepare:
     name: Prepare (the lock files)
     # A business with no GitHub App (the repository variable AGENT_APP is
-    # `none`: the sandbox, infrastructure docs/sandbox.md) builds no cache: the
+    # `none`: the sandbox, lab-infra docs/sandbox.md) builds no cache: the
     # target repository's lock files are read with the App's token alone.
     # This job is skipped, so no later one runs (each needs its success)
     # and nothing is minted (tests/test_no_app.py).
@@ -91,9 +109,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # Read-only, and scoped BY NAME to the one target repository.
+      # Read-only, and scoped BY NAME to the one target repository. Not for
+      # the MCP kit or the company's sandbox snapshot, whose files are this checkout's.
       - name: Mint a read-only App token for the target repository
         id: read-token
+        if: inputs.ecosystem != 'pip' && inputs.ecosystem != 'sandbox'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.AGENT_APP_ID }}
@@ -111,6 +131,7 @@ jobs:
           ECOSYSTEM: ${{ inputs.ecosystem }}
           LOCK_DIR: ${{ inputs.dir }}
           CACHE_ARCH: ${{ inputs.arch }}
+          CACHE_PYTHON: ${{ inputs.python }}
         run: python3 scripts/sandbox_cache.py prepare
 
       - name: Hand the lock files on

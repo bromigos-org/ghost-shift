@@ -1,5 +1,5 @@
 """An agent's rebuild keeps what people changed (docs/pages.md, "Widget by
-widget"; EXAMPLE-616): a ghost's or VECTOR's save with no `base` builds on its
+widget"): a ghost's or VECTOR's save with no `base` builds on its
 own last version of the page (in this run, else at all), so a job that
 rebuilds its page every run lands only the widgets it changed since, and a
 person's edit to a note in between stands, the agent's words for that note

@@ -16,6 +16,8 @@ What becomes what:
     Runs ledger review start  attempt.started, mode review (the issue from the
                             plan's pull or a verdict on the same commit)
     Reviews ledger verdict  review.verdict (with the reviewer's coverage)
+    Reviews ledger handoff  attempt.finished (ghrun:<the work run>): how it
+                            ended, and its hand-on (agentlib/stoppedwork.py)
     decisions line          decision.recorded
     contract line           contract.recorded
     feed entry              state.changed (lane, phrase, who moves next)
@@ -40,6 +42,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from . import ledgerstore
 from . import sessionids
 from . import verdict as verdictmod
 
@@ -102,6 +105,16 @@ class Context:
         self.orders = False
         # business.yml `sessions.wheel`: an owner may take the ghost's terminal.
         self.wheel = False
+        # (repo, issue) -> {kind, ref, url}: the ticket's item in its tracker (Plane, Linear), for the links in the channels.
+        self.trackers: dict = {}
+        # business.yml `sessions.forge`: the lab forge's web address and who may see its links.
+        self.forge_web, self.forge_readers = "", "owners"
+        # A ticket's or pull request's address by its repository's home (agentlib/ticketlinks.py), set by the
+        # session tick; `server` is then this job's own, for its runs' links alone.
+        self.links = None
+        # The same with the lab forge's address whoever reads: for a link that carries its audience
+        # (`forge_readers`), which the store shows only to those readers (sessions/channelwork.py `shown_to`).
+        self.forge_links = None
 
     def anchor(self, repo: str, issue) -> str | None:
         """The session's anchor for an issue, or None when its repository's
@@ -117,10 +130,27 @@ class Context:
         return f"github:{rid}#{key[1]}"
 
     def issue_url(self, repo: str, issue) -> str | None:
-        return f"{self.server}/{self.org}/{repo}/issues/{int(issue)}" if issue and _NAME.fullmatch(repo or "") else None
+        if not (issue and _NAME.fullmatch(repo or "")):
+            return None
+        return self.links.url(repo, issue) if self.links is not None else f"{self.server}/{self.org}/{repo}/issues/{int(issue)}"
 
     def pull_url(self, repo: str, pr) -> str | None:
-        return f"{self.server}/{self.org}/{repo}/pull/{int(pr)}" if pr and _NAME.fullmatch(repo or "") else None
+        if not (pr and _NAME.fullmatch(repo or "")):
+            return None
+        return self.links.url(repo, pr, "pull") if self.links is not None else f"{self.server}/{self.org}/{repo}/pull/{int(pr)}"
+
+    def forge_link(self, repo: str, number, kind: str = "issues") -> dict | None:
+        """A moved repository's ticket or pull request on the lab forge, for its readers alone
+        (`forge_readers`), when the plain link may not carry the lab's address: a link with
+        its `audience`, or None."""
+        if self.forge_links is None or not (number and _NAME.fullmatch(repo or "")):
+            return None
+        plain = self.links.url(repo, number, kind) if self.links is not None else None
+        found = self.forge_links.url(repo, number, kind)
+        if plain or not found or self.forge_links.where(repo, number) != "forge":
+            return None
+        title = f"{'PR' if kind in ('pull', 'pulls') else 'Ticket'} {repo}#{int(number)} on the lab forge"
+        return {"kind": "pr" if kind in ("pull", "pulls") else "ticket", "href": found, "title": title[:80], "audience": self.forge_readers or "owners"}
 
     def run_url(self, run) -> str | None:
         return f"{self.server}/{self.org}/{self.control}/actions/runs/{int(run)}" if run else None
@@ -203,12 +233,16 @@ def _event(kind: str, session: dict, at, actor: tuple, adapter: str, key: str, p
 
 
 def ledger_key(comment: dict) -> str | None:
-    """`<ledger issue number>/<comment id>`: immutable and unique."""
+    """`<ledger issue number>/<comment id>`: immutable and unique. A line of the store's own (docs/sessions.md, "Lines the
+    engine writes here itself") is on no issue: `1/<its id>`, which no comment's id reaches. Without a key it told the store
+    nothing: when the Runs ledger left GitHub (2026-12-24) no start, no ghost and no cancel arrived any more."""
     match = re.search(r"/issues/([1-9][0-9]{0,9})$", str(comment.get("issue_url") or ""))
     cid = comment.get("id")
-    if not match or not isinstance(cid, int) or cid <= 0:
+    if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
         return None
-    return f"{match.group(1)}/{cid}"
+    if cid > ledgerstore.DIRECT_ID_BASE:
+        return f"1/{cid}"
+    return f"{match.group(1)}/{cid}" if match else None
 
 
 PLANNER, TICK = ("planner", "tick"), ("system", "tick")
@@ -386,6 +420,10 @@ def review_start_events(ctx: Context, entries: list, issue_of: dict, legacy: boo
 
 # ------------------------------------------------------------------ ghosts
 
+# The cast's keys (`<ledger key>/ghost/1`, `/gate/1`, `/second/1`): the old roster's events were keyed
+# `/ghost`, `/gate`, `/second`, and the same key with the cast's ghost would be a conflict (docs/ghosts.md).
+CAST_KEY = "ghost/1"
+
 def _ghost_payload(ctx: Context, registry, ghost: dict, repo: str, issue, run, seat: str | None = None) -> dict:
     payload = {**ctx.common(repo, issue, run=run), "id": ghost["id"], "roster": registry.settings.roster, "assigned_by": ghost["assigned_by"],
                "identity_version": registry.identity_version, "ledger": "Runs", "url": ctx.run_url(run) if run else None}
@@ -395,7 +433,7 @@ def _ghost_payload(ctx: Context, registry, ghost: dict, repo: str, issue, run, s
 
 
 def _known(registry, ghost: dict | None) -> dict | None:
-    """A ghost a ledger line names, if it is one of the index's (never the lead)."""
+    """A ghost a ledger line names, if it is one of the cast's (never the lead). An old roster id is not: the resolver's own choice for the seat takes its place."""
     if not ghost or not registry.known(ghost.get("id")) or ghost["id"] == registry.lead:
         return None
     return {"id": ghost["id"], "assigned_by": ghost.get("assigned_by") or "rotation"}
@@ -442,7 +480,7 @@ def ghost_events(ctx: Context, registry, runs: list, review_starts: list, issue_
         if not ghost:
             continue
         authors[anchor] = ghost["id"]
-        out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/ghost",
+        out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/{CAST_KEY}",
                           _ghost_payload(ctx, registry, ghost, entry["repo"], entry["issue"], entry["run"]),
                           attempt={"native": f"ghrun:{int(entry['run'])}"}, url=comment.get("html_url")))
     worn = dict(authors)
@@ -455,7 +493,7 @@ def ghost_events(ctx: Context, registry, runs: list, review_starts: list, issue_
         payload = {**_ghost_payload(ctx, registry, {"id": ghost["id"], "assigned_by": "handoff"}, entry["repo"], entry["issue"], entry["run"]),
                    "from": worn.get(session["anchor"])}
         worn[session["anchor"]] = ghost["id"]
-        out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/ghost", payload,
+        out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/{CAST_KEY}", payload,
                           attempt={"native": f"ghrun:{int(entry['run'])}"}, url=comment.get("html_url")))
     for entry, comment in review_starts:
         if entry["kind"] != "start":
@@ -474,7 +512,7 @@ def ghost_events(ctx: Context, registry, runs: list, review_starts: list, issue_
         for seat in ("gate", "second"):
             if not seats.get(seat) or (seat == "second" and (repo, entry["sha"]) not in second_seats):
                 continue
-            out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/{seat}",
+            out.append(_event("ghost.assigned", session, entry["at"], PLANNER, "gh-ledger", f"{key}/{seat}/1",
                               _ghost_payload(ctx, registry, seats[seat], repo, issue, entry["run"], seat),
                               attempt={"native": f"ghrun:{int(entry['run'])}", "mode": "review"}, url=comment.get("html_url")))
     return out
@@ -490,10 +528,29 @@ def seat_ghosts(review_starts: list) -> dict:
     return out
 
 
-def review_events(ctx: Context, entries: list, legacy: bool = False, seats: dict | None = None) -> list:
+# The review engines that sit in a seat of the cast (docs/ghosts.md, "Who gets which ghost"): the
+# stand-ins check is the gate's own prefilter (agentlib/standins.py), so the Gatekeeper gives it.
+# `checks`, the system's own checks, never wears a face.
+SEAT_OF_ENGINE = {"gate": "gate", "standins": "gate", "second": "second"}
+
+
+# The second seat on infrastructure (a lab repository's change) or on a change its reviewer rated high risk:
+# Risk Reviewer · Zoe, "a second look at anything touching money, sign-in or secrets" (ghosts/cast.json).
+RISK_GHOST = "risk_reviewer"
+INFRA_REPOS = ("lab-infra",)
+
+
+def risky(repo: str | None, risk: str | None) -> bool:
+    """Is a change's second look the Risk Reviewer's: a lab repository's, or rated high risk."""
+    return str(repo or "").rsplit("/", 1)[-1] in INFRA_REPOS or str(risk or "") == "high"
+
+
+def review_events(ctx: Context, entries: list, legacy: bool = False, seats: dict | None = None, registry=None) -> list:
     """Reviews ledger verdicts (markers.ReviewEntry, trusted) with their
     comments and the marker's fields: who gave it, the round, the verdict,
-    and what the reviewer said it covered."""
+    and what the reviewer said it covered. `ghost` is the seat's ghost: the
+    review start line's, else (a review inside the work run writes no start
+    line, since 2026-12-03) the resolver's own seats with `registry`."""
     out, rounds = [], {}
     for entry, comment, fields in entries:
         key = ledger_key(comment)
@@ -514,8 +571,15 @@ def review_events(ctx: Context, entries: list, legacy: bool = False, seats: dict
         if "changed" in coverage:
             coverage["total"] = coverage["changed"]
         seat = entry.engine or "gate"
+        sits = SEAT_OF_ENGINE.get(seat)
+        ghost = ((seats or {}).get((entry.repo, entry.sha)) or {}).get(sits) if sits else None
+        if sits and not ghost and registry is not None:
+            ghost = (registry.review(ctx.tenant, session["anchor"]).get(sits) or {}).get("id")
+            if sits == "second" and risky(entry.repo, entry.risk) and registry.known(RISK_GHOST):
+                # The second look at infrastructure and anything rated high risk is the Risk Reviewer's (docs/ghosts.md, "Reviewers in the thread").
+                ghost = RISK_GHOST
         payload = {**ctx.common(entry.repo, entry.issue, run=entry.run or None), "reviewer": seat, "round": rounds[session["anchor"]],
-                   "ghost": ((seats or {}).get((entry.repo, entry.sha)) or {}).get(seat) if seat in ("gate", "second") else None,
+                   "ghost": ghost,
                    "verdict": entry.verdict, "risk": entry.risk, "sha": entry.sha, "base": entry.base or None, "error": entry.error or None,
                    "coverage": coverage or None, "reasons": block("\n".join(f"- {r}" for r in entry.reasons), 2000), "ledger": "Reviews",
                    # The reasons as readable points with a severity each (agentlib/verdict.py `points`);
@@ -527,9 +591,54 @@ def review_events(ctx: Context, entries: list, legacy: bool = False, seats: dict
                    "url": ctx.run_url(entry.run) if entry.run else None,
                    # The reviewer's model by name (the Reviews line's `model=`; docs/sessions.md, "Which model").
                    "model": line(getattr(entry, "model", "") or None, 60)}
-        out.append(_event("review.verdict", session, entry.at or comment.get("created_at"), ("ghost", entry.engine or "gate"), "gh-ledger", key, payload,
+        out.append(_event("review.verdict", session, entry.at or comment.get("created_at"), ("ghost", ghost or seat), "gh-ledger", key, payload,
                           url=comment.get("html_url")))
     return out
+
+
+# Who stopped an attempt, by why it stopped (agentlib/handoffnote.py CAUSES):
+# a person, the model itself (its question or its refusal), or a rule.
+STOP_SOURCE = {"stopped": "person", "blocked": "model"}
+HANDOFF_KEYS = ("state", "ref", "head", "next", "done_when", "resume_after", "started_from", "attempt")
+
+
+def handoff_events(ctx: Context, entries: list, legacy: bool = False) -> list:
+    """Reviews ledger handoff notes (handoffnote.entries, trusted) with their
+    comments: the attempt's end, as the store's workspace record of it (docs/
+    sessions.md, "How an attempt ended"): its outcome, the system's words for
+    the work, why it stopped, and the hand-on (state in the A2A words, where
+    its work is, who takes it next, what done means, when a spent plan has
+    room again, where it started). Never the ghost's own words."""
+    from . import failcause, handoffnote
+    out = []
+    for entry, comment in entries:
+        key = ledger_key(comment)
+        note = entry.get("note") or {}
+        session = ctx.session(entry["repo"], entry["issue"], legacy=legacy) if key else None
+        if session is None or not entry.get("run"):
+            continue
+        stop = note.get("stop") or ""
+        # What failed around the work, in the system's own words, where its report names it (agentlib/failcause.py): "lost" alone
+        # said of 81 runs in the night to 2026-12-24 that the machine failed them, when no reviewer's plan had room.
+        around = next((words for words in failcause.CAUSES.values() if words in str(note.get("ended") or "")), "") if stop in ("lost", "quota") else ""
+        handoff = {k: (line(note[k], 300) if isinstance(note[k], str) else note[k]) for k in HANDOFF_KEYS if note.get(k)}
+        payload = {**ctx.common(entry["repo"], entry["issue"], run=entry["run"]), "url": ctx.run_url(entry["run"]), "ledger": "Reviews",
+                   "workflow": "work", "outcome": "published" if note.get("pushed") else (stop or "ended"),
+                   "summary": block(note.get("work") or "", 1000),
+                   **({"stop_source": STOP_SOURCE.get(stop, "rule"), "stop_reason": line(around or handoffnote.STOP_WORDS.get(stop, stop), 200)} if stop else {}),
+                   # A store from before it takes the record without it (session_tick NEWER_KEYS).
+                   "handoff": handoff or None}
+        out.append(_event("attempt.finished", session, markers_time(entry.get("created_at") or note.get("at")), PLANNER, "gh-ledger", key, payload,
+                          attempt={"native": f"ghrun:{int(entry['run'])}"}, url=comment.get("html_url")))
+    return out
+
+
+def markers_time(text):
+    """A ledger time (`2026-12-12T10:00:00Z`) as a datetime; None if it is not one."""
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def decision_events(ctx: Context, entries: list) -> list:
@@ -603,6 +712,12 @@ def next_actor(entry: dict, lane: str) -> str | None:
     return NEXT_ACTOR.get(lane)
 
 
+def _resumes(entry: dict) -> str | None:
+    """The feed entry's `resumes_at` if it is a time, else None."""
+    found = entry.get("resumes_at")
+    return found if isinstance(found, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", found) else None
+
+
 def feed_events(ctx: Context, feed: dict, quota_until: str | None = None) -> list:
     """The feed's work items: each one's lane and phrase, as state.changed
     (the store writes one only when the snapshot changes); merged ones as
@@ -613,7 +728,7 @@ def feed_events(ctx: Context, feed: dict, quota_until: str | None = None) -> lis
     at = feed.get("generated_at")
     if not isinstance(at, str):
         return out
-    for name in ("needs_person", "proposed", "working", "waiting", "recent"):
+    for name in ("needs_person", "proposed", "proposed_more", "working", "waiting", "recent"):
         for entry in feed.get(name) or []:
             if not isinstance(entry, dict) or not entry.get("lane") or not entry.get("issue") or not isinstance(entry.get("repo"), str):
                 continue
@@ -646,15 +761,16 @@ def feed_events(ctx: Context, feed: dict, quota_until: str | None = None) -> lis
             if lane == "lead":
                 owner_level = False         # the lead's lane is never the owner's
             payload = {**ctx.common(repo, issue, entry.get("pr")), "lane": lane, "phrase": phrase, "next_actor": actor,
-                       "until": quota_until if actor == "quota" else None, "origin": line(entry.get("origin"), 20),
+                       # When it resumes: the card's own reset (the feed's `resumes_at`), else the tick's earliest.
+                       "until": (_resumes(entry) or quota_until) if actor == "quota" else None, "origin": line(entry.get("origin"), 20),
                        "plain": plain, "ask": ask, "waiting_on": waiting_on, "owner_level": owner_level,
                        "triage_lane": entry.get("triage_lane") if lane in ("needs_you", "lead", "proposed") and entry.get("triage_lane") in TRIAGE_LANES else None,
                        "plane_url": entry.get("plane_url") if str(entry.get("plane_url") or "").startswith("https://") else None,
                        "url": entry.get("url") if str(entry.get("url") or "").startswith("https://") else None,
                        # Why it waits, in the Ready tickets line's classes (agentlib/held.py; docs/sessions.md, "Why it waits").
-                       "held": heldmod.for_entry(name, entry)}
+                       "held": heldmod.for_entry("proposed" if name == "proposed_more" else name, entry)}
             held = payload["held"]
-            # Where it stands between worked on and fully done (the feed's `flow`, the related change): only when the feed says.
+            # Where it stands between worked on and fully done (the feed's `flow`): only when the feed says.
             step = entry.get("flow_step") if entry.get("flow_step") in feedmod.FLOW_STEPS else None
             if step:
                 payload["flow_step"] = step
@@ -669,35 +785,70 @@ CLOSED_REASONS = ("completed", "not_planned", "duplicate")
 KEEPER_CARD = re.compile(r"([A-Za-z0-9._-]{1,100})#([0-9]{1,9})|[A-Z0-9]{1,12}-[0-9]{1,9}")
 
 
-MAX_CARRIED = 300                   # sessions one `keeper.carried` names (the store's MAX_CARRIED)
+MAX_CARRIED = 300                   # sessions one `keeper.carried` names (the store's MAX_CARRIED); a longer list goes in parts
+MAX_CARRIED_PARTS = 100             # parts of one tick's list (the store's): 30,000 cards; the shift doctor speaks at 80% (`cards_sweep`)
 
 
-def carried_event(ctx: Context, feed: dict | None) -> list:
+def carried_event(ctx: Context, feed: dict | None, partial: bool = False) -> list:
     """Which sessions this tick's feed carried, in any list (docs/sessions.md,
-    "Gone from the feed"): one `keeper.carried` in `keeper:cards`. The store
-    takes a Needs-you or proposed card that two such events in a row did not
-    carry as gone. `complete` is false when the feed left any proposal out
-    (`omitted`) or holds more than MAX_CARRIED, so nothing is concluded
-    from a partial list."""
+    "Gone from the feed"): one `keeper.carried` in `keeper:cards`, or one for
+    each MAX_CARRIED of them, all of the tick's time and numbered (`part` of
+    `parts`). The store takes a Needs-you or proposed card that two ticks'
+    whole lists in a row did not carry as gone. `complete` is false when the feed left out a card it does
+    not name otherwise (`omitted`: a needs-person, working or waiting card,
+    or a proposal its `proposed_refs` does not hold) or needs more
+    than MAX_CARRIED_PARTS, so nothing is concluded from a partial list.
+
+    2026-12-14: with more than 30 proposals `proposed` is always cut, so no
+    carried event had been complete for days and no card ever went: 88 of
+    the 96 cards on the lead's lane read "Lead · Sam is sorting this out"
+    for tickets long closed, or for the GitHub-anchored twin of a Plane
+    ticket whose own session had moved on. The feed now names every
+    proposal's ticket (`proposed_refs`). `partial`: this run could not read a
+    tracker's ledger, so a tracker ticket's session is not the one its anchor
+    names (the GitHub-anchored twins above were made that way), or could not
+    list a repository: never complete.
+
+    2026-12-23: the list was one event of at most 300, and with 339 cards no
+    list had been complete for days: 256 closed tickets' cards stood on the board."""
     at = (feed or {}).get("generated_at")
     if not isinstance(at, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", at):
         return []
+    refs = (feed or {}).get("proposed_refs")
+    refs = [r for r in refs if isinstance(r, dict)] if isinstance(refs, list) else None
     ids = []
-    for name in ("needs_person", "proposed", "working", "waiting", "recent"):
-        for entry in (feed or {}).get(name) or []:
+    for name in ("needs_person", "proposed", "working", "waiting", "recent", "proposed_refs"):
+        for entry in (refs or []) if name == "proposed_refs" else (feed or {}).get(name) or []:
             if not isinstance(entry, dict) or not entry.get("issue") or not isinstance(entry.get("repo"), str):
                 continue
             session = ctx.session(entry["repo"], entry["issue"])
             if session is not None and session["id"] not in ids:
                 ids.append(session["id"])
-    omitted = (feed or {}).get("omitted") or {}
-    complete = not (isinstance(omitted, dict) and omitted.get("proposed")) and len(ids) <= MAX_CARRIED
+    omitted = (feed or {}).get("omitted")
+    omitted = omitted if isinstance(omitted, dict) else {}
+
+    def left_out(name: str) -> int:
+        try:
+            return max(0, int(omitted.get(name) or 0))
+        except (TypeError, ValueError):
+            return 1
+
+    # Proposals the feed cut are still carried when `proposed_refs` names them all
+    # (as many as the listed and the cut proposals together).
+    proposals = len([e for e in (feed or {}).get("proposed") or [] if isinstance(e, dict)]) + left_out("proposed")
+    named = left_out("proposed") == 0 or (refs is not None and len(refs) >= proposals)
+    complete = not partial and named and not any(left_out(name) for name in ("needs_person", "working", "waiting")) and len(ids) <= MAX_CARRIED * MAX_CARRIED_PARTS
     anchor = "keeper:cards"
     session = {"anchor": anchor, "id": sessionids.session_id(sessionids.tenant_id(ctx.tenant), anchor), "kind": "keeper", "title": "The card keeper"}
-    payload = {"at": at, "complete": complete, "sessions": [{"id": i} for i in sorted(ids)[:MAX_CARRIED]]}
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     stamp = at.replace("-", "").replace(":", "")[:15] + "Z"
-    return [_event("keeper.carried", session, at, TICK, "keeper", f"keeper/carried/{stamp}/{digest}", payload)]
+    ids = sorted(ids)
+    lists = [ids[n:n + MAX_CARRIED] for n in range(0, len(ids), MAX_CARRIED)][:MAX_CARRIED_PARTS] or [[]]
+    out = []
+    for n, part in enumerate(lists, 1):
+        payload = {"at": at, "complete": complete, "sessions": [{"id": i} for i in part], **({"part": n, "parts": len(lists)} if len(lists) > 1 else {})}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+        out.append(_event("keeper.carried", session, at, TICK, "keeper", f"keeper/carried/{stamp}/{digest}", payload))
+    return out
 
 
 def keeper_events(ctx: Context, lines: list) -> list:
@@ -733,7 +884,12 @@ def keeper_events(ctx: Context, lines: list) -> list:
 
 
 UNSTICK_WHAT = {"rule": "VECTOR ruled on the reviewer's findings and started it again", "narrow": "VECTOR narrowed it and started it again",
-                "writer": "VECTOR handed it to the other writer", "drop": "VECTOR dropped it"}
+                "writer": "VECTOR handed it to the other writer", "look": "VECTOR started it again to read the lab's own log", "drop": "VECTOR dropped it",
+                "done": "VECTOR closed it as done: its pull request had merged",
+                "changed": "VECTOR read it again after it changed unseen, and left it to a person: it asks for something else now"}
+UNSTICK_SAME = " after it changed unseen, found that it asks for the same, and put its start label on again"
+UNSTICK_WHAT["freed"] = "The system had stopped it by a fault of its own, which is mended, and started it again"
+UNSTICK_WHAT["same"] = "VECTOR read it again" + UNSTICK_SAME
 
 
 def unstick_events(ctx: Context, lines: list) -> list:
@@ -754,7 +910,9 @@ def unstick_events(ctx: Context, lines: list) -> list:
         if session is None:
             continue
         what = UNSTICK_WHAT[found["move"]] + (", with its one reset of the review count" if found.get("reset") is True else "")
-        undo = ("Reopen the ticket and put it back in the queue." if found["move"] == "drop"
+        if found["move"] == "same" and not found.get("request"):
+            what = "The system compared it" + UNSTICK_SAME
+        undo = ("Read it, then take the start label off and put it on again." if found["move"] == "changed" else "Reopen the ticket and put it back in the queue." if found["move"] in ("drop", "done")
                 else "Mark it stuck again, or drop it from its card.")
         payload = {**ctx.common(repo, issue), "what": line(what, 400), "why": line(found.get("why"), 400), "undo": undo,
                    "text": block(found.get("why"), 4000), "count": 1, "ledger": "Unstick"}
@@ -765,6 +923,11 @@ def unstick_events(ctx: Context, lines: list) -> list:
 
 
 WAITS_KINDS = ("pr", "issue", "pin", "date", "ticket", "owner-step", "coordinator")
+# A line kind the store's `keeper.waiting` does not name (sessions/keeping.py
+# WAITS_KINDS), sent as the kind it counts with: `verified` is a
+# line code checks, as `pr` is; its own words stay in `line`.
+# So are the files an item waits for (groom.FILE_WAITS), and a card says their words after "Waits for:".
+STORE_KIND = {"verified": "pr", "permission": "pr", "closed-file": "pr"}
 # A store from before `keeper.waiting` refuses it so: the tick sends none of
 # them again this run, without a warning (like callevents.OLDER_STORE_REASONS).
 WAITING_OLDER_STORE = ("type_not_known", "payload_key_not_allowed", "source_not_for_this_writer")
@@ -786,22 +949,30 @@ def keeper_waiting_event(ctx: Context, waiting: list, by_itself: dict, at, date:
     in between and waiting again looked handed back.)"""
     items = []
     for w in waiting or []:
-        kinds = [k for k in w.get("waits") or [] if k in WAITS_KINDS]
+        kinds = [k for k in w.get("waits") or [] if k in WAITS_KINDS or k in STORE_KIND]
         if not isinstance(w.get("ref"), str) or not kinds:
             continue
         kind = "coordinator" if "coordinator" in kinds else kinds[0]
         lines = w.get("lines") or []
         first = next((ln for ln in lines if str(ln).startswith(kind)), lines[0] if lines else kind)
-        items.append({"ref": w["ref"], "kind": kind, "line": line(first, 200), "since": w.get("created_at")})
+        items.append({"ref": w["ref"], "kind": STORE_KIND.get(kind, kind), "line": line(first, 200), "since": w.get("created_at")})
     readied = [{"ref": r} for r in (by_itself or {}).get("readied") or [] if isinstance(r, str)][:40]
     closed = [{"ref": r} for r in (by_itself or {}).get("closed") or [] if isinstance(r, str)][:40]
     if not items and not readied and not closed:
         return []
     anchor = "keeper:cards"
     session = {"anchor": anchor, "id": sessionids.session_id(sessionids.tenant_id(ctx.tenant), anchor), "kind": "keeper", "title": "The card keeper"}
-    payload = {"date": date, "items": items[:60], "readied": readied, "closed": closed}
-    digest = hashlib.sha256(json.dumps({"payload": payload, "at": iso(at)}, sort_keys=True).encode("utf-8")).hexdigest()
-    return [_event("keeper.waiting", session, at, TICK, "keeper", f"keeper/waiting/{date}/{digest}", payload)]
+    out = []
+    for start in range(0, max(1, len(items)), 60):          # the store takes 60 items an event, and unions a day's
+        payload = {"date": date, "items": items[start:start + 60], "readied": [] if start else readied, "closed": [] if start else closed}
+        digest = hashlib.sha256(json.dumps({"payload": payload, "at": iso(at)}, sort_keys=True).encode("utf-8")).hexdigest()
+        out.append(_event("keeper.waiting", session, at, TICK, "keeper", f"keeper/waiting/{date}/{digest}", payload))
+    return out
+
+
+# A day's notice (sessions/keeping.py NOTICE): keyed by its kind and day, so
+# the tick sends each once a day (session_tick.untold).
+NOTICE_TYPE = "keeper.notice"
 
 
 def notice_events(ctx: Context, notices: list) -> list:
@@ -817,7 +988,7 @@ def notice_events(ctx: Context, notices: list) -> list:
             continue
         anchor = "keeper:cards"
         session = {"anchor": anchor, "id": sessionids.session_id(sessionids.tenant_id(ctx.tenant), anchor), "kind": "keeper", "title": "The card keeper"}
-        out.append(_event("keeper.notice", session, at, TICK, "keeper", f"keeper/notice/{found['kind']}/{date}",
+        out.append(_event(NOTICE_TYPE, session, at, TICK, "keeper", f"keeper/notice/{found['kind']}/{date}",
                           {"kind": found["kind"], "date": date, "line": line(found.get("line"), 160)}))
     return out
 
@@ -876,12 +1047,59 @@ def closed_events(ctx: Context, closed: list, feed: dict | None, kept: dict | No
             "duplicate": ("Closed: a duplicate", f"Closed on GitHub as a duplicate{what}: dropped. Nothing waits on anyone."),
             "not_planned": ("Closed: not planned", f"Closed on GitHub as not planned{what}: dropped. Nothing waits on anyone."),
         }[reason]
+        # As of this tick, not the close's own time: a ghost's run that ended a minute after its ticket closed wrote
+        # "Workflow finished" over the card, and the store keeps the newer state. On 2026-12-18 about 30 cards stood
+        # that way, one with an answered question on it for 17 hours (lab-infra#1447).
+        at = (feed or {}).get("generated_at") or c["at"]
+        if c.get("person_finished"):
+            from .feed import person_finished_words
+            phrase = person_finished_words(c.get("from_ghost") is True)
+            plain = phrase + "."
         plain = line(plain, 160)
         payload = {**ctx.common(c["repo"], c["issue"]), "lane": "done", "phrase": phrase, "next_actor": "nobody", "until": None, "origin": None,
                    "plain": plain, "ask": None, "waiting_on": None, "owner_level": None, "plane_url": None, "url": ctx.issue_url(c["repo"], c["issue"])}
         digest = hashlib.sha256("|".join(["done", phrase, "nobody", "", plain or ""]).encode("utf-8")).hexdigest()
-        out.append(_event("state.changed", session, c["at"], TICK, "feed", f"state/{session['id']}/{digest}", payload))
+        out.append(_event("state.changed", session, at, TICK, "feed", f"state/{session['id']}/{digest}", payload))
     return out
+
+
+def shipping_events(ctx: Context, shipping: list, feed: dict | None) -> list:
+    """Where each ghost's merge the planner asked about stands (the plan's
+    `status.shipping`, agentlib/shipping.py), for a merged session the feed's
+    lists do not carry this tick: its `recent` card was cut from the tick's
+    file (feed.fit_file keeps the newest few of hundreds) or aged out. Its
+    session gets the state its Merged card would have, with the step, so a
+    change that goes live after its card left the feed is still recorded
+    `flow_step` live (docs/sessions.md, "Statistics", `flow`). The same card
+    and step as the feed's is the same key, so nothing is written twice.
+
+    2026-12-10: only the feed's cards carried the step; the file kept 20 of
+    381 recent cards, most of them reviews sent back, and a merge left them
+    within hours, before its pin and roll-out: 48 merges in 7 days and not
+    one session the store called live."""
+    at = (feed or {}).get("generated_at")
+    if not isinstance(at, str):
+        return []
+    listed = {(e.get("repo"), e.get("issue")) for name in ("needs_person", "proposed", "working", "waiting", "recent")
+              for e in (feed or {}).get(name) or [] if isinstance(e, dict)}
+    from . import feed as feedmod
+    cards, seen = [], set()
+    for e in shipping or []:
+        if not isinstance(e, dict) or not isinstance(e.get("repo"), str) or not _NAME.fullmatch(e["repo"]) or e.get("step") not in feedmod.FLOW_STEPS:
+            continue
+        issue, pr = e.get("issue"), e.get("pr")
+        if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0 or not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0:
+            continue
+        if (e["repo"], issue) in listed or (e["repo"], issue) in seen:
+            continue
+        seen.add((e["repo"], issue))
+        # The feed's own Merged card (agentlib/feed.py, `recent`), word for word.
+        cards.append({"repo": e["repo"], "issue": issue, "pr": pr, "lane": "done", "phrase": "Merged", "plain": "Merged.", "outcome": "merged",
+                      "url": ctx.pull_url(e["repo"], pr) if e["repo"] in ctx.repo_ids else None, "flow_step": e["step"]})
+    if not cards:
+        return []
+    # Only the states: its pr.merged came with its card, or from the ledgers.
+    return [found for found in feed_events(ctx, {"generated_at": at, "recent": cards}) if found["type"] == "state.changed"]
 
 
 def released_events(ctx: Context, released: list, feed: dict | None) -> list:

@@ -11,7 +11,8 @@ A person's answer un-parks a run: `by: person` is an owner's or a member's
 answer by the store's record. Where the lead moves stopped work (policy.yml
 `unstick:`; docs/lead.md, "Moving stopped work on"), the lead's own answer
 un-parks it too, unless it declined: then the lead re-scopes or drops the
-ticket (`kind` is the answer's option kind). An assumption note (not in the
+ticket (`kind` is the answer's option kind). A question still open is here with whether it is the owner's alone (`owners`: the
+store's own category of it, never its words): nothing but its answer moves such a ticket. An assumption note (not in the
 list at all) or anything not shaped as here never does.
 
 Standard library only.
@@ -21,15 +22,20 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["DAYS", "parse", "settled"]
+__all__ = ["DAYS", "parse", "settled", "owners", "asker"]
 
 # How far back the tick asks: a parked run's archive is kept 14 days.
 DAYS = 15
-MAX_QUESTIONS = 200
+MAX_QUESTIONS = 400               # the store's 200 settled ones, then 200 open ones
 
 _SHORT = re.compile(r"Q-([1-9][0-9]{0,15})")
+# The id of the option that ends the ticket (ghosts_mcp.py tells the ghosts so); `close-pr` and the like mean something else.
+CLOSE = "close"
+# The ids of the option that has the ticket's text changed before anything goes on (ghosts are told the first).
+RENARROW = ("renarrow", "re-narrow", "rescope", "re-scope")
 _KIND = re.compile(r"[a-z][a-z_]{0,23}")
-STATES = ("answered", "expired", "withdrawn")
+_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+STATES = ("answered", "expired", "withdrawn", "open")
 
 
 def parse(doc) -> dict[int, dict]:
@@ -50,11 +56,31 @@ def parse(doc) -> dict[int, dict]:
         number = int(short.group(1))
         if number in out:
             # The same number twice is not the store's answer: neither counts.
-            out[number] = {"run": 0, "state": "", "by": None, "kind": None}
+            out[number] = {"run": 0, "state": "", "by": None, "kind": None, "at": None, "close": False, "renarrow": False, "owners": None}
             continue
         kind = row.get("option_kind") if state == "answered" and isinstance(row.get("option_kind"), str) and _KIND.fullmatch(row["option_kind"]) else None
-        out[number] = {"run": run, "state": state, "by": by if state == "answered" and by in ("person", "lead", "other") else None, "kind": kind}
+        out[number] = {"run": run, "state": state, "by": by if state == "answered" and by in ("person", "lead", "other") else None, "kind": kind,
+                       "at": row["at"] if state == "answered" and isinstance(row.get("at"), str) and _AT.fullmatch(row["at"]) else None,
+                       "close": state == "answered" and row.get("choice") == CLOSE,
+                       "renarrow": state == "answered" and row.get("choice") in RENARROW,
+                       "owners": row["owners"] if isinstance(row.get("owners"), bool) else None}
     return out
+
+
+def asker(parked: dict, lines: list, questions: dict[int, dict]) -> dict:
+    """The parked line as its question's answer counts for it: the line
+    itself when its own run asked; the same line under the asking run when an
+    earlier parked run of the same ticket did (`lines`: the ticket's parked
+    lines that check out), since a later run may stop on the same open
+    question. Else the line itself. 2026-12-18, Q-308: asked at 12:38, its
+    ticket parked on it again by a second run at 17:09, answered at 18:33,
+    and the answer counted for no run."""
+    found = questions.get(parked.get("question"))
+    if not found or found["run"] == parked.get("run"):
+        return parked
+    if any(line.get("run") == found["run"] and line.get("question") == parked.get("question") for line in lines):
+        return {**parked, "run": found["run"]}
+    return parked
 
 
 def settled(parked: dict, questions: dict[int, dict]) -> str:
@@ -67,4 +93,12 @@ def settled(parked: dict, questions: dict[int, dict]) -> str:
         return ""
     if found["state"] == "answered":
         return found["by"] or ""
-    return found["state"]
+    return "" if owners(parked, questions) or found["state"] == "open" else found["state"]
+
+
+def owners(parked: dict, questions: dict[int, dict]) -> bool | None:
+    """Is this parked run's question, still unanswered, one only the owner
+    answers (money, legal, a secret, sending as a person)? One that ran out
+    is as unanswered as an open one. None: the store did not say."""
+    found = questions.get(parked.get("question"))
+    return found.get("owners") if found and found["run"] == parked.get("run") and found["state"] in ("open", "expired") else None

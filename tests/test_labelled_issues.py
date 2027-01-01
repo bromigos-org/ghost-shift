@@ -80,7 +80,7 @@ class EveryReadUsesIt(unittest.TestCase):
     """The reads the audit listed go through the helper, not the REST list."""
 
     def test_the_reads(self):
-        for owner, name in ((schedule_script, "newest_digest"), (planner._Planner, "filed_tickets"), (planner._Planner, "recent_digests")):
+        for owner, name in ((schedule_script, "digests_of"), (planner._Planner, "filed_tickets"), (planner._Planner, "recent_digests")):
             with self.subTest(name=name):
                 source = inspect.getsource(getattr(owner, name))
                 self.assertIn("labelled_issues(", source)

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-28T12:00:00Z",
+  "companies": [
+    {"slug": "headline", "name": "Sample", "role": "owner", "color": 0}
+  ],
+  "needs_you": [
+    {"company": "headline", "session_id": "ses_00000000000000000000000005", "title": "Sample job failed", "ghost": null, "schedule_id": "sample-job", "open": "/c/headline/s/ses_00000000000000000000000005", "model": null, "runs_on": "plan", "short_id": "GS-5", "kind": "failed_run", "urgency": 2, "why": "Its last run failed", "at": "2026-12-28T12:00:00Z", "due_at": null, "request": null, "ask": {"question": "What should happen with this job?", "choices": [{"id": "run_again", "label": "Run it again", "does": "The job runs once more now.", "kind": "run_again"}, {"id": "pause_job", "label": "Pause the job", "does": "It won't run again until you resume it.", "kind": "pause_job"}]}, "card": {"what": "Sample job failed", "why_you": "You can run the job again or pause it.", "checked": "Its last run failed", "pick": null, "choices": [{"id": "run_again", "label": "Run it again", "does": "The job runs once more now.", "kind": "run_again"}, {"id": "pause_job", "label": "Pause the job", "does": "It won't run again until you resume it.", "kind": "pause_job"}]}, "project": null},
+    {"company": "headline", "session_id": "ses_00000000000000000000000002", "short_id": "GS-2", "title": "Stuck ticket", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000002", "plain": "Stuck ticket", "ask": null, "purpose": null, "card": null, "kind": "stuck", "urgency": 1, "why": "Needs you", "at": "2026-12-28T11:00:00Z", "due_at": null, "request": null, "held": {"class": "stuck", "words": null, "who": "founder", "kind": "decision", "question": "How should this stopped work go on?", "recommendation": "Choose how it goes on: a narrower try, hand it over, or drop it", "expires_at": null, "on_expiry": "No closing time: it waits for a founder's answer", "known": true, "group": "stuck/founder/7862646eb07e"}, "project": null},
+    {"company": "headline", "session_id": "ses_00000000000000000000000003", "short_id": "GS-3", "title": "A question", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000003", "plain": "A question", "ask": null, "purpose": null, "card": null, "kind": "proposal", "urgency": 0, "why": "Proposed", "at": "2026-12-28T11:00:00Z", "due_at": null, "request": null, "held": {"class": "other", "words": null, "who": "founder", "kind": "decision", "question": "Should this proposal go ahead?", "recommendation": null, "expires_at": null, "on_expiry": "No closing time: it waits for a founder's answer", "known": true, "group": "other/founder/598e86f3726a"}, "project": null}
+  ],
+  "now": [
+    {"company": "headline", "session_id": "ses_00000000000000000000000009", "short_id": "GS-9", "title": "Working 3", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000009", "plain": "Working 3", "ask": null, "purpose": null, "card": null, "kind": "fleet_task", "lane": "working", "phrase": null, "next_actor": null, "waiting_on": null, "waits_for": "A ghost is on it", "mover": "ghost", "since": "2026-12-28T11:00:00Z", "attempt": null, "project": null},
+    {"company": "headline", "session_id": "ses_00000000000000000000000008", "short_id": "GS-8", "title": "Working 2", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000008", "plain": "Working 2", "ask": null, "purpose": null, "card": null, "kind": "fleet_task", "lane": "working", "phrase": null, "next_actor": null, "waiting_on": null, "waits_for": "A ghost is on it", "mover": "ghost", "since": "2026-12-28T11:00:00Z", "attempt": null, "project": null},
+    {"company": "headline", "session_id": "ses_00000000000000000000000007", "short_id": "GS-7", "title": "Working 1", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000007", "plain": "Working 1", "ask": null, "purpose": null, "card": null, "kind": "fleet_task", "lane": "working", "phrase": null, "next_actor": null, "waiting_on": null, "waits_for": "A ghost is on it", "mover": "ghost", "since": "2026-12-28T11:00:00Z", "attempt": null, "project": null},
+    {"company": "headline", "session_id": "ses_00000000000000000000000006", "short_id": "GS-6", "title": "Working 0", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000006", "plain": "Working 0", "ask": null, "purpose": null, "card": null, "kind": "fleet_task", "lane": "working", "phrase": null, "next_actor": null, "waiting_on": null, "waits_for": "A ghost is on it", "mover": "ghost", "since": "2026-12-28T11:00:00Z", "attempt": null, "project": null}
+  ],
+  "upcoming": [],
+  "done": [
+    {"company": "headline", "kind": "merged", "title": "Done 0", "project": null, "at": "2026-12-28T11:59:00Z", "session_id": "ses_00000000000000000000000010", "short_id": "GS-10", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000010"},
+    {"company": "headline", "kind": "merged", "title": "Done 1", "project": null, "at": "2026-12-28T11:58:00Z", "session_id": "ses_00000000000000000000000011", "short_id": "GS-11", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000011"},
+    {"company": "headline", "kind": "merged", "title": "Done 2", "project": null, "at": "2026-12-28T11:57:00Z", "session_id": "ses_00000000000000000000000012", "short_id": "GS-12", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000012"},
+    {"company": "headline", "kind": "merged", "title": "Done 3", "project": null, "at": "2026-12-28T11:56:00Z", "session_id": "ses_00000000000000000000000013", "short_id": "GS-13", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000013"},
+    {"company": "headline", "kind": "merged", "title": "Done 4", "project": null, "at": "2026-12-28T11:55:00Z", "session_id": "ses_00000000000000000000000014", "short_id": "GS-14", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000014"},
+    {"company": "headline", "kind": "merged", "title": "Done 5", "project": null, "at": "2026-12-28T11:54:00Z", "session_id": "ses_00000000000000000000000015", "short_id": "GS-15", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000015"},
+    {"company": "headline", "kind": "merged", "title": "Done 6", "project": null, "at": "2026-12-28T11:53:00Z", "session_id": "ses_00000000000000000000000016", "short_id": "GS-16", "seq": 1, "seen_seq": null, "ghost": null, "url": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000016"}
+  ],
+  "yours": [],
+  "others": [],
+  "not_yet": [],
+  "gone": [
+    {"company": "headline", "session_id": "ses_00000000000000000000000004", "short_id": "GS-4", "title": "Left the feed", "ghost": null, "schedule_id": null, "open": "/c/headline/s/ses_00000000000000000000000004", "plain": "Left the feed", "ask": null, "purpose": null, "card": null, "kind": "gone", "why": "Gone from the fleet's feed: nothing waits on anyone here", "at": "2026-12-28T11:00:00Z", "due_at": null, "request": null, "was": "not_yet", "waits_for": "Closed elsewhere: nothing waits on anyone", "mover": "nobody", "project": null}
+  ],
+  "decided": [],
+  "cleared": [],
+  "cleared_line": null,
+  "waiting_line": null,
+  "waits_for_plan": [
+    {"company": "headline", "count": 0}
+  ],
+  "next": [],
+  "counts": {"needs_you": 3, "now": 4, "upcoming_today": 0, "done": 7, "yours": 0, "others": 0, "next": 0, "later": 0, "not_yet": 0, "cleared": 0, "gone": 1, "decided": 0, "waits_for_plan": 0},
+  "sources": {"headline": []},
+  "findings": {"headline": {"state": "unavailable", "line": "Findings feed unavailable", "last_ok_at": null}},
+  "ticket_lists": [],
+  "held_groups": [
+    {"group": "other/founder/598e86f3726a", "class": "other", "who": "founder", "kind": "decision", "question": "Should this proposal go ahead?", "recommendation": null, "count": 1, "session_ids": ["ses_00000000000000000000000003"]},
+    {"group": "stuck/founder/7862646eb07e", "class": "stuck", "who": "founder", "kind": "decision", "question": "How should this stopped work go on?", "recommendation": "Choose how it goes on: a narrower try, hand it over, or drop it", "count": 1, "session_ids": ["ses_00000000000000000000000002"]}
+  ],
+  "held_counts": [
+    {"company": "headline", "section": "now", "mover": "ghost", "waits_for": "A ghost is on it", "count": 4, "oldest": "2026-12-28T11:00:00Z"},
+    {"company": "headline", "section": "gone", "mover": "nobody", "waits_for": "Closed elsewhere: nothing waits on anyone", "count": 1, "oldest": "2026-12-28T11:00:00Z"}
+  ]
+}

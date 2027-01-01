@@ -234,6 +234,16 @@ class Acts(unittest.TestCase):
         self.assertEqual(merged[5], "Schedule add: stale-tickets (#40)")
         self.assertEqual((self.lines()[-1]["outcome"], self.lines()[-1]["rule"], self.lines()[-1]["issue"]), ("start", "schedule.merge", 40))
 
+    def test_a_held_draft_is_not_merged(self):
+        """The hold counts here too, though the owner said yes to the draft (docs/security.md, "A hold on a merge")."""
+        self.draft()
+        (written,) = self.lines()
+        self.gh.files[("control", 40)] = [{"filename": "schedules/stale-tickets.md"}]
+        self.gh.pulls[("control", 40)]["labels"] = [{"name": "agent-gated-path"}]
+        self.merge(written)
+        self.assertEqual(self.gh.did("merge"), [])
+        self.assertEqual((self.lines()[-1]["outcome"], self.lines()[-1]["rule"]), ("never", "held"))
+
     def test_a_changed_file_or_pull_request_is_never_merged(self):
         self.draft()
         (written,) = self.lines()

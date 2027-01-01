@@ -15,8 +15,8 @@ What it takes out:
     Anthropic, OpenAI-style, AWS, Slack, Stripe, Google, npm tokens, JWTs,
     private key blocks;
   * what a terminal prints around them: `Authorization:` and `Bearer`
-    values, cookie headers and cookie arguments, a password in a URL
-    (`scheme://user:password@host`), `name=value` and `name: value` where
+    values, cookie headers and cookie arguments, a password in a link
+    (`scheme://user:password@host`, agentlib/linkpasswords.py), `name=value` and `name: value` where
     the name says token, secret, password, key, cookie, session or
     credential;
   * the run's own secrets by value (`exact`): the account's token and the
@@ -33,6 +33,11 @@ from __future__ import annotations
 
 import re
 
+try:
+    from . import linkpasswords
+except ImportError:             # beside this file, in the broker's image and the chart of the lab's reads
+    import linkpasswords
+
 __all__ = ["PATTERNS", "scrub", "clean", "compile_extra", "MIN_EXACT"]
 
 # A value shorter than this is never redacted by value: it would take out
@@ -42,6 +47,8 @@ MIN_EXACT = 8
 _NAMES = r"(?:token|oauth|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|password|passwd|pwd|cookie|session[_-]?id|credentials?|auth)"
 
 PATTERNS = (
+    # First: what follows would take a password's own characters for something else.
+    (linkpasswords.RULE, "[REDACTED]"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"github_pat_[A-Za-z0-9_]{30,}"), "[REDACTED_GITHUB_TOKEN]"),
@@ -60,8 +67,6 @@ PATTERNS = (
     (re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/]{12,}={0,2}"), r"\1[REDACTED]"),
     # curl's own cookie and user flags.
     (re.compile(r"(?i)((?:^|\s)(?:-b|--cookie|-u|--user|--proxy-user)\s+['\"]?)[^\s'\"]+"), r"\1[REDACTED]"),
-    # A password in a URL: scheme://user:password@host.
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20}://[^/\s:@'\"]{1,100}:)[^@\s/'\"]{1,200}@"), r"\1[REDACTED]@"),
     # name=value, name: value, "name": "value" where the name says secret.
     (re.compile(r"(?i)((?:[A-Za-z0-9]{1,40}[_.-]){0,6}" + _NAMES + r"(?:[_.-](?:key|token|value|id))?[\"']?\s*[=:]\s*[\"']?)"
                 r"(?!\[REDACTED)[^\s\"',;&]{6,}"), r"\1[REDACTED]"),
@@ -97,3 +102,15 @@ def clean(text: str, exact=(), extra=()) -> str:
     out (a carriage return ends a line), then scrubbed."""
     text = _ESCAPES.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n"))
     return scrub(_CONTROLS.sub("", text), exact, extra)
+
+
+def error_annotation(step: str, error: BaseException) -> str:
+    """The `::error::` line for an error a tick step did not expect (2026-12-07,
+    ticket 1594 follow-up): its type and its first line, scrubbed, at most 200
+    characters, escaped as a workflow command. The broker's tick keeper reads
+    it from the failed job's annotations and tells the founders' channel when
+    the ticks keep failing (broker/tickkeeper.py)."""
+    first = (str(error).strip().splitlines() or [""])[0]
+    text = " ".join(clean(f"{type(error).__name__}: {first}" if first else type(error).__name__).split())[:200]
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::error title={step}::{text}"

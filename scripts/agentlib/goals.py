@@ -12,6 +12,8 @@ drafted job takes.
     owner: <GitHub login>
     quarter: 2026-Q4
     reviewed: 2026-11-29     # the day the owner last said yes
+    order: [O4, O2]          # optional: the owner's goals, first one first (agentlib/worth.py)
+    decision: "..."          # optional: the owner's words that made it so, one line, with the day
     ---
     # Goals
 
@@ -36,6 +38,7 @@ an error, never mended. Standard library only.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -49,7 +52,7 @@ __all__ = ["Goals", "Item", "GoalsError", "parse", "load", "render", "SECTIONS",
 PATH = "goals.md"
 STATUSES = ("draft", "approved")
 # (key, heading, id letter, at least, at most)
-SECTIONS = (("north_star", "North star", "G", 1, 5), ("objectives", "Objectives", "O", 1, 12), ("non_goals", "Non-goals", "N", 0, 12),
+SECTIONS = (("north_star", "North star", "G", 1, 5), ("objectives", "Objectives", "O", 1, 24), ("non_goals", "Non-goals", "N", 0, 12),
             ("priorities", "Standing priorities", "P", 0, 12))
 MAX_TEXT = 300
 _LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
@@ -85,6 +88,8 @@ class Goals:
     objectives: tuple = ()
     non_goals: tuple = ()
     priorities: tuple = ()
+    decision: str = ""      # the owner's words that made it so (one line); '' when none is quoted
+    order: tuple = ()       # the ids of objectives or north stars, first one first; () until the owner has put them in order
     extra: dict = field(default_factory=dict)
 
     def items(self) -> list:
@@ -106,7 +111,7 @@ def parse(text: str) -> Goals:
         meta, body = miniyaml.split_front_matter(text)
     except miniyaml.YamlError as error:
         raise GoalsError(f"goals.md: {error}") from error
-    extra = sorted(set(meta) - {"status", "owner", "quarter", "reviewed"})
+    extra = sorted(set(meta) - {"status", "owner", "quarter", "reviewed", "order", "decision"})
     if extra:
         raise GoalsError(f"goals.md: unknown key(s): {', '.join(extra)}")
     status, owner, quarter, reviewed = (meta.get(key) for key in ("status", "owner", "quarter", "reviewed"))
@@ -171,7 +176,16 @@ def parse(text: str) -> Goals:
     for item in found["objectives"]:
         if item.goal not in stars:
             raise GoalsError(f"goals.md: {item.id} names {item.goal}, which is not a north star")
-    return Goals(status, owner, quarter, reviewed_day, *(tuple(found[key]) for key, *_ in SECTIONS))
+    order_ = meta.get("order", [])
+    if not isinstance(order_, list) or not all(isinstance(goal, str) for goal in order_) or len(set(order_)) != len(order_):
+        raise GoalsError("goals.md: `order` is a list of ids, each once, like [O4, O2]")
+    stray = [goal for goal in order_ if goal not in stars | {item.id for item in found["objectives"]}]
+    if stray:
+        raise GoalsError(f"goals.md: `order` names {', '.join(stray)}, which is not an objective or a north star here")
+    decision = meta.get("decision", "")
+    if not isinstance(decision, str) or "\n" in decision or len(decision) > MAX_TEXT or _CONTROL.search(decision):
+        raise GoalsError(f"goals.md: `decision` is one line of at most {MAX_TEXT} characters, in quotes")
+    return Goals(status, owner, quarter, reviewed_day, *(tuple(found[key]) for key, *_ in SECTIONS), order=tuple(order_), decision=decision)
 
 
 def load(path: str | None = None) -> Goals | None:
@@ -187,7 +201,9 @@ def load(path: str | None = None) -> Goals | None:
 
 def render(goals: Goals) -> str:
     """goals.md as `parse` reads it, from a Goals."""
-    lines = ["---", f"status: {goals.status}", f"owner: {goals.owner}", f"quarter: {goals.quarter}", f'reviewed: "{goals.reviewed.isoformat()}"', "---",
+    lines = ["---", f"status: {goals.status}", f"owner: {goals.owner}", f"quarter: {goals.quarter}", f'reviewed: "{goals.reviewed.isoformat()}"',
+             *([f"order: [{', '.join(goals.order)}]"] if goals.order else []),
+             *([f"decision: {json.dumps(goals.decision, ensure_ascii=False)}"] if goals.decision else []), "---",
              "# Goals", ""]
     for key, heading, *_ in SECTIONS:
         lines.append(f"## {heading}")

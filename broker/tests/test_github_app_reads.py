@@ -7,10 +7,13 @@ cannot, and the App's permissions, from GitHub's own answers. Never a token,
 a key or an id; its GitHub calls count on the business's cost line. GitHub
 is a fake that answers as GitHub's REST API does. No network."""
 
+import io
 import json
 import os
 import sys
 import unittest
+import urllib.error
+from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -53,9 +56,12 @@ class FakeGitHub:
         self.installations = [{"id": 555, "account": {"login": "someone-else"}, "repository_selection": "all"},
                               {"id": 987654321, "account": {"login": "example-org"}, "repository_selection": "all"}]
         self.fail = {}
+        self.limits = []
+        self.pad = ""                    # what else GitHub says of a repository (about 5-7 KB of it)
 
-    def __call__(self, method, url, headers, body, timeout):
+    def __call__(self, method, url, headers, body, timeout, limit=egress.ANSWER_MAX):
         self.calls.append((method, url, headers.get("Authorization", "")[:12], json.loads(body) if body else None))
+        self.limits.append(limit)
         path = url.replace(egress.GITHUB_API, "")
         for prefix, status in self.fail.items():
             if path.startswith(prefix):
@@ -74,8 +80,25 @@ class FakeGitHub:
             page = int(path.rsplit("=", 1)[1])
             chunk = self.names[(page - 1) * 100:page * 100]
             return 200, json.dumps({"total_count": len(self.names), "repositories": [
-                {"name": n, "full_name": f"example-org/{n}", "owner": {"login": "example-org"}, "private": True} for n in chunk]}).encode()
+                dict({"name": n, "full_name": f"example-org/{n}", "owner": {"login": "example-org"}, "private": True},
+                     **({"description": self.pad} if self.pad else {})) for n in chunk]}).encode()
         return 404, b'{"message":"Not Found"}'
+
+
+class Wire:
+    """The desk's own egress._github_send with its socket swapped for the
+    fake: GitHub's answer is read as the desk reads it, limits and all."""
+
+    def __init__(self, github):
+        self.github = github
+
+    def open(self, request, timeout):
+        status, raw = self.github(request.get_method(), request.full_url, dict(request.header_items()), request.data, timeout)
+        if status >= 400:
+            raise urllib.error.HTTPError(request.full_url, status, "error", {}, io.BytesIO(raw))
+        answer = io.BytesIO(raw)
+        answer.status = status
+        return answer
 
 
 class Reads(test_broker.Case):
@@ -113,6 +136,7 @@ class Reads(test_broker.Case):
         mint = [c for c in self.github.calls if c[0] == "POST"]
         self.assertEqual([c[3] for c in mint], [{"permissions": {"metadata": "read"}}])
         self.assertEqual([c[2] for c in self.github.calls], ["Bearer eyJhb", "Bearer eyJhb", "Bearer ghs_l"], "the JWT, then the token")
+        self.assertEqual(self.github.limits, [egress.ANSWER_MAX, egress.ANSWER_MAX, egress.LIST_ANSWER_MAX], "a list's page is read whole")
         # Counted on the business's cost line, as the lead's basis reads are.
         self.assertEqual(self.broker.lead.count_basis("example", 0), 3)
         line = [x for x in self.lines if x.get("event") == "github_app"][-1]
@@ -168,22 +192,22 @@ class Reads(test_broker.Case):
         """`kind: events` (the receiver's `bromigos connect github --events`):
         the events App's files, and what GitHub says the App and its
         installation hold, so an App made before Actions write and Variables
-        read were added is asked to grant them (EXAMPLE-1209)."""
+        read were added is asked to grant them."""
         events = os.path.join(self.dir.name, "events-app")
         os.makedirs(os.path.join(events, "example"))
         for name, value in (("github_app_id", b"123456"), ("github_app_private_key", self.pem)):
             with open(os.path.join(events, "example", name), "wb") as handle:
                 handle.write(value)
         app = {"id": 123456, "slug": "example-lab-events", "name": "Example lab events", "owner": {"login": "example-org"},
-               "permissions": {"actions": "write", "checks": "read", "metadata": "read", "variables": "read"},
+               "permissions": {"actions": "write", "actions_variables": "read", "checks": "read", "metadata": "read"},
                "events": ["workflow_run", "check_suite", "check_run", "Bad Name", 7]}
         plain = self.github
 
-        def github(method, url, headers, body, timeout):
+        def github(method, url, headers, body, timeout, **more):
             if url.endswith("/app") and method == "GET":
                 plain.calls.append((method, url, headers.get("Authorization", "")[:12], None))
                 return 200, json.dumps(app).encode()
-            return plain(method, url, headers, body, timeout)
+            return plain(method, url, headers, body, timeout, **more)
         self.broker.egress.send = github
         self.github.installations = [{"id": 987654321, "account": {"login": "example-org"}, "repository_selection": "selected",
                                       "permissions": {"actions": "read", "checks": "read", "metadata": "read"}}]
@@ -257,10 +281,77 @@ class Reads(test_broker.Case):
         self.broker.egress.send = unreachable
         self.assertEqual(self.ask_held(), (503, {"error": "unavailable", "reason": "github_unreachable"}))
 
+    def wire(self):
+        """The real sender (egress._github_send) in front of the fake."""
+        self.broker.egress.send = egress._github_send
+        return mock.patch.object(egress.urllib.request, "build_opener", lambda *handlers: Wire(self.github))
+
+    def test_a_page_of_repositories_over_64_kib_is_read_whole(self):
+        """GitHub says 5-7 KB of each repository: a page of 100 is far over
+        the 64 KiB an object's answer gets. The page is read whole."""
+        self.github.names = [f"r{i:03d}" for i in range(150)]
+        self.github.pad = "d" * 6000
+        self.broker.feeds = Feeds(repos=("r001", "r149"))
+        with self.wire():
+            status, answer = self.ask()
+        self.assertEqual((status, len(answer["repositories"]), answer["missing"], answer["calls"]), (200, 150, [], 4), answer)
+        page = json.dumps({"repositories": [{"name": "r000", "description": self.github.pad}] * 100}).encode()
+        self.assertGreater(len(page), egress.ANSWER_MAX, "the fake's page is over 64 KiB")
+
+    def test_an_answer_over_its_limit_says_truncated_and_is_never_parsed(self):
+        self.github.names = [f"r{i:03d}" for i in range(150)]
+        self.github.pad = "d" * 6000
+        with self.wire(), mock.patch.object(egress, "LIST_ANSWER_MAX", 128 * 1024):
+            status, answer = self.ask()
+        self.assertEqual((status, answer), (503, {"error": "unavailable", "reason": "github_answer"}))
+        line = [x for x in self.lines if x.get("event") == "github_app"][-1]
+        self.assertEqual((line["decision"], line["reason"], line["check"], line["answer_limit"], line["calls"]),
+                         ("unavailable", "github_answer", "github_answer_truncated", 128 * 1024, 3))
+        self.assertNotIn(LISTING_TOKEN, json.dumps(self.lines))
+
+    def test_a_list_of_installations_over_64_kib_is_read_whole_and_one_over_its_limit_says_truncated(self):
+        others = [{"id": 1000 + i, "account": {"login": f"other-{i}"}, "repository_selection": "all",
+                   "permissions": {f"p{j:02d}": "read" for j in range(40)}, "events": ["push"] * 300} for i in range(99)]
+        self.github.installations = others + [{"id": 987654321, "account": {"login": "example-org"}, "repository_selection": "selected"}]
+        self.assertGreater(len(json.dumps(self.github.installations)), egress.ANSWER_MAX)
+        with self.wire():
+            status, answer = self.ask_held()
+        self.assertEqual((status, answer["installation"], answer["selection"]), (200, 987654321, "selected"), answer)
+        with self.wire(), mock.patch.object(egress, "LIST_ANSWER_MAX", 100 * 1024):
+            status, answer = self.ask_held()
+        self.assertEqual((status, answer), (503, {"error": "unavailable", "reason": "github_answer"}))
+        line = [x for x in self.lines if x.get("event") == "github_held"][-1]
+        self.assertEqual((line["check"], line["answer_limit"]), ("github_answer_truncated", 100 * 1024))
+
+    def test_an_objects_answer_keeps_its_64_kib_limit(self):
+        """Only a list's page gets more: an installation or a token answer
+        over 64 KiB says truncated, and the listing is never asked."""
+        self.github.permissions = {f"p{j:04d}": "read" for j in range(5000)}
+        with self.wire():
+            status, answer = self.ask()
+        self.assertEqual((status, answer["reason"]), (503, "github_answer"))
+        line = [x for x in self.lines if x.get("event") == "github_app"][-1]
+        self.assertEqual((line["check"], line["answer_limit"], line["calls"]), ("github_answer_truncated", egress.ANSWER_MAX, 1))
+
     def test_without_a_feed_it_lists_and_says_it_could_not_compare(self):
         self.broker.feeds = Feeds(repos=None)
         status, answer = self.ask()
         self.assertEqual((status, answer["missing"], answer["compared"]), (200, [], False))
+
+    def test_a_token_answer_that_fails_a_check_names_the_check(self):
+        real = self.github.__call__
+        bad = "ghs_" + "q" * 30 + "+"
+
+        def send(method, url, headers, body, timeout, **more):
+            if method == "POST" and url.endswith("/access_tokens"):
+                return 201, json.dumps({"token": bad, "expires_at": "2027-01-15T09:00:00Z"}).encode()
+            return real(method, url, headers, body, timeout, **more)
+        self.broker.egress.send = send
+        status, answer = self.ask()
+        self.assertEqual((status, answer["reason"]), (503, "github_answer"))
+        line = [x for x in self.lines if x.get("event") == "github_app"][-1]
+        self.assertEqual((line["check"], line["token_length"], line["token_outside"]), ("github_answer_token_shape", 35, ["plus"]))
+        self.assertNotIn(bad, json.dumps(self.lines))
 
     def test_without_the_app_or_with_githubs_refusal_it_says_why_and_no_more(self):
         self.github.fail = {"/app/installations/987654321": 404}

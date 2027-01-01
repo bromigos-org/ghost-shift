@@ -63,6 +63,37 @@ def doc_body(*paragraphs):
     return {"revisionId": "rev-1", "body": {"content": content}}
 
 
+def _meet_time(value):
+    return value.replace(".000Z", "Z")
+
+
+def meet_filter(text):
+    """conferenceRecords.list's documented filter grammar, and only that
+    (developers.google.com/workspace/meet/api/reference/rest/v2/conferenceRecords/list):
+    `space.meeting_code = "..."`, `space.name = "..."`, `start_time>="..."`,
+    `start_time<="..."`, `end_time IS NULL`, joined by AND. A predicate, or
+    None for anything else (`start_time<`, `IS NOT NULL`, OR, parentheses)."""
+    import re
+    tests = []
+    for clause in text.split(" AND "):
+        clause = clause.strip()
+        found = re.fullmatch(r'(space\.meeting_code|space\.name) = "([^"]+)"', clause)
+        if found:
+            key, value = found.groups()
+            tests.append(lambda r, v=value: r.get("code", "abc-mnop-xyz") == v if key == "space.meeting_code" else r.get("space") == v)
+            continue
+        found = re.fullmatch(r'start_time(>=|<=)"(20[0-9-]{8}T[0-9:]{8}(?:\.[0-9]{3})?Z)"', clause)
+        if found:
+            op, value = found.groups()
+            tests.append(lambda r, o=op, v=_meet_time(value): r["startTime"] >= v if o == ">=" else r["startTime"] <= v)
+            continue
+        if clause == "end_time IS NULL":
+            tests.append(lambda r: "endTime" not in r)
+            continue
+        return None
+    return lambda r: all(t(r) for t in tests)
+
+
 class FakeGoogle:
     """Google's token endpoint, Calendar, Drive, Docs and Meet, as `send` sees them."""
 
@@ -120,6 +151,9 @@ class FakeGoogle:
                                      "transcripts": [{"state": "FILE_GENERATED", "docsDestination": {"document": TRANSCRIPT_DOC}}]},
                           "rec-22": {"smartNotes": [], "transcripts": [{"state": "STARTED"}]}}
         self.meet_filters = []
+        self.spaces = {}
+        # How many joined each call (conferenceRecords.participants.list).
+        self.people = {}
 
     @staticmethod
     def ok(data, status=200):
@@ -239,10 +273,22 @@ class FakeGoogle:
         if parts.netloc == "meet.googleapis.com":
             if path == "/v2/conferenceRecords":
                 self.meet_filters.append(query["filter"])
-                lower = query["filter"].split('start_time>="')[1].split('"')[0]
-                upper = query["filter"].split('start_time<"')[1].split('"')[0]
-                return self.ok({"conferenceRecords": [r for r in self.records if lower.replace(".000Z", "Z") <= r["startTime"] < upper.replace(".000Z", "Z")]})
-            record, kind = path.split("/")[3], path.split("/")[4]
+                found = meet_filter(query["filter"])
+                if found is None:
+                    # What the real API does with a filter outside its grammar (2026-12-08: every NORTHWIND wrap-up).
+                    return 400, {}, json.dumps({"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                                                          "message": "Invalid filter for a@example.com: token ya29." + "x" * 40}}).encode()
+                return self.ok({"conferenceRecords": [r for r in self.records if found(r)]})
+            if path.startswith("/v2/spaces/"):
+                space = path.split("/")[3]
+                return self.ok({"name": f"spaces/{space}", "meetingCode": self.spaces.get(space, "zzz-zzzz-zzz")})
+            pieces = path.split("/")
+            if len(pieces) == 4:
+                found = next((r for r in self.records if r["name"] == f"conferenceRecords/{pieces[3]}"), None)
+                return self.ok(found) if found else (404, {}, b'{"error": {"code": 404}}')
+            record, kind = pieces[3], pieces[4]
+            if kind == "participants":
+                return self.ok({"participants": [{"name": f"{pieces[2]}/{record}/participants/p{n}"} for n in range(self.people.get(record, 0))]})
             return self.ok({kind: self.artifacts[record][kind]})
         raise AssertionError(f"unexpected call {method} {url}")
 
@@ -380,8 +426,25 @@ class Desk(unittest.TestCase):
     def test_the_shareable_calendar_feeds_the_store_with_time_title_and_kind(self):
         from datetime import datetime, timezone
         found = self.desk.shareable("example", datetime(2026, 11, 30, tzinfo=timezone.utc), datetime(2026, 12, 7, tzinfo=timezone.utc))
-        self.assertEqual(found, [{"id": "evtweekly01", "start": "2026-12-01T13:00:00-08:00", "end": "2026-12-01T14:00:00-08:00", "all_day": False,
-                                  "title": "Weekly founders call", "kind": "call"}], "the confidential event is left out")
+        self.assertEqual([{k: v for k, v in e.items() if k not in ("calendar", "seat", "founders", "outside")} for e in found],
+                         [{"id": "evtweekly01", "start": "2026-12-01T13:00:00-08:00", "end": "2026-12-01T14:00:00-08:00", "all_day": False,
+                           "title": "Weekly founders call", "kind": "call"}], "the confidential event is left out")
+        self.assertEqual(set(found[0]) - {"id", "start", "end", "all_day", "title", "kind"}, {"calendar", "seat", "founders", "outside"},
+                         "beside time, title and kind: the calendar's name and three flags, never an address")
+        self.assertIsInstance(found[0]["seat"], bool)
+
+    def test_a_call_says_whether_the_seat_is_on_it_and_whether_it_is_the_founders(self):
+        """The flags a job started before a call reads (docs/schedules.md, "Before a call"): the seat
+        invited and not declined, the founders' own Meet code, a guest from outside. Never an address."""
+        from types import SimpleNamespace
+        site = SimpleNamespace(seat="vector@example.com", meeting_codes=("abc-mnop-xyz",))
+        event = {"meet": "https://meet.google.com/abc-mnop-xyz", "outside_attendees": 0,
+                 "attendees": [{"email": "vector@example.com", "response": "accepted"}, {"email": "a@example.com", "response": "needsAction"}]}
+        self.assertEqual(gd.GoogleDesk._call_flags(site, event), {"seat": True, "founders": True, "outside": False})
+        declined = dict(event, meet="https://meet.google.com/qrs-tuvw-xyz", outside_attendees=2,
+                        attendees=[{"email": "vector@example.com", "response": "declined"}])
+        self.assertEqual(gd.GoogleDesk._call_flags(site, declined), {"seat": False, "founders": False, "outside": True})
+        self.assertEqual(gd.GoogleDesk._call_flags(SimpleNamespace(meeting_codes=()), event)["seat"], False, "no seat configured: never on it")
 
     def test_calendar_arguments_are_checked(self):
         for args in ({"days": 0}, {"days": 100}, {"from": "tomorrow"}, {"calendars": ["someone@elsewhere.example"]}, {"query": "x"}):
@@ -455,8 +518,10 @@ class Desk(unittest.TestCase):
         self.assertEqual(found["documents"], [NOTES_DOC, TRANSCRIPT_DOC])
         (sent,) = self.fake.meet_filters
         self.assertIn('start_time>="2026-11-29T08:00:00.000Z"', sent, "the local day's start, in UTC")
-        self.assertIn('start_time<"2026-11-30T08:00:00.000Z"', sent)
-        self.assertIn('space.meeting_code = "abc-mnop-xyz"', sent)
+        self.assertIn('start_time<="2026-11-30T07:59:59.999Z"', sent, "Meet's documented `<=`, the day's last millisecond")
+        self.assertTrue(sent.startswith('space.meeting_code = "abc-mnop-xyz" AND '), "one list per code: no OR, no parentheses")
+        self.assertNotIn("IS NOT NULL", sent)
+        self.assertNotIn('start_time<"', sent)
 
     def test_the_newest_call_without_a_date(self):
         found = self.read("meeting")["meeting"]
@@ -590,6 +655,56 @@ class Acts(unittest.TestCase):
         for bad in ({"start": "2026-12-03 10:00", "end": "2026-12-03 11:00"}, {"start": "2026-12-03T11:00:00Z", "end": "2026-12-03T10:00:00Z"},
                     {"start": "2026-12-03T10:00:00Z"}, {"calendar": "elsewhere", "start": "2026-12-03T10:00:00Z", "end": "2026-12-03T11:00:00Z"}):
             self.refused("event_create", title="x", **bad)
+
+    def test_the_systems_notes_on_an_event_touch_only_their_own_block(self):
+        """`event_update` with `block` (docs/google.md, "Notes on a call's event"): read, spliced between its
+        marker lines, written back only if unchanged since (If-Match), mailed to nobody; never on an event with an outsider."""
+        cal = "c_founders@group.calendar.google.com"
+        weekly = next(e for e in self.fake.events[cal] if e["id"] == "evtweekly01")
+        weekly["description"] = "Founders' own words: bring the numbers."
+        weekly["etag"] = '"7"'
+        first = self.act("event_update", calendar="founders", event_id="evtweekly01", block_name="call-prep",
+                         block="Agenda:\n1. Pricing\nAgenda page: {{page:pg_" + "a" * 26 + "}}")
+        self.assertEqual(first["block"], "written")
+        text = weekly["description"]
+        self.assertTrue(text.startswith("Founders' own words: bring the numbers.\n\n--- VECTOR's notes (call-prep)"), text)
+        self.assertIn("(on the company's Pages shelf)", text, "no live view set: the page's place, never a made-up address")
+        self.assertEqual(weekly["query"], {"sendUpdates": "none"}, "mailed to nobody")
+        patch = next(c for c in reversed(self.fake.calls) if c[0] == "PATCH")
+        self.assertEqual(patch[2].get("If-Match"), '"7"', "written only over what was read")
+        # A person adds below it; the next refresh changes the block alone.
+        weekly["description"] = text + "\nNick: and the hiring plan."
+        self.desk.views = {"example": "https://view.example.com/c/example"}
+        self.act("event_update", calendar="founders", event_id="evtweekly01", block_name="call-prep",
+                 block="Agenda:\n1. Pricing\n2. Hiring\nAgenda page: {{page:pg_" + "a" * 26 + "}}")
+        text = weekly["description"]
+        self.assertTrue(text.startswith("Founders' own words: bring the numbers.\n\n"))
+        self.assertTrue(text.endswith("---\nNick: and the hiring plan."), text)
+        self.assertEqual(text.count("--- VECTOR's notes (call-prep)"), 1)
+        self.assertIn("2. Hiring", text)
+        self.assertIn("https://view.example.com/c/example/pages/pg_" + "a" * 26, text)
+        # Another job's block sits beside it; the same text again writes nothing.
+        self.act("event_update", calendar="founders", event_id="evtweekly01", block_name="call-demo", block="Since last call: 4 merged.")
+        self.assertEqual(text.count("(call-prep)"), weekly["description"].count("(call-prep)"))
+        calls = len(self.fake.calls)
+        again = self.act("event_update", calendar="founders", event_id="evtweekly01", block_name="call-demo", block="Since last call: 4 merged.")
+        self.assertEqual((again["block"], [c[0] for c in self.fake.calls[calls:]]), ("unchanged", ["GET"]))
+        # A broken block is never overwritten; an outsider's event gets none; the markers cannot be smuggled in.
+        weekly["description"] = weekly["description"].replace("--- end of VECTOR's notes (call-demo) ---", "")
+        self.assertIn("block_broken", self.refused("event_update", calendar="founders", event_id="evtweekly01", block_name="call-demo", block="x"))
+        self.assertIn("outside_guests", self.refused("event_update", event_id="evtcall0001", block_name="call-prep", block="Agenda"))
+        self.assertIn("block", self.refused("event_update", calendar="founders", event_id="evtweekly01", block_name="call-prep",
+                                            block="--- end of VECTOR's notes (call-prep) ---"))
+        self.assertIn("block", self.refused("event_update", calendar="founders", event_id="evtweekly01", block_name="Call Prep", block="x"))
+        self.assertIn("description", self.refused("event_update", calendar="founders", event_id="evtweekly01", block_name="call-prep",
+                                                  block="x", description="all of it"))
+
+    def test_splicing_keeps_everything_outside_the_block(self):
+        self.assertEqual(gd.splice_block("", "a", "x"), "--- VECTOR's notes (a), kept current by the system; write above or below it ---\nx\n"
+                                                         "--- end of VECTOR's notes (a) ---")
+        once = gd.splice_block("top", "a", "one")
+        self.assertEqual(gd.splice_block(once + "\nbottom", "a", "two"), once.replace("one", "two") + "\nbottom")
+        self.assertIsNone(gd.splice_block("--- end of VECTOR's notes (a) ---", "a", "x"))
 
     def test_an_update_that_mails_an_outsider_waits_for_the_switch(self):
         self.assertEqual(self.refused("event_update", event_id="evtcall0001", title="Moved", notify=True), "outside_switch_off",
@@ -732,9 +847,32 @@ class Routes(SessionCase):
         status, answer = ask(tick_claims(**stamp), {"schema": 1, "days": 14})
         self.assertEqual(status, 200, self.lines[-1])
         self.assertEqual([(e["title"], e["kind"]) for e in answer["events"]], [("Weekly founders call", "call")], "time, title, kind; never private")
-        self.assertEqual(set(answer["events"][0]), {"id", "start", "end", "all_day", "title", "kind"})
+        self.assertEqual(set(answer["events"][0]), {"id", "start", "end", "all_day", "title", "kind", "calendar", "seat", "founders", "outside"})
         self.assertEqual(ask(tick_claims(**stamp, jti="other-1"), {"schema": 1, "days": 99})[0], 400)
         self.assertEqual(ask(observe_claims(**stamp), {"schema": 1, "days": 14})[0], 403, "the tick's identity only")
+
+    def test_a_job_started_after_a_call_reads_from_yesterday(self):
+        """`back: 1` (docs/schedules.md, "After a call"): from the start of
+        yesterday too, so a call that ended late is still seen after
+        midnight; nothing else is widened."""
+        from datetime import datetime, timedelta
+
+        def ask(jti, body):
+            self.now += 1
+            claims = tick_claims(iat=self.now - 5, nbf=self.now - 300, exp=self.now + 295, jti=jti)
+            return self.broker.handle("POST", "/v1/google/calendar", {"authorization": f"Bearer {sign(claims)}"}, "192.0.2.60", json.dumps(body).encode())[0]
+
+        def first_day():
+            (found,) = {dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(c[1]).query))["timeMin"] for c in self.fake.calls if "/events" in c[1]}
+            self.fake.calls.clear()
+            return datetime.fromisoformat(found)
+
+        self.assertEqual(ask("back-0", {"schema": 1, "days": 2, "calls": True}), 200, self.lines[-1])
+        today = first_day()
+        self.assertEqual(ask("back-1", {"schema": 1, "days": 2, "calls": True, "back": 1}), 200, self.lines[-1])
+        self.assertEqual(first_day(), today - timedelta(days=1))
+        for bad in (2, True, "1", -1):
+            self.assertEqual(ask(f"back-bad-{bad}", {"schema": 1, "days": 2, "calls": True, "back": bad}), 400, bad)
 
     def test_the_grant_listener_without_google_is_unchanged(self):
         plain = broker.GrantPort(broker.MediaPort(desk=self.broker.media, log=lambda **f: None), self.port)

@@ -1,0 +1,8 @@
+- name: Installer and smoke check on the disposable VM
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Run the installer
+      ansible.builtin.command: "sh -c 'echo installing {{ installer }}; exit {{ installer_rc | default(0) }}'"
+    - name: Run the smoke check
+      ansible.builtin.command: "sh -c 'echo smoke {{ smoke_check }}; exit {{ smoke_rc | default(0) }}'"

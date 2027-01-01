@@ -1,0 +1,20 @@
+
+PLAY [Installer and smoke check on the disposable VM] **************************
+
+TASK [Run the installer] *******************************************************
+changed: [disposable]
+
+TASK [Run the smoke check] *****************************************************
+[ERROR]: Task failed: Module failed: The command exited with a non-zero return code.
+Origin: /tmp/rec/pb.yml:7:7
+
+5     - name: Run the installer
+6       ansible.builtin.command: "sh -c 'echo installing {{ installer }}; exit {{ installer_rc | default(0) }}'"
+7     - name: Run the smoke check
+        ^ column 7
+
+fatal: [disposable]: FAILED! => {"changed": true, "cmd": ["sh", "-c", "echo smoke boot; exit 5"], "delta": "0:00:00.004102", "end": "2026-12-23 10:27:19.586067", "msg": "The command exited with a non-zero return code.", "rc": 5, "start": "2026-12-23 10:27:19.581965", "stderr": "", "stderr_lines": [], "stdout": "smoke boot", "stdout_lines": ["smoke boot"]}
+
+PLAY RECAP *********************************************************************
+disposable                 : ok=1    changed=1    unreachable=0    failed=1    skipped=0    rescued=0    ignored=0
+

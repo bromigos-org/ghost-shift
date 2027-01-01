@@ -39,15 +39,15 @@ class ParkedQuestionsFetch(unittest.TestCase):
     its ghosts' questions were settled lately, states only, into
     `questions.json` beside the trackers' files; never a failed tick."""
 
-    def fetch(self, answer):
+    def fetch(self, answer, older=False):
         calls = []
 
-        def call(broker, path, body, limit):
+        def call(broker, path, body, _what, _directory):
             calls.append((path, json.loads(body)))
-            return answer
+            return (400, {}, 2) if older and "open" in calls[-1][1] else (*answer, 141)
 
         with tempfile.TemporaryDirectory() as directory:
-            with mock.patch.object(tickets_tick, "_call", call), mock.patch.object(tickets_tick, "_choice_broker", lambda: "http://broker.example:8080"):
+            with mock.patch.object(tickets_tick, "_list", call), mock.patch.object(tickets_tick, "_choice_broker", lambda: "http://broker.example:8080"):
                 try:
                     said = tickets_tick.fetch_questions(directory)
                 except tickets_tick.NotDone as error:
@@ -59,15 +59,50 @@ class ParkedQuestionsFetch(unittest.TestCase):
     def test_states_only_into_questions_json(self):
         rows = [{"short_id": "Q-41", "run": 5, "state": "answered", "by": "person"}]
         said, calls, kept = self.fetch((200, {"questions": rows}))
-        self.assertEqual(calls, [("/v1/sessions/questions", {"days": 15})])
+        self.assertEqual(calls, [("/v1/sessions/questions", {"days": 15, "open": True})])
         self.assertEqual(kept, {"questions": rows})
-        self.assertIn("1 settled question", said)
+        self.assertIn("1 question(s) of the ghosts' runs (141 bytes)", said)
+        said, calls, kept = self.fetch((200, {"questions": rows}), older=True)
+        self.assertEqual((calls[-1][1], kept), ({"days": 15}, {"questions": rows}), "an older broker is asked as before")
         import plan as plan_script
         with tempfile.TemporaryDirectory() as directory:
             with open(os.path.join(directory, "questions.json"), "w") as handle:
                 json.dump({"questions": rows}, handle)
             self.assertEqual(plan_script.question_inputs(os.path.join(directory, "plane.json")), {"questions": rows})
             self.assertIsNone(plan_script.question_inputs(""))
+
+    def read(self, raw: bytes, status=200, fetch="fetch_questions"):
+        """(what the step says, the file it left, what the plan is told) for an answer of these bytes."""
+        import contextlib
+        import plan as plan_script
+        response = mock.Mock(status=status, read=lambda most: raw[:most])
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(tickets_tick, "_choice_broker", lambda: "http://broker.example:8080"), \
+                mock.patch.object(tickets_tick.brokerclient, "identity_token", lambda _broker: "t"), \
+                mock.patch.object(tickets_tick.brokerclient, "_open", lambda *_a: contextlib.nullcontext(response)):
+            try:
+                said = getattr(tickets_tick, fetch)(directory)
+            except tickets_tick.NotDone as error:
+                said = f"not done: {error}"
+            beside = os.path.join(directory, "plane.json")
+            return said, plan_script.question_inputs(beside), plan_script.tickwords.unread(beside)
+
+    def test_a_list_over_the_limit_or_cut_short_is_an_error_the_plan_is_told_never_no_answers(self):
+        """26 December 2026: 200 settled questions of about 141 bytes were read with a limit of 32 kB, and an answer over it read as
+        "the account broker answered 200", in the tick's log alone."""
+        rows = [{"short_id": f"Q-{n}", "run": 52031441098, "state": "answered", "by": "person", "option_kind": "owner_does_it", "choice": "a" * 24,
+                 "at": "2026-12-26T16:40:08Z"} for n in range(1000, 1400)]
+        whole = json.dumps({"schema": 1, "questions": rows}, separators=(",", ":")).encode()
+        self.assertGreater(len(whole), 2 * 32768)
+        said, kept, told = self.read(whole)
+        self.assertEqual((said.split(";")[0], len(kept["questions"]), told), (f"400 question(s) of the ghosts' runs ({len(whole):,} bytes)", tickets_tick.parking.MAX_QUESTIONS, []))
+        for raw, why in ((whole + b" " * tickets_tick.MAX_LIST_BYTES, "the answer is over the 256 kB this reader takes"),
+                         (whole[:-9], f"the answer was cut short or is not JSON ({len(whole) - 9} bytes came)")):
+            said, kept, told = self.read(raw)
+            words = f"The tick could not read the ghosts' questions from the session store: {why}. None of them is known this tick."
+            self.assertEqual((said, kept, told), (f"not done: {words}", None, [words]))
+        for fetch in ("fetch_choices", "fetch_asks"):
+            self.assertEqual(len(self.read(b"{", fetch=fetch)[2]), 1, "the other lists of the store read the same way")
+        self.assertEqual(self.read(b"<html>", status=502)[2], [], "a broker that is away is no list cut short")
 
     def test_a_broker_without_the_route_or_a_bad_answer_is_one_line(self):
         said, _calls, kept = self.fetch((404, {}))

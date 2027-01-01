@@ -1,5 +1,5 @@
 -- Signed orders, and a member's order as a request for an owner (agents
--- docs/sessions.md, "Orders"; the related change).
+-- docs/sessions.md, "Orders").
 --
 -- A member's stop, pause or resume is no longer refused: it opens a request
 -- that only an owner may answer (`order_kind` names the order asked for),

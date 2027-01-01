@@ -276,6 +276,15 @@ class Acting(unittest.TestCase):
         self.assertEqual(self.actor.failed, 0)
         self.assertEqual(len([r for r in self.actor.results if r[0] == "job change waits"]), 2, "each choice tried, each waits")
 
+    def test_a_held_change_waits(self):
+        """The hold counts here too (docs/security.md, "A hold on a merge"): no merge, and the choice stays open."""
+        plain = self.gh.pull
+        self.gh.pull = lambda *a: dict(plain(*a), labels=[{"name": "agent-gated-path"}])
+        self.run_change(edit_choice())
+        self.assertEqual(len(self.gh.did("create_pull")), 1)
+        self.assertEqual(self.gh.did("merge") + self.gh.did("delete_branch"), [])
+        self.assertEqual(self.actor.choice_outcomes, [])
+
     def test_a_merge_github_refuses_waits_then_is_refused(self):
         patcher = mock.patch.object(act.runtime, "now", return_value=NOW)
         patcher.start()

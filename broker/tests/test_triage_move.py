@@ -153,7 +153,7 @@ class Moving(unittest.TestCase):
         self.assertEqual(sorted(self.plane.labels.get(label, label) for label in entry["issue_detail"]["labels"]),
                          ["eeeeeeee-eeee-4eee-8eee-000000000001", "for:coordinator"])
         (said,) = self.comments_on(old)
-        self.assertIn("Moved out of the owner&#x27;s intake to the coordinator", said)
+        self.assertIn("Moved out of the owner's intake to the coordinator", said)
         self.assertNotIn("This was", said, "the same number")
         again = self.move()
         self.assertEqual((again["result"], len(self.plane.comments), self.plane.items), ("present", 1, {}), "nothing twice")
@@ -184,7 +184,7 @@ class Moving(unittest.TestCase):
         self.assertIn(f"Key: {KEY}", new["description_html"])
         self.assertEqual(sorted(self.plane.labels[label] for label in new["labels"]), ["agent-filed", "for:coordinator"])
         (said,) = self.comments_on(new["id"])
-        self.assertIn("Moved out of the owner&#x27;s intake to the coordinator", said)
+        self.assertIn("Moved out of the owner's intake to the coordinator", said)
         self.assertIn("This was ACME-61 in the intake.", said)
         (entry,) = self.plane.intake
         self.assertEqual((entry["issue"], entry["issue_detail"]["external_id"]), (old, KEY + broker.INTAKE_COPY))

@@ -1,0 +1,400 @@
+name: Bench
+
+# The loop guard's head-to-head bench (docs/bench.md). One run is
+# one frozen case of data/bench-cases.json, run headless in the unmodified
+# OpenCode with the harness's plugins (the harness repository's
+# bench/run.mjs, at the commit the case list pins) on the lab's model, once
+# per arm: the loop guard off (`baseline`), on as it ships (`guard`), and
+# stopping at the first confirmed loop (`stop_first`). A run with the case
+# `table` writes the table of every case run of its batch.
+#
+#   prepare  the lane, no model: who started it (a person in allowed_actors
+#            or the list's `started_by`, never a workflow's own token); the
+#            case's repository at its base commit with the App's read-only
+#            token for that one repository (no files checked out), the
+#            ticket's text, the harness, Node and OpenCode at their pins, this
+#            repository's scripts; one archive, its hash announced.
+#   ticket   the lane, no model: a one-time ticket of purpose `bench`.
+#   bench    the shell pool, an empty job token: the ticket exchanged for the
+#            business's lab-only key (it reaches the lab's own models and no
+#            subscription), every arm one after the other on fresh
+#            checkouts, escalation and plan fallover off in all. One row and
+#            one patch per arm.
+#   score    the shell pool, nothing at all: each arm's patch on a fresh
+#            checkout, then the repository's test command (projects.yml) and
+#            the case's checks, as the engine's tests job runs them.
+#   table    the lane, no model: the rows held to their shape, the table in
+#            the job's summary and an artifact; for the case `table`, every
+#            case run of the batch, read with this run's read-only token.
+#
+# Started by hand (Actions > Bench > Run workflow, or `gh workflow run
+# bench.yml -f case=<repo>#<issue> -f batch=<name>`), one run per case.
+
+on:
+  workflow_dispatch:
+    inputs:
+      case:
+        description: "A case of data/bench-cases.json (<repo>#<issue>), or `table` for the batch's table"
+        required: true
+        type: string
+      batch:
+        description: "The batch this run counts in (letters, digits, - _ .): one table counts one batch"
+        required: true
+        type: string
+      account:
+        description: The account environment the ticket job proves its identity in (no Claude account is used)
+        required: false
+        type: string
+        default: "1"
+
+run-name: bench ${{ inputs.case }} ${{ inputs.batch }}
+
+permissions: {}
+
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+
+jobs:
+  prepare:
+    name: Prepare the case
+    # A case's repository is reached with the App's token only: with no App, nothing runs.
+    if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_APP != 'none'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.pick.outputs.mode }}
+      suffix: ${{ steps.pick.outputs.suffix }}
+      # The shell set every arm and the score run on (bench.py bench_shell):
+      # chosen from business.yml's sets and the case's `arch` in projects.yml,
+      # never from an input.
+      shell: ${{ steps.pick.outputs.shell }}
+      in_id: ${{ steps.upload.outputs.artifact-id }}
+      in_sha256: ${{ steps.prepare.outputs.in_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh
+
+      # Before anything is minted or fetched: who started the run, and which case.
+      - name: Who started it, and which case
+        id: pick
+        env:
+          BENCH_CASE: ${{ inputs.case }}
+          BENCH_BATCH: ${{ inputs.batch }}
+        run: python3 scripts/bench.py pick
+
+      # Read-only, and scoped BY NAME to the case's one repository.
+      - name: Mint a read-only App token for the case's repository
+        id: read-token
+        if: steps.pick.outputs.mode == 'case'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.pick.outputs.repo }}
+          permission-metadata: read
+          permission-contents: read
+
+      - name: Pack the case
+        id: prepare
+        if: steps.pick.outputs.mode == 'case'
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          BENCH_CASE: ${{ inputs.case }}
+        run: python3 scripts/bench.py prepare
+
+      - name: Hand it on
+        id: upload
+        if: steps.pick.outputs.mode == 'case'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-in-${{ steps.pick.outputs.suffix }}
+          path: ${{ runner.temp }}/bench-in.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/bench-in" "$RUNNER_TEMP/bench-in.tar" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/bench-in" "$RUNNER_TEMP/bench-in.tar" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # accounts.source: broker. Gets the one-time ticket that the `bench` job
+  # exchanges for its account's Claude token. No model runs here, and nothing
+  # of a target repository is on this machine: only this repository's own
+  # scripts, checked out at the commit this run was started on. This is the
+  # only kind of job that may ask GitHub for an identity token (OIDC): a job
+  # that can ask for one can ask for one made out to anybody, so a model's
+  # job must never be able to. The environment holds no secret; it puts the
+  # account's number into the identity token, which is where the broker
+  # reads it. docs/security.md, "The account broker".
+  ticket:
+    name: Ticket (bench)
+    needs: prepare
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.mode == 'case' && needs.prepare.outputs.in_id != ''
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agent-account-${{ inputs.account }}
+    timeout-minutes: 10
+    permissions:
+      # Checking out this repository's scripts.
+      contents: read
+      # Asking GitHub for the identity token the broker checks.
+      id-token: write
+    # Never the ticket itself: a job output is printed in the `env:` of the
+    # step that takes it. The ticket goes in this job's sealed file
+    # (agentlib/sealed.py), handed on as an artifact of this run; these are
+    # its id and hash (docs/security.md, "Nothing sensitive in a step's env").
+    outputs:
+      ticket: ${{ steps.upload_sealed.outputs.artifact-id }}
+      ticket_sha256: ${{ steps.ticket.outputs.ticket_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only. Nothing is installed on a machine that can ask for
+      # identity tokens; the next step needs Python's standard library alone.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Get a one-time ticket from the account broker
+        id: ticket
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          TICKET_PURPOSE: bench
+        run: python3 scripts/account_ticket.py
+
+      # The ticket goes on as a file of this run, never as a job output
+      # (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Hand the ticket on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-ticket-${{ steps.ticket.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
+  bench:
+    name: Every arm on the lab's model
+    needs: [prepare, ticket]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.mode == 'case' && needs.prepare.outputs.in_id != '' && needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''
+    runs-on: ${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || vars.AGENT_LANE }}
+    # Three arms of at most 30 minutes each (40 with the script's own margin), and the install and wrap-up.
+    timeout-minutes: 140
+    # An empty job token: this job can neither read nor write anything on
+    # GitHub, nor ask GitHub for an identity token.
+    permissions: {}
+    outputs:
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # By artifact id, from the job that made it; never by name.
+      - name: Fetch what the prepare job packed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.in_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Check the hash and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.in_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/bench-in.tar" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bench-area"
+          tar -xf "$RUNNER_TEMP/in/bench-in.tar" -C "$RUNNER_TEMP/bench-area"
+          rm -rf "$RUNNER_TEMP/in"
+          bash "$RUNNER_TEMP/bench-area/control/scripts/ensure-runner.sh"
+
+      # accounts.source: broker. The ticket job's sealed file, by the id it
+      # announced: the ticket never comes through a step's env, which GitHub
+      # prints in the log (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch this job's ticket
+        id: ticket_in
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ticket.outputs.ticket }}
+          path: ${{ runner.temp }}/sealed-ticket
+
+      # accounts.source: broker. This job's one-time ticket (the `ticket` job
+      # got it; no model ran there) is exchanged at the account broker in the
+      # lab for this account's Claude token. The ticket is masked first and is
+      # spent by this; the token is masked before anything else and goes to
+      # the next step only. No answer, or a refusal, ends the job here.
+      - name: Exchange this job's ticket at the account broker
+        id: account
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          # The sealed file's hash, which the ticket job announced: never the ticket.
+          ACCOUNT_TICKET_SHA256: ${{ needs.ticket.outputs.ticket_sha256 }}
+        run: python3 "$RUNNER_TEMP/bench-area/control/scripts/account_token.py"
+
+      # The harness's bench script, once per arm. The key reaches the lab's own
+      # models only; the harness names one model and turns escalation and plan
+      # fallover off in every arm.
+      - name: Run every arm
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.account.outputs.token }}
+          # The business's lab-only key the broker gave for the `bench`
+          # ticket: the lab's own models, no subscription.
+          BENCH_GATEWAY_KEY: ${{ steps.account.outputs.gateway_key }}
+        run: python3 "$RUNNER_TEMP/bench-area/control/scripts/bench.py" run
+
+      - name: Hand the result on
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-out-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/bench-out.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
+
+      - name: Remove everything
+        if: always()
+        run: |
+          # Go keeps its module cache read-only (0444 files in 0555 folders), so a plain
+          # rm -rf fails on it and the finished run was thrown away with it. Make the
+          # folders deletable first; a cleanup that still fails warns and never decides
+          # the run: the machine is thrown away after the job.
+          chmod -R u+w "$RUNNER_TEMP/bench-area" "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-home" "$RUNNER_TEMP/bench-out" "$RUNNER_TEMP/bench-out.tar" "$RUNNER_TEMP/in" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/bench-area" "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-home" "$RUNNER_TEMP/bench-out" "$RUNNER_TEMP/bench-out.tar" "$RUNNER_TEMP/in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # What the model wrote is run here, with no credential at all, as the
+  # engine's tests job runs a writer's commits.
+  score:
+    name: Score every arm (sandbox, no credentials)
+    needs: [prepare, bench]
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.bench.result == 'success' && needs.bench.outputs.out_id != ''
+    runs-on: ${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || vars.AGENT_LANE }}
+    timeout-minutes: 110
+    # An empty job token: this job cannot read or write anything on GitHub,
+    # and cannot ask GitHub for an identity token. It holds no ticket and no key.
+    permissions: {}
+    outputs:
+      out_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch what the prepare job packed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.in_id }}
+          path: ${{ runner.temp }}/in
+
+      - name: Check the hash and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.in_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/in/bench-in.tar" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bench-area"
+          tar -xf "$RUNNER_TEMP/in/bench-in.tar" -C "$RUNNER_TEMP/bench-area"
+          rm -rf "$RUNNER_TEMP/in"
+          bash "$RUNNER_TEMP/bench-area/control/scripts/ensure-runner.sh"
+
+      # The model's job made it: hostile data, opened only by bench.py's
+      # reader (the files it knows, by name and size).
+      - name: Fetch every arm's changes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bench.outputs.out_id }}
+          path: ${{ runner.temp }}/out
+
+      - name: Run the repository's tests and the case's checks
+        run: python3 "$RUNNER_TEMP/bench-area/control/scripts/bench.py" score
+
+      - name: Hand the result on
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: score-out-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/score-out.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
+
+      - name: Remove everything
+        if: always()
+        run: |
+          chmod -R u+w "$RUNNER_TEMP/bench-area" "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-got" "$RUNNER_TEMP/bench-score-home" "$RUNNER_TEMP/score-out" "$RUNNER_TEMP/score-out.tar" "$RUNNER_TEMP/out" "$RUNNER_TEMP/in" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/bench-area" "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-got" "$RUNNER_TEMP/bench-score-home" "$RUNNER_TEMP/score-out" "$RUNNER_TEMP/score-out.tar" "$RUNNER_TEMP/out" "$RUNNER_TEMP/in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  table:
+    name: The table
+    needs: [prepare, score]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success'
+    runs-on: ${{ vars.AGENT_LANE }}
+    # Like every credentialed job of the engine's; it names no secret.
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # For the case `table`: the batch's runs of this workflow and their rows.
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The score job ran what a model wrote: hostile data, opened only by
+      # bench.py's reader, its rows held to their shape.
+      - name: Fetch the case's scored rows
+        if: needs.prepare.outputs.mode == 'case' && needs.score.result == 'success' && needs.score.outputs.out_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.score.outputs.out_id }}
+          path: ${{ runner.temp }}/score
+
+      - name: The case's rows
+        if: needs.prepare.outputs.mode == 'case'
+        env:
+          BENCH_CASE: ${{ inputs.case }}
+          BENCH_BATCH: ${{ inputs.batch }}
+        run: python3 scripts/bench.py table
+
+      - name: The batch's table
+        if: needs.prepare.outputs.mode == 'table'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_BATCH: ${{ inputs.batch }}
+        run: python3 scripts/bench.py table --batch
+
+      - name: Keep the rows
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-rows-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/bench-rows
+          retention-days: 1
+          if-no-files-found: ignore

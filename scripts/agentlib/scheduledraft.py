@@ -30,7 +30,7 @@ import json
 import re
 from datetime import date
 
-from . import schedules
+from . import jobtext, schedules, whenwords
 
 __all__ = ["template_text", "screen_text", "screen_branch", "screen_line", "raises_paid", "DraftError", "ACTIONS", "PATH_RE", "parse_edit", "apply", "check", "branch_name", "branch_prefix", "sha256", "preview", "path_of",
            "id_of_path", "MAX_MAY_FILE", "DRAFT_TOOLS", "make", "drop_model", "tier_of", "COMMIT_MESSAGE"]
@@ -40,8 +40,8 @@ PATH_RE = re.compile(r"^schedules/([a-z0-9][a-z0-9-]{0,48})\.md$")
 SET_KEYS = ("name", "when", "tools", "may_file", "ghost_role", "model")
 # A drafted job may file at most this many tickets a run, never starts
 # agents on them (no auto_start) and reads no more than these.
-MAX_MAY_FILE = 3
-DRAFT_TOOLS = tuple(t for t in ("github-read", "web", "tracker-read") if t in schedules.TOOLS)
+MAX_MAY_FILE = jobtext.MAX_MAY_FILE
+DRAFT_TOOLS = tuple(t for t in jobtext.DRAFT_TOOLS if t in schedules.TOOLS)
 MAX_PROMPT = 4000
 MAX_NOTES, MAX_NOTE = 5, 200
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -59,8 +59,7 @@ class DraftError(ValueError):
         self.rule = rule
 
 
-def path_of(schedule_id: str) -> str:
-    return f"schedules/{schedule_id}.md"
+path_of = jobtext.path_of
 
 
 def id_of_path(path: str) -> str | None:
@@ -93,6 +92,23 @@ def _line(value, high: int, what: str) -> str:
     if not isinstance(value, str) or not 1 <= len(value) <= high or _CONTROL.search(value) or "\n" in value or "\r" in value:
         raise DraftError("schedule-invalid", f"`{what}` is not one line of 1 to {high} characters")
     return value
+
+
+def _when_of(value: str) -> str:
+    """A job's time as its file writes it. A job asked for from the command
+    line carries the owner's own words ("every Monday at 9:05"; lead/
+    scheduling.py `action_edit`): read by the Schedules screen's grammar
+    (whenwords.parse_words), and only when it chose nothing they did not say.
+    Words it cannot read, or reads with a guess, are refused, never mended;
+    a time already in the file's words is left as it is, for the loader."""
+    if whenwords.parse_file(value) is not None:
+        return value
+    parsed = whenwords.parse_words(value)
+    if isinstance(parsed, whenwords.Unsure):
+        raise DraftError("schedule-invalid", f"`when` is not a time the engine reads: {parsed.ask}")
+    if parsed.assumed or not parsed.file:
+        raise DraftError("schedule-invalid", f"`when` leaves something to guess ({', '.join(parsed.assumed) or 'too many times'}): say it plainly")
+    return parsed.file
 
 
 def parse_edit(body: str) -> dict:
@@ -131,6 +147,7 @@ def parse_edit(body: str) -> dict:
                     raise DraftError("schedule-invalid", "`name` has an unexpected shape")
             elif key == "when":
                 _line(value, 40, "when")
+                value = _when_of(value)
             elif key == "tools":
                 if (not isinstance(value, list) or not value or len(set(value)) != len(value)
                         or not all(isinstance(t, str) and t in DRAFT_TOOLS for t in value)):
@@ -166,56 +183,6 @@ def parse_edit(body: str) -> dict:
 
 # --------------------------------------------------------------- the file
 
-def _value(key: str, value) -> str:
-    if key == "when" and isinstance(value, str) and re.fullmatch(r"[a-z]+(?:,[a-z]+)* [0-9]{2}:[0-9]{2}(?:,[0-9]{2}:[0-9]{2})*|monthly [0-9]{1,2} [0-9]{2}:[0-9]{2}|hourly :[0-9]{2}", value):
-        # As every job file writes it: `daily 06:35,10:35`, unquoted.
-        return value
-    if key == "tools":
-        return "[" + ", ".join(value) + "]"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    # A plain scalar where the strict parser takes one as written; else quoted.
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]*", value) and not value.endswith(" ") and ": " not in value and " #" not in value:
-        return value
-    return json.dumps(value, ensure_ascii=True)
-
-
-def _split(text: str) -> tuple[list, list]:
-    lines = text.replace("\r\n", "\n").split("\n")
-    if not lines or lines[0].strip() != "---":
-        raise DraftError("schedule-invalid", "the job's file has no front matter")
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            return lines[1:i], lines[i + 1:]
-    raise DraftError("schedule-invalid", "the job's file has no end to its front matter")
-
-
-def _set_keys(meta: list, values: dict) -> list:
-    """The front matter's lines with each key in `values` set (None: taken
-    out), in place where it was, else at the end. A key's block (an
-    indented list under it) goes with it."""
-    out, done, skip = [], set(), False
-    for line in meta:
-        if skip and (line.startswith(" ") or line.startswith("-")):
-            continue
-        skip = False
-        match = re.match(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):", line)
-        if match and match.group(1) in values:
-            key = match.group(1)
-            done.add(key)
-            skip = True
-            if values[key] is not None:
-                out.append(f"{key}: {_value(key, values[key])}")
-            continue
-        out.append(line)
-    for key, value in values.items():
-        if key not in done and value is not None:
-            out.append(f"{key}: {_value(key, value)}")
-    return out
-
-
 def apply(edit: dict, current: str | None, today: date) -> str:
     """The job's file after the edit. `current` is the file on the default
     branch, or None when there is none."""
@@ -225,18 +192,21 @@ def apply(edit: dict, current: str | None, today: date) -> str:
             raise DraftError("schedule-exists", f"schedules/{edit['id']}.md already exists: ask for a change instead")
         values = dict(edit["set"])
         order = [k for k in ("name", "when", "tools", "may_file", "ghost_role", "model") if k in values]
-        meta = [f"{key}: {_value(key, values[key])}" for key in order]
+        meta = [f"{key}: {jobtext.written(key, values[key])}" for key in order]
         meta += ["auto_start: false", "repos: any"]
         return "---\n" + "\n".join(meta) + "\n---\n" + edit["prompt"]
     if current is None:
         raise DraftError("schedule-missing", f"schedules/{edit['id']}.md does not exist")
-    meta, body = _split(current)
+    try:
+        meta, body = jobtext.split(current)
+    except jobtext.TextError as error:
+        raise DraftError("schedule-invalid", str(error)) from None
     if action == "change":
-        meta = _set_keys(meta, dict(edit["set"]))
+        meta = jobtext.set_keys(meta, dict(edit["set"]))
     elif action == "pause":
-        meta = _set_keys(meta, {"enabled": False})
+        meta = jobtext.set_keys(meta, {"enabled": False})
     elif action == "resume":
-        meta = _set_keys(meta, {"enabled": None})
+        meta = jobtext.set_keys(meta, {"enabled": None})
     elif action == "tune":
         text = "\n".join(body).rstrip("\n")
         text += f"\n\n## The owner's feedback ({today.isoformat()})\n\n" + "\n".join(f"- {note}" for note in edit["notes"])
@@ -245,12 +215,12 @@ def apply(edit: dict, current: str | None, today: date) -> str:
     return out if out.endswith("\n") else out + "\n"
 
 
-def check(schedule_id: str, text: str) -> schedules.Schedule:
+def check(schedule_id: str, text: str, current: str | None = None) -> schedules.Schedule:
     """The file loads (agentlib/schedules.py `parse`) and stays within what a
     drafted job may be: a digest (never a doctor, no lab repository),
     never starting agents by itself, reading at most the snapshot or the
-    web (never both), at most MAX_MAY_FILE tickets a run, every repository's
-    snapshot."""
+    web (never both), at most MAX_MAY_FILE tickets a run unless its file
+    (`current`) says `all` already, every repository's snapshot."""
     try:
         job = schedules.parse(schedule_id, text)
     except schedules.ScheduleError as error:
@@ -261,7 +231,8 @@ def check(schedule_id: str, text: str) -> schedules.Schedule:
         raise DraftError("schedule-invalid", "a drafted job never starts agents on its tickets by itself")
     if not set(job.tools) <= set(DRAFT_TOOLS) or {"github-read", "web"} <= set(job.tools):
         raise DraftError("schedule-invalid", "a drafted job reads the snapshot or the web, never both")
-    if job.may_file > MAX_MAY_FILE:
+    kept = job.may_file == schedules.ALL and re.search(r"^may_file: all\s*$", (current or "").split("\n---", 1)[0], re.M)
+    if job.may_file > MAX_MAY_FILE and not kept:
         raise DraftError("schedule-invalid", f"a drafted job files at most {MAX_MAY_FILE} tickets a run")
     if job.visibility != "any":
         raise DraftError("schedule-invalid", "a drafted job reads every repository's snapshot (visibility any)")
@@ -277,12 +248,7 @@ def check(schedule_id: str, text: str) -> schedules.Schedule:
 # drafts, since it may be any job, a doctor too), and merges it on that
 # choice (scripts/act.py `edit_schedule`).
 
-# What a copy leaves out: every key that starts work, files tickets or items,
-# or makes things through the business's product by itself.
-# `writer` too: a job's `writer: lab` starts its content tickets (decision
-# 20261202-232216), and a copy's tickets are not that job's.
-INERT = {"auto_start": None, "may_file": None, "file_to": None, "shape": None, "writer": None, "labels": None, "structure_proposals": None, "may_create": None,
-         "goals": None, "goal_checks": None}
+INERT = jobtext.INERT
 # What an owner may switch on for a job from the screen, as a change of its own.
 ACTS = ("auto_start", "may_file", "file_to")
 
@@ -308,70 +274,22 @@ def template_text(template_id: str, root: str | None = None) -> str | None:
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,48}")
 
 
-def screen_branch(job: str, choice_id: str) -> str:
-    return f"schedule-edit/{job}-{choice_id[4:12]}"
+screen_branch = jobtext.branch_of
 
 
 def screen_text(kind: str, detail: dict, current: str | None) -> tuple:
     """(the path, the file's new text, or None for a removal), from the
     job's file on the default branch. Raises DraftError when it cannot be
-    made or would not load."""
-    job = detail["job"]
+    made or would not load. The merge lane makes the same text again
+    before it lands it (jobtext.py)."""
     if current is None:
-        raise DraftError("schedule-missing", f"schedules/{job}.md does not exist")
-    meta, body = _split(current)
-    to = detail.get("to") or {}
-    values = {}
-    if "when" in to:
-        values["when"] = to["when"]
-    if "model" in to:
-        values["model"] = to["model"]
-    if "skip_unchanged" in to:
-        # Off: the key goes, and `quiet_hours` with it (it needs the key).
-        values.update({"skip_unchanged": True} if to["skip_unchanged"] else {"skip_unchanged": None, "quiet_hours": None})
-    # Switched on (or off) by an owner, each a change of its own that says
-    # what it does; the loader holds the file to every rule (auto_start only
-    # with github-read and may_file above 0, file_to tracker for people).
-    if "auto_start" in to:
-        values["auto_start"] = True if to["auto_start"] else None
-    if "may_file" in to:
-        values["may_file"] = to["may_file"] or None
-    if "file_to" in to:
-        values["file_to"] = "tracker" if to["file_to"] == "tracker" else None
-    if kind == "remove_job":
-        return path_of(job), None
-    if kind == "duplicate_job":
-        values.update({"name": detail["name"], "template": None})
-        # A copy never starts work or files anything by itself (the owner's
-        # decision, 2026-12-01): switching that on for it is a change of its
-        # own, which says what it does (`auto_start`, `may_file`, `file_to`).
-        values.update(INERT)
-        try:
-            original = schedules.parse(job, current)
-        except schedules.ScheduleError:
-            original = None
-        if original is not None:
-            if "admin-create" in original.tools:
-                values["tools"] = [t for t in original.tools if t != "admin-create"]
-            if original.no_public and original.visibility != "private":
-                # `no_public` without a tracker to file to: what it reads stays private.
-                values["visibility"] = "private"
-        target = detail["new_id"]
-    elif kind == "add_job":
-        # `current` is the template's file: the new job says which.
-        values.update({"name": detail["name"], "template": detail.get("template") or job})
-        target = detail["new_id"]
-    elif kind == "edit_job":
-        if not values:
-            raise DraftError("schedule-invalid", "the change changes nothing")
-        target = job
-    else:
-        raise DraftError("schedule-invalid", "not a change from the screen")
-    meta = _set_keys(meta, values)
-    text = "---\n" + "\n".join(meta) + "\n---\n" + "\n".join(body)
-    text = text if text.endswith("\n") else text + "\n"
+        raise DraftError("schedule-missing", f"schedules/{detail['job']}.md does not exist")
     try:
-        schedules.parse(target, text)
+        target, text = jobtext.after(kind, detail, current)
+        if text is not None:
+            schedules.parse(target, text)
+    except jobtext.TextError as error:
+        raise DraftError("schedule-invalid", str(error)) from None
     except schedules.ScheduleError as error:
         raise DraftError("schedule-invalid", str(error).split(": ", 1)[-1]) from None
     return path_of(target), text
@@ -423,8 +341,8 @@ def screen_line(kind: str, detail: dict, name: str, words: str | None) -> str:
 def drop_model(text: str) -> str:
     """The file without a `model` key, for an engine whose schedules know no
     per-job model yet: the job then runs on the subscription."""
-    meta, body = _split(text)
-    meta = _set_keys(meta, {"model": None})
+    meta, body = jobtext.split(text)
+    meta = jobtext.set_keys(meta, {"model": None})
     out = "---\n" + "\n".join(meta) + "\n---\n" + "\n".join(body)
     return out if out.endswith("\n") else out + "\n"
 
@@ -435,12 +353,12 @@ def make(edit: dict, current: str | None, today: date) -> tuple[str, schedules.S
     text = apply(edit, current, today)
     notes = []
     try:
-        job = check(edit["id"], text)
+        job = check(edit["id"], text, current)
     except DraftError as error:
         if "unknown key(s): model" not in str(error):
             raise
         text = drop_model(text)
-        job = check(edit["id"], text)
+        job = check(edit["id"], text, current)
         notes.append("This engine has no per-job model yet: the job runs on the company's Claude subscription.")
         return text, job, notes, None
     return text, job, notes, getattr(job, "model", None) or None
@@ -465,7 +383,7 @@ def preview(edit: dict, job: schedules.Schedule, timezone: str, notes: list, mod
         return "`" + text.replace("`", "'") + "`"
 
     reads = ", ".join(_TOOL_WORDS.get(t, t) for t in job.tools)
-    writes = "a digest only" if job.may_file == 0 else f"a digest and up to {job.may_file} tickets a run, each waiting for your label"
+    writes = "a digest only" if job.may_file == 0 else f"a digest and {'a ticket for everything new it finds' if job.may_file == schedules.ALL else f'up to {job.may_file} tickets a run'}, each waiting for your label"
     lines = [
         f"**{edit['action'].capitalize()}** the scheduled job {span(job.id)} ({span(job.name)}).",
         "",

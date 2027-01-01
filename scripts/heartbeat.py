@@ -80,7 +80,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agentlib import brokerclient, config, markers, prompts, runtime  # noqa: E402
+from agentlib import brokerclient, config, markers, prompts, runtime, starts  # noqa: E402
 from agentlib.github import GitHubError, RateLimited  # noqa: E402
 
 TICK = "tick.yml"
@@ -157,7 +157,7 @@ def waited_for_a_runner(gh, owner: str, repo: str, run_id: int, now: datetime) -
 def tick_on_its_way(gh, owner: str, repo: str, states: tuple = ON_ITS_WAY) -> dict | None:
     """A tick run in one of `states` (queued or running), if there is one."""
     for run in gh.workflow_runs(owner, repo, TICK):
-        if run.get("status") in states:
+        if run.get("status") in states and starts.a_tick(run):
             return run
     return None
 
@@ -248,7 +248,7 @@ def ask_wake(where: tuple, wait: int = 0) -> tuple:
     identity token's audience; its wake port's). Raises OSError,
     brokerclient.NoToken or ValueError when the broker could not be asked."""
     broker, wake = where
-    status, data = brokerclient.post(wake, "/v1/wake", brokerclient.identity_token(broker), {"wait": int(wait)} if wait else {},
+    status, data = brokerclient.post(wake, "/v1/wake", lambda: brokerclient.identity_token(broker), {"wait": int(wait)} if wait else {},
                                      sleep=lambda _seconds: None, timeout=wait + 15)
     if status != 200:
         raise ValueError(f"the account broker answered {status}")
@@ -313,7 +313,11 @@ def beat(gh, cfg, sleep=time.sleep, now=None) -> int:
     ref = runtime.env("GITHUB_REF_NAME")
     if cfg is not None:
         runtime.require_control_repo(cfg)
-        runtime.require_actor(cfg)
+        # The tick keeper (broker/tickkeeper.py) restarts a broken chain with the business's events App. Until
+        # 2026-12-10 this refused it: its dispatches were only ever seen cancelled behind a live chain, and when a
+        # beat's own dispatch met five 500s at 17:02Z the keeper's every restart failed here, and no tick ran for hours.
+        if not runtime.events_app_dispatch(cfg):
+            runtime.require_actor(cfg)
         timer = runtime.env("AGENT_TIMER")
         if timer and timer in (cfg.lane, cfg.public_runner, f"{cfg.lane}-amd64"):
             # A lane's machine reaches the model gateway and the account

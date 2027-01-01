@@ -1,5 +1,5 @@
 """A business reads what its runs spent, from the lab's trace store
-(the related change; infrastructure docs/traces.md, agents docs/schedules.md "Model costs
+(ticket 638; lab-infra docs/traces.md, agents docs/schedules.md "Model costs
 and quality").
 
 `POST /v1/traces/costs`, for a schedule's observe job (the identity
@@ -330,7 +330,7 @@ class TracesDesk:
         days = max(1, min(int(days), MAX_DAYS))
         now = self.clock()
         document = aggregate(self.generations(business, now - timedelta(days=days)), days, now)
-        # The shared plans' totals over every company (the related change follow-up): a
+        # The shared plans' totals over every company (ticket 638 follow-up): a
         # company's share of a pooled plan's price is its share of the pool's use.
         try:
             document["pool"] = {plan: self.pool(plan, now - timedelta(days=days)) for plan in POOLED}

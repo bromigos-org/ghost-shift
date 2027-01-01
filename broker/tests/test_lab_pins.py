@@ -26,6 +26,8 @@ PINS = f"{LAB}/.github/workflows/lab-follows-main.yml@refs/heads/master"
 CONFIG = {"business": "example", "repository": LAB, "repository_id": LAB_ID, "repository_owner_id": OWNER_ID, "default_branch": "master",
           "workflow": ".github/workflows/lab-follows-main.yml", "reads": ["example-org/engine", "example-org/app", LAB]}
 WRITE, READ = "ghs_" + "w" * 36, "ghs_" + "r" * 36
+# GitHub's stateless installation token (`ghs_<app id>_<JWT>`, about 520 characters since its 2026 rollout).
+STATELESS = "ghs_6118342_eyJhbGciOiJFUzI1NiJ9." + "eyJpbnN0YWxsYXRpb24i" * 18 + "." + "s1g-N_a" * 20
 
 
 def setUpModule():
@@ -52,7 +54,7 @@ class FakeGitHub:
         self.calls = []
         self.answers = {}
 
-    def __call__(self, method, url, headers, body, timeout):
+    def __call__(self, method, url, headers, body, timeout, limit=None):
         path = url.replace("https://api.github.com", "")
         self.calls.append((method, path, headers.get("Authorization", "")[:16], json.loads(body) if body else None))
         if path in self.answers:
@@ -136,6 +138,64 @@ class LabPins(Case):
             self.assertIn(body["reason"], ("other_permissions", "other_repositories", "other_account"))
             self.assertNotIn(WRITE, json.dumps(body))
 
+    def test_a_stateless_token_is_minted_and_dispatched(self):
+        self.assertGreater(len(STATELESS), 500)
+        good = json.dumps({"token": STATELESS, "expires_at": iso(NOW + 3600), "account": {"login": "example-org"},
+                           "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"},
+                           "repositories": [{"name": "lab"}]}).encode()
+        self.github.answers["/app/installations/111/access_tokens"] = (201, good)
+        status, body = self.ask()
+        self.assertEqual(status, 200, self.lines[-1])
+        self.assertEqual(body["write_token"], STATELESS)
+        self.assertNotIn(STATELESS, json.dumps(self.lines))
+        self.github.answers["/app/installations/111/access_tokens"] = (201, json.dumps(
+            {"token": STATELESS, "expires_at": iso(NOW + 3600), "account": {"login": "example-org"}, "permissions": {"contents": "write"},
+             "repositories": [{"name": "lab"}]}).encode())
+        lines = []
+        self.assertEqual(labpins.PinKeeper(self.broker.lab_pins, log=lambda **f: lines.append(f), clock=lambda: NOW).once(), "dispatched")
+
+    def test_each_check_on_githubs_answer_is_named_with_safe_facts_only(self):
+        odd = "ghs_" + "a" * 30 + "/+= x\u00e9"
+        too_long = "ghs_" + "a" * 5000
+        cases = [
+            (b"<html>not json</html>", "github_answer_json", {}),
+            (json.dumps(["a list"]).encode(), "github_answer_json", {"answer_type": "list"}),
+            (json.dumps({"token": WRITE}).encode(), "github_answer_fields", {"fields": {"token": "str", "expires_at": "missing"}}),
+            (json.dumps({"token": 7, "expires_at": iso(NOW + 3600)}).encode(), "github_answer_fields", {"fields": {"token": "int", "expires_at": "str"}}),
+            (json.dumps({"token": odd, "expires_at": iso(NOW + 3600)}).encode(), "github_answer_token_shape",
+             {"token_length": len(odd), "token_prefix": "ghs_", "token_outside": ["equals", "non_ascii", "plus", "slash", "space"]}),
+            (json.dumps({"token": too_long, "expires_at": iso(NOW + 3600)}).encode(), "github_answer_token_shape",
+             {"token_length": 5004, "token_prefix": "ghs_", "token_outside": []}),
+            (json.dumps({"token": "nounderscore" * 3, "expires_at": iso(NOW + 3600)}).encode().replace(b"nounderscore", b"no;underscore"),
+             "github_answer_token_shape", {"token_length": 39, "token_prefix": "", "token_outside": ["other_punctuation"]}),
+            (json.dumps({"token": WRITE, "expires_at": "2027-01-15T09:00:00.123+00:00"}).encode(), "github_answer_expires",
+             {"expires_shape": "9999-99-99T99:99:99.999+99:99"}),
+        ]
+        for raw, check, facts in cases:
+            with self.subTest(check=check, facts=facts):
+                self.github.answers["/app/installations/111/access_tokens"] = (201, raw)
+                status, body = self.ask()
+                self.assertEqual(status, 503)
+                self.assertEqual((body["reason"], body["check"]), ("github_answer", check))
+                line = self.lines[-1]
+                self.assertEqual((line["event"], line["reason"], line["check"], line["app"]), ("lab_pins", "github_answer", check, "lab_pins"))
+                for name, value in facts.items():
+                    self.assertEqual(line[name], value)
+                text = json.dumps(self.lines) + json.dumps(body)
+                for secret in (odd, too_long, odd[4:], "a" * 30):
+                    self.assertNotIn(secret, text)
+                lines = []
+                keeper = labpins.PinKeeper(self.broker.lab_pins, log=lambda **f: lines.append(f), clock=lambda: NOW)
+                self.assertEqual(keeper.once(), "github_answer")
+                self.assertEqual((lines[-1]["result"], lines[-1]["check"]), ("github_answer", check))
+                self.assertNotIn("a" * 30, json.dumps(lines))
+
+    def test_the_events_apps_answer_is_named_too(self):
+        self.github.answers["/app/installations/222/access_tokens"] = (201, json.dumps({"token": READ, "expires_at": "tomorrow"}).encode())
+        status, body = self.ask()
+        self.assertEqual((status, body["check"]), (503, "github_answer_expires"))
+        self.assertEqual((self.lines[-1]["app"], self.lines[-1]["expires_shape"]), ("events", "tomorrow"))
+
     def test_no_app_or_no_install_is_unavailable_and_no_config_is_no_route(self):
         os.remove(os.path.join(self.apps["pins"], "example", "github_app_installation_id"))
         self.assertEqual(self.ask(), (503, {"error": "unavailable", "reason": "lab_pins_app_not_installed"}))
@@ -179,7 +239,7 @@ class LabPins(Case):
         path = os.path.join(self.dir.name, "stop_token")
         with open(path, "w", encoding="ascii") as handle:
             handle.write(token)
-        self.broker.egress.send = lambda m, u, h, b, t: (200, json.dumps({"slug": "example-lab-pins", "name": "example lab pins"}).encode()) \
+        self.broker.egress.send = lambda m, u, h, b, t, limit=None: (200, json.dumps({"slug": "example-lab-pins", "name": "example lab pins"}).encode()) \
             if u.endswith("/app") else (200, json.dumps([{"id": 111, "account": {"login": "example-org"}, "repository_selection": "selected",
                                                           "permissions": {"contents": "write"}}]).encode())
         import egress
@@ -192,6 +252,20 @@ class LabPins(Case):
             egress.app_jwt = real
         self.assertEqual(status, 200, body)
         self.assertEqual((body["held"], body["slug"], body["installation"]), (True, "example-lab-pins", 111))
+
+    def test_the_merge_queues_app_is_held_or_not_by_its_own_files(self):
+        """`connect github --merge-queue` (docs/merge-queue.md) asks the same
+        question for the merge queue's App: none mounted, not held."""
+        token = "t" * 40
+        path = os.path.join(self.dir.name, "stop_token")
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write(token)
+        self.broker.merge_queue_app_dir = ""
+        ask = lambda kind: self.broker.github_held(f"Bearer {token}", json.dumps({"business": "example", "org": "example-org", "kind": kind}).encode(),
+                                                   "192.0.2.80", path)
+        status, body = ask("merge-queue")
+        self.assertEqual((status, body["held"], body["calls"]), (200, False, 0))
+        self.assertEqual(ask("merge_queue")[0], 400, "only the kinds it knows")
 
 
 if __name__ == "__main__":

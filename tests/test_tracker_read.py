@@ -17,6 +17,7 @@ import fake_github as fx  # noqa: F401  (puts scripts/ on the path)
 import doctor as doctor_steps
 import schedule
 from agentlib import config, runtime, schedules, trackerread
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 PLANE_BUSINESS = fx.BUSINESS + """
 tickets:
@@ -102,14 +103,59 @@ class Fetching(unittest.TestCase):
         broker = Broker()
         data, _ = trackerread.fetch(config_with_trackers(), "http://broker:8080", broker.identity, broker.answer)
         item = data["trackers"][0]["projects"][0]["items"][0]
-        # Text that does not compress, so items must go for it to fit in one
-        # environment string (Linux: 128 KiB each).
-        data["trackers"][0]["projects"][0]["items"] = [dict(item, text=os.urandom(700).hex()) for _ in range(600)]
+        # Titles that do not compress, so items must go for it to fit in one
+        # environment string (Linux: 128 KiB each) even with no description.
+        data["trackers"][0]["projects"][0]["items"] = [dict(item, title=os.urandom(120).hex(), text=os.urandom(700).hex()) for _ in range(1500)]
         packed = trackerread.pack(data)
         self.assertTrue(packed.startswith("z:"))
         self.assertLessEqual(len(packed), trackerread.MAX_PACKED_CHARS)
         back = trackerread.unpack(packed)
-        self.assertGreater(back["trackers"][0]["projects"][0]["more"], 0)
+        project = back["trackers"][0]["projects"][0]
+        self.assertGreater(project["more"], 0)
+        self.assertEqual(len(project["items"]) + project["more"], 1500, "every item dropped is counted")
+        self.assertEqual(back["trackers"][0]["bounds"]["text_chars"], 0)
+
+    def test_descriptions_are_cut_before_any_item_is_dropped(self):
+        """2026-12-11: 400 open items with long descriptions are past the
+        sealed form's bound; every one stays listed, the cut is stated."""
+        broker = Broker()
+        data, _ = trackerread.fetch(config_with_trackers(), "http://broker:8080", broker.identity, broker.answer)
+        item = data["trackers"][0]["projects"][0]["items"][0]
+        project = data["trackers"][0]["projects"][0]
+        project["items"] = [dict(item, ref=f"ACME-{n}", text=os.urandom(750).hex()) for n in range(1, 401)]
+        project["closed"] = [dict(item, ref=f"ACME-{n}", group="completed", closed_at="2026-12-10T10:00:00Z", text="") for n in range(500, 800)]
+        back = trackerread.unpack(trackerread.pack(data))
+        project = back["trackers"][0]["projects"][0]
+        self.assertEqual((len(project["items"]), project["more"], len(project["closed"]), project["closed_more"]), (400, 0, 300, 0))
+        self.assertLess(back["trackers"][0]["bounds"]["text_chars"], 1500)
+        self.assertTrue(all(len(i["text"]) <= back["trackers"][0]["bounds"]["text_chars"] for i in project["items"]))
+
+    def test_the_closed_items_and_the_bounds_are_kept(self):
+        broker = Broker()
+        answer = json.loads(json.dumps(LINEAR_ANSWER))
+        answer["bounds"] = {"open_items": 400, "closed_items": 300, "closed_days": 30, "closed_since": "2026-11-11T00:00:00Z", "text_chars": 1500, "x": 1}
+        answer["projects"][0].update(listed_all=False, closed_more=4, closed=[
+            {"ref": "ENG-90", "url": "https://linear.app/acme/issue/ENG-90/x", "title": "Shipped", "state": "Done", "group": "completed",
+             "assignees": [], "labels": ["Bug"], "updated_at": "2026-12-10T10:00:00Z", "closed_at": "2026-12-10T09:00:00Z", "key": "meeting/2026-11-29/L0001"}])
+        with mock.patch.dict(LINEAR_ANSWER, answer):
+            data, _ = trackerread.fetch(config_with_trackers(), "http://broker:8080", broker.identity, broker.answer)
+        linear = data["trackers"][1]
+        self.assertEqual(linear["bounds"], {"open_items": 400, "closed_items": 300, "closed_days": 30, "closed_since": "2026-11-11T00:00:00Z", "text_chars": 1500})
+        [closed] = linear["projects"][0]["closed"]
+        self.assertEqual((closed["ref"], closed["group"], closed["closed_at"], closed["labels"], closed["key"]),
+                         ("ENG-90", "completed", "2026-12-10T09:00:00Z", ["Bug"], "meeting/2026-11-29/L0001"))
+        self.assertEqual((linear["projects"][0]["closed_more"], linear["projects"][0]["listed_all"]), (4, False))
+        self.assertEqual(trackerread.unpack(trackerread.pack(data)), data)
+        self.assertIn("the tracker snapshot left out 4 recently closed item(s) of linear ENG", trackerread.dropped(data))
+        self.assertIn("the tracker snapshot did not read every open item of linear ENG (more than the broker reads)", trackerread.dropped(data))
+        named = trackerread.narrowed(data, ["ENG-90", "ENG-1883", "ENG-5"])["named"]
+        self.assertEqual(named, {"open": ["ENG-1883"], "not_listed": ["ENG-5"], "closed": ["ENG-90"]})
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        index = trackerread.write_into(tmp.name, data)
+        self.assertIn("- linear `acme`: 1 open item(s) of ENG, 2 more not listed (not every open item of ENG was read); 1 closed in the last 30 days, "
+                      "4 more not listed; 1 document(s) of the meetings' project", index)
+        self.assertIn("Its bounds: at most 400 open and 300 closed item(s), closed since 2026-11-11T00:00:00Z", index)
 
     def test_what_was_left_out_is_said_by_project(self):
         data = {"schema": 1, "trackers": [{"kind": "plane", "projects": [{"identifier": "BROMI", "items": [], "more": 12},
@@ -122,7 +168,7 @@ class Fetching(unittest.TestCase):
         broker = Broker()
         data, _ = trackerread.fetch(config_with_trackers(), "http://broker:8080", broker.identity, broker.answer)
         whole = trackerread.pack(data, trackerread.MAX_FILE_CHARS)
-        path = os.path.join(tempfile.mkdtemp(), "tracker-snapshot.txt")
+        path = os.path.join(mkdtemp(), "tracker-snapshot.txt")
         with open(path, "w", encoding="ascii") as handle:
             handle.write(whole)
         good = hashlib.sha256(whole.encode()).hexdigest()
@@ -197,10 +243,12 @@ class ObserveJob(unittest.TestCase):
         env = {"AGENT_BROKER_URL": "http://broker:8080", "TRACKER_READ": "true", "LAB_READ": "false"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(config, "load", config_with_trackers), \
              mock.patch.object(runtime, "set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor_steps, "hand_on", lambda name, value: outputs.__setitem__(name, value)), \
              mock.patch("agentlib.brokerclient.identity_token", broker.identity), mock.patch("agentlib.brokerclient.answer", broker.answer), \
              mock.patch("agentlib.brokerclient.post", lambda *a, **k: posted.append(a) or (200, {})), mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(doctor_steps.observe(), 0)
-        self.assertEqual(posted, [], "no lab numbers asked for")
+        # Only the company's capability card (docs/capabilities.md), never the lab's numbers.
+        self.assertEqual([call[1] for call in posted], ["/v1/capabilities"], "no lab numbers asked for")
         self.assertNotIn("lab", outputs)
         self.assertEqual(len(trackerread.unpack(outputs["tracker"])["trackers"]), 2)
 

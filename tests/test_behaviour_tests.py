@@ -1,4 +1,4 @@
-"""A behaviour change may update its own tests, reviewed apart (EXAMPLE-601).
+"""A behaviour change may update its own tests, reviewed apart.
 
 A ticket whose own "Done when" names a behaviour change may edit the
 existing tests that assert that behaviour. The verify job splits those
@@ -16,6 +16,7 @@ assertion is refused by the test-part reviewer (`RenameALogLine`).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from datetime import timedelta
@@ -26,7 +27,7 @@ import fake_github as fx
 from fake_github import NOW
 
 import work
-from agentlib import handoff, markers, protected, task as tasks, testreview, verdict
+from agentlib import config, handoff, markers, protected, task as tasks, testreview, verdict
 from test_act_and_work import BASE_ENV, ENV, NEW, WorkBase, agent, commit, run_gate_then_review, sh
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "behaviour")
@@ -62,6 +63,12 @@ class DoneWhen(unittest.TestCase):
                      "```\nDone when: the log line is renamed\n```", "[note]: http://x \"Done when: the log line is renamed\""):
             self.assertEqual(protected.behaviour_change(text), "", text)
 
+    def test_any_done_when_is_enough_for_the_judged_rule_and_only_one_a_reader_sees(self):
+        for text in ("Done when: parse('') returns [] and `make test` passes.", "Fix it.\n\n**Done when** the page loads."):
+            self.assertTrue(protected.done_when(text), text)
+        for text in ("", "Fix the parser.", "<!-- Done when: it loads -->", "```\nDone when: it loads\n```", "Done when:"):
+            self.assertEqual(protected.done_when(text), "", text)
+
     def test_a_done_when_is_cut_to_its_size(self):
         found = protected.behaviour_change("Done when: the line is renamed " + "and more " * 200)
         self.assertLessEqual(len(found), protected.MAX_DONE_WHEN_CHARS)
@@ -88,17 +95,39 @@ class WhoseDoneWhenCounts(unittest.TestCase):
         self.gh = fx.FakeGitHub()
         self.gh.add_repo("app")
 
-    def task(self, body, author="alice", editors=()):
+    def task(self, body, author="alice", editors=(), judged=False, tests=True, listed=("app",)):
         self.gh.items["app"] = [dict(fx.issue(7, ("agent-ready",), user=author, title=TICKET_TITLE), body=body)]
         self.gh.opt_comments[("app", 7)] = []
         self.gh.edits[("app", 7)] = [{"editor": editor, "at": fx.ago(hours=3)} for editor in editors]
-        return tasks.read(self.gh, fx.cfg(), "app", self.gh.items["app"][0], self.TRIGGER)
+        return tasks.read(self.gh, dataclasses.replace(fx.cfg(), existing_tests_judged=judged, owner_tests=dict.fromkeys(listed, {})), "app", self.gh.items["app"][0], self.TRIGGER, tests=tests)
 
     def test_a_members_ticket_counts_and_the_fingerprint_is_its_text(self):
         found = self.task(ticket())
         self.assertIn("instead of `run begun`", found.behaviour)
         self.assertEqual((found.opened, found.sources), ((), ()), "it opens no glob and adds no source")
         self.assertEqual(found.fingerprint, markers.task_hash(TICKET_TITLE, ticket()), "the body, already in the fingerprint, is what it comes from")
+
+    def test_the_setting_is_off_unless_it_says_judged(self):
+        for line, judged in (("", False), ("existing_tests: behaviour\n", False), ("existing_tests: judged\n", True)):
+            self.assertIs(config.parse(fx.BUSINESS + "\n" + line).existing_tests_judged, judged, line)
+        with self.assertRaisesRegex(config.ConfigError, "existing_tests"):
+            config.parse(fx.BUSINESS + "\nexisting_tests: always\n")
+
+    PLAIN = "Fix the parser.\n\nDone when: parse('') returns [] and `make test` passes."
+
+    def test_judged_takes_any_done_when_of_a_member_and_of_no_one_else(self):
+        self.assertEqual(self.task(self.PLAIN).behaviour, "", "the engine's own rule: no word that names a change")
+        found = self.task(self.PLAIN, judged=True)
+        self.assertIn("returns []", found.behaviour)
+        self.assertEqual(found.fingerprint, self.task(self.PLAIN, judged=True, tests=False).fingerprint, "a run and its tick agree on the task")
+        self.assertEqual(self.task(self.PLAIN, judged=True, tests=False).behaviour, "", "asked for only where it is used: it costs a read of who wrote the body")
+        self.assertEqual(self.task("Fix the parser.", judged=True).behaviour, "")
+        self.assertEqual(self.task(self.PLAIN, author="mallory", judged=True).behaviour, "")
+        self.assertEqual(self.task(self.PLAIN, editors=("mallory",), judged=True).behaviour, "")
+
+    def test_judged_counts_only_in_a_repository_whose_owners_tests_are_listed(self):
+        self.assertEqual(self.task(self.PLAIN, judged=True, listed=("lab",)).behaviour, "")
+        self.assertIn("instead of `run begun`", self.task(ticket(), judged=True, listed=()).behaviour, "the words that name a change open it as before")
 
     def test_anyone_elses_ticket_or_edit_counts_for_nothing(self):
         for author in ("mallory", "acme-agent[bot]", ""):
@@ -260,7 +289,7 @@ class RenameALogLine(WorkBase):
         approve = ("ok", "", json.dumps({"verdict": "approve", "checked": ["tests/golden/start.log"], "findings": []}))
         state, asked, gated = self.run_through(check, approve, self.approve_all(check))
         self.assertEqual((state, gated), ("approved", True))
-        self.assertIn("1 EXISTING test file(s) edited because the ticket's \"Done when\" names a behaviour change", self.gate_prompts[0],
+        self.assertIn("1 EXISTING test file(s) edited for what the ticket's \"Done when\" asks", self.gate_prompts[0],
                       "the gate is told, and still judges the whole change")
         ((text, instructions, schema, models),) = asked
         self.assertEqual((instructions, schema), (testreview.PROMPT, testreview.SCHEMA))

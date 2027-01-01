@@ -27,6 +27,7 @@ import broker  # noqa: E402
 import pagereads  # noqa: E402
 import test_broker  # noqa: E402
 from test_admin import CONFIG, SECRET, FakeAdmin  # noqa: E402
+from test_broker import claims, sign  # noqa: E402
 from test_session_grant import ANCHOR, GHOST_TOKEN, SessionCase  # noqa: E402
 
 PAGE_CONFIG = copy.deepcopy(CONFIG)
@@ -151,7 +152,7 @@ class Reader(unittest.TestCase):
         self.assertEqual(self.posted()["readings"][0]["state"], "slow")
 
     def test_the_last_reads_of_a_day_are_kept_for_a_live_call(self):
-        """With fewer than LIVE_RESERVE reads left today, only a source the store marks `live` is read (EXAMPLE-948)."""
+        """With fewer than LIVE_RESERVE reads left today, only a source the store marks `live` is read."""
         day = pagereads.time.strftime("%Y-%m-%d", pagereads.time.gmtime(self.now))
         self.relay.due = [{"source": "admin.comment_trends", "params": {"days": 7}, "every": 300, "priority": "live"},
                           {"source": "admin.comment_trends", "params": {"days": 30}, "every": 300, "priority": "pinned"}]
@@ -222,6 +223,73 @@ class DeskRoutes(SessionCase):
         self.assertEqual((status, answer["reason"]), (404, "pages_not_on_this_lab"))
 
 
+class PastRuns(SessionCase):
+    """Which run's `page_search` finds what past runs said (`runs`, SessionPort.finds_runs): their transcripts hold private code."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.old = [], False
+        self.broker.ghost_sessions.send = self.pages_store
+
+    def pages_store(self, _method, _url, _headers, body, _timeout):
+        data = json.loads(body)
+        self.sent.append(data)
+        if self.old and set(data) - {"q", "contents"}:
+            return 400, b'{"error": {"code": "bad_request", "message": "bad request"}}'
+        found = {"sessions": [{"session_id": "ses_x"}], "searched": "all"} if data.get("runs") is True else {"sessions": [], "searched": "none"}
+        return 200, json.dumps({"schema": 1, "pages": [{"page_id": "pg_x"}], **({} if self.old else {"transcripts": found})}).encode()
+
+    def writer(self, reads):
+        """A writer's grant as its run gets it: the prepare job's ticket with its `reads` word, redeemed."""
+        self.run_number = getattr(self, "run_number", 81000) + 1
+        body = {"purpose": "author", "session_anchor": ANCHOR, "repository": "example-org/app", "issue": 12, **({"reads": reads} if reads else {})}
+        status, answer = self.ask(sign(claims(run_id=str(self.run_number))), "author", json.dumps(body).encode())
+        self.assertEqual(status, 200, self.last())
+        return self.redeem(answer["ticket"])[1]["session"]["grant"]
+
+    def desk(self):
+        return self.broker.ghost_sessions.grants.issue("example", "7100001", "1", ANCHOR, self.now + 3600, self.now, purpose="desk")
+
+    def search(self, grant, **more):
+        return self.call("POST", "/v1/session/pages", grant, {"q": "parser", "contents": True, **more})
+
+    def test_only_a_run_that_may_read_all_the_companys_repositories(self):
+        for reads, why, found in (("company", "a private repository, our own words", "all"), ("public", "a public repository, or an outsider's words", "none"),
+                                  ("", "no word: a run on the lab's forge", "none")):
+            with self.subTest(why):
+                status, answer = self.search(self.writer(reads))
+                self.assertEqual((status, [p["page_id"] for p in answer["pages"]]), (200, ["pg_x"]), "the pages as always")
+                self.assertEqual(answer["transcripts"]["searched"], found)
+                self.assertEqual(self.sent.pop(), {"q": "parser", "contents": True, **({"runs": True} if found == "all" else {})})
+
+    def test_vectors_desk_with_the_companys_own_tools(self):
+        self.assertEqual(self.search(self.desk())[1]["transcripts"]["searched"], "none", "a desk without them")
+        query = types.SimpleNamespace(name="signups", audience="members", page=None)
+        self.port.admin = types.SimpleNamespace(sites={"example": types.SimpleNamespace(queries=(query,))})
+        self.assertEqual(self.search(self.desk())[1]["transcripts"]["searched"], "all")
+        self.assertEqual(self.search(self.writer("public"))[1]["transcripts"]["searched"], "none", "the desk's tools are no ghost's")
+
+    def test_the_machine_never_says_it(self):
+        for value in (True, False, None):
+            self.assertEqual(self.search(self.writer("public"), runs=value)[0], 400)
+        self.assertEqual(self.sent, [])
+
+    def test_other_asks_of_the_pages_say_nothing_of_it(self):
+        grant = self.writer("company")
+        for body in ({"q": "parser"}, {"templates": True}, {"q": "parser", "contents": False}):
+            self.call("POST", "/v1/session/pages", grant, body)
+            self.assertEqual(self.sent[-1], body)
+
+    def test_an_older_store_still_answers_the_pages(self):
+        self.old = True
+        status, answer = self.search(self.writer("company"))
+        self.assertEqual((status, answer), (200, {"schema": 1, "pages": [{"page_id": "pg_x"}]}))
+        self.assertEqual(self.sent, [{"q": "parser", "contents": True, "runs": True}, {"q": "parser", "contents": True}])
+        self.sent.clear()
+        self.assertEqual(self.search(self.writer("public"))[0], 200)
+        self.assertEqual(len(self.sent), 1, "asked once: it was never to find any")
+
+
 class DeskLinks(DeskRoutes):
     def test_the_broker_names_the_item_from_the_grants_own_run(self):
         grant = self.grant_for("desk")
@@ -238,6 +306,21 @@ class DeskLinks(DeskRoutes):
                     {"page": page}, {"page": page, "identity": "desk/7100001.1/1"}):
             self.assertEqual(self.call("POST", "/v1/session/page/link", grant, bad)[0], 400, bad)
         self.assertEqual(self.call("POST", "/v1/session/page/link", self.grant_for(""), {"page": page, "ticket": 1})[0], 403)
+
+
+class DeskMeetingLinks(DeskRoutes):
+    def test_a_page_is_a_meetings_agenda_as_vector_says_and_nobody_else(self):
+        grant, route = self.grant_for("desk"), "/v1/session/page/meeting-link"
+        body = {"meeting": "calendar/abc123def456@2026-12-02T15:00Z", "item": "page:pg_" + "a" * 26, "role": "agenda"}
+        self.assertEqual(self.call("POST", route, grant, body)[0], 200)
+        url, headers, sent = self.pages_store.calls[-1]
+        self.assertTrue(url.endswith("/v1/ghost/page/meeting-link"))
+        self.assertEqual((sent, headers["Session-As"]), (body, "vector"))
+        count = len(self.pages_store.calls)
+        for bad in ({}, {**body, "role": 1}, {**body, "by": "vector"}, {**body, "page": "x"}, {k: v for k, v in body.items() if k != "role"}):
+            self.assertEqual(self.call("POST", route, grant, bad)[0], 400, bad)
+        self.assertEqual(self.call("POST", route, self.grant_for(""), body)[0], 403, "a ghost at work: the desk's alone")
+        self.assertEqual(len(self.pages_store.calls), count, "refused before the store")
 
 
 class DeskIcon(DeskRoutes):
@@ -311,7 +394,7 @@ class AnyConnectedSource(unittest.TestCase):
         sites = admin.parse_admin_config(json.dumps(self.config()), {"example"})
         names = [e["name"] for e in pagereads.registry(sites["example"])]
         self.assertEqual(names, ["admin.comment_trends", "studio.renders", "shop.orders"])
-        tmp = tempfile.mkdtemp()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
         os.makedirs(os.path.join(tmp, "example@shop"))
         with open(os.path.join(tmp, "example@shop", "token"), "w") as handle:
             handle.write("shop-token-" + "t" * 30)

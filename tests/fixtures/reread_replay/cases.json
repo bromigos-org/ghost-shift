@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "id": "loop-claude",
+      "outcome": "loop",
+      "stream": "loop-claude.jsonl"
+    },
+    {
+      "id": "loop-opencode",
+      "outcome": "loop",
+      "stream": "loop-opencode.jsonl"
+    },
+    {
+      "id": "completed-clean",
+      "outcome": "completed",
+      "stream": "completed-clean.jsonl"
+    },
+    {
+      "id": "completed-reorient",
+      "outcome": "completed",
+      "stream": "completed-reorient.jsonl"
+    }
+  ]
+}

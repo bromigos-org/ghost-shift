@@ -14,6 +14,32 @@ A job's file may add `on:`, at most one trigger of each kind:
         to: done
       admin:               # the answer of one of the job's `admin_reads` changed
         read: funnel_health
+      call:                # the founders' call or one the seat is on starts within this many minutes
+        before: 60
+      call_ended:          # such a call ended this many minutes ago (Meet's time to write its notes)
+        grace: 60
+
+`call` is the one hook for work that must be ready before a call
+(docs/schedules.md, "Before a call"): the agenda and the demo pages
+, the brief before a founders' sync, a check of the connections.
+It counts a Meet event that VECTOR's seat is invited to (and has not
+declined) or that is the founders' own call (its Meet code is one of
+`meet.meeting_codes`), from the broker's calendar answer the tick already
+reads: the shareable calendars' calls and the broker's `calls`, found by the
+code or the seat through the connection that has them, shareable or not. It starts the job once per refresh slot
+(`every` minutes, 20 by default) from `before` minutes ahead until the call
+starts, so what the job makes stays current; its key is the event, its
+start and the slot, and its reference the event's id and start, never a
+title.
+
+`call_ended` is its counterpart after the call (docs/schedules.md, "After a
+call"): the same calls, from the same answer, each once its event's end has
+passed by `grace` minutes (60 by default, agentlib/meetingread.py
+DESK_GRACE_MINUTES: Meet writes its notes and transcript a while after the
+call). Its key is the event and its start (`call_ended/<event>@<start>`), so
+a call starts one run, never more; a moved call is a new key. A wrap-up
+started too early reads nothing Meet has not written, and a part Meet writes
+later still makes the call due (agentlib/meetingread.py `wrapped`).
 
 The tick decides every start, from the engine's own sources: GitHub (the
 named repositories' recently closed pull requests and their releases), the
@@ -37,12 +63,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-__all__ = ["KINDS", "TITLE", "BODY", "MONTHS", "parse", "words", "merged", "released", "tracker", "admin", "line", "lines", "decide", "pack", "unpack",
+__all__ = ["KINDS", "TITLE", "BODY", "MONTHS", "parse", "words", "merged", "released", "tracker", "admin", "call", "call_ended", "call_ref", "line", "lines", "decide", "pack", "unpack",
            "DEFAULT_PER_HOUR", "MAX_PER_HOUR", "DEFAULT_PER_DAY", "MAX_PER_DAY", "MAX_PER_RUN", "LOOKBACK", "FILE"]
 
-KINDS = ("merged", "released", "tracker", "admin")
+KINDS = ("merged", "released", "tracker", "admin", "call", "call_ended")
 TITLE = "Schedule events"
 BODY = ("What started a scheduled job besides its clock, one line each, written by the tick before it starts the run: the event's key, so each "
         "starts at most one run (docs/schedules.md, \"Starting on an event\").")
@@ -60,8 +86,15 @@ _LABEL = re.compile(r"[^\x00-\x1f\x7f]{1,50}")
 _PROJECT = re.compile(r"[A-Z0-9]{1,12}")
 _STATE = re.compile(r"[A-Za-z][A-Za-z0-9 _-]{0,59}")
 _READ = re.compile(r"[a-z][a-z0-9_]{0,47}")
+# A calendar event's id as the broker answers it (agentlib/calendarfeed.py), and a call's start in UTC, to the minute.
+_EVENT_ID = re.compile(r"[A-Za-z0-9_]{5,200}")
+CALL_BEFORE = (15, 180, 60)       # minutes ahead a call starts the job: least, most, default
+CALL_EVERY = (10, 60, 20)         # minutes between refreshes until the call starts
+CALL_GRACE = (10, 180, 60)        # minutes after a call's end before it starts the job (meetingread.DESK_GRACE_MINUTES)
+_CALL_REF = re.compile(r"([A-Za-z0-9_]{5,200})@(20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z)")
 _KEY = re.compile(r"(merged/[A-Za-z0-9._-]{1,100}#[0-9]{1,9}|released/[A-Za-z0-9._-]{1,100}@[A-Za-z0-9._+-]{1,100}"
-                  r"|tracker/[A-Z0-9]{1,12}/[A-Z0-9]{1,12}-[0-9]{1,9}/[a-z0-9-]{1,60}|admin/[a-z][a-z0-9_]{0,47}/[0-9a-f]{16}|baseline/[0-9a-f]{16})")
+                  r"|tracker/[A-Z0-9]{1,12}/[A-Z0-9]{1,12}-[0-9]{1,9}/[a-z0-9-]{1,60}|admin/[a-z][a-z0-9_]{0,47}/[0-9a-f]{16}|baseline/[0-9a-f]{16}"
+                  r"|call/[A-Za-z0-9_]{5,200}/[0-9]{8}T[0-9]{4}Z/r[0-9]{1,2}|call_ended/[A-Za-z0-9_]{5,200}@[0-9]{8}T[0-9]{4}Z)")
 _LINE = re.compile(r"\A<!-- agent-schedule-event job=([a-z0-9][a-z0-9-]{0,48}) run=([0-9]{1,15}) -->\n```json\n(\{[^\n]{1,20000}\})\n```")
 _CANCEL = re.compile(r"\A<!-- agent-schedule-event-cancel job=([a-z0-9][a-z0-9-]{0,48}) run=([0-9]{1,15}) nonce=([0-9a-f]{16}) -->")
 GROUPS = ("backlog", "unstarted", "started", "completed", "cancelled")
@@ -96,6 +129,23 @@ def parse(schedule_id: str, raw, admin_reads=()) -> dict:
                     or not isinstance(spec.get("to"), str) or not _STATE.fullmatch(spec["to"]):
                 raise EventError(f"{where} names a `project` (its identifier) and `to` (a state, or one of {', '.join(GROUPS)})")
             entry = {"project": spec["project"], "to": spec["to"]}
+        elif kind == "call":
+            if set(spec) - {"before", "every"}:
+                raise EventError(f"{where} takes `before` (minutes ahead of the call) and `every` (minutes between refreshes)")
+            entry = {}
+            for name, (low, high, default) in (("before", CALL_BEFORE), ("every", CALL_EVERY)):
+                value = spec.get(name, default)
+                if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                    raise EventError(f"{where}.{name} is whole minutes, {low} to {high}")
+                entry[name] = value
+            if entry["every"] > entry["before"]:
+                raise EventError(f"{where}.every is at most `before`")
+        elif kind == "call_ended":
+            low, high, default = CALL_GRACE
+            grace = spec.get("grace", default)
+            if set(spec) - {"grace"} or isinstance(grace, bool) or not isinstance(grace, int) or not low <= grace <= high:
+                raise EventError(f"{where} takes `grace`, whole minutes after the call's end, {low} to {high}")
+            entry = {"grace": grace}
         else:
             read = spec.get("read")
             if set(spec) != {"read"} or not isinstance(read, str) or not _READ.fullmatch(read):
@@ -124,6 +174,10 @@ def words(triggers: dict, per_hour: int, per_day: int) -> str:
         parts.append(f"{triggers['tracker']['project']} items moving to {triggers['tracker']['to']}")
     if "admin" in triggers:
         parts.append(f"a change in {triggers['admin']['read']}")
+    if "call" in triggers:
+        parts.append(f"a call within {triggers['call']['before']} minutes")
+    if "call_ended" in triggers:
+        parts.append(f"a call ended {triggers['call_ended']['grace']} minutes ago")
     text = "On " + ", or ".join(parts) + f"; checked every 10 minutes; at most {per_hour} an hour"
     return text if len(text) <= 120 else text[:117] + "..."
 
@@ -221,6 +275,68 @@ def admin(spec: dict, fingerprints: dict, last: str | None, now: datetime) -> li
     return [{"kind": "admin", "key": f"admin/{spec['read']}/{found[:16]}", "ref": spec["read"], "at": now, "fingerprint": found[:16]}]
 
 
+def _start(value) -> datetime | None:
+    """A timed event's start as an aware time, or None (an all-day event has no start time)."""
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def call_ref(ref: str) -> tuple | None:
+    """(event id, start as `YYYY-MM-DDTHH:MMZ`) of a `call` event's reference, or None."""
+    found = _CALL_REF.fullmatch(ref or "") if isinstance(ref, str) else None
+    return found.group(1, 2) if found else None
+
+
+def call(spec: dict, calendar: dict | None, now: datetime) -> list:
+    """Each call the tick found (shareable calendars and `calls`) that starts within
+    `before` minutes, once per `every`-minute slot until it starts: a Meet
+    event (`kind: call`) its seat is invited to (`seat`) or that is the
+    founders' own call (`founders`). An all-day event, a cancelled one (the
+    broker leaves it out) and one already started never count."""
+    out = []
+    for event in (calendar or {}).get("events") or []:
+        if not isinstance(event, dict) or event.get("kind") != "call" or not (event.get("seat") is True or event.get("founders") is True):
+            continue
+        ident, start = event.get("id"), _start(event.get("start"))
+        if not isinstance(ident, str) or not _EVENT_ID.fullmatch(ident) or start is None:
+            continue
+        ahead = (start - now).total_seconds() / 60
+        if not 0 < ahead <= spec["before"]:
+            continue
+        slot = int((spec["before"] - ahead) // spec["every"])
+        stamp = start.astimezone(timezone.utc)
+        out.append({"kind": "call", "key": f"call/{ident}/{stamp.strftime('%Y%m%dT%H%MZ')}/r{slot}", "ref": f"{ident}@{stamp.strftime('%Y-%m-%dT%H:%MZ')}",
+                    "at": now})
+    return out
+
+
+def call_ended(spec: dict, calendar: dict | None, now: datetime, since: datetime) -> list:
+    """Each call the tick found (the same calls as `call`: a Meet event its
+    seat is on or the founders' own) whose end passed `grace` minutes ago,
+    after `since` (the job's baseline, at most LOOKBACK back), once per call:
+    keyed by the event and its start. One still on (by its end), one with
+    no Meet link, an all-day one and one with no end never count."""
+    out = []
+    for event in (calendar or {}).get("events") or []:
+        if not isinstance(event, dict) or event.get("kind") != "call" or not (event.get("seat") is True or event.get("founders") is True):
+            continue
+        ident, start, end = event.get("id"), _start(event.get("start")), _start(event.get("end"))
+        if not isinstance(ident, str) or not _EVENT_ID.fullmatch(ident) or start is None or end is None or end < start:
+            continue
+        due = end + timedelta(minutes=spec["grace"])
+        if not since < due <= now:
+            continue
+        stamp = start.astimezone(timezone.utc)
+        out.append({"kind": "call_ended", "key": f"call_ended/{ident}@{stamp.strftime('%Y%m%dT%H%MZ')}",
+                    "ref": f"{ident}@{stamp.strftime('%Y-%m-%dT%H:%MZ')}", "at": due})
+    return out
+
+
 def line(job: str, run: int, entry: dict) -> str:
     """A ledger line: the job, the tick's run, and {keys, started, at, refs,
     baseline, fingerprints, nonce}. Never a title or a body."""
@@ -261,7 +377,7 @@ def lines(comments: list, author: str) -> list:
         if at is None:
             continue
         prints = data.get("fingerprints") if isinstance(data.get("fingerprints"), dict) else {}
-        out.append({"job": match.group(1), "run": int(match.group(2)), "keys": keys, "started": data.get("started") is True, "at": at,
+        out.append({"job": match.group(1), "run": int(match.group(2)), "keys": keys, "started": data.get("started") is True, "at": at, "nonce": str(data.get("nonce") or ""),
                     "baseline": data.get("baseline") if isinstance(data.get("baseline"), str) else None,
                     "fingerprints": {k: v for k, v in prints.items() if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{16}", v)}})
     return out
@@ -297,5 +413,7 @@ def unpack(text: str) -> list:
         return []
     if not isinstance(data, list):
         return []
+    # A call's reference ends in its start's HH:MM: until 2026-12-11 the colon
+    # was refused, so a run started on a call never saw its event.
     return [{"kind": e["kind"], "ref": e["ref"]} for e in data[:MAX_PER_RUN]
-            if isinstance(e, dict) and e.get("kind") in KINDS and isinstance(e.get("ref"), str) and re.fullmatch(r"[A-Za-z0-9._#@+ -]{1,80}", e["ref"])]
+            if isinstance(e, dict) and e.get("kind") in KINDS and isinstance(e.get("ref"), str) and re.fullmatch(r"[A-Za-z0-9._#@+: -]{1,80}", e["ref"])]

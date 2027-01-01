@@ -1,0 +1,79 @@
+{
+ "schema": 1,
+ "items": [
+  {
+   "id": "mcp",
+   "name": "Model Context Protocol",
+   "kind": "standard",
+   "cadence": "daily",
+   "lane": "system",
+   "repo": "control",
+   "status": "watch",
+   "ours": {
+    "version": "the spec the engine's mcp SDK speaks (scripts/mcp-requirements.txt)",
+    "where": [
+     "control:scripts/ghosts_mcp.py",
+     "control:scripts/mcp-requirements.txt"
+    ]
+   },
+   "sources": [
+    "https://modelcontextprotocol.io/specification/versioning",
+    "https://modelcontextprotocol.io/development/roadmap"
+   ],
+   "feeds": [
+    "https://blog.modelcontextprotocol.io/index.xml",
+    "https://github.com/modelcontextprotocol/python-sdk/releases.atom"
+   ],
+   "changes": [],
+   "pins": []
+  },
+  {
+   "id": "github-actions",
+   "name": "GitHub Actions",
+   "kind": "platform",
+   "cadence": "weekly",
+   "day": "tue",
+   "lane": "system",
+   "repo": "control",
+   "status": "watch",
+   "ours": {
+    "version": "the actions pinned in the workflows",
+    "where": [
+     "control:.github/workflows/ci.yml"
+    ]
+   },
+   "sources": [
+    "https://github.blog/changelog/label/actions/"
+   ],
+   "feeds": [
+    "https://github.blog/changelog/label/actions/feed/"
+   ],
+   "changes": [],
+   "pins": []
+  },
+  {
+   "id": "python",
+   "name": "Python",
+   "kind": "toolchain",
+   "cadence": "weekly",
+   "day": "wed",
+   "lane": "system",
+   "repo": "control",
+   "status": "watch",
+   "ours": {
+    "version": "3.13 on the runners",
+    "where": [
+     "control:.github/workflows/ci.yml"
+    ]
+   },
+   "sources": [
+    "https://devguide.python.org/versions/"
+   ],
+   "feeds": [
+    "https://blog.python.org/feeds/posts/default"
+   ],
+   "changes": [],
+   "pins": []
+  }
+ ]
+}

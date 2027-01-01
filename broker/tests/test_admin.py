@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import admin  # noqa: E402
 import broker  # noqa: E402
+import mcp_fake  # noqa: E402
 import test_broker  # noqa: E402
 from test_broker import Case, sign, tick_claims  # noqa: E402
 from test_observe import observe_claims  # noqa: E402
@@ -55,6 +56,8 @@ class FakeAdmin:
 
     def __call__(self, method, url, headers, body, timeout):
         self.calls.append((method, url, dict(headers), body))
+        if mcp_fake.issuer_answer(url):
+            return mcp_fake.issuer_answer(url)
         if url == TOKEN_URL:
             self.issued += 1
             if self.token_status != 200:
@@ -63,9 +66,10 @@ class FakeAdmin:
         assert url == MCP_URL and headers["Authorization"].startswith("Bearer opaque-token-")
         sent = json.loads(body)
         if sent["method"] == "initialize":
-            return self.reply(sent["id"], {"protocolVersion": admin.PROTOCOL_VERSION, "capabilities": {"tools": {}}}, {"Mcp-Session-Id": "sess-1"})
-        if sent["method"] == "notifications/initialized":
-            return 202, {}, b""
+            return self.reply(sent["id"], {"protocolVersion": sent["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                                           "serverInfo": {"name": "stand-in", "version": "1"}}, {"Mcp-Session-Id": "sess-1"})
+        if sent["method"] in ("server/discover", "notifications/initialized"):
+            return mcp_fake.login_answer(sent, "sess-1")
         assert headers.get("Mcp-Session-Id") == "sess-1"
         tool = sent["params"]["name"]
         if tool == "save_dm_rule":
@@ -108,9 +112,15 @@ class Admin(Case):
         self.assertEqual(answer["results"]["comment_trends"]["data"]["total"], 41)
         self.assertEqual(answer["results"]["dm_rules"]["status"], "ok")
         calls = [json.loads(body) for method, url, headers, body in self.fake.calls if url == MCP_URL]
-        self.assertEqual([c["method"] for c in calls], ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        # The SDK's client asks for MCP 2026-07-28 first; this server is of the
+        # older revisions, so it falls back to the initialize handshake.
+        self.assertEqual([c["method"] for c in calls], ["server/discover", "initialize", "notifications/initialized", "tools/call", "tools/call"])
         # A job that names no reads gets those marked `any_job`, and the money read is never called.
-        self.assertEqual(sorted((c["params"]["name"], c["params"]["arguments"]) for c in calls[2:]), [("get_comment_trends", {"days": 14}), ("list_dm_rules", {})])
+        self.assertEqual(sorted((c["params"]["name"], c["params"]["arguments"]) for c in calls[3:]), [("get_comment_trends", {"days": 14}), ("list_dm_rules", {})])
+        # Only POSTs reach the server: no stream of its own messages, no session end.
+        self.assertEqual({method for method, url, headers, body in self.fake.calls if url == MCP_URL}, {"POST"})
+        # The issuer's metadata is read before the secret goes to its token endpoint.
+        self.assertEqual([url for method, url, headers, body in self.fake.calls][:2], ["https://admin.example/.well-known/oauth-authorization-server", TOKEN_URL])
         self.assertEqual(list(answer["results"]), ["comment_trends", "dm_rules"])
         (token_call,) = [c for c in self.fake.calls if c[1] == TOKEN_URL]
         self.assertEqual(token_call[2]["Authorization"], "Basic " + base64.b64encode(f"client-id-123:{SECRET}".encode()).decode())

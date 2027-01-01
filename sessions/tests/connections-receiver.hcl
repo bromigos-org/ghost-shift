@@ -1,9 +1,12 @@
-# The connections receiver's test policy uses an isolated example mount.
-# tests/test_connect.py proves these permissions against real Vault:
-# write, never read or list; metadata deletion only for retiring the App.
+# The connections receiver's Vault policy (sessions/connect.py), as the
+# lab-infra repository's ansible role `vault` renders it for the business
+# `bromigos` (task "Write the connections-receiver Vault policy"). Keep the
+# two equal: tests/test_connect.py proves what this allows against a real
+# Vault. Write, never read: no read, no list, and no metadata but the egress
+# App's retire.
 
 # Google Workspace: the sign-in the broker reads (create, update; delete is Disconnect).
-path "example-secrets/data/fleet/arc/google/bromigos" {
+path "secret/data/fleet/google/bromigos" {
   capabilities = ["create", "update", "delete"]
 }
 
@@ -11,28 +14,28 @@ path "example-secrets/data/fleet/arc/google/bromigos" {
 # below the default, never deeper and never another business's (`+` is one
 # path segment; a prefix glob would reach google/bromigos-x). `patch`: who
 # may use the account, one field, without reading the entry.
-path "example-secrets/data/fleet/arc/google/bromigos/+" {
+path "secret/data/fleet/google/bromigos/+" {
   capabilities = ["create", "update", "delete", "patch"]
 }
 
 # The business's own connection entries: its OAuth clients, its settings, its tokens.
-path "example-secrets/data/fleet/arc/connect/bromigos/*" {
+path "secret/data/fleet/connect/bromigos/*" {
   capabilities = ["create", "update", "delete"]
 }
 
 # Its Claude accounts: one field at a time (JSON merge patch), never the whole entry.
-path "example-secrets/data/fleet/arc/accounts/bromigos" {
+path "secret/data/fleet/accounts/bromigos" {
   capabilities = ["patch"]
 }
 
 # Its admin system and product connections, and its Linear.
-path "example-secrets/data/fleet/arc/admin/bromigos" {
+path "secret/data/fleet/admin/bromigos" {
   capabilities = ["create", "update", "delete"]
 }
-path "example-secrets/data/fleet/arc/admin/bromigos-*" {
+path "secret/data/fleet/admin/bromigos-*" {
   capabilities = ["create", "update", "delete"]
 }
-path "example-secrets/data/fleet/arc/linear/bromigos" {
+path "secret/data/fleet/linear/bromigos" {
   capabilities = ["create", "update", "delete"]
 }
 
@@ -41,7 +44,7 @@ path "example-secrets/data/fleet/arc/linear/bromigos" {
 # update (so an entry that is there is never changed: Vault refuses the
 # write), no patch, no list. Exactly two segments below `generated/` (`+` is
 # one segment; `*` would reach any depth): the company and the secret's name.
-path "example-secrets/data/fleet/arc/generated/+/+" {
+path "secret/data/fleet/generated/+/+" {
   capabilities = ["create"]
 }
 
@@ -49,7 +52,7 @@ path "example-secrets/data/fleet/arc/generated/+/+" {
 # egress App"): destroy its three entries, every version and the metadata,
 # so a create-only write makes them again. The only metadata path and the
 # only delete under generated/: never read, list or update.
-path "example-secrets/metadata/fleet/arc/generated/+/github-app-*" {
+path "secret/metadata/fleet/generated/+/github-app-*" {
   capabilities = ["delete"]
 }
 

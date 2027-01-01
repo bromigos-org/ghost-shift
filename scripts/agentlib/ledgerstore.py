@@ -1,5 +1,5 @@
 """The engine's ledgers in the session store (docs/sessions.md, "The ledgers
-in the store"; the related change): the `Runs` ledger (slice 1), then `Reviews` and
+in the store"): the `Runs` ledger (slice 1), then `Reviews` and
 `Accounts` (slice 2).
 
 Today every ledger is a month's issue in the control repository, one comment
@@ -25,7 +25,7 @@ branch, alive when the line was written). The store decides none of that.
 
 A line the store refuses by its own check (its screen takes out a
 credential-shaped string, or the line is over its limit) is refused on every
-run, so it must not hold the copy back (the related change). The session store's run
+run, so it must not hold the copy back. The session store's run
 notes each such line in the store's own `ledger_refused` ledger first
 (`refused_line`: the ledger, the comment's id, issue, month and time, and
 the store's word for why; never its text), and only then counts the copy
@@ -44,10 +44,11 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
+from . import scrub
 from .github import ACTIONS_BOT
 
-__all__ = ["REGISTRY", "BY_TITLE", "READ_WHOLE", "name_of", "months_of", "LEDGERS", "MAX_LINES_PER_POST", "MAX_POST_BYTES", "mirror_lines", "month_of_title", "compare", "batches", "check_record", "as_comments",
-           "issue_number", "digest", "months_back", "MAX_REFUSED", "REFUSED_LEDGER", "REFUSED_MONTHS", "refused_entry", "too_long", "refused_line",
+__all__ = ["REGISTRY", "EDIT_SENSITIVE", "MACHINE", "BY_TITLE", "READ_WHOLE", "NOT_FETCHED", "QUIET_DAYS", "QUIET_KEEP", "LONG_QUIET", "DAYS_KEPT", "WINDOW_EDGE", "name_of", "months_of", "LEDGERS", "MAX_LINES_PER_POST", "MAX_POST_BYTES", "mirror_lines", "month_of_title", "compare", "batches", "check_record", "as_comments",
+           "issue_number", "digest", "months_back", "MAX_REFUSED", "REFUSED_LEDGER", "CUT_LEDGER", "cut_line", "cuts", "CHECKED_LEDGER", "checked_line", "checked", "REFUSED_MONTHS", "refused_entry", "too_long", "refused_line",
            "refused_entries", "is_stamp"]
 
 # The ledgers the store keeps, by its name for each and the mirror's title.
@@ -63,9 +64,28 @@ REGISTRY = {
     "choices": ("Choices", 2), "triage": ("Triage", 2), "lanes": ("Lanes", 2), "split": ("Split", 2),
     "keeper": ("Keeper", 2), "unstick": ("Unstick", 6), "grants": ("Grants", 2),
     "ghost_tickets": ("Ghost tickets", 6), "messages": ("Messages", 2), "admin_proposals": ("Admin proposals", 2),
-    "acts": ("Acts", 2), "experiments": ("Experiments", 3),
+    "acts": ("Acts", 2), "experiments": ("Experiments", 3), "github_spend": ("GitHub spend", 2),
+    # Since the engine works with GitHub away. A declined finding is declined for good, so its ledger is read far back.
+    "quick_trial": ("Quick trial", 12), "stalls": ("Stalls", 2), "security_accepted": ("Security accepted", 120),
+    "planted_defects": ("Planted defects", 4), "findings": ("Findings", 2), "model_trials": ("Model trials", 2),
+    # What ghosts asked to have tried. Not here: Canaries, which a person's own command writes and no run (docs/sessions.md).
+    "trials": ("Trials", 2),
 }
 LEDGERS = {name: title for name, (title, _months) in REGISTRY.items()}
+# The ledgers some reader decides on whether a person edited a line (an edited
+# line counts for nothing: a grant ends, a verdict stops counting), which only
+# GitHub says: they stay GitHub's record. Every other ledger is a
+# machine ledger, which may become the store's alone (agentlib/ledgersource.py).
+# tests/test_ledger_classes.py holds this equal to the readers' own code.
+EDIT_SENSITIVE = frozenset(("reviews", "lead", "plane", "linear", "tracker", "choices", "triage", "lanes", "split", "keeper", "unstick",
+                            "grants", "ghost_tickets", "messages", "experiments", "stalls", "security_accepted", "findings"))
+MACHINE = frozenset(name for name in REGISTRY if name not in EDIT_SENSITIVE)
+# The ledgers that may leave GitHub: every one, since each writer writes by agentlib/ledgerwrite.py. There a line of an
+# edit-sensitive one ends by a revocation (`revokes`), never by an edit. The store holds the same set (sessions.py MOVABLE_LEDGERS).
+MOVABLE = frozenset(REGISTRY)
+# An edit up to EDIT_SLACK_SECONDS after its comment is none to a ledger's readers, but for these, which take any.
+EDIT_EXACT = frozenset(("choices", "grants"))
+EDIT_SLACK_SECONDS = 2
 BY_TITLE = {title: name for name, title in LEDGERS.items()}
 # The Accounts ledger is read for its last days only (planner ACCOUNTS_DAYS): its
 # copy and its comparison cover that window, or since the last complete copy.
@@ -73,7 +93,29 @@ WINDOWED = ("accounts",)
 # The ledgers the session store's run reads whole anyway, for its events: copied
 # and compared whole. Every other is copied since its last complete copy.
 READ_WHOLE = ("runs", "reviews", "lead", "plane", "linear", "ghost_tickets")
+# The ledgers a fetch leaves out unless it names them (scripts/ledgers_fetch.py
+# --only): no Plan and no run reads them, and the GitHub spend ledger gets a
+# line every run (about 1,200 a day), so the tick's and the runs' fetches would
+# only carry it (agentlib/ghspend.py; the shift doctor reads its last hour).
+# Each with how many days back a fetch that does bring it goes.
+NOT_FETCHED = {"github_spend": 1}
 WINDOW_DAYS = 8
+# Most of the two largest ledgers is the lines of tickets closed long ago (on December 25, 2026, 27.8 of Reviews' 34.8 MiB and 12 of
+# Runs' 17). A fetch leaves out every line of a ticket that has had none in that ledger for this many days, and the part names those tickets
+# (`left`). It is never age alone: a line stays while its ticket is worked on, and Plan has the store's lines of an open ticket or pull
+# request that is named there, back to the month before, before it decides anything (planner.py `open_left`). Runs 31: which routes the lab's model may
+# write is learned from 30 days of starts and merges (agentlib/labroute.py), and the quick lane's trial from 30 as well.
+QUIET_DAYS = {"runs": 31, "reviews": 14}
+# Never left out: what the ghosts asked to be filed, which the planner looks at for 30 days (planner.LEDGER_WINDOW_DAYS).
+QUIET_KEEP = {"reviews": ["agent-ghost-tickets"]}
+# A scheduled job's fetch (the doctor and the retros count a month's closed tickets): `ledgers_fetch.py fetch FILE --quiet LONG_QUIET`.
+LONG_QUIET = 31
+# The Tracker ledger's lines name no ticket: its last 31 days, not this month and the one before, which are 29 to 62. Its readers need
+# to know what was filed before, so not less: on the first of every month they had the month before and nothing else.
+DAYS_KEPT = {"tracker": 31}
+# How much before that it asks for, which no reader is given (ledgerread.py `read`): a comment and the line its writer kept
+# instead may be 40 minutes apart (ledgersource.UNANSWERED_SECONDS), and what ended the one ends the other.
+WINDOW_EDGE = timedelta(hours=1)
 WINDOW_SKEW = timedelta(minutes=10)
 # What one post carries: the store's own limits are 500 lines and 4 MiB.
 MAX_LINES_PER_POST = 400
@@ -85,6 +127,38 @@ MAX_LINE_BYTES = 65536
 # read for (the most any ledger is read for), and the most lines one run notes
 # there for one ledger (any more count as failed: the copy is not complete).
 REFUSED_LEDGER = "ledger_refused"
+# And what stands for each on the lab's forge, which has no GitHub to read it from: its text with every credential-shaped
+# value cut out (`cut_line`), written by the same run at GitHub. Only a run on the forge reads it.
+CUT_LEDGER = "ledger_refused_cut"
+_GONE = "<!-- agent-ledger-gone -->"
+# Which approvals of the Reviews ledger GitHub says nobody ever edited (its own record, `edited_comments`), asked at the last whole
+# copy before the engine moves to the lab's forge, where nobody can ask it: written by the session store's run at GitHub alone,
+# read by the forge's merge check (reviewguard.py). In the store only: as comments, who can edit the approval could edit the answer.
+CHECKED_LEDGER, CHECKED_WRITER = "reviews_checked", "sessions-tick.yml"
+_CHECKED = re.compile(r"\A<!-- agent-review-checked comment=([1-9][0-9]{0,14}) text=([0-9a-f]{64}) edited=(no|yes) run=([1-9][0-9]{0,14}) -->\Z")
+# The store's own widest shape (sessions.py `_SECRETS`), which takes more of a value than agentlib/scrub.py does.
+_SETTING = re.compile(r"(?i)((?:[A-Za-z0-9]{1,40}[_-]){0,6}(?:token|oauth|secret|api[_-]?key|password|passwd)(?:[_-](?:key|token|value))?[\"']?\s*[=:]\s*[\"']?)"
+                      r"[^\s\"']{8,}")
+
+
+def _without_values(text: str) -> str:
+    """The text, each credential-shaped value cut out. (A mark under eight letters and a blank: the store takes a longer
+    one, or one with a line of JSON's `\\n` after it, for a value.)"""
+    return _SETTING.sub(r"\1[CUT] ", scrub.scrub(text))
+
+
+def _json_without_values(row: str) -> str:
+    """The same for a row that is JSON, inside each of its texts: cut as plain text it would lose the backslash of a quote."""
+    def each(value):
+        if isinstance(value, dict):
+            return {key: each(inner) for key, inner in value.items()}
+        return [each(inner) for inner in value] if isinstance(value, list) else _without_values(value) if isinstance(value, str) else value
+    try:
+        return json.dumps(each(json.loads(row)), separators=(",", ":"), ensure_ascii=True) if row[:1] in ("{", "[") else row
+    except (ValueError, RecursionError):
+        return row
+
+
 REFUSED_MONTHS = 6
 MAX_REFUSED = 100
 _WHY = re.compile(r"[a-z_]{1,30}")
@@ -103,10 +177,28 @@ def issue_number(comment: dict) -> int | None:
     return int(found.group(1)) if found else None
 
 
+def edited(comment: dict, ledger: str) -> bool:
+    """Whether this ledger's readers take a comment for edited (each one's own `_edited`)."""
+    created, updated = comment.get("created_at"), comment.get("updated_at")
+    if not updated or updated == created:
+        return False
+    # (A review of a narrowed scope is one of those too: markers.ledger_entries.)
+    if ledger in EDIT_EXACT or (ledger == "reviews" and " scope=" in str(comment.get("body") or "").split("\n", 1)[0]):
+        return True
+    try:
+        return (datetime.strptime(updated, "%Y-%m-%dT%H:%M:%SZ") - datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")).total_seconds() > EDIT_SLACK_SECONDS
+    except (TypeError, ValueError):
+        return True
+
+
 def month_of_title(title: str) -> str | None:
     """`Runs 2026-12` -> `2026-12`."""
     found = _TITLE_MONTH.search(str(title or ""))
     return found.group(1) if found else None
+
+
+# A direct line's id as the store gives it (sessions/sessions.py DIRECT_ID_BASE): its seq above every comment's id.
+DIRECT_ID_BASE = 10 ** 15
 
 
 def mirror_lines(comments: list, titles: dict | None = None) -> list:
@@ -114,14 +206,15 @@ def mirror_lines(comments: list, titles: dict | None = None) -> list:
     {key, comment_id, mirror_issue, month, body, author, at}, oldest first.
     Every comment github-actions[bot] wrote, as every reader takes them
     (a hidden marker first, or an Accounts line's plain `account ...`), but
-    its note on a duplicate issue; a person's comment is never a line. `month`: the month of the issue the comment is on (`titles`:
+    its note on a duplicate issue; a person's comment is never a line, and a
+    line the store alone has (read store-first) is no comment. `month`: the month of the issue the comment is on (`titles`:
     {issue number: title}), else of when it was written."""
     out = []
     for comment in comments:
         if (comment.get("user") or {}).get("login") != ACTIONS_BOT:
             continue
         body, at, cid = str(comment.get("body") or ""), str(comment.get("created_at") or ""), comment.get("id")
-        if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0 or _DUPLICATE_NOTE.match(body) or not body.strip() or not _STAMP.fullmatch(at):
+        if not isinstance(cid, int) or isinstance(cid, bool) or not 0 < cid < DIRECT_ID_BASE or _DUPLICATE_NOTE.match(body) or not body.strip() or not _STAMP.fullmatch(at):
             continue
         number = issue_number(comment)
         month = month_of_title((titles or {}).get(number, "")) if number else None
@@ -171,7 +264,7 @@ def batches(lines: list, most_lines: int = MAX_LINES_PER_POST, most_bytes: int =
 
 
 def check_record(months: list, mirror: int, held: int, missing: int, sent: int, extra: int, differs: int, watermark: int = 0,
-                 refused: int = 0) -> dict:
+                 refused: int = 0, edits: list | None = None) -> dict:
     """The comparison the store keeps (`ledger_check`): how many lines the
     mirror has, how many the store held before this run, how many it lacked,
     how many of those it kept now, how many it did not, and how many are in
@@ -181,9 +274,10 @@ def check_record(months: list, mirror: int, held: int, missing: int, sent: int, 
 
     `refused`: how many of the missing lines the store refuses by its own
     check and the run noted in REFUSED_LEDGER: those are not failed (they
-    will never be kept, and every reader reads them from GitHub)."""
+    will never be kept, and every reader reads them from GitHub).
+    `edits`: the months whose every comment was read with its edit time, each edited one taken back in the store."""
     return {"months": sorted(months), "mirror": mirror, "held": held, "missing": missing, "sent": sent, "failed": max(0, missing - sent - refused),
-            "extra": extra, "differs": differs, "watermark": watermark}
+            "extra": extra, "differs": differs, "watermark": watermark, **({"edits": sorted(edits)} if edits is not None else {})}
 
 
 def refused_entry(line: dict, why: str) -> dict:
@@ -210,6 +304,44 @@ def refused_line(entry: dict, ledger: str) -> dict:
             f"A line of this ledger the session store refuses ({entry['why']}): every reader reads comment {entry['id']} from GitHub.")
     return {"key": f"gh-{entry['id']}", "comment_id": entry["id"], "mirror_issue": entry.get("issue"), "month": entry["month"], "body": body,
             "author": ACTIONS_BOT, "at": entry["at"]}
+
+
+def cut_line(entry: dict, comment: dict | None, ledger: str) -> dict:
+    """What stands in CUT_LEDGER for the refused line `entry` notes: the comment's text without its credential-shaped
+    values, or a mark for one deleted or edited since (that line has ended). The store screens it like any line."""
+    gone = comment is None or edited(comment, ledger)
+    body = _GONE if gone else _without_values("\n".join(_json_without_values(row) for row in str(comment.get("body") or "").split("\n")))
+    return {"key": f"gh-{entry['id']}", "comment_id": entry["id"], "mirror_issue": entry.get("issue"), "month": entry["month"], "body": body,
+            "author": ACTIONS_BOT if gone else str((comment.get("user") or {}).get("login") or ""), "at": entry["at"]}
+
+
+def cuts(lines: list) -> dict:
+    """CUT_LEDGER's lines by the refused comment's id: {id: {body, author}}, or {id: {}} for one that has ended."""
+    return {line["comment_id"]: {} if line["body"] == _GONE else {"body": line["body"], "author": str(line.get("author") or "")}
+            for line in lines if isinstance(line, dict) and isinstance(line.get("comment_id"), int) and isinstance(line.get("body"), str)}
+
+
+def checked_line(line: dict, edited: bool, run: int) -> dict:
+    """GitHub's answer for one approval, in CHECKED_LEDGER, keyed by the approval's comment. `line`: the approval's as `mirror_lines`
+    has it; the answer is for that very text."""
+    body = f"<!-- agent-review-checked comment={line['comment_id']} text={digest(line['body'])} edited={'yes' if edited else 'no'} run={int(run)} -->"
+    if not _CHECKED.match(body):
+        raise ValueError("not a checked approval's line")
+    return {**line, "body": body, "author": ACTIONS_BOT}
+
+
+def checked(lines: list) -> dict:
+    """{a comment's id, as text: the SHA-256 of the text that was never edited}, from CHECKED_LEDGER's lines. The store says who
+    wrote each, from the identity token the account broker proved: only the session store's run at GitHub, and the run it names."""
+    out = {}
+    for line in lines:
+        found = _CHECKED.match(str(line.get("body") or "")) if isinstance(line, dict) else None
+        writer = line.get("writer") if found else None
+        if (found and found.group(3) == "no" and line.get("key") == f"gh-{found.group(1)}" and isinstance(writer, dict)
+                and (writer.get("workflow"), writer.get("place", "github"), writer.get("run")) == (CHECKED_WRITER, "github", int(found.group(4)))
+                and not writer.get("repository")):
+            out[found.group(1)] = found.group(2)
+    return out
 
 
 def refused_entries(lines: list) -> dict:
@@ -243,6 +375,8 @@ def as_comments(lines: list) -> list:
         if not _STAMP.fullmatch(at):
             continue
         comment = {"id": line["comment_id"], "body": line["body"], "user": {"login": str(line.get("author") or "")}, "created_at": at}
+        if str(line.get("key") or "").startswith("st-"):
+            comment["key"] = line["key"]        # a line of the store's own: no comment id gives its key
         if isinstance(line.get("mirror_issue"), int):
             comment["issue_url"] = f"/issues/{line['mirror_issue']}"
         out.append(comment)
@@ -256,7 +390,7 @@ def name_of(title: str) -> str:
 
 def months_of(name: str) -> int:
     """How many months back a ledger's readers read it (2 for one not listed)."""
-    if name == REFUSED_LEDGER:
+    if name in (REFUSED_LEDGER, CUT_LEDGER, CHECKED_LEDGER):
         return REFUSED_MONTHS
     return REGISTRY.get(name, ("", 2))[1]
 

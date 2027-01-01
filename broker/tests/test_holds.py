@@ -154,6 +154,26 @@ class Holds(unittest.TestCase):
         for token in (POOL_ONE, POOL_TWO, OWN_A, OWN_B):
             self.assertNotIn(token, text)
 
+    def test_healthz_names_the_held_accounts_for_a_hand_over(self):
+        """ticket 1224: a work run's last job has no identity token, only the
+        broker's /healthz: it names each business's held accounts by its
+        control repository, numbers and ends only, so a hand-over skips them."""
+        status, body = self.a.handle("GET", "/healthz", {}, "192.0.2.33")
+        self.assertEqual(status, 200)
+        self.assertNotIn("held", body, "no hold: the answer is as before")
+        self.report_a(report(account=2))
+        end = NOW + 3 * 3600 + holds.HOLD_MARGIN_SECONDS
+        self.assertEqual(self.a.handle("GET", "/healthz", {}, "192.0.2.33")[1]["held"], {REPO: [{"account": 2, "until": stamp(end)}]})
+        # The peer's hold, once read, on the other broker, under its own repository.
+        self.puller_b.pull_once()
+        self.assertEqual(self.b.handle("GET", "/healthz", {}, "192.0.2.33")[1]["held"], {OTHER_REPO: [{"account": 2, "until": stamp(end)}]})
+        text = json.dumps(self.a.handle("GET", "/healthz", {}, "")[1]) + json.dumps(self.b.handle("GET", "/healthz", {}, "")[1])
+        for token in (POOL_ONE, POOL_TWO, OWN_A, OWN_B):
+            self.assertNotIn(token, text)
+        # Ended: gone again.
+        self.now = end + 1
+        self.assertNotIn("held", self.a.handle("GET", "/healthz", {}, "192.0.2.33")[1])
+
     def test_a_ticket_made_before_the_hold_is_not_redeemed_after_it(self):
         status, body = self.ticket(self.a, 2)
         self.assertEqual(status, 200)
@@ -271,8 +291,8 @@ class Holds(unittest.TestCase):
 
     def test_peers_are_cluster_addresses(self):
         self.assertEqual(holds.parse_peers(""), ())
-        self.assertEqual(holds.parse_peers(PEER_A + "/, http://agent-broker.agent-broker-exampleco.svc.cluster.local:8089"),
-                         (PEER_A, "http://agent-broker.agent-broker-exampleco.svc.cluster.local:8089"))
+        self.assertEqual(holds.parse_peers(PEER_A + "/, http://agent-broker.agent-broker-northwind.svc.cluster.local:8089"),
+                         (PEER_A, "http://agent-broker.agent-broker-northwind.svc.cluster.local:8089"))
         for bad in ("https://example.com", "http://user@host:8089", "http://host:8089/path", "http://host", f"{PEER_A},{PEER_A}"):
             with self.assertRaises(holds.HoldsError, msg=bad):
                 holds.parse_peers(bad)

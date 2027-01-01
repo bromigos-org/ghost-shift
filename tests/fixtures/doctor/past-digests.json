@@ -1,0 +1,30 @@
+[
+ {
+  "number": 9001,
+  "title": "Shift doctor: fixture 9001",
+  "html_url": "https://github.com/acme/agents/issues/9001",
+  "created_at": "2026-12-21T10:00:00Z",
+  "body": "## Shift doctor digest (hand-made fixture)\n\nA test fixture in the shape of a shift doctor digest, made with the doctor's own renderer from invented findings: not a past run, never historical evidence.\n\n## Shift doctor: 6 finding(s), mode `act`\n\n**Could not read:**\n- agents: the newest 1000 runs of the last 24 h were read, which is as far as they are listed\n\n- **app: CI hit a known flake; rerun once** (flakes, slow; action: rerun its failed jobs once)\n  - [app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: CI hit a known flake; rerun once.\n  - Done: rerun.\n- **app: a lab runner was stopped for ghost work; re-run once** (preempted, slow; action: rerun its failed jobs once)\n  - [app: CI on `main`](https://github.com/acme/app/actions/runs/100), attempt 1: a lab runner was stopped for ghost work; re-run once.\n  - Done: rerun.\n- **app: CI hit a known flake; rerun once** (flakes, slow; action: rerun its failed jobs once)\n  - [app: CI on `main`](https://github.com/acme/app/actions/runs/101), attempt 1: CI hit a known flake; rerun once.\n  - Done: rerun.\n- **app: web runs an image three builds old** (pins, slow; action: a ticket for a person)\n  - app: web runs an image three builds old\n  - Done: ticket.\n- **app#20: no checks ran on its last push** (no_checks, slow; action: rerun its failed jobs once)\n  - [app#20](https://github.com/acme/app/pull/20): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.\n  - Done: rerun.\n- **app#21: no checks ran on its last push** (no_checks, slow; action: rerun its failed jobs once)\n  - [app#21](https://github.com/acme/app/pull/21): no workflow run, check or status on `abababababab` 45 minutes after it was pushed, in a repository whose pull requests get checks: GitHub did not start them.\n  - Done: rerun.\n\n### Corrections that target the same check (report only)\n\n2 check(s) have more than one correction. Possible interference, not proof of a conflict: each correction still goes ahead as listed above.\n- app run 100: `flakes:app:100`, `preempted:app:100`\n- the checks of app commit abababababab: `no_checks:app:20`, `no_checks:app:21`\n\n---\nTickets filed:\n- none\n"
+ },
+ {
+  "number": 9002,
+  "title": "Shift doctor: fixture 9002",
+  "html_url": "https://github.com/acme/agents/issues/9002",
+  "created_at": "2026-12-22T10:00:00Z",
+  "body": "## Shift doctor digest (hand-made fixture)\n\nA test fixture in the shape of a shift doctor digest, made with the doctor's own renderer from invented findings: not a past run, never historical evidence.\n\n## Shift doctor: 3 finding(s), mode `observe`\n\n**Could not read:**\n- agents: the newest 1000 runs of the last 24 h were read, which is as far as they are listed\n\n- **site: a run is stranded in the queue; cancel it** (stranded_runs, slow; action: cancel the stranded run (at its branch's head, re-run it once))\n  - [site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: a run is stranded in the queue; cancel it.\n  - would: cancel\n- **site: CI hit a known flake; rerun once** (flakes, slow; action: rerun its failed jobs once)\n  - [site: CI on `main`](https://github.com/acme/site/actions/runs/200), attempt 1: CI hit a known flake; rerun once.\n  - would: rerun\n- **site: CI hit a known flake; rerun once** (flakes, slow; action: rerun its failed jobs once)\n  - [site: CI on `main`](https://github.com/acme/site/actions/runs/201), attempt 1: CI hit a known flake; rerun once.\n  - would: rerun\n\n### Corrections that target the same check (report only)\n\n1 check(s) have more than one correction. Possible interference, not proof of a conflict: each correction still goes ahead as listed above.\n- site run 200: `stranded_runs:site:200`, `flakes:site:200`\n\n---\nTickets filed:\n- none\n"
+ },
+ {
+  "number": 9003,
+  "title": "Shift doctor: fixture 9003",
+  "html_url": "https://github.com/acme/agents/issues/9003",
+  "created_at": "2026-12-23T10:00:00Z",
+  "body": "## Shift doctor digest (hand-made fixture)\n\nA test fixture in the shape of a shift doctor digest, made with the doctor's own renderer from invented findings: not a past run, never historical evidence.\n\n## Shift doctor: 1 finding(s), mode `act`\n\n**Could not read:**\n- agents: the newest 1000 runs of the last 24 h were read, which is as far as they are listed\n\n- **app: web runs an image three builds old** (pins, slow; action: a ticket for a person)\n  - app: web runs an image three builds old\n  - Done: ticket.\n\n---\nTickets filed:\n- none\n"
+ },
+ {
+  "number": 9004,
+  "title": "Shift doctor: fixture 9004",
+  "html_url": "https://github.com/acme/agents/issues/9004",
+  "created_at": "2026-12-24T10:00:00Z",
+  "body": "## Shift doctor digest (hand-made fixture)\n\nA test fixture in the shape of a shift doctor digest, made with the doctor's own renderer from invented findings: not a past run, never historical evidence.\n\n## Shift doctor: 2 finding(s), mode `act`\n\n**Could not read:**\n- agents: the newest 1000 runs of the last 24 h were read, which is as far as they are listed\n\n- **web: CI hit a known flake; rerun once** (flakes, slow; action: rerun its failed jobs once)\n  - [web: CI on `main`](https://github.com/acme/web/actions/runs/300), attempt 1: CI hit a known flake; rerun once.\n  - Done: rerun.\n- **`.github/workflows/heartbeat.yml` was switched off by GitHub** (silent_schedules, block; action: switch the workflow back on)\n  - GitHub switched [`.github/workflows/heartbeat.yml`](https://github.com/acme/agents/actions/workflows/heartbeat.yml) off for inactivity: its cron no longer runs.\n  - Done: rearm.\n\n---\nTickets filed:\n- none\n"
+ }
+]

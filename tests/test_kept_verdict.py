@@ -1,4 +1,4 @@
-"""A finished review's verdict and GitHub's rate limit (EXAMPLE-1230;
+"""A finished review's verdict and GitHub's rate limit (ticket 1230;
 agentlib/keptverdict.py, review.py `report`, the planner's `kept_verdict`,
 act.py `kept_verdict`; docs/how-it-works.md, "GitHub's rate limit").
 
@@ -32,6 +32,28 @@ from agentlib.github import ACTIONS_BOT, GitHub, GitHubError, RateLimited
 
 EPOCH_NOW = NOW.timestamp()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+# Kept verdicts are GitHub's (keptverdict.none_here): these tests are of a job at
+# GitHub wherever they run, the lab forge's CI included. Set by hand, not by a
+# patcher: a test's `mock.patch.stopall` would end that.
+_AT_GITHUB = {"AGENT_RUN_PLACE": "", "GITHUB_SERVER_URL": "https://github.com"}
+_BEFORE = {}
+
+
+def setUpModule():
+    environ = __import__("os").environ
+    _BEFORE.update({name: environ.get(name) for name in _AT_GITHUB})
+    environ.update(_AT_GITHUB)
+
+
+def tearDownModule():
+    environ = __import__("os").environ
+    for name, value in _BEFORE.items():
+        if value is None:
+            environ.pop(name, None)
+        else:
+            environ[name] = value
 
 
 class Headers(dict):
@@ -225,7 +247,9 @@ class NextTick(unittest.TestCase):
         return run, comment
 
     def plan(self):
-        return planner.build_plan(fx.cfg(), self.gh, NOW, 2, ())
+        # What it reads of a scope counts for a while after NOW: by the machine's own clock a test of it failed from some day on.
+        with mock.patch.object(effectivescope.runtime, "now", lambda: NOW):
+            return planner.build_plan(fx.cfg(), self.gh, NOW, 2, ())
 
     def act(self, p):
         actor = act_script.Actor(fx.cfg(), self.gh, self.gh, "main")

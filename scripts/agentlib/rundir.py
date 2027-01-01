@@ -19,7 +19,15 @@ model:
   the CLI's own rule on reads outside its working directory is;
 - `listed_note`: a digest's claim about local files ("Odd:", "could not
   reach", "not opened", the data folder) answered with the system's
-  listing, so a file the run made up reads as made up.
+  listing, so a file the run made up reads as made up;
+- `clear_leftovers`: the empty files shaped like a secret's that a Claude
+  run's own sandbox left behind it, taken away before the next run in the
+  same folder (a wrap-up's next part). The CLI is a Bun program, and Bun
+  reads `.env`, `.env.local` and `.env.{development,production,test}[.local]`
+  from its working directory; with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB the CLI
+  runs its tools under bubblewrap, which masks those paths and, where none
+  was, leaves an empty file behind as the mount point. On a wrap-up of
+  2026-12-07 part 1 ran and parts 2 and 3 were refused for nine of them.
 
 Standard library only.
 """
@@ -30,7 +38,7 @@ import json
 import os
 import re
 
-__all__ = ["SECRET_PATH_RE", "listing", "refusal", "deny_settings", "write_deny_settings", "listed_note", "RUNNER_FILES", "MAX_LISTED"]
+__all__ = ["SECRET_PATH_RE", "listing", "refusal", "clear_leftovers", "deny_settings", "write_deny_settings", "listed_note", "RUNNER_FILES", "MAX_LISTED"]
 
 # The same list as broker/secretpaths.py (tests/test_rundir.py holds them equal):
 # the model's job copies only scripts/, so it keeps its own copy here.
@@ -100,6 +108,30 @@ def refusal(folder: str) -> str:
     if odd:
         parts.append(f"{len(odd)} symbolic link(s) or special file(s) ({', '.join('`' + n[:80] + '`' for n in odd[:5])})")
     return ("the run's folder holds " + " and ".join(parts) + "; the model was not started") if parts else ""
+
+
+def clear_leftovers(folder: str, before: list[str] | None) -> list[str]:
+    """Remove what a model run left in `folder` that is an empty plain file
+    shaped like a secret's and was not in `before` (`listing` just before
+    the run started); the names removed. A file with anything in it, one
+    that was there before, a link, or anything else is left exactly where it
+    is, and `refusal` still stops the next run for it. With no listing
+    (`before` None) nothing is removed."""
+    if before is None:
+        return []
+    had = set(before)
+    removed = []
+    for rel, kind in list(_walk(folder)):
+        if kind != "file" or rel in had or not secret_shaped(rel):
+            continue
+        full = os.path.join(folder, *rel.split("/"))
+        try:
+            if os.lstat(full).st_size == 0 and not os.path.islink(full):
+                os.remove(full)
+                removed.append(rel)
+        except OSError:
+            continue
+    return removed
 
 
 def _rule(path: str) -> list[str]:

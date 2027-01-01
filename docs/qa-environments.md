@@ -16,7 +16,7 @@ branch with `profile: board|flutter` and `source_sha: <full reviewed commit SHA>
 installation must already grant contents read there; the publisher does not
 expand that installation. The workflow requires the existing agents environment,
 `AGENTS_ENABLED=true`, and the existing Docker-capable self-hosted lane selected
-by `CI_RUNNER_DOCKER` (default `infrastructure-amd64-ci-docker`).
+by `CI_RUNNER_DOCKER` (default `ghost-shift-docker`).
 
 The single job verifies that the SHA exists in that repository and reads only
 fixed manifests through the scoped App identity. Its bounded private bundle stays
@@ -77,3 +77,7 @@ branch and obtain successful anonymous-pull receipts. Only then land execution
 integration together with the two exact `qa_image` digests. Never activate the
 execution integration using an unpublished or placeholder image. This ordering
 keeps existing QA behavior until both profiles can actually be acquired.
+
+## No running product
+
+An acceptance environment runs the contract's `check:` commands offline; it serves no address. The user session, which tries a user-facing change in the running product with a browser before merge ([how-it-works.md](how-it-works.md#the-user-session)), therefore needs a project's own `try_url` (a deployment of each change) and reports "not run" without one.

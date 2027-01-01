@@ -1,4 +1,4 @@
-"""What a run spent, to the lab's trace store (EXAMPLE-638, EXAMPLE-640;
+"""What a run spent, to the lab's trace store (ticket 638, ticket 640;
 agentlib/traces.py): one root span per attempt with the run's tags on every
 span, the model's token totals as a generation under it, OTLP over HTTP
 (JSON) to the collector, never a prompt, and a failed export never stops a
@@ -104,7 +104,7 @@ class ClaudesCounts(unittest.TestCase):
 
 class ClaudeCodesOwnCalls(unittest.TestCase):
     """A run on Claude Code: its calls send their own spans under the run's
-    root span, with the run's tags as resource attributes (infrastructure
+    root span, with the run's tags as resource attributes (lab-infra
     helm/traces `transform/run` sets them on every span), and the run's
     totals stay on a plain span."""
 

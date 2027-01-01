@@ -23,6 +23,9 @@ name: Session store
 #                      one too: it covers what the cursor has not.
 #   schedule           the backstop, every half hour off the hour: a ring
 #                      that was lost, or ticks that were left for later.
+#                      GitHub drops most of these, so the lab starts one
+#                      when the newest is over 30 minutes old
+#                      (broker/tickkeeper.py `SCHEDULES`).
 # Not `workflow_run`: like every workflow here that holds credentials, it is
 # started by the schedule or a dispatch only (tests/test_workflows.py), and
 # the broker takes an identity token from no other event.
@@ -53,6 +56,14 @@ on:
         required: false
         default: ""
         type: string
+      whole:
+        # Before the engine moves to the lab's forge: the last copy has to
+        # have seen every comment (docs/sessions.md, "One whole copy, when
+        # asked"). About 700 calls and ten minutes.
+        description: "Read every ledger whole from GitHub and compare; the run fails unless every one matches"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -68,7 +79,7 @@ jobs:
     # The kill switch, and the broker: without either no runner is asked for.
     if: vars.AGENTS_ENABLED == 'true' && vars.AGENT_BROKER_URL != ''
     # On the lab lane, where the broker is.
-    runs-on: ${{ vars.AGENT_LANE }}
+    runs-on: ${{ vars.AGENT_LANE || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       # Checking out this repository's scripts and files.
@@ -107,15 +118,19 @@ jobs:
         run: bash scripts/ensure-runner.sh --no-install
 
       # A display no decision reads: whatever goes wrong is a warning on the
-      # run, never a failed job; the next run starts from the store's cursor.
+      # run, never a failed job (but for a whole copy a person asked for, who
+      # waits for it); the next run starts from the store's cursor.
       # With the repository variable SESSIONS_BACKFILL set to `true`, the
       # whole two months of the Runs and Reviews ledgers (docs/sessions.md,
-      # "Backfill").
+      # "Backfill"). AGENT_FORGE_WEB: the lab forge's web address, for the
+      # links to a ghost's branch in its ticket's thread (docs/sessions.md).
       - name: Tell the session store what the fleet did
         timeout-minutes: 12
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_FORGE_WEB: ${{ vars.AGENT_FORGE_WEB }}
           CONTROL_TOKEN: ${{ github.token }}
           SESSIONS_BACKFILL: ${{ vars.SESSIONS_BACKFILL }}
           SESSIONS_TICK: ${{ inputs.tick }}
+          SESSIONS_WHOLE: ${{ inputs.whole }}
         run: python3 scripts/session_tick.py

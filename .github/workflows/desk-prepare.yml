@@ -1,0 +1,183 @@
+name: Desk prepare
+
+# VECTOR's always-on desk (docs/desk-always-on.md, "A call's page and
+# memory"): the GitHub side of a call before the desk takes it. The desk is a
+# lab service with no run of its own, and the lab's broker may not write an
+# issue, so this one job does what desk.yml's prepare and records jobs do for
+# the workflow's desk, then hands it to the broker (broker/deskcalls.py):
+#
+#   prepare  the lane, no model: the call's page (an issue here, the anchor
+#            of the call's session), what the earlier calls showed, made and
+#            decided, the call's brief pages (scripts/desk_prepare.py, as
+#            desk.yml's prepare job), sealed for the next job.
+#   offer    the lane, no model, no GitHub token: the call records through
+#            the broker (as desk.yml's records job), then the page, the
+#            memory and the records to the broker, which shows the call to
+#            the always-on desk only now (scripts/desk_service.py prepared).
+#            Nothing is handed to a job that runs a model; the records are
+#            never outputs or log lines.
+#
+# Started only by the lab's broker with the business's events App, for an
+# owner's signed start or a join by the calendar, with the inputs desk.yml
+# would have had (deskstarter.py); desk_prepare.py refuses anything else.
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "The call's date, YYYY-MM-DD (empty: today in the business's time zone)"
+        required: false
+        type: string
+        default: ""
+      meet:
+        description: "Set by the lab for a join by the calendar: the call's Meet address (leave empty)"
+        required: false
+        type: string
+        default: ""
+      request:
+        description: "Set by the lab's start from the app: the owner's start request (leave empty)"
+        required: false
+        type: string
+        default: ""
+      request_sig:
+        description: "Set by the lab's start from the app: the session store's signature (leave empty)"
+        required: false
+        type: string
+        default: ""
+      join:
+        description: "Set by the lab when VECTOR joins a call it is invited to (leave empty)"
+        required: false
+        type: string
+        default: ""
+
+run-name: desk prepare ${{ inputs.date || 'today' }}
+
+permissions: {}
+
+env:
+  AGENTS_ENABLED: ${{ vars.AGENTS_ENABLED }}
+
+jobs:
+  prepare:
+    name: Prepare the call
+    if: vars.AGENTS_ENABLED == 'true'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # The call's page: made on first use, read for the earlier calls.
+      issues: write
+      # One call at a time: the desk runs that are under way.
+      actions: read
+    # The page and its memory go on in this job's sealed file, by its id and
+    # hash (agentlib/sealed.py), never as job outputs.
+    outputs:
+      request_id: ${{ steps.prepare.outputs.request_id }}
+      sealed_id: ${{ steps.upload_sealed.outputs.artifact-id }}
+      sealed_sha256: ${{ steps.seal.outputs.sealed_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: The call, its page and what earlier calls left
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALL_DATE: ${{ inputs.date }}
+          DESK_REQUEST: ${{ inputs.request }}
+          DESK_REQUEST_SIG: ${{ inputs.request_sig }}
+          DESK_JOIN: ${{ inputs.join }}
+          DESK_MEET_URL: ${{ inputs.meet }}
+          DESK_MODE: call
+          DESK_IN: ${{ runner.temp }}/desk-in
+          DESK_VIEW_URL: ${{ vars.AGENT_DESK_VIEW }}
+        run: python3 scripts/desk_prepare.py
+
+      - name: Seal the call's page for the offer
+        id: seal
+        env:
+          DESK_IN: ${{ runner.temp }}/desk-in
+        run: python3 scripts/desk_service.py seal
+
+      - name: Hand it on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-prepare-${{ steps.seal.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Remove everything
+        if: always()
+        run: |
+          chmod -R u+w "$RUNNER_TEMP/desk-in" "$RUNNER_TEMP/sealed-out" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/desk-in" "$RUNNER_TEMP/sealed-out" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  offer:
+    name: Offer the call to the desk
+    needs: prepare
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success'
+    runs-on: ${{ vars.AGENT_LANE }}
+    environment: agents
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # accounts.source: broker. For one step, "Read the records and offer
+      # the call": it asks GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (desk-prepare.yml,
+      # the environment `agents`), answers the call records read only and takes
+      # the call's page for the offer this run was started for. Nothing else
+      # comes of it: no ticket, no feed and no account's token. This job may
+      # have the permission because it runs no model and has nothing of a
+      # target repository on its machine.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Looks only. Nothing is installed on a machine that can ask for
+      # identity tokens; the next steps need Python's standard library alone.
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      # What the prepare job sealed for this one (the call's page and memory):
+      # a file of this run, by the id that job announced, read only after its
+      # hash matched (agentlib/sealed.py; docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch what the prepare job sealed
+        if: needs.prepare.result == 'success' && needs.prepare.outputs.sealed_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.sealed_id }}
+          path: ${{ runner.temp }}/sealed-prepare
+
+      - name: Check what the prepare job sealed
+        if: needs.prepare.result == 'success' && needs.prepare.outputs.sealed_id != ''
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.sealed_sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/sealed-prepare/sealed.json" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/sealed-prepare"
+          chmod 600 "$RUNNER_TEMP/sealed-prepare/sealed.json"
+
+      - name: Read the records and offer the call
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          DESK_OFFER: ${{ needs.prepare.outputs.request_id }}
+          SEALED_SHA256: ${{ needs.prepare.outputs.sealed_sha256 }}
+        run: python3 scripts/desk_service.py prepared

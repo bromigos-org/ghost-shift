@@ -1,5 +1,5 @@
 -- A scheduled job's digest kept only so long (docs/schedules.md, "Kept only
--- so long"; the related change). A job that says `keep_days: N` files a stub issue,
+-- so long"). A job that says `keep_days: N` files a stub issue,
 -- since GitHub keeps every earlier version of an issue's text; its digest's
 -- text is in schedule_digest (041) with the moment it goes, and the store
 -- removes it then. Same rules as 001. Rewrites no shared list.

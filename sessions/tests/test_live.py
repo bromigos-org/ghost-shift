@@ -330,7 +330,7 @@ class LiveTest(DatabaseCase):
     def test_a_notice_wakes_a_long_poll(self):
         """The notices' long poll is woken by the notice, not by reading the
         table every second."""
-        from test_requests import ask
+        from test_requests import ask, pass_on
         maker = S.NoticeMaker(self.config, self.pool, log=lambda **f: None)
         maker.process(self.bromigos)
         after = self.get("/v1/me/notices")[1]["next"]
@@ -338,6 +338,7 @@ class LiveTest(DatabaseCase):
         headers = {"authorization": f"Bearer {self.tokens['writer_broker_ghosts']}", "session-tenant": "bromigos", "session-anchor": anchor}
         status, answer, *_ = self.writer.handle("POST", "/v1/append", headers, "192.0.2.3", json.dumps({"schema": 1, "events": [ask(key="live-1", anchor=anchor)]}).encode())
         self.assertEqual((status, answer["receipts"][0]["status"]), (200, "appended"), answer)
+        pass_on(self, answer["receipts"][0])
         result = {}
 
         def wait():

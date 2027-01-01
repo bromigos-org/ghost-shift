@@ -42,7 +42,9 @@ GITHUB = "ghp_" + "Q" * 36
 
 
 def line(k, kind="say", text="hello", **more):
-    return {"k": k, "at": "2026-11-30T22:00:00.000Z", "kind": kind, "text": text, **more}
+    # An hour old by the clock: a fixed date here expired the "new" line after 30 days (tests/clock_ahead, 2026-12-17).
+    at = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return {"k": k, "at": at, "kind": kind, "text": text, **more}
 
 
 class TranscriptCase(RequestCase):

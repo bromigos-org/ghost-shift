@@ -44,17 +44,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER = ".engine.json"
 
 # The engine: mirrored whole, but for BUSINESS inside them.
-# harness: the engine has none since ghost moved to its own repository (bromigos-org/ghost;
+# harness: the engine has none since ghost moved to its own repository (ghost.lock.json names it;
 # work.yml checks it out at ghost.lock.json's commit for each run). Still listed, so a take
 # removes the old copy from a business's repository like any file the engine removed.
 ENGINE_DIRS = (".github", "broker", "desk", "deskview", "docs", "harness", "lead", "prompts", "scripts", "sessions", "shell", "templates", "tests")
-# ghost.lock.json: the commit of ghost (bromigos-org/ghost) whose OpenCode layer work.yml checks out.
-ENGINE_FILES = ("THIRD_PARTY_NOTICES.md", ".gitignore", "ghosts/public-index.json", "ghost.lock.json")
+# ghost.lock.json: the repository and commit of ghost whose OpenCode layer work.yml checks out.
+ENGINE_FILES = ("THIRD_PARTY_NOTICES.md", ".gitignore", "ghosts/cast.json", "ghosts/legacy-callsigns.json", "ghost.lock.json")
 # A business's own, inside the engine's directories: never copied, never removed.
 BUSINESS = ("docs/decisions/", "tests/test_this_business.py")
 # A business's own, at the top (named so `files` can say it; nothing here touches them).
 BUSINESS_TOP = ("business.yml", "policy.yml", "schedules/", "pages/", "projects.yml", "security.yml", "goals.md", "tracker.md", "desk.yml", "ghosts.yml",
-                "README.md", "data/", "tracker-snapshot.txt", ".engine-business", "review-rules.yml")
+                "README.md", "data/", "tracker-snapshot.txt", ".engine-business", "review-rules.yml",
+                "ghost-companies.json", "standing-decisions.yml", "company-rules.yml")
 KEEP_README = "docs/decisions/README.md"      # the engine's: how a business writes its decisions
 # A business's own files inside the engine's directories (its own workflows
 # and scripts, like the sandbox's proofs): listed one path per line in this
@@ -69,7 +70,7 @@ SKIP = {"__pycache__", ".pytest_cache", "node_modules", ".venv"}
 # copy carries them as engine files, but every job is guarded by
 # vars.ENGINE_BUILDS, set on the engine's repository alone, so they never run
 # in a copy (tests/test_workflows.py holds every job to it).
-ENGINE_BUILDS = ("broker.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml")
+ENGINE_BUILDS = ("broker.yml", "merge-queue.yml", "controller.yml", "lead.yml", "shell.yml", "sessions.yml", "diagrams.yml", "deskview.yml", "desk-image.yml")
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 

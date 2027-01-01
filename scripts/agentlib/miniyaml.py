@@ -6,7 +6,8 @@ purpose: anything outside the subset is an error with a line number, never a
 guess.
 
 The subset:
-  * mappings (`key: value`, or `key:` followed by an indented block)
+  * mappings (`key: value`, or `key:` followed by an indented block; a key is
+    letters, digits, `_`, `.` and `-`, and may end in `[bot]`, as an App's login does)
   * lists of scalars, as a block (`- item`) or inline (`[a, b]`)
   * scalars: double or single quoted strings, plain strings, integers,
     `true` / `false`
@@ -23,7 +24,8 @@ import re
 
 __all__ = ["YamlError", "loads", "split_front_matter"]
 
-_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:\s+(.*))?$")
+# A key may be an App's login (`name[bot]: 3`), which any YAML reader takes there too.
+_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*(?:\[bot\])?):(?:\s+(.*))?$")
 _INT = re.compile(r"^-?(0|[1-9][0-9]*)$")
 _PLAIN_FORBIDDEN_START = set("[]{}&*!|>%@`\"'#,?-:")
 
@@ -181,7 +183,8 @@ def _block(lines, index: int, indent: int):
         _, content, number = lines[index]
         match = _KEY.match(content)
         if not match:
-            raise YamlError(f"expected `key: value`, got {content!r}", number)
+            hint = " (a key stands without quotes)" if content.startswith(('"', "'")) else ""
+            raise YamlError(f"expected `key: value`{hint}, got {content!r}", number)
         key, rest = match.group(1), match.group(2)
         if key in mapping:
             raise YamlError(f"duplicate key {key!r}", number)

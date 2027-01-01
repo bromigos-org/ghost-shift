@@ -8,10 +8,20 @@
 #     the log: where it happened, instead of a bare "Segmentation fault";
 #   - a crash, and only a crash, runs the suite once more, and the job's
 #     summary and a warning say so. A failed test (exit 1) is never retried.
+#
+# Since 2026-12-10 the suite's modules are spread over a few worker processes
+# on the runner (tests/run_suite.py; SUITE_WORKERS sets how many): the same
+# tests as `python3 -m unittest discover -s <dir> -v`, in a quarter of the time.
+# One suite took 21 minutes on another business's runners and the copy job's two passed
+# its 25-minute limit there.
 set -uo pipefail
+# The lab forge's runners set this for each job's checkout. No test may see it: one that
+# plays a run on the forge would ask the real forge, and fail there alone (2026-12-22).
+unset FORGE_INTERNAL_URL
 dir="${1:?a test directory}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 python3 -VV
-run() { python3 -X faulthandler -m unittest discover -s "$dir" -v; }
+run() { python3 -X faulthandler "$here/run_suite.py" "$dir"; }
 run
 code=$?
 if [ "$code" -eq 139 ]; then

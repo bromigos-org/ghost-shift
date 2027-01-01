@@ -138,10 +138,8 @@ class Store:
         return sorted(int(k.rsplit("/", 1)[1]) for a, k in self.kept if a == "wakes" and re.fullmatch(r"wakes/tick/[0-9]+", k))
 
     def carried(self) -> list:
-        """keeping.carried: the last two `keeper.carried`, newest first."""
-        found = sorted((e for e in self.appended if e["type"] == "keeper.carried"), key=lambda e: e["occurred_at"], reverse=True)[:2]
-        return [{"at": e["occurred_at"], "complete": bool(e["payload"].get("complete")), "ids": {s["id"] for s in e["payload"].get("sessions") or []}}
-                for e in found]
+        """keeping.carried: the last two ticks' lists, newest first."""
+        return keeping.whole(sorted(((e["payload"], e["occurred_at"]) for e in self.appended if e["type"] == "keeper.carried"), key=lambda e: e[1], reverse=True))
 
 
 class Ticks(Fixture):
@@ -208,17 +206,41 @@ class NothingReadsIt(unittest.TestCase):
         # The kept file is read by no step of the tick: written into
         # $RUNNER_TEMP by the keep step, uploaded, removed.
         self.assertEqual(tick.count("sessions-input.json"), 2)
-        # No step reads anything of the store's: no step after the keep step but
-        # the upload, the ring and the removal.
+        # No step reads anything of the store's: after the keep step come the
+        # upload, the ring, the reports that were there before it (moved up
+        # on 2026-12-12 so a job cut short still hands over) and the removal,
+        # and of those only the upload and the removal touch the kept file,
+        # and no report runs the session step or reads its file.
         after = tick.split("      - name: Keep what the session store needs\n", 1)[1]
-        self.assertEqual(re.findall(r"(?m)^      - name: (.*)$", after), ["Upload what the session store needs", "Start the session store's run",
-                                                                         "Remove the plan and the feed"])
+        names = re.findall(r"(?m)^      - name: (.*)$", after)
+        self.assertEqual(names[:2], ["Upload what the session store needs", "Start the session store's run"])
+        # Last of all, only when a ledger could not be read: the red step that says so. It reads Plan's own word.
+        self.assertEqual(names[-2:], ["Remove the plan and the feed", "Say that the session store is away"])
+        reports = set(names[2:-2])
+        self.assertLessEqual(reports, {"Mirror the status feed into the lab", "Tell the lead what became of its requests",
+                                       "Tell the trackers what the ghosts did",
+                                       # A repository's tickets, once, when it moves to the lab's forge (scripts/reopen.py).
+                                       "Open the tickets of a repository that moved",
+                                       # The incremental Plan's answers to the lab (scripts/plan_answers.py keep): its own file only.
+                                       "Keep the answers in the lab"})
+        steps = re.split(r"(?m)^      - name: ", after)[1:]
+        for step in steps:
+            name = step.split("\n", 1)[0]
+            if name in reports:
+                self.assertNotIn("sessions-input", step, name)
+                self.assertNotIn("session_tick.py", step, name)
+                self.assertNotIn("steps.", step.split("run:", 1)[-1], name)
+        for script in ("feed_mirror.py", "lead_tick.py", "tickets_tick.py"):
+            self.assertNotIn("sessions-input", read("scripts", script), script)
+            self.assertNotRegex(read("scripts", script), r"(?m)^\s*(import|from)\s[^\n]*session_tick", script)
         # The one thing the tick reads from the store is people's choices on
         # cards: fetched before the plan (`tickets_tick.py fetch`, into
         # choices.json), written by people, never by the session step, and
         # read before the old step ever ran in the same tick.
         before_plan = tick.split("      - name: Plan\n", 1)[0]
-        self.assertIn('python3 scripts/tickets_tick.py fetch "$RUNNER_TEMP"', before_plan)
+        # (beside the ledgers' fetch since 2026-12-24: scripts/fetch_before_plan.py runs `tickets_tick.py fetch DIR`)
+        self.assertIn('python3 scripts/fetch_before_plan.py "$RUNNER_TEMP"', before_plan)
+        self.assertIn('os.path.join(HERE, "tickets_tick.py"), "fetch", directory', read("scripts", "fetch_before_plan.py"))
         self.assertIn('"/v1/sessions/choices"', read("scripts", "tickets_tick.py"))
         self.assertNotIn("/v1/sessions/choices", read("scripts", "session_tick.py"))
         # And the planner, policy and Act never import the session step.
@@ -245,12 +267,12 @@ class Keep(Ticks):
         self.assertEqual(sorted(document["plan"]), sorted(k for k in session_tick.PLAN_KEYS if k in self.plan))
         self.assertEqual(document["feed"], self.feed)
 
-    def test_a_feed_of_a_megabyte_is_kept_whole(self):
-        """EXAMPLE-1243: the tick's file of the feed may be 1 MB
+    def test_a_feed_of_four_megabytes_is_kept_whole(self):
+        """ticket 1243: the tick's file of the feed may be 4 MB
         (feed.FILE_FEED_BYTES). The store's run takes the kept file whole, the
         plan's keys beside it, well under MAX_INPUT_BYTES."""
         from agentlib import feed as feed_mod
-        self.assertGreaterEqual(session_tick.MAX_INPUT_BYTES, 8 * feed_mod.FILE_FEED_BYTES)
+        self.assertGreaterEqual(session_tick.MAX_INPUT_BYTES, 4 * feed_mod.FILE_FEED_BYTES)
         big = dict(self.feed, pad="x" * (feed_mod.FILE_FEED_BYTES - 1000))
         with tempfile.TemporaryDirectory() as directory:
             plan, feed = os.path.join(directory, "plan.json"), os.path.join(directory, "feed.json")
@@ -378,10 +400,10 @@ class HeldAskedAgain(Ticks):
         self.assertEqual((slept, len(calls)), (list(session_tick.HELD_RETRY_WAITS), 4))
 
     def test_an_older_broker_or_store_is_final_at_once(self):
-        for status in (400, 404):
+        for status, said in ((400, "refused the question"), (404, "older")):
             held, why, slept, calls = self.ask([(status, {})])
             self.assertEqual((held, slept, len(calls)), (None, [], 1), status)
-            self.assertIn("older", why)
+            self.assertIn(said, why)
 
     def test_a_run_whose_first_question_got_no_answer_still_finds_its_cursor(self):
         self.tick(30)
@@ -399,6 +421,93 @@ class HeldAskedAgain(Ticks):
         self.store.answer = flaky
         with mock.patch.object(session_tick, "_sleep"):
             self.assertEqual(self.once()[0], later, "every tick after the cursor, not the newest only")
+
+
+class DayNotices(Ticks):
+    """2026-12-12: northwind's run covered seven ticks, and each said the day's
+    `watch_starts` again with its own time and numbers under the day's key
+    (`keeper/notice/watch_starts/<date>`): the store refused six as
+    `same_key_other_content`, one warning a run. Now the day's first stands,
+    and the rest are left out (the store holds it) or, from an older store,
+    taken as told: never a refusal to warn about."""
+
+    def notice(self, minutes, hours):
+        self.plan = dict(self.plan, notices=[{"kind": "watch_starts", "date": "2026-11-30", "at": markers.iso(fg.NOW - timedelta(minutes=minutes)),
+                                              "line": f"No work run started for {hours} h with 3 ticket(s) ready"}])
+        return self.tick(minutes)
+
+    def setUp(self):
+        super().setUp()
+        self.refused = []
+        real = self.store.append
+
+        def append(event):
+            receipt = real(event)
+            if receipt["status"] == "conflict":
+                self.refused.append(event["source"]["key"])
+            return receipt
+
+        self.store.append = append
+
+    def sent(self):
+        return [e for e in self.store.appended if e["type"] == sessions.NOTICE_TYPE]
+
+    def notices_refused(self):
+        return [k for k in self.refused if k.startswith("keeper/notice/")]
+
+    def test_the_days_first_notice_stands_and_the_rest_are_not_sent(self):
+        self.notice(40, 2)
+        self.once()
+        (first,) = self.sent()
+        self.assertEqual(first["source"]["key"], "keeper/notice/watch_starts/2026-11-30")
+        asked = []
+        real = self.store.answer
+
+        def counting(request, max_bytes=None, timeout=None):
+            if request.full_url.endswith("/v1/sessions/events"):
+                asked.extend(e for e in json.loads(request.data)["events"] if e["type"] == sessions.NOTICE_TYPE)
+            return real(request, max_bytes, timeout)
+
+        self.store.answer = counting
+        later = [self.notice(30, 2.2), self.notice(20, 2.3), self.notice(10, 2.5)]
+        covered, counts = self.once()
+        self.assertEqual(covered, later)
+        self.assertEqual(asked, [], "the store holds the day's notice: not sent again")
+        self.assertEqual(counts.get("notices told already"), 3)
+        self.assertEqual(self.notices_refused(), [])
+        self.assertEqual(self.sent(), [first], "the day's first stands")
+
+    def test_one_run_sends_the_days_notice_once(self):
+        self.tick(60)
+        self.once()
+        later = [self.notice(30, 2.2), self.notice(20, 2.3), self.notice(10, 2.5)]
+        covered, counts = self.once()
+        self.assertEqual(covered, later)
+        (first,) = self.sent()
+        self.assertIn("2.2 h", first["payload"]["line"])
+        self.assertEqual(counts.get("notices told already"), 2)
+        self.assertEqual(self.notices_refused(), [])
+
+    def test_an_older_store_s_refusal_is_told_not_a_warning(self):
+        self.notice(40, 2)
+        self.once()
+        real = self.store.answer
+
+        def older(request, max_bytes=None, timeout=None):
+            if request.full_url.endswith("/v1/sessions/held") and json.loads(request.data)["adapter"] == "keeper":
+                return 400, {"error": "bad request"}
+            return real(request, max_bytes, timeout)
+
+        self.store.answer = older
+        self.notice(20, 2.3)
+        self.notice(10, 2.5)
+        covered, counts = self.once()
+        self.assertEqual(len(covered), 2)
+        self.assertEqual(counts.get("notices told already"), 2, "one refused, one left out after it")
+        self.assertEqual(self.notices_refused(), ["keeper/notice/watch_starts/2026-11-30"], "once, from the older store")
+        others = len(self.refused) - len(self.notices_refused())
+        self.assertEqual((counts.get("reasons") or {}).get("same_key_other_content", 0), others, "the notice's refusal is never a warning")
+        self.assertEqual(len(self.sent()), 1)
 
 
 class DiesOrOverlaps(Ticks):
@@ -562,6 +671,22 @@ class GoneFromTheFeed(Ticks):
         self.once()
         self.assertFalse(self.gone(changed), "one of the last two is not complete")
 
+    def test_a_tick_that_could_not_list_a_repository_says_nothing(self):
+        """Its cards are missing from that tick's feed, not closed (the plan's `status.unread`)."""
+        self.tick(40, needs_person=self.needs, waiting=[])
+        self.once()
+        changed = self.store.state[self.card][0]
+        plan = self.plan
+        self.plan = {**plan, "status": {**(plan.get("status") or {}), "unread": ["app"]}}
+        self.tick(20, needs_person=[], waiting=[])
+        self.plan = plan
+        self.tick(10, needs_person=[], waiting=[])
+        self.once()
+        self.assertFalse(self.gone(changed))
+        self.tick(5, needs_person=[], waiting=[])
+        self.once()
+        self.assertTrue(self.gone(changed), "the two after it: gone")
+
     def test_a_tick_without_its_feed_sends_no_carried_event(self):
         self.tick(40, needs_person=self.needs, waiting=[])
         self.once()
@@ -609,6 +734,7 @@ class ChannelWork(Ticks):
         self.assertTrue(posts, "the tick's records were posted")
         self.assertIn("pr", {p["kind"] for p in posts.values()})
         self.assertTrue(all(p["by"]["kind"] in ("ghost", "vector") and p["thread"].startswith(("app#", "status#")) for p in posts.values()))
+        # VECTOR's daily status in General. This tick's starts are hours old, so none is handed out as new (docs/ghosts.md).
         self.assertEqual({p["kind"] for p in posts.values() if p["by"]["kind"] == "vector"}, {"status"}, "VECTOR's daily status in General")
         self.assertIn("complete", getattr(self.store, "edges", {}))
         self.tick(1)

@@ -1,4 +1,4 @@
--- 072: what a card asks someone to look at (docs/sessions.md, "What to look at"; the related change).
+-- 072: what a card asks someone to look at (docs/sessions.md, "What to look at").
 -- A request may carry up to 6 items: a picture or a clip by its stored file's key (the
 -- company's own, `<company>/<run>-<attempt>/<name>`), or a page by its id, each with a
 -- caption and the option it shows. Surfaces draw them inside the card, above its choices.

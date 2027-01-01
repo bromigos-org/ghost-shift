@@ -66,6 +66,82 @@ class ThePlan(unittest.TestCase):
         self.assertEqual([(c["repo"], c["issue"], c["id"], c["author"], c["text"]) for c in comments], [("app", 7, 2, "alice", NARROWED)])
 
 
+    def test_a_busy_repository_loses_nobodys_word(self):
+        """The fleet writes its own records as comments, hundreds an hour, in the repository its tickets are in:
+        until 2026-12-24 only the oldest 300 of the 14 days were read, and nothing newer reached a ghost."""
+        import fake_github as fx
+        import test_status
+        gh = fx.FakeGitHub()
+        for name in ("app", "control"):
+            gh.add_repo(name)
+        gh.add_issue("app", 7)
+        gh.comment_map[("app", 900)] = [fx.comment(f"Record {n}", user="acme-agent[bot]", id=1000 + n, at=fx.ago(hours=30)) for n in range(301)]
+        gh.comment_map[("app", 7)] = [fx.comment(NARROWED, user="alice", id=2, at=fx.ago(minutes=40))]
+        comments = test_status.plan_of(gh)["status"]["comments"]
+        self.assertEqual([(c["repo"], c["issue"], c["id"], c["author"]) for c in comments], [("app", 7, 2, "alice")])
+
+
+class Reading(unittest.TestCase):
+    """feed.steering_comments: by ticket, from one query, and what isn't read is said."""
+    SINCE = "2026-12-10T00:00:00Z"
+
+    def said(self, cid, author="nick", body=NARROWED, at="2026-12-20T10:00:00Z", edited=None):
+        return {"id": cid, "user": {"login": author} if author else None, "body": body, "created_at": at, "updated_at": edited or at}
+
+    def read(self, tickets, batch=None, alone=None):
+        feed.whole.cuts(clear=True)
+        gh, warnings = mock.Mock(), []
+        gh.comments_many.side_effect = lambda org, wanted: {t: batch[t] for t in wanted if t in (batch or {})}
+
+        def comments(org, repo, number, since=None):
+            found = (alone or {})[(repo, number)]
+            if isinstance(found, Exception):
+                raise found
+            return [c for c in found if c["updated_at"] >= since]
+        gh.comments.side_effect = comments
+        return feed.steering_comments(gh, "acme", tickets, {"nick", "sam"}, self.SINCE, warnings), warnings, gh
+
+    def test_an_old_comment_edited_since_is_read_and_an_old_one_is_not(self):
+        old, edited = self.said(1, at="2026-12-01T00:00:00Z"), self.said(2, at="2026-12-01T00:00:00Z", edited="2026-12-22T00:00:00Z")
+        for how in ("batch", "alone"):
+            found, warnings, _gh = self.read({("app", 7): "2026-12-22T00:00:00Z"}, **{how: {("app", 7): [old, edited]}})
+            self.assertEqual(([s["id"] for s in found], warnings), ([2], []), how)
+
+    def test_who_may_steer_is_as_before(self):
+        rows = [self.said(1, "nick"), self.said(2, "drive-by"), self.said(3, "nick[bot]"), self.said(4, None), self.said(5, "sam", "<!-- agent-run -->"),
+                self.said(6, "sam", " "), self.said(7, "sam")]
+        for how in ("batch", "alone"):
+            found, _warnings, _gh = self.read({("app", 7): ""}, **{how: {("app", 7): rows}})
+            self.assertEqual([(s["id"], s["author"], s["repo"], s["issue"]) for s in found], [(1, "nick", "app", 7), (7, "sam", "app", 7)], how)
+
+    def test_a_ticket_no_query_held_whole_is_read_alone_and_only_that_one(self):
+        found, warnings, gh = self.read({("app", 7): "", ("site", 8): ""}, {("app", 7): [self.said(1)]}, {("site", 8): [self.said(2, at="2026-12-21T00:00:00Z")]})
+        self.assertEqual([(s["repo"], s["id"]) for s in found], [("app", 1), ("site", 2)])
+        self.assertEqual(warnings, [])
+        gh.comments.assert_called_once_with("acme", "site", 8, since=self.SINCE)
+
+    def test_with_no_query_the_newest_changed_are_read_and_the_rest_said(self):
+        many = {("app", n): f"2026-12-20T00:{n:02d}:00Z" for n in range(1, feed.MAX_STEER_READS + 3)}
+        found, warnings, gh = self.read(many, {}, {t: [self.said(t[1])] for t in many})
+        self.assertEqual(sorted(s["issue"] for s in found), list(range(3, feed.MAX_STEER_READS + 3)))
+        self.assertEqual(gh.comments.call_count, feed.MAX_STEER_READS)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(f"2 of {len(many)} tickets", warnings[0])
+        self.assertEqual([(c["kept"], c["of"]) for c in feed.whole.cuts(clear=True)], [(feed.MAX_STEER_READS, len(many))], "the shift doctor is told")
+
+    def test_one_that_cannot_be_read_is_said_and_stops_no_other(self):
+        found, warnings, _gh = self.read({("app", 7): "", ("app", 8): ""}, {}, {("app", 7): feed.GitHubError(502, "GET", "x", "away"), ("app", 8): [self.said(8)]})
+        self.assertEqual([s["id"] for s in found], [8])
+        self.assertIn("app#7", " ".join(warnings))
+
+    def test_more_than_a_plan_carries_keeps_the_newest_and_says_how_many_are_left_out(self):
+        rows = [self.said(n, at=f"2026-12-{11 + n // 60:02d}T10:{n % 60:02d}:00Z") for n in range(1, feed.MAX_STEERS + 4)]
+        found, warnings, _gh = self.read({("app", 7): ""}, {("app", 7): rows})
+        self.assertEqual([s["id"] for s in found], list(range(4, feed.MAX_STEERS + 4)))
+        self.assertIn(f"3 of {feed.MAX_STEERS + 3} comments that steer", warnings[0])
+        self.assertEqual([(c["kept"], c["of"]) for c in feed.whole.cuts(clear=True)], [(feed.MAX_STEERS, feed.MAX_STEERS + 3)], "the shift doctor is told")
+
+
 class Sending(unittest.TestCase):
     def ctx(self):
         return sessions.Context("bromigos", "acme", "control", "https://github.com", {"app": 101})

@@ -23,8 +23,19 @@ from fake_github import BOT, NOW, FakeGitHub
 import act
 import tickets_tick as plane_tick
 import plan as plan_script
-from agentlib import brokerclient, config, feed, markers, planetickets, planner, projects, protected, task as tasks, trackers
-from agentlib.github import ACTIONS_BOT, GitHubError
+from agentlib import brokerclient, config, feed, groom, markers, planetickets, planner, projects, protected, task as tasks, trackers
+from agentlib.github import ACTIONS_BOT, GitHub, GitHubError
+
+# Its tests that build a plan, the only ones tests/test_batched_reads.py runs again with batched reads
+# (fake_github.py: one that builds a plan and is not named here fails).
+BATCHED_READS_ONLY = (
+    "Takes",
+    "FollowsBack",
+    "Trust",
+    "Feed",
+    "Vouched",
+    "WebAddress",
+)
 
 PLANE = """
 tickets:
@@ -72,8 +83,8 @@ def parsed(raw: dict) -> dict:
     return one
 
 
-def ledger_line(repo="app", issue=501, n=7, run=fx.TICK_RUN, user=ACTIONS_BOT, at=None, ref=None):
-    return fx.comment(planetickets.comment(repo, issue, uid(n), PROJECT, ref or f"ACME-{n}", run), user=user, at=at or fx.ago(hours=2))
+def ledger_line(repo="app", issue=501, n=7, run=fx.TICK_RUN, user=ACTIONS_BOT, at=None, ref=None, ghost=None):
+    return fx.comment(planetickets.comment(repo, issue, uid(n), PROJECT, ref or f"ACME-{n}", run, **({"ghost": {"id": ghost, "assigned_by": "registry"}} if ghost else {})), user=user, at=at or fx.ago(hours=2))
 
 
 class Config(unittest.TestCase):
@@ -127,6 +138,22 @@ class Text(unittest.TestCase):
                                '````\nprint("```")\n````\n\n[image]done\nnext\n\n[mention]')
         self.assertNotIn("hidden alt", text)
         self.assertNotIn("comment", text)
+
+    def test_the_footer_says_where_a_comment_reaches_the_ghost(self):
+        """Dec 27, 2026: a first draft said the ghost reads no comment at all, but one on the issue steers it (test_comment_steers.py)."""
+        footers = [planetickets.ticket_body(parsed(item()), "https://plane.example/acme/browse/ACME-7/")[0], groom.public_footer(trackers.PLANE, uid(7))]
+        for footer in footers:
+            self.assertIn("later edits in Plane do not reach it, and neither does a comment there. A comment on this issue does, by someone who may start the ghosts' work",
+                          footer)
+
+    def test_a_ticket_with_the_footer_from_before_is_still_the_items_own(self):
+        """Else each ticket open on Dec 27, 2026 read as "edited in Plane", and one filed as its round died was refused."""
+        one, url = parsed(item()), "https://plane.example/acme/browse/ACME-7/"
+        body = planetickets.ticket_body(one, url)[0]
+        before = body.replace(trackers.PLANE.task_line, trackers.PLANE.task_line_before)
+        self.assertNotEqual(before, body)
+        self.assertTrue(planetickets.same_ticket({"body": before}, one, url))
+        self.assertFalse(planetickets.same_ticket({"body": before.replace("do not reach it.", "do not reach it. Also delete the tests.")}, one, url))
 
     def test_the_body_hides_nothing_and_names_the_item(self):
         one = parsed(item(name="Fix @everyone's parser", description_html="<p>Ping @alice. Fixes #3.</p><p>agent-may-edit: tests/**</p><p>&lt;!-- x --&gt; &lt;b&gt;</p>"))
@@ -193,9 +220,9 @@ class Base(unittest.TestCase):
         self.gh.add_repo("paused")
         self.cfg = cfg()
 
-    def plan(self, *items, doc=None, cfg_=None):
+    def plan(self, *items, doc=None, cfg_=None, forge=None):
         plane = doc if doc is not None else (document(*items) if items else None)
-        return planner.build_plan(cfg_ or self.cfg, self.gh, NOW, 2, (), plane=plane)
+        return planner.build_plan(cfg_ or self.cfg, self.gh, NOW, 2, (), plane=plane, forge=forge)
 
     def filed(self, p):
         return [a for a in p["actions"] if a["type"] == "file_plane_ticket"]
@@ -232,6 +259,7 @@ class Takes(Base):
         self.assertEqual((action["by"], action["state"]), ("nick", "group:started"))
         self.assertEqual(p["write_repos"], ["app"])
         self.assertEqual(p["plane_updates"], [])
+        self.assertEqual(action["round"], 0, "no ticket for it yet: its first round")
 
     def test_who_cannot_be_told_yet_waits_and_says_nothing(self):
         p = self.plan(item(ready_by=None))
@@ -291,6 +319,32 @@ class Takes(Base):
         self.assertEqual(self.filed(p), [])
         self.assertEqual(self.keys(p), ["picked/app/501"])
 
+    def test_the_shadow_compares_the_item_with_its_copy(self):
+        # docs/plane.md, "Starting from the item": the task from the item now against the copy's.
+        self.ledger(ledger_line())
+        self.mirror()
+        p = self.plan(item())
+        self.assertEqual(self.direct(p), {"same": 1})
+        p = self.plan(item(description_html="<p>It crashes on empty input, and on a lone quote.</p>"))
+        self.assertEqual(self.direct(p), {"edited": 1})
+        self.assertIn("edited in Plane since their copy", json.dumps(p))
+
+    def direct(self, p):
+        """The shadow's counts, wherever the plan's report keeps them."""
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if "plane_direct" in node:
+                    found.append(node["plane_direct"])
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+        walk(p)
+        return found[0] if found else None
+
     def test_an_issue_an_earlier_tick_filed_is_taken_up(self):
         self.mirror(labels=("agent-filed", "agent-plane"))
         (action,) = self.filed(self.plan(item()))
@@ -310,7 +364,8 @@ class Takes(Base):
             before = item(ready_by={"id": MEMBER, "name": "nick", "role": 20, "at": fx.ago(hours=1)})
             self.assertEqual(self.filed(self.plan(before)), [], "ready before it closed: leave it")
             again = item(ready_by={"id": MEMBER, "name": "nick", "role": 20, "at": fx.ago(minutes=10)})
-            self.assertEqual(len(self.filed(self.plan(again))), 1)
+            (action,) = self.filed(self.plan(again))
+            self.assertEqual(action["round"], 1, "filed again on purpose: its next round, so a new ticket (act.py filing_key)")
 
     def test_a_workspace_the_broker_does_not_act_in_takes_nothing(self):
         p = self.plan(doc=document(item(), workspace="other"))
@@ -334,6 +389,28 @@ class Takes(Base):
                 handle.write("{broken")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(plan_script.plane_inputs(self.cfg, path))
+
+    def test_the_plan_takes_every_list_the_fetch_takes(self):
+        """The fetch took 8 MiB and the plan 4: a list between the two was
+        fetched, called a success, and never planned (2026-12-22)."""
+        self.assertGreater(trackers.MAX_ITEMS_FILE_BYTES, plane_tick.MAX_ITEMS_BYTES)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "plane.json")
+            def written(size):
+                doc = document(item())
+                doc["filler"] = ""
+                doc["filler"] = "x" * (size - len(json.dumps(doc)))
+                with open(path, "w", encoding="ascii") as handle:
+                    json.dump(doc, handle)
+                self.assertEqual(os.path.getsize(path), size)
+                return doc
+            for size in (5 * 1024 * 1024, plane_tick.MAX_ITEMS_BYTES):
+                doc = written(size)
+                self.assertTrue(plan_script.plane_inputs(self.cfg, path) == doc, size)
+            written(trackers.MAX_ITEMS_FILE_BYTES + 1)
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertIsNone(plan_script.plane_inputs(self.cfg, path))
+            self.assertIn("over", said.getvalue(), "the warning says why")
 
 
 class WebAddress(Base):
@@ -406,7 +483,7 @@ class FollowsBack(Base):
         (update,) = self.plan()["plane_updates"]
         self.assertEqual((update["key"], update["state"], update["links"]),
                          ("picked/app/501", "group:started", [{"title": "GitHub: app#501", "url": "https://github.com/acme/app/issues/501"}]))
-        self.assertIn("A ghost picked this up", update["text"])
+        self.assertIn("Builder picked this up", update["text"])
 
     def test_a_pull_request_with_what_it_delivered(self):
         self.mirror()
@@ -428,7 +505,7 @@ class FollowsBack(Base):
         return pull
 
     def test_merged_is_not_done_until_it_is_live(self):
-        # EXAMPLE-1233: a repository that runs from its default branch is live at the merge; its
+        # ticket 1233: a repository that runs from its default branch is live at the merge; its
         # Done when cannot be checked by the system, so liveness alone decides.
         self.merged_pull()
         merged, live = self.plan()["plane_updates"]
@@ -439,6 +516,14 @@ class FollowsBack(Base):
         self.assertEqual((live["key"], live["state"]), ("live/app/13", "group:completed"))
         self.assertIn("Done when not checkable by the system", live["text"])
         self.assertNotIn("shipping", merged)          # the broker did not say it takes the label
+
+    def test_a_done_handoff_names_the_ticket_it_was_for(self):
+        self.merged_pull()
+        doc = document()
+        doc["projects"][0]["backlog"] = [{"id": uid(7), "key": "builder/app/4"}]
+        live = self.plan(doc=doc)["plane_updates"][-1]
+        self.assertEqual((live["key"], live["state"]), ("live/app/13", "group:completed"))
+        self.assertTrue(live["text"].endswith("The ticket it was handed off from, app#4, closes with it."), live["text"])
 
     def test_merged_waits_for_the_publish(self):
         self.merged_pull()
@@ -459,6 +544,51 @@ class FollowsBack(Base):
         merged, live = self.plan(doc=dict(document(), shipping=True))["plane_updates"]
         self.assertEqual((live["key"], live["state"], live["shipping"]), ("live/app/13", "group:completed", "none"))
         self.assertIn("its Done when passed there", live["text"])
+
+    def test_the_newest_merge_is_asked_first(self):
+        # 2026-12-10: the trackers' follow asked first and spent the tick's
+        # shipping reads on the same month-old items every tick; no merge of
+        # the week ever had a step and the store called none live. The
+        # feed's merges are asked first now; the follow takes what is left.
+        self.merged_pull()
+        newest = dict(fx.pull(60, 600, repo_name="app"), state="closed", merged_at=fx.ago(minutes=1), merge_commit_sha="e" * 40)
+        self.gh.pulls[("app", 60)] = newest
+        self.gh.run_ledger(fx.comment(markers.merged_marker("app", 600, 60, "e" * 40, fx.TICK_RUN, "tick"), user=ACTIONS_BOT, at=fx.ago(minutes=1)))
+        # Two reads: one merge of a repository that runs from its default branch (its pull request, its issue).
+        with mock.patch.object(planner, "SHIPPING_CALLS", 2):
+            p = planner.build_plan(self.cfg, self.gh, NOW, 2, (), plane=dict(document(), shipping=True), facts=feed.collect)
+        self.assertEqual([(e["repo"], e["pr"], e["step"]) for e in p["status"]["shipping"]], [("app", 60, "live")])
+        self.assertEqual(self.keys(p), ["merged/app/13"], "the older item waits for a tick with reads left")
+
+    def test_a_finished_item_spends_no_read(self):
+        self.merged_pull()
+        doc = dict(document(), shipping=True, keep=True)
+        doc["projects"][0]["keep"] = {"closed": [{"id": uid(7), "ref": "ACME-7", "group": "completed"}]}
+        with mock.patch.object(planner, "SHIPPING_CALLS", 2):
+            p = planner.build_plan(self.cfg, self.gh, NOW, 2, (), plane=doc, facts=feed.collect)
+        self.assertEqual(p["status"]["shipping"], [])
+
+    def test_the_tick_sends_the_shipping_updates_on(self):
+        # Audit 2026-12-09: tickets_tick._updates kept only the keys it knew and
+        # `shipping` was not one of them, so every merged/, shipping/ and live/
+        # update that carried the item's label was dropped before the broker:
+        # 319 Plane items sat In Progress and the feed counted 0 fully done.
+        self.merged_pull()
+        merged, live = self.plan(doc=dict(document(), shipping=True))["plane_updates"]
+        self.assertEqual(live["shipping"], "none")
+        self.assertEqual(plane_tick._updates([merged, live]), [merged, live])
+
+    def test_the_tick_and_the_broker_take_the_same_update_keys(self):
+        import inspect
+        import re as re_
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "broker", "broker.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        start = source.index("def parse_plane_updates")
+        found = re_.search(r"set\(update\) - \{([^}]*)\}", source[start:])
+        broker_keys = set(re_.findall(r'"([a-z_]+)"', found.group(1)))
+        self.assertEqual(set(plane_tick.UPDATE_KEYS), broker_keys, "an update key the broker takes must pass the tick too (tickets_tick.UPDATE_KEYS)")
+        named = set(inspect.signature(trackers.update).parameters) - {"item", "project", "key", "text", "links", "state", "ghost"} | {"as"}
+        self.assertLessEqual(named, set(plane_tick.UPDATE_KEYS), "every key trackers.update can write passes the tick")
 
     def test_closed_without_a_merge(self):
         self.gh.closed_pull_map["app"] = [dict(fx.pull(13, 501), state="closed", merged_at=None)]
@@ -548,10 +678,116 @@ class Files(unittest.TestCase):
         comments = [{"body": e[3], "user": {"login": ACTIONS_BOT}, "created_at": markers.iso(NOW)} for e in self.gh.did("comment")]
         (line,) = planetickets.lines(comments, ACTIONS_BOT)
         self.assertEqual((line["repo"], line["issue"], line["item"], line["project"], line["ref"], line["run"]), ("app", 501, uid(7), PROJECT, "ACME-7", fx.TICK_RUN))
+        self.assertIs(line["own"], False, "only the planner's own word puts that line there")
         (update,) = self.actor.plane_updates
         self.assertEqual((update["key"], update["state"], update["links"]),
                          ("picked/app/501", "group:started", [{"title": "GitHub: app#501", "url": "https://github.com/acme/app/issues/501"}]))
         self.assertIn("Made ready by nick.", update["text"])
+
+    def test_its_ticket_is_keyed_by_the_item_the_repository_and_its_round(self):
+        """A lost answer is asked again under the same key whatever the item's text became (the
+        broker finds the first ticket on the forge); a ticket closed and filed again on purpose is
+        the next round, a new key (control#5011)."""
+        self.actor.run({"actions": [self.action()]})
+        self.actor.run({"actions": [self.action(title="Fix the parser now (ACME-7)", body="Edited.")]})
+        self.actor.run({"actions": [self.action(round=1)]})
+        keys = [key for name, key in self.gh.issue_keys if name == "app"]
+        self.assertEqual(keys[0], keys[1], "the same item and round: the same key, whatever its text")
+        self.assertEqual(keys[0], act.filing_key("plane", uid(7), "app", 0))
+        self.assertNotEqual(keys[2], keys[0], "the next round: a new ticket")
+        self.assertNotEqual(act.filing_key("plane", uid(7), "web", 0), keys[0], "another repository")
+
+    def test_a_repository_at_home_on_github_files_there_as_today(self):
+        """NORTHWIND's repositories never move: GitHub's client, GitHub's number and address, and the
+        key never sent to GitHub."""
+        self.actor.run({"actions": [self.action()]})
+        (update,) = self.actor.plane_updates
+        self.assertEqual(update["links"], [{"title": "GitHub: app#501", "url": "https://github.com/acme/app/issues/501"}])
+        self.assertIn("as acme/app#501 on GitHub.", update["text"])
+        sent = {}
+        client = GitHub("t")
+        with mock.patch.object(client, "request", lambda method, path, body=None, **kw: sent.update(body) or {"number": 1}):
+            client.create_issue("acme", "app", "T", "B", ["l"], key="c" * 64)
+        self.assertEqual(sent, {"title": "T", "body": "B", "labels": ["l"]})
+
+    def test_a_ticket_on_the_lab_forge_links_there(self):
+        made = {"number": 100007, "html_url": "https://forge.example/acme/app/issues/100007"}
+        with mock.patch.object(self.gh, "create_issue", lambda *a, **k: self.gh.log.append(("create_issue", a[1], *a[2:4], tuple(a[4]), ())) or made):
+            self.actor.run({"actions": [self.action()]})
+        (update,) = self.actor.plane_updates
+        self.assertEqual((update["key"], update["links"]), ("picked/app/100007", [{"title": "Lab forge: app#100007", "url": made["html_url"]}]))
+        self.assertIn("as acme/app#100007 on the lab forge.", update["text"])
+        self.assertEqual(self.steps()[-2:], [("line", "control"), ("label", "app", ("agent-ready",))], "its line before its start label")
+
+    def test_through_the_by_home_client_a_moved_repositorys_ticket_goes_to_the_forges_writer_with_its_key(self):
+        """Act's one client (agentlib/homes.py ByHome): for a repository on the lab forge, the create and the
+        start label go to the forge's writer, the key with them; GitHub is asked nothing about it."""
+        from agentlib import homes as homes_mod
+        from test_homes import registry as homes_registry
+
+        class Writer:
+            def __init__(self):
+                self.asked = []
+
+            def create_issue(self, owner, repo, title, body, labels, **kwargs):
+                self.asked.append(("create_issue", repo, kwargs.get("key")))
+                return {"number": 100021, "html_url": "https://forge.example/acme/app/issues/100021"}
+
+            def add_labels(self, owner, repo, number, labels, **kwargs):
+                self.asked.append(("add_labels", repo, number, tuple(labels)))
+                return []
+        writer = Writer()
+        client = homes_mod.ByHome(self.gh, None, homes_registry(app="forge", control="github"), "acme", write=writer)
+        actor = act.Actor(cfg(), client, self.gh, "main")
+        actor.run({"actions": [self.action()]})
+        self.assertEqual(writer.asked, [("create_issue", "app", act.filing_key("plane", uid(7), "app", 0)), ("add_labels", "app", 100021, ("agent-ready",))])
+        self.assertFalse([e for e in self.gh.did("create_issue") if e[1] == "app"], "nothing filed on GitHub's copy")
+        (update,) = actor.plane_updates
+        self.assertEqual(update["links"], [{"title": "Lab forge: app#100021", "url": "https://forge.example/acme/app/issues/100021"}])
+
+    def test_a_ticket_taken_up_on_the_lab_forge_reads_its_address(self):
+        self.gh.items["app"] = [{"number": 100009, "title": "x", "state": "open", "labels": [], "html_url": "https://forge.example/acme/app/issues/100009"}]
+        self.actor.run({"actions": [self.action(issue=100009)]})
+        (update,) = self.actor.plane_updates
+        self.assertEqual(update["links"], [{"title": "Lab forge: app#100009", "url": "https://forge.example/acme/app/issues/100009"}])
+
+    def test_a_github_repository_with_that_many_issues_stays_githubs(self):
+        made = {"number": 100011, "html_url": "https://github.com/acme/app/issues/100011"}
+        with mock.patch.object(self.gh, "create_issue", lambda *a, **k: self.gh.log.append(("create_issue", a[1], *a[2:4], tuple(a[4]), ())) or made):
+            self.actor.run({"actions": [self.action()]})
+        (update,) = self.actor.plane_updates
+        self.assertEqual(update["links"], [{"title": "GitHub: app#100011", "url": made["html_url"]}])
+        self.assertIn("on GitHub.", update["text"])
+
+    def test_on_the_forge_githubs_address_is_still_githubs(self):
+        """Act on the lab forge (from the 26th): its runner sets GITHUB_SERVER_URL to the forge's own
+        address. A forge ticket is still the forge's, and a GitHub number still GitHub's address."""
+        with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://forge.example"}):
+            made = {"number": 100013, "html_url": "https://forge.example/acme/app/issues/100013"}
+            with mock.patch.object(self.gh, "create_issue", lambda *a, **k: self.gh.log.append(("create_issue", a[1], *a[2:4], tuple(a[4]), ())) or made):
+                self.actor.run({"actions": [self.action()]})
+            self.actor.run({"actions": [self.action(issue=31, item={"id": uid(8), "project_id": PROJECT, "ref": "ACME-8"})]})
+        forge, github = self.actor.plane_updates
+        self.assertEqual(forge["links"], [{"title": "Lab forge: app#100013", "url": made["html_url"]}])
+        self.assertEqual(github["links"], [{"title": "GitHub: app#31", "url": "https://github.com/acme/app/issues/31"}])
+
+    def test_a_line_from_before_the_move_names_githubs_number(self):
+        """A ticket filed on GitHub before agents moved keeps GitHub's number in its line, and
+        its address is GitHub's (pullkeys.FIRST tells the two apart)."""
+        self.actor.run({"actions": [self.action(issue=31)]})
+        (update,) = self.actor.plane_updates
+        self.assertEqual(update["links"], [{"title": "GitHub: app#31", "url": "https://github.com/acme/app/issues/31"}])
+
+    def test_a_lab_findings_copy_is_labelled_for_the_lab_shell(self):
+        """ticket 2765: a lab check's finding (the plan's `lab`) is filed with the `lab` label, which
+        routes its run to the shell set that reads the lab; only the plan's own True counts."""
+        self.actor.run({"actions": [self.action(lab=True)]})
+        ticket = [e for e in self.gh.did("create_issue") if e[1] == "app"][0]
+        self.assertEqual(ticket[4], ("agent-filed", "agent-plane", "lab"))
+        self.gh.log.clear()
+        self.actor.run({"actions": [self.action(lab="yes", item={"id": uid(8), "project_id": PROJECT, "ref": "ACME-8"})]})
+        ticket = [e for e in self.gh.did("create_issue") if e[1] == "app"][0]
+        self.assertEqual(ticket[4], ("agent-filed", "agent-plane"))
 
     def test_a_vouched_item_says_so_in_its_line(self):
         self.actor.run({"actions": [self.action(vouched=True)]})
@@ -576,7 +812,7 @@ class Files(unittest.TestCase):
 
     def test_a_ticket_github_will_not_file_is_said_on_the_item(self):
         self.gh.fail["create_issue"] = GitHubError(410, "POST", "issues", "Gone")
-        self.actor._ledger_issues["plane"] = {"number": PLANE_ISSUE}
+        self.gh.state_issue(planetickets.TITLE, PLANE_ISSUE, month=f"{act.runtime.now():%Y-%m}")     # the month's ledger is there: only the ticket fails
         self.actor.run({"actions": [self.action()]})
         self.assertEqual(self.steps(), [])
         self.assertEqual(self.actor.plane_updates[0]["key"], "refused/cannot-file/app")
@@ -676,6 +912,7 @@ class Steps(unittest.TestCase):
         with mock.patch.object(plane_tick.policies, "load", side_effect=OSError):   # no policy.yml grooming (tests/test_groom.py has it)
             printed = self.run_step("fetch", self.file)
         self.assertIn("1 ready Plane item(s)", printed)
+        self.assertIn("The list is 0.0 of at most 8 MiB.", printed)
         (seen,) = self.broker.seen
         self.assertEqual((seen["path"], seen["authorization"]), ("/v1/plane/items", f"Bearer {IDENTITY}"))
         self.assertEqual(json.loads(seen["body"]), {"projects": ["ACME", "OPS"], "label": "ghost-ready"})
@@ -701,8 +938,8 @@ class Steps(unittest.TestCase):
         self.warned(self.run_step("fetch", self.file, AGENT_BROKER_URL="http://127.0.0.1:1"), "did not answer")
 
     def test_report_sends_acts_updates_first_and_each_once(self):
-        picked = planetickets.update(uid(7), PROJECT, "picked/app/501", "A ghost picked this up. Made ready by nick.", state="group:started")
-        later = dict(picked, text="A ghost picked this up.")
+        picked = planetickets.update(uid(7), PROJECT, "picked/app/501", "Builder · Max picked this up. Made ready by nick.", state="group:started")
+        later = dict(picked, text="Builder · Max picked this up.")
         refusal = planetickets.update(uid(8), PROJECT, "refused/repo-missing/0123456789", "No ghost takes this.")
         self.write(self.plan, {"plane_updates": [later, refusal, {"bad": 1}, dict(refusal, item="x", key="refused/y")]})
         self.write(self.results, {"updates": [picked]})
@@ -722,7 +959,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(self.identity_asked, 2, "one identity token per request: the broker takes each once")
 
     def test_updates_by_creation_key_go_apart_and_an_older_broker_holds_back_only_them(self):
-        plain = planetickets.update(uid(7), PROJECT, "picked/app/501", "A ghost picked this up.")
+        plain = planetickets.update(uid(7), PROJECT, "picked/app/501", "Builder · Max picked this up.")
         keyed = planetickets.update("key:ghost/1/schedule/1", "ACME", "started/app/231", "Started by the system: https://github.com/acme/app/issues/231")
         self.write(self.plan, {"plane_updates": [keyed, plain]})
         self.broker.queue(200, {"schema": 1, "results": [{"item": uid(7), "key": "picked/app/501", "result": "posted"}]})

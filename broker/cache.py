@@ -23,6 +23,18 @@ a model or a repository's code:
                             -> 200 once the object is there at its size and
                                the manifest is written; 409 when one exists
 
+And one route to read, for the trusted jobs that announce an archive to a
+sandbox (cache.yml's, and work.yml's in the environment `agents`, which run
+no model and nothing of a repository):
+
+    POST /v1/cache/lookup   {repo, ecosystem, entries: [{arch, key}, ...]}
+                            -> {"found": [{arch, key, sha256, bytes}, ...]}
+                               the entries that have a manifest, from it
+
+That is how a sandbox learns the one hash it may fetch: the trusted job
+hands the hash on, and the sandbox checks the archive it fetched against it.
+Never a list of the bucket: each entry is a key the asker worked out itself.
+
 An object is never replaced: a key with a manifest is closed, and an upload
 URL names the archive by its own hash. The sandboxes read through the
 business's front (the lab's helm/sandbox-cache), which serves archives only,
@@ -44,10 +56,20 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-ECOSYSTEMS = ("go", "pnpm", "gradle", "pub", "cli")
+# pip: the engine's own pinned wheels (its MCP kit, scripts/mcp-requirements.txt),
+# per architecture and Python version, for the sandboxes to install with
+# --no-index (docs/caches.md, "The MCP kit").
+# sandbox: a company's sandbox snapshot (its control repository's sandbox.yml,
+# scripts/agentlib/sandboxsnap.py), per architecture and week.
+ECOSYSTEMS = ("go", "pnpm", "gradle", "pub", "cli", "pip", "sandbox")
 ARCHES = ("amd64", "arm64")
 UPLOAD_SECONDS = 900
 MAX_CACHE_BODY = 4096
+# A lookup's entries at most (two architectures, a handful of Python
+# versions), each a manifest read; and how long one read may take.
+MAX_LOOKUP_ENTRIES = 16
+MAX_MANIFEST_BYTES = 4096
+LOOKUP_TIMEOUT = 5.0
 DEFAULT_MAX_BYTES = 3 * 1024 ** 3
 KEY_FILES = ("s3_access_key", "s3_secret_key")
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -133,6 +155,23 @@ def read_request(body: bytes, fields: set) -> dict | None:
     return data
 
 
+def read_lookup(body: bytes) -> tuple | None:
+    """A lookup's body, read strictly: (repo, ecosystem, [(arch, key), ...]
+    without repeats), or None."""
+    data = read_request(body, {"repo", "ecosystem", "entries"})
+    if data is None or not isinstance(data["entries"], list) or not 1 <= len(data["entries"]) <= MAX_LOOKUP_ENTRIES:
+        return None
+    entries = []
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or set(entry) != {"arch", "key"}:
+            return None
+        if _object_dir({"repo": data["repo"], "ecosystem": data["ecosystem"], "arch": entry["arch"], "key": entry["key"]}) is None:
+            return None
+        if (entry["arch"], entry["key"]) not in entries:
+            entries.append((entry["arch"], entry["key"]))
+    return data["repo"], data["ecosystem"], entries
+
+
 MANIFEST_FIELDS = {"schema", "repo", "ecosystem", "arch", "key", "sha256", "bytes", "unpacked_bytes", "files", "commit", "toolchain",
                    "cold_seconds", "cold_bytes", "built_at"}
 
@@ -194,14 +233,30 @@ def _send(method: str, url: str, headers: dict, body: bytes | None, timeout: flo
         return (response.status if hasattr(response, "status") else response.code), head
 
 
+def _fetch(url: str, headers: dict, limit: int, timeout: float) -> tuple:
+    """(status, body) of one GET to the object storage: at most `limit`
+    bytes of the body, and b"" for anything but 200."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, method="GET", headers=headers)
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, b""
+    with response:
+        return response.status, response.read(limit + 1)
+
+
 @dataclass
 class CacheDesk:
     """The broker's cache side: its configuration, the writer keys' folder,
     and the calls to the object storage (send(method, url, headers, body,
-    timeout) -> (status, headers); sign: broker.sigv4_headers)."""
+    timeout) -> (status, headers); fetch(url, headers, limit, timeout) ->
+    (status, body); sign: broker.sigv4_headers)."""
     config: CacheConfig | None = None
     keys_dir: str = ""
     send: object = _send
+    fetch: object = _fetch
     sign: object = None
     clock: object = time.time
     timeout: float = 20.0
@@ -287,3 +342,37 @@ class CacheDesk:
         if status not in (200, 201):
             return 503, f"store_{status}"
         return 200, ""
+
+    def lookup(self, business: str, repo: str, ecosystem: str, entries: list) -> tuple:
+        """([{arch, key, sha256, bytes}, ...], "") for the entries whose key
+        has a manifest, read from it; ([], why) when the store could not say.
+        A manifest that is not one this broker would have written, or that
+        names another object, is left out as if it were not there."""
+        keys = self._keys(business)
+        if keys is None:
+            return [], "no_keys"
+        limit = self.config.businesses[business].max_bytes
+        found = []
+        for arch, key in entries:
+            directory = f"{repo}/{ecosystem}/{arch}/{key}"
+            url = self._url(business, f"{directory}/manifest.json")
+            try:
+                status, body = self.fetch(url, self._signed("GET", url, keys, EMPTY_SHA256), MAX_MANIFEST_BYTES, LOOKUP_TIMEOUT)
+            except OSError:
+                return [], "store_unreachable"
+            if status == 404:
+                continue
+            if status != 200:
+                return [], f"store_{status}"
+            if len(body) > MAX_MANIFEST_BYTES:
+                continue
+            try:
+                manifest = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS or check_manifest(manifest, limit) is not None:
+                continue
+            if _object_dir(manifest) != directory:
+                continue
+            found.append({"arch": arch, "key": key, "sha256": manifest["sha256"], "bytes": manifest["bytes"]})
+        return found, ""

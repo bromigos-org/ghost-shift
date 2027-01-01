@@ -1,0 +1,38 @@
+[
+ {
+  "repo": "agents",
+  "number": 101,
+  "title": "Report the drift",
+  "body": "### What this is\n\nA weekly report.\n\nDone when: the report lists every dropped constraint.\n\n### Details for whoever does the work\n\nRepository: agents\n\nThe item as it was filed:\n\nA weekly report.\n\nRead-only: briefs and the lead's behaviour stay unchanged in this step.\n\n- Done when: the report lists every dropped constraint.\n\n---\nFiled for a ghost from Plane.\nPlane item: ticket 1"
+ },
+ {
+  "repo": "agents",
+  "number": 102,
+  "title": "Fix the parser",
+  "body": "The parser must return an empty list for empty input. Never change the existing tests.\n\n---\nFiled by the lead for the owner.\nRequest: rrrrrrrr\nAsked by: the owner (telegram), message m1\nHis words: \"The parser must return an empty list for empty input. Never change the existing tests.\"\nKind: fix. May touch: `scripts/x.py`. Expected size: 40 changed lines.\nDecided by the planner: starts by itself (rule `small_fix`)."
+ },
+ {
+  "repo": "agents",
+  "number": 103,
+  "title": "Weekly drift",
+  "body": "### What this is\n\nA count.\n\nDone when: a weekly report lists drops for the last 30 days of ghost runs.\n\n### Details for whoever does the work\n\nRepository: agents\n\nThe item as it was filed:\n\nA count.\n\nDone when: a weekly report lists drops for the last 7 days of ghost runs.\n\n---\nFiled for a ghost from Plane.\nPlane item: ticket 1"
+ },
+ {
+  "repo": "agents",
+  "number": 104,
+  "title": "Narrowed one",
+  "body": "### What this is\n\nA report.\n\nDone when: the report and the marker both change.\n\n### Details for whoever does the work\n\nRepository: agents\n\nThe item as it was filed:\n\nA report. It must also change the markers module.\n\nDone when: the report and the marker both change.\n\n---\nFiled for a ghost from Plane.\nPlane item: ticket 1"
+ },
+ {
+  "repo": "agents",
+  "number": 105,
+  "title": "Edited",
+  "body": "Done when: one thing.\n\n### Details for whoever does the work\n\nRepository: agents\n\nThe item as it was filed:\n\nDone when: one thing. Never two.\n\n---\nFiled for a ghost from Plane.\nPlane item: ticket 1"
+ },
+ {
+  "repo": "agents",
+  "number": 107,
+  "title": "By hand",
+  "body": "Fix the thing. Do not touch the tests."
+ }
+]

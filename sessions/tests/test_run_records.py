@@ -45,7 +45,7 @@ class Checks(unittest.TestCase):
                                    "jobs": [{"run_id": 4601, "run_attempt": 1, "jobs": JOBS}]})
         self.assertEqual([r.get("error") for r in batch["runs"]], [None, "bad_run"])
         self.assertEqual(batch["jobs"][0]["jobs"][0]["labels"], ["acme-lab"])
-        # When each job was made: the doctor's lanes' waits run from it (EXAMPLE-1276).
+        # When each job was made: the doctor's lanes' waits run from it.
         self.assertEqual(batch["jobs"][0]["jobs"][0]["created_at"], "2025-07-01T10:00:02Z")
         self.assertIsNone(S.check_run_jobs([dict(JOBS[0], created_at="soon")]))
         for bad in ({"schema": 1, "repo": "a/b", "runs": [run()]}, {"schema": 1, "repo": "control"}, {"schema": 2, "repo": "control", "runs": [run()]}):
@@ -100,6 +100,41 @@ class RunsTest(T.DatabaseCase):
 
     def test_only_the_relay(self):
         self.assertEqual(self.post("/v1/runs/keep", {"runs": [run(4700)]}, token="writer_lead_bromigos")[0], 403)
+
+    def test_a_page_stays_under_its_bytes_by_seq_and_by_ids(self):
+        """control#2870: a read whose runs and jobs are over STORE_PAGE_BYTES is
+        cut, with `more`; by seq the next page starts after it, and a read by
+        ids says which of its runs it left (`rest`) for the next read."""
+        ids = list(range(4901, 4907))       # their own repository: the other tests read the span of `control`
+        runs = [run(i, created_at="2025-08-01T10:00:00Z", display_title="x" * 280) for i in ids]
+        jobs = [{"run_id": i, "run_attempt": 1, "jobs": JOBS * 3} for i in ids]
+        answer = self.post("/v1/runs/keep", {"repo": "paged", "runs": runs, "jobs": jobs})[1]
+        self.assertEqual({r["result"] for r in answer["results"]}, {"kept"}, answer)
+        one = len(json.dumps(self.post("/v1/runs/read", {"repo": "paged", "ids": [ids[0]], "jobs": True})[1]["runs"][0]))
+        saved = S.STORE_PAGE_BYTES
+        S.STORE_PAGE_BYTES = 2 * one + one // 2           # two runs a page
+        try:
+            seen, after = [], 0
+            for _ in range(6):
+                page = self.post("/v1/runs/read", {"repo": "paged", "since": "2025-08-01T00:00:00Z", "after": after, "jobs": True})[1]
+                self.assertLessEqual(len(page["runs"]), 2)
+                seen += [r["id"] for r in page["runs"]]
+                after = page["next"]
+                if not page["more"]:
+                    break
+            self.assertEqual(seen, ids, "every run once, page by page")
+            asked, found = ids, []
+            for _ in range(6):
+                page = self.post("/v1/runs/read", {"repo": "paged", "ids": asked, "jobs": True})[1]
+                found += [r["id"] for r in page["runs"]]
+                asked = page.get("rest") or []
+                if not asked:
+                    self.assertFalse(page["more"])
+                    break
+                self.assertTrue(page["more"])
+            self.assertEqual(sorted(found), ids, "the runs a read by ids left are read next")
+        finally:
+            S.STORE_PAGE_BYTES = saved
 
 
 if __name__ == "__main__":

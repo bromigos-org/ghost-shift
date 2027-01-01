@@ -152,5 +152,57 @@ class AdminAnswerSize(unittest.TestCase):
         self.assertEqual(asked, [5 * 1024 * 1024, brokerclient.MAX_ANSWER_BYTES])
 
 
+class LabAnswerSize(unittest.TestCase):
+    """2026-12-03 to 12-09: the broker answered every query (its audit: 39 of 39) and the
+    shift doctor threw the answer away, about 90 KB against the client's 32 KB read, so
+    every lab check was silent through the store's 80-minute crash loop."""
+
+    def observe(self, answer):
+        seen, handed = [], {}
+
+        def post(broker, path, token, body, timeout=None, max_bytes=None):
+            seen.append((path, max_bytes, timeout))
+            return answer
+        out = io.StringIO()
+        with mock.patch.object(brokerclient, "post", post), mock.patch.dict(os.environ, {"LAB_READ": "true", "AGENT_BROKER_URL": "http://broker:8080"}), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: handed.__setitem__(name, value)), contextlib.redirect_stdout(out):
+            doctor._observe()
+        return seen, handed, out.getvalue()
+
+    def test_a_large_answer_is_read_and_handed_on_with_what_the_checks_read(self):
+        big = [{"labels": {"namespace": "arc-runners", "pod": f"runner-{n}", "reason": "PreemptionByScheduler"}, "value": 1} for n in range(600)]
+        answer = {"schema": 1, "taken_at": "2026-12-10T02:16:17Z", "results": {
+            "deploy_unavailable_minutes_15m": {"status": "ok", "series": [{"labels": {"namespace": "session-store", "deployment": "session-store"}, "value": 15}]},
+            # Another reader's query (since ticket 1724 the doctor reads ci_runner_pods_stopped_24h itself).
+            "other_readers_pods_24h": {"status": "ok", "series": big}}, "credentials": {"schema": 1, "items": []}}
+        seen, handed, said = self.observe((200, answer))
+        # The company's capability card first (docs/capabilities.md), then the lab's numbers.
+        self.assertEqual(seen, [("/v1/capabilities", doctor.MAX_CARD_ANSWER, None), ("/v1/observe", doctor.MAX_OBSERVE_ANSWER, doctor.OBSERVE_WAIT)])
+        self.assertGreater(doctor.MAX_OBSERVE_ANSWER, 90 * 1024)
+        lab = doctor.unpack_lab(handed["lab"])
+        self.assertEqual(lab["results"]["deploy_unavailable_minutes_15m"]["series"][0]["value"], 15)
+        self.assertNotIn("other_readers_pods_24h", lab["results"], "a query no check reads is not handed on")
+        self.assertNotIn("lab_unread", handed)
+        self.assertIn("Lab numbers: 2 of 2 queries answered", said)
+
+    def test_an_answer_it_cannot_read_is_said_and_handed_on(self):
+        seen, handed, said = self.observe((200, {}))
+        self.assertEqual(list(handed), ["lab_unread"])
+        self.assertIn("could not be read", handed["lab_unread"])
+        self.assertIn("::warning::no lab numbers this run", said)
+        _seen, handed, _said = self.observe((403, {"error": "forbidden", "reason": "replayed_token"}))
+        self.assertEqual(handed, {"lab_unread": "the broker answered 403 to /v1/observe (replayed_token)"})
+
+    def test_too_large_still_keeps_what_fits(self):
+        rows = lambda n: [{"labels": {"namespace": f"ns-{i}", "pod": f"p-{i}", "reason": "CrashLoopBackOff"}, "value": 15} for i in range(n)]  # noqa: E731
+        data = {"schema": 1, "results": {"pods_waiting_bad_minutes_15m": {"status": "ok", "series": rows(3)},
+                                         "lane_failed_runners": {"status": "ok", "series": rows(doctor.MAX_LAB_BYTES // 60)}}}
+        text, dropped = doctor.pack_lab_kept(data)
+        self.assertEqual(dropped, ["lane_failed_runners"], "the largest optional answer goes first")
+        lab = doctor.unpack_lab(text)
+        self.assertEqual(lab["results"]["lane_failed_runners"], {"status": "error", "reason": "too_large"})
+        self.assertEqual(len(lab["results"]["pods_waiting_bad_minutes_15m"]["series"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

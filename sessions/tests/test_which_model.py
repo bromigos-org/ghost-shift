@@ -31,6 +31,13 @@ class Words(unittest.TestCase):
     def test_reviewers_and_jobs(self):
         self.assertEqual(W.reviewer_of("gate", {"model": "gpt-6.2-sol"}), {"seat": "gate", "family": "gpt", "model": "gpt-6.2-sol"})
         self.assertEqual(W.reviewer_of("second", {}), {"seat": "second", "family": "claude", "model": None})
+        # The second seat says the family of the model that answered, never Claude by default (2026-12-16).
+        for model, family in (("gpt-6.2-sol", "gpt"), ("copilot-gpt-6.2-sol", "gpt"), ("copilot-claude-sonnet-5.5", "claude"),
+                              ("copilot-gemini-4-neon", "gemini"), ("qwen3.8-flash-next", "lab"), ("hive", "lab")):
+            with self.subTest(model=model):
+                self.assertEqual(W.reviewer_of("second", {"model": model}), {"seat": "second", "family": family, "model": model})
+                self.assertEqual(W.reviewer_of("gate", {"model": model})["family"], family)
+        self.assertEqual(W.reviewer_of("gate", {})["family"], None)
         self.assertEqual(W.job_model({"model_tier": "local", "model": "hive"}, None), {"model": "hive", "runs_on": "lab"})
         self.assertEqual(W.job_model({}, {"detail": {"model": "sonnet"}}), {"model": "sonnet", "runs_on": "plan"})
 

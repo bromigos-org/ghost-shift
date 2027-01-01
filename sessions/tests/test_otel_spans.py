@@ -1,4 +1,4 @@
-"""The session log as OpenTelemetry spans in the lab's trace store (EXAMPLE-986;
+"""The session log as OpenTelemetry spans in the lab's trace store (ticket 986;
 sessions/otelspans.py; docs/sessions.md, "One log, two views"): one trace
 per session in the GenAI agent shape, an attempt as invoke_agent, a review
 as execute_tool, a link to the work run's own trace, never content; and
@@ -50,7 +50,7 @@ class Shape(unittest.TestCase):
         self.assertEqual((step["name"], a["gen_ai.conversation.id"], a["session.event.type"], a["session.pr"]), ("pr.opened", SESSION, "pr.opened", "12"))
         self.assertEqual(a["langfuse.trace.tags"], ["company:bromigos", "workflow:session"])
         self.assertNotIn("gen_ai.request.model", a, "a session event is never counted as a model call")
-        self.assertNotEqual(otelspans.session_trace_id("bromigos", SESSION), otelspans.session_trace_id("exampleco", SESSION))
+        self.assertNotEqual(otelspans.session_trace_id("bromigos", SESSION), otelspans.session_trace_id("northwind", SESSION))
 
     def test_an_attempt_is_invoke_agent_from_start_to_finish_linked_to_its_run(self):
         started = {}

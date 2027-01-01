@@ -1,4 +1,4 @@
-"""`traces-read` and the Dossier "Model costs and quality" (EXAMPLE-638;
+"""`traces-read` and the Dossier "Model costs and quality" (ticket 638;
 docs/schedules.md, "Model costs and quality"): the observe job asks the
 broker for the business's model usage, the model job writes it with the
 spend split as `_costs.json`, and code writes every number of the digest
@@ -44,7 +44,7 @@ USAGE = {
         "ghost": [row("wraith", 8, 1_500_000, 90_000, 40.0)], "project": [row("app", 12, 2_100_000, 120_000, 58.0)],
         "family": [], "schedule": [],
     },
-    "per_day": [], "tickets": [{"ticket": "EXAMPLE-640", **row("", 4, 900_000, 40_000, 22.25)}],
+    "per_day": [], "tickets": [{"ticket": "ticket 640", **row("", 4, 900_000, 40_000, 22.25)}],
     "coverage": {"generations": 30, "no_ticket": 2, "no_family": 1, "unpriced_models": [{"model": "qwen3-coder", "calls": 15}]},
     # The Claude pool over every company in the window: this company's 2,100,000 tokens are a quarter of it.
     "pool": {"claude-max": {"tokens": 8_400_000, "calls": 40}, "chatgpt": {"tokens": 240_000, "calls": 9}},
@@ -83,10 +83,11 @@ class TheObserveJob(unittest.TestCase):
         outputs, asked = {}, []
 
         def post(broker, path, token, body, timeout=None, max_bytes=None):
-            asked.append((path, token, body))
+            asked.append((path, token(), body))
             return answer
         with mock.patch.object(brokerclient, "post", post), \
-             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)):
+             mock.patch("agentlib.runtime.set_output", lambda name, value: outputs.__setitem__(name, value)), \
+             mock.patch.object(doctor, "hand_on", lambda name, value: outputs.__setitem__(name, value)):
             doctor.traces_costs("http://broker:8080", lambda broker: "id-token")
         return asked, outputs
 
@@ -101,9 +102,14 @@ class TheObserveJob(unittest.TestCase):
 
     def test_the_prepare_job_and_the_workflow_carry_it(self):
         workflow = open(os.path.join(ROOT, ".github", "workflows", "schedule.yml"), encoding="utf-8").read()
-        for line in ("traces_read: ${{ steps.prepare.outputs.traces_read }}", "TRACES_READ: ${{ needs.prepare.outputs.traces_read }}",
-                     "traces: ${{ steps.observe.outputs.traces }}", "TRACES_COSTS: ${{ needs.observe.outputs.traces }}"):
+        for line in ("traces_read: ${{ steps.prepare.outputs.traces_read }}", "TRACES_READ: ${{ needs.prepare.outputs.traces_read }}"):
             self.assertIn(line, workflow)
+        # The usage itself goes on in the observe job's sealed file (agentlib/sealed.py), never
+        # as a job output in a step's env, which GitHub prints in the log.
+        self.assertEqual(doctor.SEALED["traces"], "TRACES_COSTS")
+        self.assertIn("TRACES_COSTS", schedule.OBSERVED)
+        self.assertNotIn("TRACES_COSTS:", workflow)
+        self.assertNotIn("outputs.traces }}", workflow)
 
 
 class TheSplit(unittest.TestCase):
@@ -179,7 +185,7 @@ class ThePage(unittest.TestCase):
         self.assertIn("claude-max is one $200 a month for every company together; Bromigos's part is its share of the pool's tokens in these 7 days, "
                       "25% (2,100,000 of 8,400,000), so $11.67.", note)
         self.assertIn("| claude-opus-5-5 |", note)
-        self.assertIn("EXAMPLE-640 $22.25", note)
+        self.assertIn("ticket 640 $22.25", note)
         self.assertIn("Models with no price in the store: qwen3-coder (15 calls)", note)
         self.assertTrue(note.rstrip().endswith("- Opus carries most tokens on work."))
         self.assertEqual(answer.count("## For the page"), 1, "the model's section is moved under code's, not kept twice")

@@ -1,4 +1,4 @@
-"""A board (docs/pages.md, "A board"; EXAMPLE-615, part): columns of cards,
+"""A board (docs/pages.md, "A board"): columns of cards,
 written on the page (a person moves a card, a new version) or over a source
 (each row a card in the column its field names, the columns in the order the
 widget gives, then as the rows name them). The shape tests need no database;

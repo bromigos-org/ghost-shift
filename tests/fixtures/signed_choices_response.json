@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "choices": [
+    {
+      "tenant_seq": 3,
+      "choice_id": "cho_yjs6e32sr906aqv0escjcsk45v",
+      "choice": "stop",
+      "brief": "it is rewriting the billing tables",
+      "session_id": "ses_25vxw5n3nj25qy1gezcbkt2w3x",
+      "anchor": "github:42#9301",
+      "at": "2026-12-15T16:02:40Z",
+      "issue": "bromigos-org/app#7",
+      "target": null,
+      "record": {
+        "v": 1,
+        "via": "phone",
+        "live": false,
+        "role": "owner",
+        "event": {
+          "seq": 3,
+          "session_id": "ses_25vxw5n3nj25qy1gezcbkt2w3x"
+        },
+        "order": "stop",
+        "tenant": "bromigos",
+        "given_at": "2026-12-15T16:02:40Z",
+        "given_by": "uid-owner-0001",
+        "order_id": "cho_yjs6e32sr906aqv0escjcsk45v",
+        "session_id": "ses_25vxw5n3nj25qy1gezcbkt2w3x",
+        "reason_sha256": "88118962bc60dd550f13c6441c878b8616180f2b4fb2c41b9997db5613b9d17f",
+        "short_session": "GS-1"
+      },
+      "sig": "redacted signature"
+    }
+  ],
+  "next": 3,
+  "keys": [
+    "redacted current public key",
+    "redacted previous public key"
+  ]
+}

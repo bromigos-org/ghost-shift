@@ -11,7 +11,7 @@ import unittest
 
 import fake_github as fx
 
-from agentlib import groom, policy as policies, watchdog
+from agentlib import groom, planner, policy as policies, trackeritems, watchdog
 
 import test_groom as tg
 import test_plane as tp
@@ -30,7 +30,7 @@ def ask(n=22, **over):
 class Identified(unittest.TestCase):
     def test_the_leads_file_a_ticket_path_marks_the_owners_ask(self):
         self.assertTrue(groom.owner_asked('Make the pricing page clearer.\n\nAsked by the owner: "file a ticket for the pricing page"'))
-        self.assertTrue(groom.owner_asked("Asked by the owner through EXAMPLECO's coordinator, 2026-12-01."))
+        self.assertTrue(groom.owner_asked("Asked by the owner through NORTHWIND's coordinator, 2026-12-01."))
         self.assertTrue(groom.owner_asked(OWNER))
         self.assertFalse(groom.owner_asked("Asked by the reviewer: keep the old name."))
 
@@ -39,15 +39,15 @@ class Rules(unittest.TestCase):
     def test_what_becomes_of_each_reason(self):
         for reason, move in (("waits-for-room", "promote"), ("system-cap", "promote"), ("lane", "keep"), ("assigned", "keep"), ("no-text", "keep"),
                              ("owner", "needs-owner"), ("owner-act", "needs-owner"), ("no-repo", "keep"), ("style", "keep"), ("no-done", "keep"),
-                             ("repo-ambiguous", "keep"), ("too-long", "for:coordinator"), ("control-repo", "for:coordinator"), ("", "for:coordinator"), ("not-yet", ""), ("open-parts", ""), ("depends", "")):
+                             ("repo-ambiguous", "keep"), ("too-long", "for:lead"), ("closed-file", ""), ("public-words", "for:lead"), ("", "for:lead"), ("not-yet", ""), ("open-parts", ""), ("depends", "")):
             self.assertEqual(watchdog.owner_ask_move(reason), move, reason)
 
     def test_the_line_and_the_age(self):
         now = fx.markers.parse_time(fx.ago(minutes=0))
         self.assertEqual(watchdog.owner_ask_hours(fx.ago(hours=30, minutes=20), now), 30)
         self.assertIsNone(watchdog.owner_ask_hours("yesterday", now))
-        self.assertEqual(watchdog.owner_ask_line(30, "EXAMPLE-123", "Make  it\nfaster", "promoted now"),
-                         "Owner ask not started for 30 h: EXAMPLE-123 Make it faster (promoted now)")
+        self.assertEqual(watchdog.owner_ask_line(30, "ticket 123", "Make  it\nfaster", "promoted now"),
+                         "Owner ask not started for 30 h: ticket 123 Make it faster (promoted now)")
 
     def test_policy(self):
         default = policies.parse(tt.POLICY)
@@ -84,14 +84,16 @@ class Planned(tp.Base):
         self.assertIn("30 hours ago and nobody has started it", note["text"])
         self.assertEqual(self.waits(p), [], "promoted: nothing waits")
 
-    def test_a_young_ask_waits_its_turn_and_nothing_is_said(self):
-        p = self.plan(ask(created_at=fx.ago(hours=3)), policy=tg.pol(NO_ROOM))
-        self.assertEqual(self.filed(p), [])
-        self.assertEqual((self.lines(p), self.stall(p), self.waits(p)), ([], [], []))
+    def test_a_young_ask_has_one_of_the_few_places_and_nothing_is_said(self):
+        """Until 27 December 2026 it waited a day for that (docs/lead.md, "Which ticket is next")."""
+        for places, filed in ((2, ["ACME-22"]), (0, [])):
+            p = self.plan(ask(created_at=fx.ago(hours=3)), policy=tg.pol(NO_ROOM + f"watchdog:\n  owner_ask_per_tick: {places}\n"))
+            self.assertEqual([a["item"]["ref"] for a in self.filed(p)], filed, "none, where the policy gives none")
+            self.assertEqual((self.lines(p), self.stall(p), self.waits(p)), ([], [], []))
 
     def test_owner_ask_hours_is_read(self):
         p = self.plan(ask(), policy=tg.pol(NO_ROOM + "watchdog:\n  owner_ask_hours: 48\n"))
-        self.assertEqual((self.filed(p), self.lines(p)), ([], []))
+        self.assertEqual((len(self.filed(p)), self.lines(p)), (1, []), "not overdue yet: no line")
 
     def test_an_ask_promoted_by_grooming_itself_needs_no_line(self):
         p = self.plan(ask())
@@ -116,15 +118,15 @@ class Planned(tp.Base):
         self.assertEqual(len(held), 1)
         self.assertIn("this tick's overdue asks past the caps are used (watchdog.owner_ask_per_tick: 1)", held[0])
 
-    def test_one_no_ghost_can_take_goes_on_the_coordinators_lane(self):
+    def test_one_no_ghost_can_take_goes_on_the_leads_lane(self):
         """Text someone outside the workspace wrote or edited: no ghost takes it, and the lead cannot fix that."""
         p = self.plan(ask(written_by=[{"id": tp.GUEST, "role": 5}]))
         self.assertEqual(self.filed(p), [])
         (note,) = self.stall(p)
-        self.assertEqual((note["key"], note["lane"]), (KEY, "for:coordinator"))
+        self.assertEqual((note["key"], note["lane"]), (KEY, "for:lead"))
         self.assertIn("No ghost can take it as it stands", note["text"])
         (line,) = self.lines(p)
-        self.assertIn("(on the coordinator's list: ", line)
+        self.assertIn("(on the lead's list: ", line)
         self.assertEqual(len(self.waits(p)), 1)
 
     def test_one_held_only_for_its_done_when_stays_in_grooming_and_the_lead_is_asked_for_it(self):
@@ -144,16 +146,20 @@ class Planned(tp.Base):
         self.assertNotIn("lane", note)
         self.assertIn("Whoever has it: start it", note["text"])
         (line,) = self.lines(p)
-        self.assertIn("(it waits on the lead, the coordinator or the owner)", line)
+        self.assertIn("(it waits on the lead or the owner)", line)
 
     def test_an_ask_the_lead_filed_for_the_owner_is_decided_like_any_item_once_overdue(self):
         """The lead's "file a ticket for X" files a system item, which nothing starts until someone hands it over."""
+        made = trackeritems.item("lead/" + "d1" * 16, "ACME", "A parser fix", "Fix it.\n\nAsked by the owner: \"file a ticket for the parser\"\n"
+                                 + planner.FOR_THE_OWNER.format("d1d1d1d1"))
+        self.gh.state_issue("Tracker", 97, [fx.comment(trackeritems.comment("plane", "lead:" + "e" * 32, fx.TICK_RUN, made, "n"), user=fx.ACTIONS_BOT,
+                                                       at=fx.ago(hours=31))])
         filed = tg.GOOD + '<p>Asked by the owner: "file a ticket for the parser"</p><p>Filed by the lead for the owner (request d1d1d1d1).</p>'
-        young = self.plan(tg.row(22, system=True, description_html=filed, created_at=fx.ago(hours=3)))
+        young = self.plan(tg.row(22, system=True, key="lead/" + "d1" * 16, description_html=filed, created_at=fx.ago(hours=3)))
         self.assertEqual((self.filed(young), self.lines(young)), ([], []), "not yet a day: it waits to be handed over, as before")
-        p = self.plan(tg.row(22, system=True, description_html=filed, created_at=fx.ago(hours=30)))
+        p = self.plan(tg.row(22, system=True, key="lead/" + "d1" * 16, description_html=filed, created_at=fx.ago(hours=30)))
         self.assertEqual([a["item"]["ref"] for a in self.filed(p)], ["ACME-22"])
-        louies = self.plan(tg.row(22, system=True, description_html=filed, created_at=fx.ago(hours=30), assignees=[{"id": tp.MEMBER, "bot": False}]))
+        louies = self.plan(tg.row(22, system=True, key="lead/" + "d1" * 16, description_html=filed, created_at=fx.ago(hours=30), assignees=[{"id": tp.MEMBER, "bot": False}]))
         self.assertEqual(self.filed(louies), [], "assigned to a person: theirs")
         (note,) = self.stall(louies)
         self.assertNotIn("lane", note)

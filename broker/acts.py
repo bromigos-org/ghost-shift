@@ -81,21 +81,23 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as day_time
 from datetime import timezone as dt_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from admin import (MAX_TEXT_CHARS, TOOL_CALL_SECONDS, _HOST_RE, _KEY_RE, _NAME_RE, _TOOL_CODE_RE, _TOOL_RE, AdminConfigError, AdminError, AdminPropose,
-                   AdminQuery, _fixed, _jsonrpc_answer, _only, _propose, _types, check_arguments, check_shape, id_ok, tool_answer, tool_error_code)
+                   AdminQuery, _fixed, _only, _propose, _types, check_arguments, check_shape, id_ok, tool_answer, tool_error_code)
 from actrules import JUDGE_SECONDS, fetch_clip, gate_call, parse_judge, sample_shots, score_call  # the clip judge, `via: judge`
 from actrules import MAX_STORED_CLIP_BYTES, parse_store_carry, poster_of, stored_keys  # a clip carried into company storage
+from outwardyes import NEEDED, OutwardYes  # no outward act without a person's recorded yes
+from likeness import media_act, refusal as likeness_refusal, strings as argument_strings  # no real person in a picture or a clip
 from actrules import (REVIEW_SECONDS, answer_allows, cap_matches, carry_source, fixed_values, parse_caps, parse_carry, parse_requires, parse_review,
                       review_call, review_key, same_value, source_value, source_values, validate_requires)
 
-__all__ = ["Act", "Budget", "ActsSite", "ActDesk", "SpendLedger", "parse_acts", "period_of", "OUTWARD_WORDS", "LEDGER_NAME", "MAX_ITEMS",
-           "money", "hundredths"]
+__all__ = ["Act", "Budget", "ActsSite", "ActDesk", "SpendLedger", "parse_acts", "period_of", "OUTWARD_WORDS", "FOUNDER_WORDS", "LEDGER_NAME", "MAX_ITEMS",
+           "money", "hundredths", "VERBS", "verb_of"]
 
 MAX_ACTS = 32
 # The Google Workspace acts (docs/google.md, with its broker desk): built in,
@@ -103,7 +105,8 @@ MAX_ACTS = 32
 # it allows in the same `acts` list as any other act, as
 # {"name": "<one of these>", "via": "google"}: one shape for every act.
 GOOGLE_ACTS = ("doc_create", "doc_section", "doc_append", "folder_create", "file_upload", "file_copy", "file_rename", "file_move", "file_trash",
-               "file_restore", "share", "unshare", "comment", "comment_reply", "event_create", "event_update", "event_cancel", "event_respond")
+               "file_restore", "share", "unshare", "comment", "comment_reply", "event_create", "event_update", "event_cancel", "event_respond",
+               "meeting_hold", "meeting_invite", "calendar_create", "calendar_share", "calendar_unshare", "calendar_delete")
 # A request's acts: one schedule run's, at most its `may_create` (the
 # engine's schedules.MAX_MAY_CREATE). The budgets cap what they cost.
 MAX_ITEMS = 8
@@ -133,10 +136,89 @@ MAX_CARRY_CHARS = 4096
 # What going outward looks like in a tool's name: such a tool must be marked
 # `outward: true`, and runs only while the business's outward switch is on.
 # A tool whose first word is `draft`, `preview` or `estimate` keeps what it
-# makes inside the business's own system and is not outward by its name.
+# makes inside the business's own system and is not outward by its name, and
+# one whose first word is `hold` keeps something from going out (a held email
+# of an outreach sequence).
 OUTWARD_WORDS = frozenset({"publish", "post", "posts", "send", "boost", "share", "schedule", "tweet", "email", "message", "broadcast",
                            "announce", "promote", "invite", "reply", "comment", "dm", "sms", "upload", "launch", "go_live", "release"})
-INSIDE_WORDS = ("draft", "preview", "estimate")
+INSIDE_WORDS = ("draft", "preview", "estimate", "hold")
+# What only a founder does: approving or releasing what waits on a
+# person, such as a held outreach sequence or a held email. No act may call a
+# tool whose name says so, whatever switch is on: a ghost adds leads, researches
+# and drafts, and its drafts stay held; a founder approves and sends.
+FOUNDER_WORDS = frozenset({"approve", "release"})
+# Grants per verb (docs/tools.md, "Grants per verb"): what each act
+# does to the product, below the product's own permission scopes. A business
+# that lists `verb_grants` lets each connection do only the verbs listed for
+# it, for scheduled jobs and for ghosts separately; an act of a verb not
+# granted is refused before anything is reserved or sent.
+VERBS = ("read", "create", "update", "label", "archive", "send", "delete")
+VERB_KINDS = ("jobs", "ghosts")
+# Words in a tool's (or an act's) name that say its verb. A delete word
+# anywhere wins (the strictest reading); otherwise the first word that says one.
+_DELETE_WORDS = frozenset({"delete", "remove", "trash", "purge", "destroy", "erase", "wipe", "drop", "cancel", "revoke"})
+_VERB_WORDS = (
+    ("label", frozenset({"label", "unlabel", "tag", "untag"})),
+    ("archive", frozenset({"archive", "unarchive"})),
+    ("read", frozenset({"get", "list", "read", "check", "search", "find", "fetch", "show", "view", "preview", "estimate", "count", "lookup",
+                        "describe", "status", "query"})),
+    ("create", frozenset({"create", "make", "generate", "gen", "add", "draft", "new", "start", "research", "render", "attach", "upload", "copy",
+                          "duplicate", "propose", "study", "save", "comment", "review", "judge", "carry", "store"})),
+    ("update", frozenset({"update", "edit", "set", "rename", "move", "change", "patch", "hold", "snooze", "pause", "resume", "mark", "disqualify",
+                          "requalify", "ignore", "watch", "complete", "log", "acknowledge", "restore", "respond", "unshare", "section", "append"})),
+)
+# The Google desk's acts (GOOGLE_ACTS), each by what it does.
+GOOGLE_VERBS = {"doc_create": "create", "doc_section": "update", "doc_append": "update", "folder_create": "create", "file_upload": "create",
+                "file_copy": "create", "file_rename": "update", "file_move": "update", "file_trash": "delete", "file_restore": "update",
+                "share": "send", "unshare": "update", "comment": "create", "comment_reply": "create", "event_create": "create",
+                "event_update": "update", "event_cancel": "delete", "event_respond": "update", "meeting_hold": "create", "meeting_invite": "send"}
+
+
+def verb_of(tool: str, name: str = "", read_only: bool = False, outward: bool = False) -> str:
+    """The verb an act's names say: `read` for a read, `send` for an act
+    that goes outward, `delete` for any delete word, else the first word of
+    the tool's name (then the act's) that says one; '' when none does."""
+    if read_only:
+        return "read"
+    if outward:
+        return "send"
+    tool_words = [w for w in tool.lower().split("_") if w]
+    name_words = [w for w in name.lower().split("_") if w]
+    if set(tool_words) & _DELETE_WORDS or set(name_words) & _DELETE_WORDS:
+        return "delete"
+    for words in ([tool_words[0]] if tool_words else [], [name_words[0]] if name_words else [], tool_words + name_words):
+        for verb, said in _VERB_WORDS:
+            if set(words) & said:
+                return verb
+    return ""
+
+
+def parse_verb_grants(raw, where: str, connections: dict) -> dict:
+    """`verb_grants`: {connection (or `google`): [verbs] for every run, or
+    {"jobs": [verbs], "ghosts": [verbs]}} -> {connection: {kind: frozenset}}.
+    A connection the map does not name has no verb at all."""
+    gwhere = f"{where}.verb_grants"
+    if not isinstance(raw, dict) or len(raw) > 40:
+        raise AdminConfigError(f"`{gwhere}` maps each of `{where}.connections` (or `google`) to the verbs it may do ({', '.join(VERBS)})")
+    out = {}
+    for connection, spec in raw.items():
+        if not isinstance(connection, str) or not (connection in connections or connection == "google"):
+            raise AdminConfigError(f"`{gwhere}`: `{connection}` is not one of `{where}.connections` (or `google`)")
+        kinds = {kind: spec for kind in VERB_KINDS} if isinstance(spec, list) else spec
+        if not isinstance(kinds, dict) or set(kinds) - set(VERB_KINDS):
+            raise AdminConfigError(f"`{gwhere}.{connection}` is a list of verbs, or {{\"jobs\": [...], \"ghosts\": [...]}}")
+        held = {}
+        for kind in VERB_KINDS:
+            verbs = kinds.get(kind, [])
+            if not isinstance(verbs, list) or len(set(map(str, verbs))) != len(verbs) or not all(v in VERBS for v in verbs):
+                raise AdminConfigError(f"`{gwhere}.{connection}`: verbs, once each, of {', '.join(VERBS)}")
+            held[kind] = frozenset(verbs)
+        out[connection] = held
+    return out
+
+
+# Every listed tool is one of these (docs/tools.md, "Read, write and act").
+CLASSES = ("read", "write", "act")
 RESULT_KEYS = ("id", "link", "status")
 # `no_charge_errors`: at most this many of a product's codes.
 MAX_NO_CHARGE_ERRORS = 24
@@ -153,6 +235,10 @@ def hundredths(value) -> int | None:
 def money(amount: int) -> float | int:
     """Hundredths back to the unit, for an answer."""
     return amount // 100 if amount % 100 == 0 else amount / 100
+
+
+def _founder_by_name(tool: str) -> bool:
+    return bool(set(tool.lower().split("_")) & FOUNDER_WORDS)
 
 
 def _outward_by_name(tool: str) -> bool:
@@ -205,13 +291,32 @@ class Act:
     # `via: carry` (actrules.parse_carry): a made job's file handed to `to.tool`
     # by its signed address, which never leaves the broker; None otherwise.
     carry: dict | None = None
-    # A free read with no id in its answer (EXAMPLECO's check_article): the
+    # A free read with no id in its answer (NORTHWIND's check_article): the
     # field it takes its one id in, whose value is then the made id; "" for
     # an act whose answer names it (`result.id`).
     id_from: str = ""
     # `via: judge` (actrules.parse_judge): two of the business's clips judged
     # on sampled frames against its rubric; None for every other act.
     judge: dict | None = None
+    # `approval: "each"` (docs/tools.md, "A person's yes for each act";
+    # ticket 28): every call needs a person's one-time yes for exactly that
+    # request (its act, its arguments, its key), which only a ghost's route
+    # can carry (broker.py SessionPort.act); "" for none.
+    approval: str = ""
+    # What it does to the product (VERBS; `verb` in the configuration, else
+    # what its names say: verb_of); '' when nothing says it.
+    verb: str = ""
+    # Its class (docs/tools.md, "Read, write and act"): `read`
+    # (`read_only`: costs nothing, changes nothing), `act` (`approval:
+    # "each"`: a person's one-time yes for each request) or `write` (every
+    # other: makes or changes something under the switches and budgets).
+    # Set from `class` when the configuration says it, else from those keys.
+    kind: str = "write"
+    # What it does, in the founders' words (`about` in the configuration; act_says).
+    about: str = ""
+    # `undoes` (parse_undoes): the act it takes back, {"act", "id", "hours", "from"}: what the same job did with that act,
+    # inside that many hours, it may take back with no yes of its own (ActDesk.own_undo); anything else is asked each time.
+    undoes: dict | None = None
 
     @property
     def free(self) -> bool:
@@ -219,6 +324,85 @@ class Act:
         cost; every Google act): it needs no budget, and is still keyed and
         recorded in the ledger."""
         return not (self.per_call or self.cost_field or self.reserve or self.estimate)
+
+
+def validate_outward_class(act: Act) -> None:
+    """Refuse a parsed act that goes outward (sends or posts) outside the
+    class that needs a person's one-time yes for each call: class `act`,
+    approval "each" (ticket 2274, control#2571).
+
+    Asked at each call (`outward_bare`), never while the configuration is
+    read: a company with one such act keeps its broker and its other acts,
+    and only that act's calls wait for a yes."""
+    if act.outward and (act.kind != "act" or act.approval != "each"):
+        raise AdminConfigError(f'`{act.name}` goes outward and needs class "act" with one-time approval for each call')
+
+
+# Words that say an act touches a secret (`always_asks`).
+SECRET_WORDS = frozenset({"secret", "secrets", "token", "tokens", "credential", "credentials", "password", "passwords", "key", "keys"})
+
+
+def always_asks(act: Act, budget: Budget | None = None) -> str:
+    """Why this act needs a fresh yes for every call, whatever yes stands
+    (the owner, 15 December 2026: money, secrets and deletion): `money` for
+    one that costs a currency, `deletion` or `secret` for one whose names or
+    fields say so, `each` for one its company marked so, `older` for one
+    that takes back what another act did (`undoes`); '' for none.
+
+    Credits of a `budget` the founders set are not money here: they approved
+    that spending with the budget, and nothing passes its act, run or period
+    limit (SpendLedger.reserve refuses it, whatever yes stands)."""
+    words = {w for name in (act.tool, act.name) for w in name.lower().split("_")}
+    fields = {w for name in (*act.fields.fields, *act.fixed) for w in str(name).lower().split("_")}
+    if act.approval:
+        return "each"
+    if not act.free and (budget is None or budget.unit != "credits" or budget.amount <= 0):
+        return "money"
+    if act.verb == "delete" or words & _DELETE_WORDS:
+        return "deletion"
+    if act.undoes is not None:
+        return "older"          # a job's own fresh one never comes here (ActDesk.own_undo)
+    return "secret" if (words | fields) & SECRET_WORDS else ""
+
+
+def parse_undoes(acts: dict, raw: dict, where: str) -> dict:
+    """`undoes` of each act that has it: {"act": the act it takes back, "id":
+    its own required id field, the made thing's id, "hours": 1 to 72, "from":
+    that act's `time` field the hours run from when it is later (a publish
+    set for a go-live)}. Both are outward acts of one connection."""
+    out = {}
+    for name, spec in raw.items():
+        uwhere, made = f"`{where}.acts` `{name}`: `undoes`", acts[name]
+        if not isinstance(spec, dict) or not {"act", "id", "hours"} <= set(spec) <= {"act", "id", "hours", "from"}:
+            raise AdminConfigError(f"{uwhere} is {{\"act\", \"id\", \"hours\"}}, and \"from\" when the hours run from a time the act sets")
+        other = acts.get(spec["act"]) if isinstance(spec["act"], str) else None
+        if other is None or other.name == name or other.connection != made.connection or not other.outward or not made.outward:
+            raise AdminConfigError(f"{uwhere}.act names another outward act of the same connection")
+        field_ = made.fields.fields.get(spec["id"]) if isinstance(spec["id"], str) else None
+        if field_ is None or field_["type"] != "id" or not field_["required"]:
+            raise AdminConfigError(f"{uwhere}.id is a required field of type id of this act")
+        if isinstance(spec["hours"], bool) or not isinstance(spec["hours"], int) or not 1 <= spec["hours"] <= 72:
+            raise AdminConfigError(f"{uwhere}.hours is a whole number from 1 to 72")
+        if "from" in spec and (other.fields.fields.get(spec["from"]) or {}).get("type") != "time":
+            raise AdminConfigError(f"{uwhere}.from is a field of type time of `{other.name}`")
+        out[name] = {"act": other.name, "id": spec["id"], "hours": spec["hours"], "from": spec.get("from", "")}
+    return out
+
+
+def act_says(act: Act) -> str:
+    """What an outward act does, in plain words for the founder who says yes
+    to it: its configuration's `about`, else its name and where."""
+    return act.about or f"{act.name.replace('_', ' ').capitalize()}, through {act.connection.replace('_', ' ') or 'the admin system'}"
+
+
+def outward_bare(act: Act) -> bool:
+    """An act that goes outward and whose own settings ask for no yes: its
+    call needs one all the same (outwardyes.py)."""
+    try:
+        validate_outward_class(act)
+    except AdminConfigError:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -254,6 +438,19 @@ class ActsSite:
     # `writer_families`: the model families that write; a review act's model
     # is never of one of them.
     writer_families: tuple = ()
+    # `verb_grants` (parse_verb_grants): {connection: {"jobs" | "ghosts":
+    # frozenset of verbs}}, or None when the business has no such map (then
+    # every listed act may run, as before the map existed).
+    verb_grants: dict | None = None
+
+    def verb_granted(self, connection: str, verb: str, who: str) -> bool:
+        """May this run (`ghost/...` a ghost's, anything else a job's or the
+        broker's own) do `verb` on `connection`? A read on the reading client
+        (connection "") always may: it does nothing else."""
+        if self.verb_grants is None or (connection == "" and verb == "read"):
+            return True
+        kind = "ghosts" if who.startswith("ghost/") else "jobs"
+        return verb in self.verb_grants.get(connection, {}).get(kind, frozenset())
 
     def outward_on(self, connection: str) -> bool:
         """An outward act of this connection may run: the business's outward
@@ -373,10 +570,52 @@ def parse_acts(entry: dict, where: str, connections: dict, read_tools: set) -> A
     if not isinstance(raw, list) or len(raw) > MAX_ACTS:
         raise AdminConfigError(f"`{where}.acts` lists at most {MAX_ACTS} acts")
     acts = {}
+    approvals = {}
+    abouts, undoings = {}, {}
+    declared = {}
+    kinds = {}
     for number, spec in enumerate(raw):
         awhere = f"{where}.acts[{number}]"
         if not isinstance(spec, dict):
             raise AdminConfigError(f"`{awhere}` is an object")
+        if "undoes" in spec:
+            undoings[spec.get("name")] = spec["undoes"]
+            spec = {k: v for k, v in spec.items() if k != "undoes"}
+        if "about" in spec:
+            # What it does, in the founders' words: on the card that asks for a yes, and on the list of those that last.
+            if not isinstance(spec["about"], str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,160}", spec["about"]) or spec.get("via") == "google":
+                raise AdminConfigError(f"`{awhere}.about` is one plain line of at most 160 characters (never on a Google act, whose words are the broker's)")
+            abouts[spec.get("name")] = spec["about"]
+            spec = {k: v for k, v in spec.items() if k != "about"}
+        if "class" in spec:
+            # Read, write or act (docs/tools.md, "Read, write and act"): what
+            # the founders say a tool is, held to the keys that make it so.
+            kind = spec["class"]
+            if kind not in CLASSES:
+                raise AdminConfigError(f"`{awhere}.class` is read, write or act")
+            if kind == "read" and (spec.get("read_only") is not True or "approval" in spec):
+                raise AdminConfigError(f"`{awhere}.class` read: a read is `read_only: true` (it costs nothing and changes nothing)")
+            if kind == "write" and (spec.get("read_only") is True or "approval" in spec):
+                raise AdminConfigError(f"`{awhere}.class` write: a write is neither `read_only` nor `approval` (that is a read or an act)")
+            if kind == "act" and spec.get("approval", "each") != "each":
+                raise AdminConfigError(f"`{awhere}.approval` is \"each\"")
+            spec = {k: v for k, v in spec.items() if k != "class"}
+            if kind == "act":
+                spec["approval"] = "each"
+        kinds[spec.get("name")] = "read" if spec.get("read_only") is True else "act" if "approval" in spec else "write"
+        if "approval" in spec:
+            # A person's yes for each call (docs/tools.md, "A person's yes for each act").
+            if spec["approval"] != "each" or spec.get("via") == "google" or spec.get("read_only") is True:
+                raise AdminConfigError(f"`{awhere}.approval` is \"each\": a person's yes for every call of an act that makes or changes "
+                                       "something (never a read, never a Google act: those have the Google desk's own rules)")
+            approvals[spec.get("name")] = spec["approval"]
+            spec = {k: v for k, v in spec.items() if k != "approval"}
+        if "verb" in spec:
+            # What the act does, said by a person where its names do not (verb_of).
+            if spec["verb"] not in VERBS:
+                raise AdminConfigError(f"`{awhere}.verb` is one of {', '.join(VERBS)}")
+            declared[number] = spec["verb"]
+            spec = {k: v for k, v in spec.items() if k != "verb"}
         if spec.get("via") == "google":
             # A Google Workspace act: its limits are its desk's code; the
             # listing says the business allows it. Whether one call goes
@@ -421,8 +660,11 @@ def parse_acts(entry: dict, where: str, connections: dict, read_tools: set) -> A
             raise AdminConfigError(f"`{awhere}.name` is a unique short name")
         if not isinstance(tool, str) or not _TOOL_RE.fullmatch(tool) or tool in read_tools:
             raise AdminConfigError(f"`{awhere}.tool` is a tool's name, not one of the reading queries' or the proposing tool's")
+        if not read_only and (_founder_by_name(tool) or _founder_by_name(name)):
+            raise AdminConfigError(f"`{awhere}`: `{tool}` approves or releases what waits on a founder (a held sequence or email): "
+                                   "that stays a founder's act, never a ghost's or a schedule's; list the tools that draft and hold instead")
         if on_reading_client:
-            # A read marked `read_only`, with no connection: it runs on the business's reading client (the related change). It must
+            # A read marked `read_only`, with no connection: it runs on the business's reading client. It must
             # also be free, inside, over MCP, and take its one required key held to a `pattern`; checked below.
             connection = ""
         elif connection not in connections:
@@ -469,7 +711,7 @@ def parse_acts(entry: dict, where: str, connections: dict, read_tools: set) -> A
             raise AdminConfigError(f"`{awhere}.attaches_to` names a required field of type id that is a draft's (`draft_id`), "
                                    "and an act that attaches to a draft is never marked outward")
         # A read on the reading client only reads (free, inside, one patterned key: all checked below), whatever its name says
-        # (EXAMPLECO's `get_lifecycle_email_preview` names an email, and sends none).
+        # (NORTHWIND's `get_lifecycle_email_preview` names an email, and sends none).
         if not outward and not attaches_to and not on_reading_client and (_outward_by_name(tool) or _outward_by_name(name)):
             raise AdminConfigError(f"`{awhere}`: `{tool}` looks like it goes outward (publish, post, send, ...): mark it `outward: true`, "
                                    "or, if it only attaches to a draft, name the draft's field in `attaches_to`")
@@ -587,7 +829,7 @@ def parse_acts(entry: dict, where: str, connections: dict, read_tools: set) -> A
             # Only a read: free, inside, one id taken, which is then its id.
             required = [k for k, v in fields.fields.items() if v["required"]]
             id_from = http.get("path_field") or (required[0] if len(required) == 1 else "")
-            # Its one required field is an id, or a string held to a `pattern` (a business's own key, like EXAMPLECO's lifecycle keys).
+            # Its one required field is an id, or a string held to a `pattern` (a business's own key, like NORTHWIND's lifecycle keys).
             key_ok = fields.fields.get(id_from, {}).get("type") == "id" or (fields.fields.get(id_from, {}).get("type") == "string"
                                                                             and fields.fields[id_from].get("pattern") is not None)
             if (not id_from or not key_ok or set(required) - {id_from} or outward or moved is not None
@@ -621,8 +863,55 @@ def parse_acts(entry: dict, where: str, connections: dict, read_tools: set) -> A
         if made.cost_field.split(".")[0] not in reader.answer.keys:
             raise AdminConfigError(f"{swhere}: that act's answer must allow `{made.cost_field}` (its `keys`)")
     validate_requires(acts, where, _id_field)
+    for name, approval in approvals.items():
+        acts[name] = replace(acts[name], approval=approval)
+    for name, about in abouts.items():
+        acts[name] = replace(acts[name], about=about)
+    for name, undoes in parse_undoes(acts, undoings, where).items():
+        acts[name] = replace(acts[name], undoes=undoes)
+    for name, kind in kinds.items():
+        if name in acts:
+            acts[name] = replace(acts[name], kind=kind)
+    for name, made in acts.items():
+        # The broker reads with these itself, with no person to ask.
+        readers = {entry["act"] for entry in made.requires} | {entry["fresh"]["act"] for entry in made.requires if entry["fresh"]}
+        readers |= {made.settled_by["act"]} if made.settled_by else set()
+        if any(acts[reader].approval for reader in readers if reader in acts):
+            raise AdminConfigError(f"`{where}.acts` `{name}` reads with an act that needs a person's yes for each call: the broker reads "
+                                   "with it by itself, so it may not have `approval`")
     caps = parse_caps(entry.get("caps", []), f"{where}.caps", acts)
-    return ActsSite(acts, budgets, switch == "on", outward_switch == "on", zone, connections_on, caps, outward_connections, tuple(writers))
+    verb_grants = parse_verb_grants(entry["verb_grants"], where, connections) if "verb_grants" in entry else None
+    for name in list(acts):
+        made, index = acts[name], _spec_index(raw, name)
+        read_only = raw[index].get("read_only") is True or _reads_only(made)
+        # The broker's own review and clip judge read the business's work; a carried file is made anew.
+        said = (GOOGLE_VERBS.get(made.name, "") if made.via == "google" else "read" if made.via in ("review", "judge")
+                else "create" if made.via == "carry" else verb_of(made.tool, made.name, read_only=read_only, outward=made.outward))
+        verb = declared.get(index, said)
+        if made.outward and verb != "send":
+            raise AdminConfigError(f"`{where}.acts` `{name}` goes outward: its verb is send")
+        if said == "read" and read_only and verb != "read":
+            raise AdminConfigError(f"`{where}.acts` `{name}` only reads: its verb is read")
+        if not verb and verb_grants is not None:
+            raise AdminConfigError(f"`{where}.acts` `{name}`: its name does not say what it does; with `verb_grants`, give it a `verb` "
+                                   f"({', '.join(VERBS)})")
+        acts[name] = replace(made, verb=verb)
+    return ActsSite(acts, budgets, switch == "on", outward_switch == "on", zone, connections_on, caps, outward_connections, tuple(writers),
+                    verb_grants)
+
+
+def _spec_index(raw: list, name: str) -> int:
+    """Where the act of this name is in the configuration's `acts`."""
+    for number, spec in enumerate(raw):
+        if isinstance(spec, dict) and spec.get("name") == name:
+            return number
+    return -1
+
+
+def _reads_only(act: Act) -> bool:
+    """A free act whose answer names no made thing (its id is the one it
+    was asked for: `id_from`) only reads."""
+    return bool(act.id_from)
 
 
 # ------------------------------------------------------------------ periods
@@ -906,6 +1195,12 @@ class SpendLedger:
         with self._lock:
             return self._cap_used(business, cap)
 
+    def newest(self, business: str, act: str, made_id: str) -> dict | None:
+        """The newest made line of this act with this made id: {run, at, tag}, or None."""
+        with self._lock:
+            found = [v for v in self.keys.values() if v["business"] == business and v["act"] == act and v["result"] == "made" and v.get("made_id") == made_id]
+        return max(found, key=lambda v: v.get("at") or "", default=None)
+
     def made_by(self, business: str, acts, made_id: str) -> bool:
         """Whether one of these acts of the business made this id (any run's)."""
         with self._lock:
@@ -1140,6 +1435,16 @@ def _moment(at: str) -> float | None:
         return None
 
 
+# The ledger tag that says when an act takes effect, kept for the act that may take it back (ActDesk.own_undo).
+UNDO_FROM = "undo.from"
+
+
+def _whose(run: str) -> str:
+    """A scheduled job by its name, whichever run; a ghost's run by itself."""
+    parts = str(run).split("/")
+    return "/".join(parts[:2]) if parts[0] == "schedule" else str(run)
+
+
 def _id_field(reader: Act | None) -> str:
     """The field of a status act that takes the job's id: its path's field
     (`/jobs/{job_id}`), or else its one required field, of type id; '' when
@@ -1154,7 +1459,7 @@ def _id_field(reader: Act | None) -> str:
     return name
 
 
-# A product's code on a refused quote: `error.code` or `code` (EXAMPLECO's API
+# A product's code on a refused quote: `error.code` or `code` (NORTHWIND's API
 # answers `{"error": {"code": "validation", ...}}`), or an MCP tool error's
 # `error` itself. Anything else is no code; the message is never kept.
 _QUOTE_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
@@ -1236,6 +1541,8 @@ class ActDesk:
     ledger: SpendLedger | None = None
     stop_dir: str = ""
     clock: object = time.time
+    # What happens to an outward act with no recorded yes (outwardyes.py): recorded, or refused.
+    yes: OutwardYes = field(default_factory=OutwardYes)
     bells: StopBells = field(default_factory=StopBells)
     kept: dict = field(default_factory=dict)      # key -> (the body sent, when): calls whose outcome is unknown
     kept_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1393,7 +1700,7 @@ class ActDesk:
     def stopped(self, business: str) -> bool:
         """The founders' stop: `<dir>/<business>/acts_stop`, or the stop's own
         entry the lab mounts beside the admin client, `<dir>/<business>@stop/acts_stop`
-        (Vault fleet/arc/admin/<business>-stop, which the receiver writes:
+        (Vault fleet/admin/<business>-stop, which the receiver writes:
         docs/connections.md, "Tokens and the stop")."""
         word = self.bells.word(business, self.clock())
         if word is not None:
@@ -1451,9 +1758,11 @@ class ActDesk:
                              for k, v in spec.items() if v not in (None, "", ()) and k != "hosts"}
                       for name, spec in act.fields.fields.items()}
             budget = site.budgets.get(act.connection)
-            entry = {"act": act.name, "fields": fields, "outward": act.outward, "connection": act.connection or "reading",
+            entry = {"act": act.name, "fields": fields, "outward": act.outward, "connection": act.connection or "reading", "verb": act.verb or None,
+                     **({"approval": "each"} if self.needs_yes(act) else {}), "class": act.kind,
                      "connection_switch": site.connection_switch(act.connection) if act.connection else "on",
-                     "unit": budget.unit if budget else None, "available": self._available(site, act, business) or "yes"}
+                     "unit": budget.unit if budget else None,
+                     "available": self._available(site, act, business) or self._held(business, act) or "yes"}
             if act.requires:
                 # What this run must read first, for the same id, and what it must answer.
                 entry["requires"] = [{"act": r["act"], "answer": dict(r["answer"]), **({"fresh": r["fresh"]["act"]} if r["fresh"] else {})}
@@ -1469,9 +1778,49 @@ class ActDesk:
                "outward_switch": "on" if site.outward else "off"}
         if site.outward_connections is not None:
             out["outward_connections"] = list(site.outward_connections)
+        if site.verb_grants is not None:
+            # What each connection may do, for jobs and for ghosts (docs/tools.md, "Grants per verb").
+            out["verb_grants"] = {name: {kind: sorted(verbs, key=VERBS.index) for kind, verbs in kinds.items()}
+                                  for name, kinds in sorted(site.verb_grants.items())}
         if site.caps:
             out["caps"] = self.cap_totals(business)
         return out
+
+    def needs_yes(self, act: Act) -> bool:
+        """Whether this act's calls run only with a person's yes: its own
+        setting, or, once the outward rule is enforced, going outward."""
+        return bool(act.approval) or (self.yes.enforcing and outward_bare(act))
+
+    def lasting_yes(self, business: str, act: Act, who: str) -> bool:
+        """Whether a yes that lasts covers this outward act for this run now:
+        never for one that is asked every time (`always_asks`)."""
+        return outward_bare(act) and not self.asks_each(business, act) and self.yes.lasting(business, "act", act.name, who, says=act_says(act))
+
+    def own_undo(self, business: str, act: Act, who: str, arguments) -> bool:
+        """Whether this call takes back what the same job (or the same ghost's
+        run) did, inside its window: then it needs no yes of its own, since
+        undoing a mistake quickly must never wait for a person. Read from the
+        ledger: the newest made line of the act it undoes with that id, by
+        any run of the same job, its hours counted from when it was made or,
+        where that act sets a time (`from`), from then when later. Anything
+        older, another job's, or that the ledger does not have (a person made
+        it in the product) is not."""
+        rule = act.undoes
+        target = arguments.get(rule["id"]) if rule is not None and isinstance(arguments, dict) else None
+        if not isinstance(target, str) or not target or self.ledger is None:
+            return False
+        found = self.ledger.newest(business, rule["act"], target)
+        made = _moment(found["at"]) if found is not None else None
+        if made is None or _whose(found["run"]) != _whose(who):
+            return False
+        tag = found.get("tag") or {}
+        begins = max(made, _moment(tag.get(UNDO_FROM)) or made)
+        return made <= self.clock() <= begins + rule["hours"] * 3600
+
+    def asks_each(self, business: str, act: Act) -> str:
+        """`always_asks`, with the budget the act spends from."""
+        site = self.site(business)
+        return always_asks(act, site.budgets.get(act.connection) if site is not None else None)
 
     def cap_totals(self, business: str) -> list:
         """Each cap, how many it allows and how many count toward it now
@@ -1497,6 +1846,16 @@ class ActDesk:
             out.append(line)
         return out
 
+    def _held(self, business: str, act: Act, recheck: bool = False) -> str:
+        """'' unless the act's MCP tool (or its estimate's) is held because its
+        definition changed since it was pinned (tooldefs.py). `recheck`: ask
+        the server again when due (AdminDesk.held), before an act only."""
+        held = getattr(self.admin, "held", None)
+        if act.via != "mcp" or not callable(held):
+            return ""
+        tools = [act.tool] + ([act.estimate["tool"]] if act.estimate is not None and act.estimate.get("tool") else [])
+        return next((why for why in (held(business, act.connection or "", tool, recheck) for tool in tools) if why), "")
+
     def _available(self, site: ActsSite, act: Act, business: str) -> str:
         """'' when the act may run now (before the budget), else why not."""
         if not site.switch:
@@ -1517,22 +1876,37 @@ class ActDesk:
             return "no_ledger"
         return ""
 
+    @staticmethod
+    def _verb(site: ActsSite, act: Act, who: str) -> str:
+        """'' when this run may do the act's verb on its connection
+        (`verb_grants`), else why not: `verb_not_granted:<connection>:<verb>`."""
+        if site.verb_granted(act.connection, act.verb, who):
+            return ""
+        return f"verb_not_granted:{act.connection or 'reading'}:{act.verb or 'unclassified'}"
+
     # ---- making things
-    def act(self, business: str, items: list, who: str) -> list:
+    def act(self, business: str, items: list, who: str, approved: frozenset = frozenset()) -> list:
         """Each item ({key, act, arguments}) in order. An argument "@<n>.id"
         or "@<n>.link" is the made thing of item n of this same request
         (a video, then its draft in the calendar). Results: [{key, act,
         result: made | present | refused | failed | unknown, why, made {id,
-        link, status}, cost, unit, spent, budget, left, period}]."""
+        link, status}, cost, unit, spent, budget, left, period}].
+        `approved`: the keys whose person's yes the caller checked, for this
+        very request (an act with `approval: each`, or one that goes outward,
+        runs only with its key here; the ghost's route alone sets it)."""
         site = self.site(business)
         results = []
         for item in items:
             result = {"key": item["key"], "act": str(item.get("act"))[:48], "result": "refused", "why": ""}
             results.append(result)
             try:
-                self._one(business, site, item, who, result, results)
+                self._one(business, site, item, who, result, results, approved=approved)
             except Exception as error:  # noqa: BLE001  (a bug must not leave money unaccounted: the reservation expires as counted)
                 result.update(result="failed", why=f"broker_error:{type(error).__name__}"[:60])
+            if result.pop("bare", False) and result["result"] != "present":
+                # It went outward with no yes: `record` mode writes down that it would have been refused, and how it ended.
+                act = site.acts[result["act"]]
+                self.yes.record(business, "act", act.name, who, result["result"], says=act_says(act), asks=self.asks_each(business, act))
         return results
 
     def _refuse(self, business: str, connection: str, act: str, who: str, result: dict, why: str) -> None:
@@ -1540,7 +1914,8 @@ class ActDesk:
         if self.ledger is not None:
             self.ledger.refuse(business, connection, act, who, why.split(":")[0])
 
-    def _one(self, business: str, site: ActsSite | None, item: dict, who: str, result: dict, done: list, keep: dict | None = None) -> None:
+    def _one(self, business: str, site: ActsSite | None, item: dict, who: str, result: dict, done: list, keep: dict | None = None,
+             approved: frozenset = frozenset()) -> None:
         act = site.acts.get(item.get("act")) if site is not None else None
         if act is None:
             result["why"] = "unknown_act"
@@ -1549,7 +1924,20 @@ class ActDesk:
             # Made on the Google desk's own routes, which call `external`.
             result["why"] = "google_act_on_its_route"
             return
-        why = self._available(site, act, business)
+        why = self._available(site, act, business) or self._verb(site, act, who) or self._held(business, act, recheck=True)
+        if not why and act.approval and keep is None and item["key"] not in approved:
+            # No person's yes for this very request: refused before anything is checked further, held or sent.
+            why = NEEDED
+        # One that goes outward needs the yes whatever its settings say. A key the ledger has was let through when it was
+        # made: asked again it is answered as it stands, and nothing new goes out.
+        if (not why and outward_bare(act) and keep is None and item["key"] not in approved
+                and not (self.ledger is not None and item["key"] in self.ledger.keys) and not self.own_undo(business, act, who, item.get("arguments"))
+                and not self.lasting_yes(business, act, who)):
+            if self.yes.enforcing:
+                why = NEEDED
+                self.yes.refused(business, "act", act.name, who, says=act_says(act), asks=self.asks_each(business, act))
+            else:
+                result["bare"] = True
         if why:
             self._refuse(business, act.connection, act.name, who, result, why)
             return
@@ -1567,6 +1955,14 @@ class ActDesk:
         if wrong:
             self._refuse(business, act.connection, act.name, who, result, "arguments: " + wrong)
             return
+        # A picture or a clip never depicts a real person: an act
+        # whose names say it makes one is refused, before anything is held or
+        # sent, when the words the run set name a person or ask for a look-alike.
+        if media_act(act.tool, act.name):
+            why = likeness_refusal(*argument_strings(arguments))
+            if why:
+                self._refuse(business, act.connection, act.name, who, result, "likeness: " + why)
+                return
         if act.review is not None:
             self._review(business, site, act, arguments, who, item["key"], result)
             return
@@ -1586,6 +1982,13 @@ class ActDesk:
                 self._refuse(business, act.connection, act.name, who, result, why)
                 return
         caps, tag, why = self._caps(site, act, arguments, helds)
+        starts = next((o.undoes["from"] for o in site.acts.values() if o.undoes is not None and o.undoes["act"] == act.name and o.undoes["from"]), "")
+        if starts and isinstance(arguments.get(starts), str):
+            # When it takes effect, for the act that may take it back (`own_undo`): a time, never another argument.
+            try:
+                tag = {**(tag or {}), UNDO_FROM: _utc(datetime.fromisoformat(arguments[starts].replace("Z", "+00:00")).timestamp())}
+            except ValueError:
+                pass
         if not why and caps and self.ledger is not None:
             why = self.ledger.over_cap(business, caps)
         if why:
@@ -2159,6 +2562,10 @@ class ActDesk:
         why = self._available(site, act, business) or ("outward_off" if outward and not site.outward else "")
         if not why and outward and not site.outward_on("google"):
             why = "outward_off:google"
+        # This call's verb: a share or an invite outside the business is a send whatever the act's own.
+        why = why or self._verb(site, replace(act, verb="send") if outward else act, who)
+        if not why and outward and self.yes.enforcing and not (self.ledger is not None and key in self.ledger.keys):
+            why = NEEDED          # this route carries no person's yes
         if why:
             self._refuse(business, act.connection, name, who, result, why)
             return result
@@ -2180,6 +2587,8 @@ class ActDesk:
         made_id = made_id if isinstance(made_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", made_id) else ""
         self.ledger.settle(held, "made", 0, made_id, status if isinstance(status, str) else "")
         result.update(result="made", why="ok", made={"id": made_id or None, "link": link, "status": status}, cost=0)
+        if outward:
+            self.yes.record(business, "google", name, who, "made")
         return result
 
     def _totals_into(self, business: str, act: Act, result: dict) -> None:
@@ -2245,15 +2654,21 @@ class ActDesk:
             if not isinstance(data, dict):
                 raise AdminError("not_json", -1)
             return data
-        token, session, url = desk._session(business, site, deadline, act.connection)
+        opened = desk._session(business, site, deadline, act.connection)
+        held = opened.gate(tool) if callable(getattr(opened, "gate", None)) else ""
+        if held:
+            # Its definition changed since it was pinned (tooldefs.py): never
+            # asked, so nothing was spent.
+            opened.close()
+            raise AdminError(held, 0)
         try:
-            status, headers, raw = desk._rpc(site, token, session, "tools/call", {"name": tool, "arguments": arguments}, 2, deadline, url, TOOL_CALL_SECONDS)
+            status, reply, _size = opened.call(tool, arguments, TOOL_CALL_SECONDS)
         except (AdminError, OSError) as error:
             raise AdminError(getattr(error, "reason", type(error).__name__)[:40], -1) from None
-        answer = _jsonrpc_answer(headers, raw, 2)
-        if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("result"), dict):
+        finally:
+            opened.close()
+        if status != 200 or not isinstance(reply, dict):
             raise AdminError(f"http_{status}" if status != 200 else "no_result", -1)
-        reply = answer["result"]
         data = tool_answer(reply)
         if reply.get("isError") is True:
             # Its cost fields kept; its code (`__tool_code__`) read here, from

@@ -36,7 +36,7 @@ THEMES = ("dark", "light")
 # What a drawing shows: the route (the numbered path, groups folded to one card each, explanations on hover) or
 # every part with its explanation; the route first.
 DETAILS = ("route", "full")
-PAINTER = 2                                 # bump when a look changes: every kept drawing is drawn again
+PAINTER = 1                                 # bump when a look changes: every kept drawing is drawn again
 MAX_SOURCE = 12000
 MAX_NODES = 80
 MAX_MAPPED = 60                             # links, hints, icons and tones: each at most this many nodes
@@ -434,6 +434,7 @@ ICONS = {
     "monitor": '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
     "orbit": '<circle cx="12" cy="12" r="3"/><path d="M3.5 9a9 9 0 0 1 17 0M20.5 15a9 9 0 0 1-17 0"/>',
     "shield": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v3"/>',
+    "wall": '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20M12 3v6M7 9v6M17 9v6M12 15v6"/>',
     "pulse": '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
     "wrench": '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
     "mail": '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/>',
@@ -489,8 +490,14 @@ LIGHT = dict(card="#FFFFFF", s2="#F3F7F1", ink="#102010", ink2="#31452F", ink3="
              amber="#A88412", amtext="#6E5300", amtint="#F6EDCD", info="#1F5F8B", infotint="#E1EEF7", ring="rgba(12,107,12,.16)",
              stage="#F6F9F5")
 FONT = {"sans": "Geist, Inter, sans-serif", "mono": "'Geist Mono', ui-monospace, monospace", "hand": "'Shantell Sans', Geist, sans-serif"}
-def vector_art(size: int) -> str:
-    return f'<g transform="scale({size / 128})"><circle r="64" fill="#07140d"/><g fill="none" stroke="#71e89c"><path d="M0-52 45-26 45 26 0 52-45 26-45-26Z" stroke-width="2" opacity=".4"/><path d="M0-40 35-20 35 20 0 40-35 20-35-20Z" stroke-width="3"/><circle r="28" stroke-width="1" opacity=".5"/></g><path d="M0-20 17 0 0 20-17 0Z" fill="#c1ffd8"/><path d="M0-11 9 0 0 11-9 0Z" fill="#163d29"/></g>'
+_VECTOR = None
+
+
+def vector_art() -> str:
+    global _VECTOR
+    if _VECTOR is None:
+        _VECTOR = "data:image/jpeg;base64," + base64.b64encode(open(os.path.join(HERE, "diagram_vector.jpg"), "rb").read()).decode()
+    return _VECTOR
 
 
 # per look: title (face, size, spacing, upper), sub (face, size), left inset with an icon, without, right inset, height
@@ -764,7 +771,8 @@ def paint_plain(c: _Ctx) -> tuple[str, tuple]:
         if lead:
             fx, fy = x + 42, cy
             o.append(f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="27" fill="none" stroke="{T["acc"]}" stroke-width="2"/>')
-            o.append(f'<g transform="translate({fx:.1f},{fy:.1f})">{vector_art(48)}</g>')
+            o.append(f'<g transform="translate({fx:.1f},{fy:.1f})"><image href="{vector_art()}" x="-24" y="-24" width="48" height="48" '
+                     f'clip-path="url(#face)" preserveAspectRatio="xMidYMid slice"/></g>')
             o.append(f'<circle cx="{fx + 19:.1f}" cy="{fy + 19:.1f}" r="5.5" fill="{T["acc"]}" stroke="{T["s2"] if dark else T["card"]}" stroke-width="2.5"/>')
             tx, tf = x + 84, ("sans700", 17, 1.4)
         else:
@@ -874,7 +882,8 @@ def paint_holo(c: _Ctx) -> tuple[str, tuple]:
         if lead:
             fx, fy = x + 46, cy
             flare.append(f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="31" fill="none" stroke="{A}" stroke-width="1.8"/>')
-            words.append(f'<g transform="translate({fx:.1f},{fy:.1f})">{vector_art(60)}<circle r="30" fill="url(#scan)"/></g>')
+            words.append(f'<g transform="translate({fx:.1f},{fy:.1f})"><image href="{vector_art()}" x="-30" y="-30" width="60" height="60" '
+                         f'clip-path="url(#face)" preserveAspectRatio="xMidYMid slice"/><circle r="30" fill="url(#scan)"/></g>')
             tx, size, weight = x + 96, 19, 700
         else:
             ic = c.icon(n)
@@ -1017,7 +1026,7 @@ def paint_sketch(c: _Ctx) -> tuple[str, tuple]:
         if tone == "lead":
             fx, fy = x + 41, cy
             o.append(f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="25" fill="{paper}"/>')
-            o.append(f'<g transform="translate({fx:.1f},{fy:.1f})">{vector_art(50)}</g>')
+            o.append(f'<g transform="translate({fx:.1f},{fy:.1f})"><image href="{vector_art()}" x="-25" y="-25" width="50" height="50" clip-path="url(#face)" preserveAspectRatio="xMidYMid slice"/></g>')
             o.append(f'<path d="{R.circle(fx, fy, 27)}" fill="none" stroke="{ink}" stroke-width="1.6"/>')
             tx, size = x + 80, 21
         else:

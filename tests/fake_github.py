@@ -4,14 +4,21 @@ tests are about the rules, not about any one business."""
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import json
 import os
+import re
+import shutil
 import sys
+import threading
+import types
+import unittest
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
-from agentlib import config, markers  # noqa: E402
+from agentlib import config, markers, projects  # noqa: E402
 from agentlib.github import ACTIONS_BOT, GitHubError  # noqa: E402
 
 ORG = "acme"
@@ -27,6 +34,77 @@ EPOCH = "20261127T190000Z"  # labeled() below: one hour before NOW
 CHANGED = sorted(["src/parser.py", "src/new.py", "tests/test_new.py"])
 
 
+def unmoved(registry):
+    """The same list with every repository still on GitHub."""
+    return dataclasses.replace(registry, projects=tuple(dataclasses.replace(p, home=projects.DEFAULT_HOME) for p in registry.projects))
+
+
+def _nothing_moved(real):
+    """`projects.load_homes` for the tests: this repository's own projects.yml is read as if nothing had moved. Their
+    repositories are made up, and once one real repository has moved, the engine refuses every name the list doesn't
+    have (agentlib/repohome.py `home`), as it should. A test about a move brings its own list, or names the file:
+    what a caller gives a path for is read as it is, and so is a list that doesn't load."""
+    @functools.wraps(real)
+    def load_homes(path=None):
+        return real(path) if path is not None or getattr(_SETTINGS, "own", False) else unmoved(real())
+    return load_homes
+
+
+def _own_settings(real):
+    """`config.parse` (and so `config.load`): a business file whose control repository is in this repository's own
+    projects.yml is held to that list as it is, since what it may say can depend on where that repository lives
+    (`ledger_sources.reviews: store`, agentlib/config.py `_runs_on_the_forge`). A made-up one's is on GitHub."""
+    @functools.wraps(real)
+    def parse(text, *args, **more):
+        control = re.search(r"^control_repo:\s*[\"']?([\w.-]+)", text, re.M) if isinstance(text, str) else None
+        before = getattr(_SETTINGS, "own", False)
+        try:
+            _SETTINGS.own = bool(control) and any(p.name.lower() == control[1].lower() for p in _real_homes().projects)
+        except projects.ProjectsError:
+            _SETTINGS.own = True        # the list doesn't load: whoever asks for it is told so
+        try:
+            return real(text, *args, **more)
+        finally:
+            _SETTINGS.own = before
+    return parse
+
+
+def _no_ledger_moved(real):
+    """`config.load` for the tests: this repository's own settings, with every ledger still on GitHub. The tests keep
+    their ledgers as issues of a made-up control repository; once business.yml has one in the store (`ledger_sources`),
+    the readers ask the store for it alone, and find nothing. A test about a ledger that moved brings its own
+    settings, or names the file: what a caller gives a path for is read as it is."""
+    @functools.wraps(real)
+    def load(path=None, *args, **more):
+        cfg = real(path, *args, **more)
+        return cfg if path is not None else dataclasses.replace(cfg, ledger_sources={})
+    return load
+
+
+_SETTINGS = threading.local()
+_real_homes = projects.load_homes
+projects.load_homes = _nothing_moved(_real_homes)
+config.parse = _own_settings(config.parse)
+config.load = _no_ledger_moved(config.load)
+
+
+def enough_disk(test, machine) -> None:
+    """Fails `test` with the reason when the run it just started on `machine`
+    (its RUNNER_TEMP) was refused for too little free disk. work.run's shell
+    check (`shell_health`, MIN_FREE_DISK_BYTES) never starts the model with less
+    than 1 GiB free; on the lab forge's runners (#2862) that showed for a day as
+    `1 != 0 : agent: run` in some 20 tests of whole runs, naming no cause. A run
+    stopped for anything else is left to the test."""
+    try:
+        with open(os.path.join(machine, "agent-run.json"), encoding="utf-8") as handle:
+            cause = json.load(handle).get("cause")
+    except (OSError, ValueError):
+        return
+    if cause == "disk_full":
+        free = shutil.disk_usage(machine).free // (1024 * 1024)
+        test.fail(f"not enough free disk on this machine for a whole run: {free} MB free now under {machine}, and the engine starts "
+                  "no model with less than 1024 MB (work.MIN_FREE_DISK_BYTES). Give the machine more room; the test says nothing about the change")
+
 
 def own_business():
     """This repository's business.yml. For what EVERY business's file must
@@ -37,6 +115,15 @@ def own_business():
     tests/test_workflows.py fails when another test reads the file itself."""
     from agentlib import config as _config
     return _config.load()
+
+
+def taken_copy() -> bool:
+    """Whether this is another company's control repository: one a take wrote
+    (scripts/engine.py leaves `.engine.json`; the engine's own repository has
+    none). Its organisation may be this one's (the sandbox company's is), so
+    `org` alone never says whose files these are."""
+    from agentlib import config as _config
+    return os.path.isfile(os.path.join(_config.repo_root(), ".engine.json"))
 
 
 def own_policy():
@@ -293,7 +380,8 @@ def graphql_pull(pull: dict, owner: str, branch: str) -> dict:
     return {"number": pull["number"], "state": state, "createdAt": pull.get("created_at"), "closedAt": pull.get("closed_at"),
             "mergedAt": pull.get("merged_at"), "headRefName": head.get("ref", branch), "headRefOid": head.get("sha"),
             "headRepositoryOwner": {"login": str(full or owner).split("/")[0]},
-            "headRepository": {"nameWithOwner": full} if full else None, "author": graphql_actor(pull.get("user"))}
+            "headRepository": {"nameWithOwner": full} if full else None, "author": graphql_actor(pull.get("user")),
+            "labels": {"nodes": [{"name": label["name"]} for label in pull.get("labels") or [] if isinstance(label, dict)]}}
 
 
 class FakeGitHub:
@@ -338,6 +426,7 @@ class FakeGitHub:
         # The allowance GitHub's answers state (agentlib/github.py `rate`):
         # none unless a test sets it.
         self.rate: dict[str, dict] = {}
+        self.silent = ""                                  # github.GitHub's: the question it gave no answer to
         # The contents API and branches (a drafted job, act.py
         # draft_schedule): {(repo, ref, path): text}, {(repo, branch): sha},
         # and the open pull requests open_pulls lists.
@@ -348,6 +437,10 @@ class FakeGitHub:
         self.artifacts: dict[tuple, tuple] = {}
 
     # -- setup helpers ----------------------------------------------------
+    def moved_tickets(self, _repo):
+        """As the lab forge's client answers for a repository none of whose tickets has another number (forgetickets.py)."""
+        return {}
+
     def add_repo(self, name="app", **kwargs):
         self.repos.append(repo(name, **kwargs))
         self.items.setdefault(name, [])
@@ -410,7 +503,10 @@ class FakeGitHub:
         return list(self.repos)
 
     def repo(self, owner, name):
-        return next(r for r in self.repos if r["name"] == name)
+        found = next((r for r in self.repos if r["name"] == name), None)
+        if found is None:
+            raise GitHubError(404, "GET", "repo", "Not Found")
+        return found
 
     def open_items(self, owner, name):
         self._maybe_fail(f"open_items:{name}")
@@ -445,6 +541,10 @@ class FakeGitHub:
         self._maybe_fail("issue_events")
         return list(self.events.get((name, number), []))
 
+    def issue_history(self, owner, name, number):
+        self._maybe_fail("issue_history")
+        return list(self.events.get((name, number), []))
+
     def comments(self, owner, name, number, since=None):
         """As GitHub lists them: with `since`, only those updated at or
         after it (a comment without `updated_at` was never edited)."""
@@ -452,11 +552,19 @@ class FakeGitHub:
         found = list(self.comment_map.get((name, number), []))
         if since:
             found = [c for c in found if str(c.get("updated_at") or c.get("created_at") or "") >= since]
+        for c in found:
+            c.setdefault("node_id", f"IC_{c.get('id')}")
         return found
 
+    edited_nodes = ()
+
+    def edited_comments(self, node_ids):
+        self._maybe_fail("edited_comments")
+        return set(node_ids) & set(self.edited_nodes)
+
     def repo_comments(self, owner, name, since):
-        """Every issue comment of a repository since `since`, as GitHub's
-        repository-wide list gives them (each with its `issue_url`)."""
+        """A repository's issue comments since `since`, the oldest 300, as the
+        client's three pages of GitHub's list give them (each with its `issue_url`)."""
         self._maybe_fail(f"repo_comments:{name}")
         out = []
         for (repo, number), comments in self.comment_map.items():
@@ -465,7 +573,7 @@ class FakeGitHub:
             for comment in comments:
                 if str(comment.get("updated_at") or comment.get("created_at") or "") >= since:
                     out.append(dict(comment, issue_url=f"https://api.github.com/repos/{owner}/{name}/issues/{number}"))
-        return sorted(out, key=lambda c: str(c.get("updated_at") or c.get("created_at") or ""))
+        return sorted(out, key=lambda c: str(c.get("updated_at") or c.get("created_at") or ""))[:300]
 
     def get(self, path, **query):
         """GitHub's search (the card keeper's evidence, "Also settles"): nothing
@@ -485,6 +593,12 @@ class FakeGitHub:
         elif "is:open" in query:
             items = [i for i in items if not (i.get("pull_request") or {}).get("merged_at") and i.get("state", "open") == "open"]
         return items
+
+    def closing_pulls(self, owner, name, number):
+        """`closers[(name, number)]`: the pull requests GitHub links as closing
+        the issue (agentlib/github.py `closing_pulls`); none by default."""
+        self._maybe_fail("closing_pulls")
+        return [dict(p) for p in getattr(self, "closers", {}).get((name, number), [])]
 
     def pull(self, owner, name, number):
         self._maybe_fail("pull")
@@ -512,6 +626,30 @@ class FakeGitHub:
             data["repository"][f"b{i}"] = {"pageInfo": {"hasNextPage": False}, "nodes": [graphql_pull(p, owner, branch) for p in pulls]}
         return github_mod.parse_issue_reads({"data": data}, owner, list(numbers), list(branches))
 
+    def who_wrote_many(self, owner, name, tickets):
+        """The batch of who wrote and edited tickets (agentlib/github.py), as GitHub's GraphQL answers it, through the real
+        client's parser. A read a test makes fail is left out of it, to fail the same way when it is asked alone."""
+        from agentlib import github as github_mod
+        self._maybe_fail("who_wrote_many")
+        self.who_batches = getattr(self, "who_batches", []) + [(name, dict(tickets))]
+        repository = {}
+        for number, comments in tickets.items():
+            item = next((i for i in self.items.get(name, []) + (self.control_issues if name == CONTROL else []) if i["number"] == number), None)
+            if item is None or self.fail.keys() & {"issue_trust", "issue_edits"}:
+                repository[f"i{number}"] = None
+                continue
+            edits = [{"editedAt": e.get("at"), "deletedAt": e.get("deleted_at"), "editor": {"login": e["editor"]} if e.get("editor") else None}
+                     for e in self.edits.get((name, number), [])]
+            repository[f"i{number}"] = {
+                "number": number, "title": item.get("title"), "body": item.get("body") or "", "updatedAt": item.get("updated_at") or "9999-12-31T00:00:00Z",
+                "lastEditedAt": edits[0]["editedAt"] if edits else None, "author": {"login": (item.get("user") or {}).get("login", "")},
+                "userContentEdits": {"totalCount": len(edits), "nodes": edits},
+                **({"comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                    {"databaseId": c["id"], "author": {"login": c["author"]}, "createdAt": c["created_at"], "body": c["body"],
+                     "userContentEdits": {"totalCount": len(c["editors"]), "nodes": [{"editor": {"login": e}} for e in c["editors"]]}}
+                    for c in self.opt_comments.get((name, number), [])]}} if comments else {})}
+        return github_mod.parse_who_wrote({"data": {"repository": repository}}, list(tickets))
+
     def _branch_pulls(self, name, branch, state="all"):
         made = [dict(p) for p in self.open_pull_list if p["head"]["ref"] == branch and (state == "all" or p["state"] == state)
                 and (name, p["number"]) in self.pulls and name == CONTROL]
@@ -537,8 +675,27 @@ class FakeGitHub:
         self._maybe_fail("required_checks")
         return set(getattr(self, "required", {}).get(name, ()))
 
+    def skipped_required(self, owner, name, branch, checks):
+        return []           # GitHub's answer
+
     def statuses(self, owner, name, sha):
         return list(self.status_map.get((name, sha), []))
+
+    def commit_statuses(self, owner, name, sha):
+        """`status_lists[(name, sha)]`: every status, newest first, with its creator."""
+        self._maybe_fail("commit_statuses")
+        return list(getattr(self, "status_lists", {}).get((name, sha), []))
+
+    def commits_touching(self, owner, name, path, most=1):
+        """`touching[(name, path)]`: commits, newest first."""
+        self._maybe_fail("commits_touching")
+        return list(getattr(self, "touching", {}).get((name, path), []))[:most]
+
+    def commits_since(self, owner, name, since, most=10):
+        """`lab_commits[name]`: commits, newest first, each with `commit.committer.date`; those at or after `since`."""
+        self._maybe_fail("commits_since")
+        rows = getattr(self, "lab_commits", {}).get(name, [])
+        return [r for r in rows if str(((r.get("commit") or {}).get("committer") or {}).get("date") or "") >= since][:most]
 
     def path_changed_since(self, owner, name, path, since):
         self._maybe_fail("path_changed_since")
@@ -564,6 +721,15 @@ class FakeGitHub:
         # GitHub's one page: the newest 100.
         return list(self.schedule_runs if workflow else self.runs)[:100]
 
+    def runs_list(self, owner, name, *, workflow=None, max_pages=1, **query):
+        """The newest runs of a branch: none here, unless a test puts them into `runs_of_branch`."""
+        self._maybe_fail("runs_list")
+        return list(getattr(self, "runs_of_branch", {}).get((name, query.get("branch")), []))[:max_pages * query.get("per_page", 100)], True
+
+    def unfinished_runs(self, owner, name, workflow):
+        self._maybe_fail("unfinished_runs")
+        return [dict(r) for r in self.runs if r.get("status") != "completed"]
+
     def workflow_runs_since(self, owner, name, workflow, since, max_pages=10):
         self._maybe_fail("workflow_runs_since")
         self.asked_runs.append((workflow, since))
@@ -575,8 +741,8 @@ class FakeGitHub:
         text = self.diffs.get((name, head), "diff --git a/x b/x\n+hello\n")
         return text[:max_bytes], len(text) > max_bytes
 
-    def closed_items(self, owner, name, since):
-        return list(self.closed.get(name, []))
+    def closed_items(self, owner, name, since, pulls=True, issue_bodies=0):
+        return [i for i in self.closed.get(name, []) if pulls or "pull_request" not in i]
 
     def closed_issues(self, owner, name, since):
         self._maybe_fail(f"closed_issues:{name}")
@@ -602,6 +768,10 @@ class FakeGitHub:
         if run_id in self.jobs:
             return list(self.jobs[run_id])
         return [{"id": run_id * 10, "name": "test", "conclusion": "failure", "html_url": "https://example/job", "steps": [{"name": "Run tests", "conclusion": "failure"}]}]
+
+    def cancel_run(self, owner, name, run_id):
+        self._maybe_fail("cancel_run")
+        self.log.append(("cancel_run", name, run_id))
 
     def releases(self, owner, name):
         return []
@@ -630,8 +800,10 @@ class FakeGitHub:
     def update_comment(self, owner, name, comment_id, body):
         self.log.append(("update_comment", name, comment_id, body))
 
-    def create_issue(self, owner, name, title, body, labels, assignees=None, milestone=None):
+    def create_issue(self, owner, name, title, body, labels, assignees=None, milestone=None, key=None):
         self._maybe_fail("create_issue")
+        if key is not None:
+            self.issue_keys = [*getattr(self, "issue_keys", []), (name, key)]
         number = 500 + len([e for e in self.log if e[0] == "create_issue"])
         self.log.append(("create_issue", name, title, body, tuple(labels), tuple(assignees or ())))
         if milestone:
@@ -661,6 +833,9 @@ class FakeGitHub:
             if item["number"] == number:
                 item["state"] = "closed"
         return {}
+
+    def is_record(self, number):
+        return any(item["number"] == number for item in self.control_issues)
 
     def update_issue(self, owner, name, number, body):
         self._maybe_fail("update_issue")
@@ -788,14 +963,72 @@ class FakeGitHub:
 # reads the tick uses (agentlib/batchreads.py), answered from this fake's
 # fixtures as GitHub's GraphQL would answer them. tests/test_batched_reads.py
 # runs the planner's tests that way: the same tests, the same plans.
-if os.environ.get("AGENTS_BATCHED_READS") == "1":
-    from agentlib import batchreads as _batchreads, planner as _planner
+#
+# A test module whose other tests are long may name the only ones that run
+# again, `BATCHED_READS_ONLY = ("Class", "Class.test_name", ...)`: the re-run
+# of every planner module was most of what made that test long on small
+# runners (2026-12-11: test_rounds' 53 s for its 2 tests that build a plan).
+# So that none is ever left out, a test of such a module that builds a plan
+# from this fake without being named fails, here, in the plain run.
+from agentlib import batchreads as _batchreads, planner as _planner  # noqa: E402
 
-    _build_plan = _planner.build_plan
+_build_plan = _planner.build_plan
 
-    def _batched_build_plan(cfg, gh, *args, **kwargs):
-        if isinstance(gh, FakeGitHub):
-            gh = _batchreads.Batched(gh, cfg.org, {"ready": cfg.label("ready"), "working": cfg.label("working")})
-        return _build_plan(cfg, gh, *args, **kwargs)
 
-    _planner.build_plan = _batched_build_plan
+def _running_test():
+    """The test running now: in this thread's stack, else in the main
+    thread's (a test that builds its plan in a thread of its own)."""
+    frames = [sys._getframe(1), sys._current_frames().get(threading.main_thread().ident)]
+    for frame in frames:
+        while frame is not None:
+            found = frame.f_locals.get("self")
+            if isinstance(found, unittest.TestCase):
+                return found
+            frame = frame.f_back
+    return None
+
+
+def left_out(test) -> bool:
+    """Whether the batched re-run leaves this test out: its module names the
+    only ones it runs again, and not this one."""
+    only = getattr(sys.modules.get(type(test).__module__), "BATCHED_READS_ONLY", None)
+    name = type(test).__name__
+    return only is not None and name not in only and f"{name}.{test._testMethodName}" not in only
+
+
+class AskedBefore(dict):
+    """The incremental Plan's memory of a round that asked of every ticket who wrote and edited it (agentlib/batchreads.py `_ask_who`)."""
+
+    def get(self, key, default=None):
+        return {"reads": {"issue_trust": "", "issue_edits": ""}}
+
+
+class _Dated(_batchreads.Batched):
+    """GitHub dates every ticket; most of this fake's have no `updated_at`, and one without is never taken from the batch."""
+
+    def _ask_who(self, owner, repo):
+        self._open[repo] = [{"updated_at": "2026-11-01T00:00:00Z", **item} for item in self._open.get(repo) or []]
+        super()._ask_who(owner, repo)
+
+
+def batched_reads(gh, cfg):
+    """`gh` as the tick wraps it (scripts/plan.py), after a round that asked who wrote and edited every ticket."""
+    made = _Dated(gh, cfg.org, {"ready": cfg.label("ready"), "working": cfg.label("working")})
+    made.memory = types.SimpleNamespace(old=AskedBefore(), events_floor=lambda *_a: None)
+    return made
+
+
+def _checked_build_plan(cfg, gh, *args, **kwargs):
+    if isinstance(gh, FakeGitHub):
+        if os.environ.get("AGENTS_BATCHED_READS") == "1":
+            gh = batched_reads(gh, cfg)
+        else:
+            test = _running_test()
+            if test is not None and left_out(test) and not getattr(test, "_plan_left_out", False):
+                test._plan_left_out = True
+                test.addCleanup(test.fail, f"{test.id()} builds a plan, but its module's BATCHED_READS_ONLY does not name it: "
+                                           "add it, so tests/test_batched_reads.py runs it again with batched reads")
+    return _build_plan(cfg, gh, *args, **kwargs)
+
+
+_planner.build_plan = _checked_build_plan

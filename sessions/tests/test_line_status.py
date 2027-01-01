@@ -43,7 +43,7 @@ class LineStatusTest(T.DatabaseCase):
                         payload={"repo": "app", "issue": 8100, "lane": "working", "phrase": "Writing", "next_actor": "ghost",
                                  "url": "https://github.com/bromigos-org/app/issues/8100"}),
             fleet_event(type_="ghost.assigned", key="8100/2", anchor=anchor, occurred_at=now,
-                        payload={"repo": "app", "issue": 8100, "id": "fandroid", "roster": "public", "assigned_by": "rotation", "identity_version": "a" * 40}),
+                        payload={"repo": "app", "issue": 8100, "id": "builder", "roster": "public", "assigned_by": "rotation", "identity_version": "a" * 40}),
             fleet_event(type_="pr.opened", key="pr/42/474/opened", anchor=anchor, occurred_at=now, source={"adapter": "gh-pr", "key": "pr/42/474/opened"},
                         payload={"repo": "app", "issue": 8100, "pr": 474, "title": "Strip debug symbols", "display": "bromigos-org/app#474",
                                  "url": "https://github.com/bromigos-org/app/pull/474"}),
@@ -67,7 +67,7 @@ class LineStatusTest(T.DatabaseCase):
         self.assertEqual((pull["number"], pull["state"], pull["url"]), (474, "open", "https://github.com/bromigos-org/app/pull/474"))
         self.assertEqual(answer["repo_url"], "https://github.com/bromigos-org/app")
         self.assertEqual(answer["merged_week"], {"count": 0, "items": []})
-        self.assertEqual([w["ghost"] for w in answer["working"]], ["fandroid"], "who works on it")
+        self.assertEqual([w["ghost"] for w in answer["working"]], ["builder"], "who works on it")
         self.assertIsNone(answer["release"])
         self.assertNotIn("other", json.dumps(answer["tickets"]), "another repository's work is not this line's")
 

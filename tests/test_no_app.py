@@ -34,6 +34,15 @@ import account_source  # noqa: E402
 MINT = "actions/create-github-app-token@"
 GUARD = "vars.AGENT_APP != 'none'"
 FALLBACK = "${{{{ vars.AGENT_APP == 'none' && github.token || steps.{}.outputs.token }}}}"
+# The scheduled jobs' reads and writes take their own App's token first, when
+# the lab minted one (scripts/schedule_github.py token; docs/schedules.md, "The
+# scheduled jobs' own budget"), and the fleet's App's mint only when it did not.
+OWN = {"read-token": "own-read", "write-token": "own-write", "rerun-token": "own-rerun"}
+# Mints only the fleet's App makes: the scheduled jobs' own App gives no such
+# permission (scripts/schedule_github.py PERMISSIONS has no Variables).
+FLEET_ONLY = {"variable-token": "Variables: write, for a paid runner's fallback (agentlib/paidbudget.py)"}
+OWN_FALLBACK = "${{{{ vars.AGENT_APP == 'none' && github.token || steps.{}.outputs.token || steps.{}.outputs.token }}}}"
+OWN_FIRST = "${{{{ steps.{}.outputs.token || steps.{}.outputs.token }}}}"
 
 # The workflows that cannot run without an App, and why. Their first job is
 # skipped when AGENT_APP is `none`; its name is given.
@@ -42,14 +51,19 @@ NEEDS_APP = {
     "review.yml": ("review", "a review reads a target repository's pull request, which only the App's token reaches"),
     "cache.yml": ("prepare", "a cache is built from a target repository's lock files, which only the App's token reaches"),
     "qa-environment.yml": ("publish", "a QA environment reads a target repository's pinned manifests, which only the App's token reaches"),
+    "bench.yml": ("prepare", "the bench packs a case's repository at its starting commit, which only the App's token reaches"),
+    "public-sync.yml": ("sync", "the public template's sync pushes to the public repository and the catalog's, which only the App's token reaches"),
 }
 
 # Steps that take a guarded mint's token as it is, so with no App they have
 # none: (workflow, variable) -> why that is right.
 NO_TOKEN = {
-    ("tick.yml", "READ_TOKEN"): "the kept answers' fetch falls back to the App only when the workflow's own token is spent; with no App there is nothing to fall back to",
+    ("tick.yml", "READ_TOKEN"): ("the kept answers' fetch falls back to the App only when the workflow's own token is spent, and the Status step reads "
+                                 "with it to spare the workflow's own token; with no App both read with the workflow's own token"),
     ("schedule.yml", "WRITE_TOKEN"): "tickets go to target repositories, which the workflow's own token cannot reach; the digest says how many were not filed",
     ("schedule.yml", "RERUN_TOKEN"): "reruns and re-shoots are in target repositories, which the workflow's own token cannot reach; the digest says so",
+    ("schedule.yml", "VARIABLE_TOKEN"): ("a paid runner's variable is in a target repository, which the workflow's own token cannot reach (nor set a "
+                                         "variable); the digest says so, and Blacksmith's own spend limit still holds"),
 }
 
 
@@ -134,10 +148,12 @@ def parts(text: str) -> set[str]:
     return {text}
 
 
-def truth(expression: str, **values) -> bool:
+def truth(expression: str, unset: tuple = (), **values) -> bool:
     """A step's condition read in Python: `vars.X` from `values` ('' when
-    unset), any step's output as set."""
+    unset), any step's output as set but those of the steps in `unset`."""
     text = re.sub(r"vars\.([A-Z_]+)", lambda m: repr(values.get(m.group(1), "")), expression)
+    for ident in unset:
+        text = re.sub(rf"steps\.{re.escape(ident)}\.outputs\.[a-z_]+", "''", text)
     text = re.sub(r"steps\.[a-z_-]+\.outputs\.[a-z_]+", "'set'", text)
     text = text.replace("&&", " and ").replace("||", " or ").replace("!=", " != ").replace("==", " == ")
     return bool(eval(text, {"__builtins__": {}}, {}))  # noqa: S307 - our own files' expressions only
@@ -246,8 +262,10 @@ class TheTokens(unittest.TestCase):
                 if not match or match.group(3) not in idents:
                     continue
                 variable, value, ident = match.groups()
-                if value == FALLBACK.format(ident):
+                if value == FALLBACK.format(ident) or (name == "schedule.yml" and value == OWN_FALLBACK.format(OWN.get(ident), ident)):
                     continue
+                if name == "schedule.yml" and value == OWN_FIRST.format(OWN.get(ident), ident):
+                    value = f"${{{{ steps.{ident}.outputs.token }}}}"
                 self.assertEqual(value, f"${{{{ steps.{ident}.outputs.token }}}}", f"{name}: {variable}")
                 self.assertIn((name, variable), NO_TOKEN, f"{name}: {variable} gets no token with no App and is not listed")
 
@@ -255,7 +273,8 @@ class TheTokens(unittest.TestCase):
         texts = {name: text for (name, source), text in workflows().items() if source == "broker"}
         for (name, variable), why in NO_TOKEN.items():
             self.assertTrue(why)
-            self.assertRegex(texts[name], rf"(?m)^\s+{variable}: \$\{{\{{ steps\.[a-z_-]+\.outputs\.token \}}\}}$", f"{name}: {variable}")
+            self.assertRegex(texts[name], rf"(?m)^\s+{variable}: \$\{{\{{ (?:steps\.own-[a-z]+\.outputs\.token \|\| )?steps\.[a-z_-]+\.outputs\.token \}}\}}$",
+                             f"{name}: {variable}")
 
 
 class Schedule(unittest.TestCase):
@@ -269,18 +288,26 @@ class Schedule(unittest.TestCase):
     def test_no_mint_runs_with_no_app_and_the_reads_are_minted_as_before_with_one(self):
         found = list(mints(self.text()))
         self.assertEqual([(job, ident) for job, ident, _step in found],
-                         [("prepare", "read-token"), ("file", "read-token"), ("file", "write-token"), ("file", "rerun-token")])
+                         [("prepare", "read-token"), ("file", "read-token"), ("file", "write-token"), ("file", "rerun-token"), ("file", "variable-token")])
         for job, ident, step in found:
             check = condition(step, "        ")
-            self.assertFalse(truth(check, AGENT_APP="none"), f"{job}/{ident}")
-            self.assertTrue(truth(check), f"{job}/{ident}: with no variable set, as before")
-            self.assertTrue(truth(check, AGENT_APP="sandbox-agent"), f"{job}/{ident}")
+            if ident in FLEET_ONLY:
+                self.assertFalse(truth(check, AGENT_APP="none"), f"{job}/{ident}")
+                self.assertTrue(truth(check), f"{job}/{ident}: with no variable set")
+                self.assertTrue(truth(check, AGENT_APP="sandbox-agent"), f"{job}/{ident}")
+                continue
+            own = (OWN[ident],)
+            self.assertFalse(truth(check, unset=own, AGENT_APP="none"), f"{job}/{ident}")
+            self.assertTrue(truth(check, unset=own), f"{job}/{ident}: with no variable set, as before")
+            self.assertTrue(truth(check, unset=own, AGENT_APP="sandbox-agent"), f"{job}/{ident}")
+            # With a token from the scheduled jobs' own App, the fleet's App mints nothing.
+            self.assertFalse(truth(check), f"{job}/{ident}: minted although the own App's token came")
 
     def test_the_reads_use_the_workflows_own_token_with_no_app(self):
         found = jobs(self.text())
         for job, name in (("prepare", "Take the snapshot and build the prompt"), ("file", "Decide which tickets to file")):
             step = next(s for s in steps(found[job]) if s.startswith(f"name: {name}\n"))
-            self.assertIn(f"          GH_TOKEN: {FALLBACK.format('read-token')}\n", step, f"{job}: {name}")
+            self.assertIn(f"          GH_TOKEN: {OWN_FALLBACK.format('own-read', 'read-token')}\n", step, f"{job}: {name}")
 
 
 if __name__ == "__main__":

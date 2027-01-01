@@ -64,6 +64,14 @@ class Graph(T.DatabaseCase):
                                                                  "display": f"bromigos-org/app#{n}", "url": f"https://github.com/bromigos-org/app/issues/{n}"})])
             assert status == 200 and all(r["status"] == "appended" for r in answer["receipts"]), answer
         cls.seven = ids.session_id(cls.bromigos.id, "github:42#7")
+        # Linked search names a Dossier only when it is saved and the reader's to open. PAGE was never
+        # saved, so it is linked but shown to nobody; SAVED is a members' Dossier linked the same way beside it.
+        body = {"schema": 1, "key": f"{7:032x}", "name": "graph-linked", "title": "Graph linked",
+                "widgets": [{"id": "why", "kind": "note", "title": "Why", "options": {"text": "Notes."}}]}
+        status, answer = cls.reader.handle("POST", "/v1/t/bromigos/pages", {"authorization": f"Bearer {KEYS.token(scp=SEND)}"}, "192.0.2.2",
+                                           json.dumps(body).encode())[:2]
+        assert status == 200, answer
+        cls.saved = "page:" + answer["page_id"]
 
     def write(self, links, writer="writer_broker", tenant="bromigos"):
         headers = {"authorization": f"Bearer {self.tokens[writer]}", "session-tenant": tenant}
@@ -96,12 +104,20 @@ class Graph(T.DatabaseCase):
 
     def test_a_ticket_with_a_card_is_the_card(self):
         self.write([{"from": "ticket:app#7", "to": "tracker:ACME-77", "kind": "implements"},
-                    {"from": PAGE, "to": "ticket:app#7", "kind": "discusses"}], writer="writer_lead_bromigos")
+                    {"from": PAGE, "to": "ticket:app#7", "kind": "discusses"},
+                    {"from": self.saved, "to": "ticket:app#7", "kind": "discusses"}], writer="writer_lead_bromigos")
         status, card = self.node(f"card:{self.seven}")
         self.assertEqual(status, 200, card)
         self.assertEqual(card["node"]["session_id"], self.seven)
         self.assertEqual([(o["kind"], o["to"]["ref"], o["by"]) for o in card["out"]], [("implements", "ACME-77", "lead")])
-        self.assertEqual([(i["kind"], i["from"]["ref"]) for i in card["in"]], [("discusses", PAGE.split(":", 1)[1])])
+        # The saved Dossier is shown; PAGE, never saved, is linked but named to nobody.
+        self.assertEqual([(i["kind"], i["from"]["ref"]) for i in card["in"]], [("discusses", self.saved.split(":", 1)[1])])
+        self.assertNotIn(PAGE.split(":", 1)[1], json.dumps(card))
+        # Hidden from the search, kept in the graph: PAGE's link to the card stands.
+        with self.store.pool.connection() as conn:
+            kept = conn.execute("SELECT kind, other_session FROM card_edge WHERE from_kind = 'page' AND from_ref = %s AND removed_at IS NULL",
+                                (PAGE.split(":", 1)[1],)).fetchall()
+        self.assertIn(("discusses", self.seven), kept)
         # The card's own edges carry them, the Dossier's from its other end.
         status, row = self.reader.handle("GET", f"/v1/t/bromigos/sessions/{self.seven}", {"authorization": f"Bearer {KEYS.token(scp=READ)}"},
                                          "192.0.2.4", b"")[:2]
@@ -128,6 +144,10 @@ class Graph(T.DatabaseCase):
     def test_vector_links_as_lead_and_other_writers_may_not(self):
         status, answer = self.write([{"from": PAGE, "to": "pr:app#900", "kind": "discusses"}], writer="writer_lead_bromigos")
         self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["results"][0]["result"], "linked")
+        self.assertEqual(self.node("pr:app#900")[1]["in"], [], "PAGE was never saved: its link is kept and shown to nobody")
+        status, answer = self.write([{"from": self.saved, "to": "pr:app#900", "kind": "discusses"}], writer="writer_lead_bromigos")
+        self.assertEqual(status, 200, answer)
         self.assertEqual(self.node("pr:app#900")[1]["in"][0]["by"], "lead")
         status, _ = self.write([{"from": "pr:app#1", "to": "pr:app#2", "kind": "implements"}], writer="writer_connect")
         self.assertIn(status, (403, 404))
@@ -140,7 +160,11 @@ class Graph(T.DatabaseCase):
         link = {"from": PAGE, "to": "pr:app#7", "kind": "discusses"}
         status, answer = self.person("/v1/t/bromigos/links", {"links": [link]})
         self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["results"][0]["result"], "linked")
+        self.assertEqual(self.node("pr:app#7")[1]["in"], [], "PAGE was never saved: its link is kept and shown to nobody")
+        self.assertEqual(self.person("/v1/t/bromigos/links", {"links": [{**link, "from": self.saved}]})[0], 200)
         self.assertEqual(self.node("pr:app#7")[1]["in"][0]["by"], "person")
+        self.assertEqual(self.person("/v1/t/bromigos/links/remove", {**link, "from": self.saved})[1]["result"], "removed")
         status, gone = self.person("/v1/t/bromigos/links/remove", link)
         self.assertEqual((status, gone["result"]), (200, "removed"))
         self.assertEqual(self.node("pr:app#7")[1]["in"], [])

@@ -89,6 +89,21 @@ class Sampling(unittest.TestCase):
         self.assertEqual(memsampler.line(memsampler.checked(summary)), "")
 
 
+class TheMachine(unittest.TestCase):
+    def test_the_writer_is_told_its_memory_and_what_a_kill_looks_like(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake_proc(root, {})
+            total = memsampler.read_meminfo(root)["total"]
+            words = memsampler.machine_words(root, cpus=24)
+        self.assertIn(f"{total / 1024:.1f} GiB of memory for everything you run at once, and shows 24 CPUs", words)
+        self.assertIn("exit 137", words)
+        self.assertNotIn("nproc`;", words)
+
+    def test_nothing_when_it_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(memsampler.machine_words(root, cpus=24), "")
+
+
 class Checked(unittest.TestCase):
     def test_hostile_report_values_are_dropped(self):
         got = memsampler.checked({"interval": 15, "total": 8192, "peak": {"t": 10, "used": 4096, "cache": 1024, "anon": 2048,

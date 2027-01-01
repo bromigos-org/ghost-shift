@@ -1,8 +1,11 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Stand-in meeting</title>
 <style>
-/* A stand-in for Google Meet's call page, for VECTOR's tests (tests/test_meet.py): the same
-   buttons, by the same accessible names, in the same order of screens. Not Google's page. */
+/* A stand-in for Google Meet's call page, for VECTOR's tests (shell/tests/test_meet.py): the same
+   buttons, by the same accessible names, in the same order of screens; and people, captions and
+   chat built the way Meet builds them (desk/meet.py's OBSERVER says how that was found). Give this
+   page no mark of its own for a test to find: one that did hid for a month that Meet's people were
+   never read (2026-12-26). Not Google's page. */
 body { font: 15px system-ui, sans-serif; background: #202124; color: #e8eaed; margin: 0; padding: 24px; }
 button { font: inherit; margin: 4px; padding: 8px 14px; border-radius: 20px; border: 0; background: #3c4043; color: #e8eaed; }
 .screen { display: none; } .screen.on { display: block; }
@@ -21,6 +24,9 @@ button { font: inherit; margin: 4px; padding: 8px 14px; border-radius: 20px; bor
 </div>
 <div class="screen" id="lobby"><p>Asking to be let in…</p></div>
 <div class="screen" id="denied"><p>Someone in the call denied your request to join</p></div>
+<div class="screen" id="noanswer"><p>You can't join this video call</p><p>No one responded to your request to join</p></div>
+<div class="screen" id="knockoff"><p>You can't ask to join this call</p><p>Only people invited by the host can join.</p></div>
+<div class="screen" id="restricted"><p>You can't join this video call</p><p>Only people in example.org can join this call.</p></div>
 <div class="screen" id="call">
   <p>In the call</p>
   <button aria-label="Turn on captions (c)" id="cc">CC</button>
@@ -28,10 +34,11 @@ button { font: inherit; margin: 4px; padding: 8px 14px; border-radius: 20px; bor
   <button aria-label="Chat with everyone" id="openchat">Chat</button>
   <button aria-label="Leave call" id="leave">Leave</button>
   <p id="presenting" hidden><span class="banner">You are presenting</span> <button aria-label="Stop presenting" id="stop">Stop</button></p>
-  <div id="people"><div data-participant-id="p1"><span data-self-name>You</span></div><div data-participant-id="p2"><span data-self-name>Nick</span></div></div>
-  <button aria-label="Show everyone" id="count" data-participant-count="2">People</button>
+  <div id="people"></div>
+  <div role="button" tabindex="0" aria-labelledby="count-name" id="count"><span id="count-name" style="display: none">People</span><i class="google-material-icons notranslate" aria-hidden="true">people</i><div id="number"></div></div>
+  <div id="panel" hidden><div role="list" aria-label="Participants" id="rows"></div></div>
   <div id="captions" role="region" aria-label="Captions"></div>
-  <div id="chat" hidden><div aria-label="Chat messages" aria-live="polite" id="msgs"></div>
+  <div id="chat" hidden><h2>In-call messages</h2><div aria-live="polite" id="msgs"></div>
     <textarea aria-label="Send a message" id="box"></textarea></div>
 </div>
 <div class="screen" id="removed"><p>You've been removed from the meeting</p></div>
@@ -42,25 +49,69 @@ const show = (id) => { for (const s of document.querySelectorAll('.screen')) s.c
 const after = (key, fn) => { if (q.has(key)) setTimeout(fn, 1000 * Number(q.get(key))); };
 if (q.get('signedin') === '0') show('signed-out');
 else if (q.has('nojoin')) { show('green'); document.getElementById('join').remove(); }
+// The ways in that are closed (?knockoff=1: nobody may ask; ?restricted=1: only the organisation's accounts).
+else if (q.has('knockoff')) show('knockoff');
+else if (q.has('restricted')) show('restricted');
 else {
   show('green');
   const join = document.getElementById('join');
   join.textContent = q.has('knock') ? 'Ask to join' : 'Join now';
+  // ?nocamera=1: Meet as on 2026-12-17 with no camera on the machine. The
+  // camera's button says so instead of offering to turn it off, and when the
+  // microphone is turned off Meet draws its join button again, with a
+  // warning on it: for a second and a half there is none.
+  if (q.has('nocamera')) {
+    document.querySelector('[aria-label^="Turn off camera"]').setAttribute('aria-label', 'Camera problems. Show more info');
+    document.querySelector('[aria-label^="Turn off microphone"]').addEventListener('click', () => {
+      const again = join.cloneNode(true); again.onclick = join.onclick; join.remove();
+      setTimeout(() => { again.dataset.warning = 'camera'; document.getElementById('green').appendChild(again); }, 1500);
+    }, {once: true});
+  }
   join.onclick = () => {
     if (!q.has('knock')) return inCall();
     show('lobby');
     if (q.get('knock') === 'deny') setTimeout(() => show('denied'), 1500);
+    else if (q.get('knock') === 'noanswer') setTimeout(() => show('noanswer'), 1500);
     else if (q.get('knock') !== 'never') setTimeout(inCall, 1500);
   };
 }
+const el = (tag, set = {}, ...inside) => {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(set)) node.setAttribute(k, v);
+  node.append(...inside); return node;
+};
+const FACE = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+// One turn's block: the speaker's picture, their name, and their words, which come a few at a time.
 function caption(who, text) {
-  const line = document.createElement('div'); line.className = 'caption-line';
-  line.innerHTML = '<span class="caption-speaker"></span>: <span class="caption-text"></span>';
-  line.querySelector('.caption-speaker').textContent = who; line.querySelector('.caption-text').textContent = text;
-  document.getElementById('captions').appendChild(line);
+  const words = el('div'); const all = text.split(' ');
+  document.getElementById('captions').appendChild(el('div', {}, el('div', {}, el('img', {src: FACE, alt: ''}), el('span', {}, who)), words));
+  const more = () => { words.textContent = all.slice(0, words.textContent.split(' ').filter(Boolean).length + 3).join(' '); if (words.textContent !== text) setTimeout(more, 200); };
+  setTimeout(more, 100);
+}
+// A run of messages: its sender (nobody named on one's own) and the time once above it.
+function message(who, text) {
+  const body = el('div', {'data-message-id': 'm' + document.querySelectorAll('[data-message-id]').length}, el('div', {}, text),
+    el('button', {'aria-label': 'Pin message'}, el('i', {class: 'google-material-icons'}, 'keep'), 'Pin message'));
+  document.getElementById('msgs').appendChild(el('div', {}, el('div', {}, ...(who ? [el('span', {}, who)] : []), el('span', {}, '10:32 AM')), el('div', {}, body)));
+}
+// Who is in the call: [name, how], how one of '' (a person), 'share' (a screen), 'unnamed' (a tile with no name yet), 'counted' (no tile).
+let people = [['Nick', '']];
+function draw() {
+  const icon = () => el('i', {class: 'google-material-icons notranslate', 'aria-hidden': 'true'}, 'mic_off');
+  const tile = ([name, how], n) => how === 'share'
+    ? el('div', {'data-participant-id': 'spaces/s/devices/' + (n + 2)}, el('button', {'aria-label': `Pin ${name}'s presentation to your main screen`}))
+    : el('div', {'data-participant-id': 'spaces/s/devices/' + (n + 2)}, icon(), ...(how === 'unnamed' ? [] : [el('span', {class: 'notranslate'}, name)]));
+  // One's own tile carries the name in an attribute; whether it also writes it differs (?own=<words>). ?nomark=1: a tile like any other.
+  const own = q.has('nomark') ? tile(['VECTOR', ''], -1) : el('div', {'data-participant-id': 'spaces/s/devices/1'}, el('div', {'data-self-name': 'VECTOR'}, q.get('own') || ''));
+  const shown = people.map(tile).filter((_t, n) => people[n][1] !== 'counted');
+  document.getElementById('people').replaceChildren(own, ...shown.slice(0, Number(q.get('tiles') || 99)));
+  document.getElementById('number').textContent = q.has('nonumber') ? '' : String(people.length + 1);
+  document.getElementById('rows').replaceChildren(...[['VECTOR', ''], ...people].map(([name], n) =>
+    el('div', {role: 'listitem', 'aria-label': name, 'data-participant-id': 'spaces/s/devices/' + (n + 1)}, icon(), el('span', {class: 'notranslate'}, name))));
 }
 function inCall() {
-  show('call');
+  show('call'); draw();
+  document.getElementById('count').onclick = () => { const p = document.getElementById('panel'); p.hidden = !p.hidden; };
   document.getElementById('cc').onclick = () => {
     document.getElementById('cc').setAttribute('aria-label', 'Turn off captions (c)');
     setTimeout(() => caption('Nick', 'VECTOR, what were last week\'s signups?'), 600);
@@ -74,20 +125,20 @@ function inCall() {
   document.getElementById('openchat').onclick = () => { document.getElementById('chat').hidden = false; };
   document.getElementById('box').addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return; e.preventDefault();
-    const m = document.createElement('div'); m.className = 'chat-message'; m.dataset.messageId = String(Date.now());
-    m.innerHTML = '<span class="chat-sender">VECTOR</span> <span class="chat-text"></span>';
-    m.querySelector('.chat-text').textContent = e.target.value; document.getElementById('msgs').appendChild(m); e.target.value = '';
+    message('', e.target.value); e.target.value = '';
   });
   document.getElementById('leave').onclick = () => show('ended');
   after('remove', () => show('removed'));
   after('end', () => show('ended'));
   after('vanish', () => { document.body.innerHTML = '<p>Something else</p>'; });
-  // Someone joins, and later leaves (?guest=<seconds>&guestleaves=<seconds>).
-  const count = (n) => document.getElementById('count').setAttribute('data-participant-count', String(n));
-  after('guest', () => { const t = document.createElement('div'); t.dataset.participantId = 'p9'; t.id = 'guest';
-    t.innerHTML = '<span data-self-name></span>'; t.querySelector('span').textContent = 'Pat Visitor'; document.getElementById('people').appendChild(t); count(3); });
-  after('guestleaves', () => { const g = document.getElementById('guest'); if (g) g.remove(); count(2); });
-  // A guest Meet counts but whose tile is not drawn (?hiddenguest=<seconds>): the list is short of the count.
-  after('hiddenguest', () => count(3));
+  // Someone joins (?guest=<seconds>), as `how` says (?how=unnamed: a tile with no name; counted: no tile), and leaves (?guestleaves=<seconds>).
+  const change = (now) => { people = now; draw(); };
+  after('guest', () => change([...people, [q.get('name') || 'Pat Visitor', q.get('how') || '']]));
+  // One guest after another, a second and a half each (?names=<name>|<name>).
+  (q.get('names') || '').split('|').forEach((name, n) => { if (q.has('names')) setTimeout(() => change([['Nick', ''], [name, '']]), 1500 * (n + 1)); });
+  after('guestleaves', () => change(people.slice(0, 1)));
+  after('share', () => change([...people, [q.get('sharer') || 'Nick', 'share']]));
+  after('empty', () => change([]));
+  after('writes', () => message('Nick Example', 'VECTOR, this meeting has ended? The call has ended early.'));
 }
 </script></body></html>

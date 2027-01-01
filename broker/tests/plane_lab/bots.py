@@ -1,7 +1,7 @@
 # The agent fleet's bot users in one Plane workspace (docs/plane.md "Agents",
 # "Ghost accounts" and "A workspace per business"), from the environment the
 # Job gives it: the shared bot `bot_<GHOSTS_USERNAME>_<workspace>` with its
-# token from Vault, and with GHOSTS_ACCOUNTS one bot user per roster ghost,
+# token from Vault, and with GHOSTS_ACCOUNTS one bot user per ghost of the cast,
 # `bot_ghost_<id>_<workspace>`, each with a token derived from that
 # workspace's own seed. Run inside the backend image (`manage.py shell`) by
 # templates/ghosts-bot.yaml for the Bromigos workspace and by
@@ -14,7 +14,7 @@ from plane.db.models import APIToken, IssueView, Label, Project, ProjectMember, 
 MEMBER = 15
 PROJECT_ROLE = {"member": 15, "admin": 20}[os.environ.get("GHOSTS_PROJECT_ROLE", "member")]
 slug, name = os.environ["GHOSTS_WORKSPACE"], os.environ["GHOSTS_USERNAME"]
-VAULT, JOB = os.environ.get("GHOSTS_VAULT_PATH", "infrastructure/plane"), os.environ.get("GHOSTS_JOB", "plane-ghosts-bot")
+VAULT, JOB = os.environ.get("GHOSTS_VAULT_PATH", "fleet/plane"), os.environ.get("GHOSTS_JOB", "plane-ghosts-bot")
 display = os.environ["GHOSTS_DISPLAY_NAME"]
 wanted = [p for p in os.environ.get("GHOSTS_PROJECTS", "").split(",") if p]
 ready = os.environ.get("GHOSTS_READY_LABEL", "")
@@ -98,7 +98,7 @@ with transaction.atomic():
     off = APIToken.objects.filter(user=user, is_active=True).exclude(token=token).update(is_active=False)
     if off:
         print(f"switched off {off} older token(s) of the bot")
-# One account per ghost of the roster (values.yaml ghostsBot.accounts).
+# One account per ghost of the cast (values.yaml ghostsBot.accounts).
 accounts = json.loads(os.environ.get("GHOSTS_ACCOUNTS", "[]"))
 seed = os.environ.get("GHOSTS_TOKEN_SEED", "").strip()
 avatar_base = os.environ.get("GHOSTS_AVATAR_BASE", "")
@@ -111,7 +111,9 @@ with transaction.atomic():
         gid, callsign, role = acct["id"], acct["callsign"], acct["role"]
         uname = f"{prefix}{gid}{suffix}"
         keep.add(uname)
-        avatar = f"{avatar_base}{gid}.png" if avatar_base else ""
+        # A ghost of the cast with no portrait yet has no avatar (Plane shows its initial); never an old lore portrait.
+        # The cast's portraits are brodec.ai's /ghosts/cast/<id>.webp (avatarBase); /ghosts/art/ holds only the old roster's.
+        avatar = f"{avatar_base}{gid}.webp" if avatar_base and acct.get("portrait") else ""
         ghost = User.objects.filter(username=uname).first()
         if ghost is None:
             ghost = User(username=uname, email=f"{uname}@bots.invalid", display_name=callsign, first_name=callsign,
@@ -151,7 +153,7 @@ with transaction.atomic():
         APIToken.objects.filter(user=ghost, is_active=True).update(is_active=False)
         ProjectMember.objects.filter(member=ghost, workspace=workspace, is_active=True).update(is_active=False)
         WorkspaceMember.objects.filter(member=ghost, workspace=workspace, is_active=True).update(is_active=False)
-        print(f"switched off {ghost.display_name!r}, no longer in the roster")
+        print(f"switched off {ghost.display_name!r}, no longer in the cast")
 print(f"{len(accounts)} ghost accounts, each a member with one API token")
 # The workspace's webhook to its business's agent broker (GHOSTS_WEBHOOK_URL;
 # agents docs/plane.md "The early tick"): work items and comments only, its

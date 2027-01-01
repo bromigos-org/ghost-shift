@@ -68,7 +68,7 @@ name: Work
 # Never add caching to this workflow: a cache written by a model's job would
 # be read by jobs that hold credentials.
 
-run-name: work ${{ inputs.repo }}#${{ inputs.issue }} ${{ inputs.mode }} a${{ inputs.account }}
+run-name: work ${{ inputs.repo }}#${{ inputs.issue }}${{ inputs.subject && format(' {0}', inputs.subject) || '' }} ${{ inputs.mode }} a${{ inputs.account }}
 
 on:
   workflow_dispatch:
@@ -78,9 +78,19 @@ on:
         required: true
         type: string
       issue:
-        description: Issue number
+        description: "Issue number; 0 when the work is a Plane item's (`subject`) with no issue"
         required: true
         type: string
+      subject:
+        # The work's Plane item, `plane:<REF>`, when the run starts from the
+        # item itself with no GitHub issue (`issue` 0; docs/how-it-works.md,
+        # "Work from a Plane item"). The prepare job reads the task from the
+        # item that this run's `ledgers` job fetched through the broker. Empty
+        # for a run of an issue: everything is as before.
+        description: "The work's Plane item, plane:<REF>, for a run with issue 0 (the planner sets it; empty for an issue)"
+        required: false
+        type: string
+        default: ""
       mode:
         description: new (start the issue) or fix (repair its pull request)
         required: true
@@ -158,17 +168,15 @@ on:
         required: false
         type: string
         default: ""
-      round:
-        # Empty for the first round of an attempt. Set only by the finish
-        # job of the round before (docs/how-it-works.md, "Fix rounds").
-        description: "Which round of the attempt this is (the system sets it; leave it empty)"
-        required: false
-        type: string
-        default: ""
       prior:
         # A fix round's earlier runs, the id and hash of the last one's
         # agent archive, the commit its reviewer saw, the commit the attempt
         # started from and the contract's hash (scripts/work.py `_PRIOR`).
+        # Empty for the first round of an attempt. Set only by the finish
+        # job of the round before (docs/how-it-works.md, "Fix rounds"). Which
+        # round this is follows from it: one more than its earlier runs (the
+        # input `round` it replaced made room for `subject` under GitHub's
+        # limit of 25 inputs).
         description: "Where a fix round's commits come from (the system sets it; leave it empty)"
         required: false
         type: string
@@ -179,6 +187,25 @@ on:
         # (Codex on the lab gateway's GPT model, the gateway's key). The
         # planner sets it; a person who starts a run by hand may too.
         description: "Which model family writes it: empty for Claude, gpt, or lab (the lab's own model; the planner sets it)"
+        required: false
+        type: string
+        default: ""
+      model:
+        # The writer's model, when its ticket names one (a `model:<name>`
+        # label): one of agentlib/writerpick.py's
+        # allowed list for the family, or empty for business.yml's default.
+        # Anything else is refused by every job (work.py `read_inputs`). The
+        # reviewers' models never come from it.
+        description: "The writer's model: empty for the default, or one the family allows (the planner sets it from the ticket)"
+        required: false
+        type: string
+        default: ""
+      effort:
+        # The writer's effort level, when its ticket names one (an
+        # `effort:<level>` label): Claude Code's `--effort`, Codex's
+        # reasoning effort. Empty for the default; anything off the
+        # family's allowed list is refused (agentlib/writerpick.py).
+        description: "The writer's effort: empty for the default, or low, medium, high, xhigh, max (the planner sets it from the ticket)"
         required: false
         type: string
         default: ""
@@ -224,10 +251,10 @@ on:
 
 permissions: {}
 
-# Never two agents on one issue: a second run for the same issue waits for
-# the first.
+# Never two agents on one issue (or one Plane item, for a run with no
+# issue): a second run for the same work waits for the first.
 concurrency:
-  group: work-${{ inputs.repo }}-${{ inputs.issue }}
+  group: work-${{ inputs.repo }}-${{ inputs.subject || inputs.issue }}
   cancel-in-progress: false
 
 env:
@@ -242,6 +269,7 @@ env:
   # scripts/work.py validates every one before anything else happens.
   IN_REPO: ${{ inputs.repo }}
   IN_ISSUE: ${{ inputs.issue }}
+  IN_SUBJECT: ${{ inputs.subject }}
   IN_MODE: ${{ inputs.mode }}
   IN_PR: ${{ inputs.pr }}
   IN_ATTEMPT: ${{ inputs.attempt }}
@@ -249,6 +277,8 @@ env:
   IN_RUNNER: ${{ inputs.runner }}
   IN_ACCOUNT: ${{ inputs.account }}
   IN_FAMILY: ${{ inputs.family }}
+  IN_MODEL: ${{ inputs.model }}
+  IN_EFFORT: ${{ inputs.effort }}
   IN_SANDBOX: ${{ inputs.sandbox }}
   IN_ARCH: ${{ inputs.arch }}
   IN_SHELL: ${{ inputs.shell }}
@@ -260,7 +290,6 @@ env:
   IN_SESSION_ANCHOR: ${{ inputs.session_anchor }}
   IN_CREATE_ACTS: ${{ inputs.create_acts }}
   IN_GOOGLE_ACCOUNTS: ${{ inputs.google_accounts }}
-  IN_ROUND: ${{ inputs.round }}
   IN_PRIOR: ${{ inputs.prior }}
 
 jobs:
@@ -277,24 +306,39 @@ jobs:
     if: vars.AGENTS_ENABLED == 'true'
     runs-on: ${{ inputs.runner }}
     environment: agents
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       # The id its upload step reported and the file's SHA-256: the next job
       # fetches this artifact by its id alone and reads it only after its
       # hash matched.
       out_id: ${{ steps.upload.outputs.artifact-id }}
       out_sha256: ${{ steps.fetch.outputs.out_sha256 }}
+      # Where that fetch ended, in numbers and hashes alone (ledgers_fetch.py
+      # `newest`): `ledgers_publish` then reads only the lines since.
+      newest: ${{ steps.fetch.outputs.newest }}
+      # The MCP kit's archives in the sandbox cache and their SHA-256 (one
+      # line of JSON, scripts/kit_lookup.py), for the prepare job to hand to
+      # the model's job, which uses an archive only if its hash is this one.
+      mcp_kit: ${{ steps.kit.outputs.mcp_kit }}
+      # The company's sandbox snapshot (one line of JSON,
+      # scripts/sandbox_lookup.py): the archive the model's job starts from,
+      # used only if its hash is this one, and this week's keys to build.
+      sandbox_snapshot: ${{ steps.sandbox.outputs.sandbox_snapshot }}
     permissions:
       contents: read
-      # accounts.source: broker. For one step, "Fetch the ledgers": it asks
-      # GitHub for identity tokens (OIDC) made out to the account broker,
-      # which checks that each is this job's (this workflow, the environment
-      # `agents`) and answers with the ledgers' lines the session store
-      # holds, read only. Nothing else comes of it: no ticket, no feed, no
-      # write. This job may have the permission because it runs no model,
-      # holds no GitHub token and has nothing of a target repository on its
-      # machine; the job it hands its one file to holds the GitHub token and
-      # never an identity token.
+      # accounts.source: broker. For the steps that reach the broker, "Fetch
+      # the ledgers" (and in work.yml's first such job "Look up the MCP
+      # kit"): they ask GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (this workflow,
+      # the environment `agents`) and answers with the ledgers' lines the
+      # session store holds, or the hashes of the MCP kit's archives in the
+      # sandbox cache, read only. "Ask for this run's pass" gets the one thing
+      # that writes: a pass good for this run's own ledger lines, sealed for
+      # the job that writes them (docs/security.md, "A run's pass"). Nothing
+      # else comes of it: no ticket, no feed. This job may have the permission
+      # because it runs no model, holds no GitHub token and has nothing of a
+      # target repository on its machine; the jobs it hands its files to hold
+      # the GitHub token and never an identity token.
       id-token: write
     defaults:
       run:
@@ -313,10 +357,35 @@ jobs:
         id: fetch
         if: vars.AGENT_BROKER_URL != ''
         continue-on-error: true
+        timeout-minutes: 4
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers/ledgers.json" --only runs,reviews,plane,linear,tracker,grants,lead,ghost_tickets,choices,unstick,split,trials
+
+      # The engine's MCP kit in the sandbox cache (docs/caches.md, "The MCP
+      # kit in a run"): which archives are kept, and their hashes. Never fails
+      # the run: without it the model's job installs the SDK from PyPI.
+      - name: Look up the MCP kit
+        id: kit
+        if: vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
         timeout-minutes: 2
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers/ledgers.json" --only runs,reviews,plane,linear,tracker,grants,lead,ghost_tickets,choices,unstick
+        run: python3 scripts/kit_lookup.py
+
+      # The company's sandbox snapshot in the sandbox cache (docs/caches.md,
+      # "The company's sandbox snapshot"): which of its keys are
+      # kept, and their hashes. Never fails the run: without it the sandbox
+      # starts as before.
+      - name: Look up the sandbox snapshot
+        id: sandbox
+        if: vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/sandbox_lookup.py
 
       - name: Hand them to this run's next job
         id: upload
@@ -336,7 +405,7 @@ jobs:
     # After the ledgers job, whatever became of it: it never stops a run.
     needs: ledgers
     # A business with no GitHub App (the repository variable AGENT_APP is
-    # `none`: the sandbox, infrastructure docs/sandbox.md) runs no work: a target
+    # `none`: the sandbox, lab-infra docs/sandbox.md) runs no work: a target
     # repository is reached with the App's token alone. This job is skipped,
     # so no later one runs (each needs its success or its start check's
     # output) and nothing is minted (tests/test_no_app.py).
@@ -403,6 +472,16 @@ jobs:
       # (agentlib/trackers.py `trusted_call`), else empty. The finish job
       # ends the pull request with it (docs/meetings.md, "Where this came from").
       call: ${{ steps.prepare.outputs.call }}
+      # For an issue filed for a Plane item: `plane:<REF>` from its ledger line
+      # (agentlib/trackers.py `trusted_subject`), else empty. The finish job
+      # names the item in the pull request with it (docs/plane.md, "Starting from the item").
+      subject: ${{ steps.prepare.outputs.subject }}
+      # For a run with no issue (input `subject`): the task the prepare job
+      # read from the Plane item (its fingerprint, the paths it opens) and the
+      # item's title and text, one line of JSON (scripts/work.py
+      # `item_task_text`). The verify and finish jobs take the task from it:
+      # they cannot reach the broker. Empty for a run of an issue.
+      item_task: ${{ steps.prepare.outputs.item_task }}
       # The repository's `arch` in projects.yml (`any` or `amd64`).
       arch: ${{ steps.prepare.outputs.arch }}
       # The one label the model's job asks for (scripts/agentlib/lanes.py
@@ -412,6 +491,36 @@ jobs:
       # the input `shell`, the set the planner picked, once checked there
       # against business.yml's `runners.shells`.
       shell: ${{ steps.prepare.outputs.shell }}
+      # For a lab ticket on the set that reads the lab (agentlib/labread.py;
+      # orchestrator plan P2-7): the Vault role the agent job signs in with,
+      # `shell-lab-<business>`; empty for every other run. Not a secret.
+      lab_read: ${{ steps.prepare.outputs.lab_read }}
+      # `true` when this run may read public websites (agentlib/openweb.py):
+      # the ticket job asks the broker for it.
+      open_web: ${{ steps.prepare.outputs.open_web }}
+      # `company` or `public`: which of the company's other repositories this
+      # run's git may read (agentlib/companyreads.py). Asked for likewise.
+      company_reads: ${{ steps.prepare.outputs.company_reads }}
+      # What the session store keeps of this run before another may ever read
+      # its lines (agentlib/readable.py). Likewise.
+      run_words: ${{ steps.prepare.outputs.run_words }}
+      # The MCP kit's archives in the sandbox cache, as this run's ledgers
+      # job looked them up at the broker (scripts/kit_lookup.py), announced
+      # to the model's job: it fetches the one for its machine from the
+      # business's cache front and installs the SDK from it only if the
+      # archive's SHA-256 is the one here (agentlib/mcpkit.py `from_cache`).
+      mcp_kit: ${{ needs.ledgers.outputs.mcp_kit }}
+      # The company's sandbox snapshot, as the ledgers job looked it up
+      # (scripts/sandbox_lookup.py), for the model's job to start from
+      # (agentlib/sandboxsnap.py `start_from`) and the finish job to build.
+      sandbox_snapshot: ${{ needs.ledgers.outputs.sandbox_snapshot }}
+      # The keys of the repository's dependency caches at this run's base,
+      # worked out from the clone (agentlib/repocache.py `ask_from_clone`):
+      # one line of JSON, names and hashes only, for the cachelookup job;
+      # empty when projects.yml lists no `cache:` for it.
+      repo_cache_ask: ${{ steps.prepare.outputs.repo_cache_ask }}
+      # What this job spent of GitHub's allowances, counts only (agentlib/ghspend.py).
+      github_spend: ${{ steps.github_spend.outputs.spend }}
     defaults:
       run:
         shell: bash
@@ -425,7 +534,7 @@ jobs:
       # id its upload step reported, after it succeeded, then held to the
       # hash it announced; the scripts read the file only if it also names
       # this run and that job (agentlib/ledgerread.py `use_file`). None, or
-      # a mismatch: GitHub, as before (the related change). Never a failed run.
+      # a mismatch: GitHub, as before. Never a failed run.
       - name: Take the ledgers from this run's ledgers job
         if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != ''
         continue-on-error: true
@@ -502,7 +611,8 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/prior-session
 
-      # ghost's OpenCode layer (its opencode-layer/), from the public ghost
+      # ghost's OpenCode layer (its opencode-layer/, and packages/guard, the
+      # loop guard's rules the layer imports), from the public ghost
       # repository at the commit ghost.lock.json pins. The prepare step
       # copies harness/ into the agent's area, where `work_local.layer: ours`
       # loads it. No token for another repository: ghost is public, read
@@ -519,12 +629,15 @@ jobs:
           print(f"repository={pin['repository']}\ncommit={pin['commit']}")
           PY
 
-      - name: Check out ghost at its pin
+      - name: Check out ghost's OpenCode layer at its pin
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.ghost.outputs.repository }}
           ref: ${{ steps.ghost.outputs.commit }}
           path: harness
+          sparse-checkout: |
+            opencode-layer
+            packages/guard
           persist-credentials: false
 
       # Read-only, and scoped BY NAME to the one target repository.
@@ -544,10 +657,46 @@ jobs:
           permission-actions: read
           permission-statuses: read
 
+      # What the ticket names to read that its sandbox cannot reach
+      # (`agent-may-read:` lines that count, business.yml
+      # `read_sources.canon`): the other repositories they are in,
+      # by name, each one of the business's own (projects.yml) that the
+      # ghosts may reach. Names only; the prepare step reads the text.
+      - name: Find the repositories the ticket reads
+        id: reads
+        # A failure here costs only the other repositories' sources: the
+        # brief says they were not copied.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          # Whose lines count (agentlib/task.py): a tracker item's ledger line
+          # is read with this workflow's own token, as the prepare step does.
+          CONTROL_TOKEN: ${{ github.token }}
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers.json
+        run: python3 scripts/work.py reads
+
+      # Read-only (contents and issues), scoped BY NAME to those
+      # repositories, for the prepare step alone. An unknown name is never
+      # asked for; if the mint still fails, the run goes on and the brief
+      # says those sources were not copied.
+      - name: Mint a read-only App token for the repositories the ticket reads
+        id: reads-token
+        if: steps.reads.outputs.repos != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.reads.outputs.repos }}
+          permission-metadata: read
+          permission-contents: read
+          permission-issues: read
+
       # Read-only, and scoped BY NAME to this repository: the step below
       # reads this repository's ledgers and runs with the workflow's own
       # token, and with this one when that is out of its allowance
-      # (agentlib/controlreads.py; the related change). After the start check.
+      # (agentlib/controlreads.py). After the start check.
       - name: Mint a read-only App token for this repository
         id: control-read-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -570,8 +719,16 @@ jobs:
           GH_TOKEN: ${{ steps.read-token.outputs.token }}
           CONTROL_TOKEN: ${{ github.token }}
           CONTROL_READ_TOKEN: ${{ steps.control-read-token.outputs.token }}
-          # The ledgers this run's ledgers job fetched: store-first (the related change).
+          # Its reads of this repository on the App's token first (it writes nothing here): the
+          # workflow's own is for the start check and the tick's dispatches (agentlib/controlreads.py FIRST).
+          CONTROL_READS_FIRST: app
+          # The other repositories the ticket reads; empty when none.
+          READS_TOKEN: ${{ steps.reads-token.outputs.token }}
+          # The ledgers this run's ledgers job fetched: store-first.
           LEDGERS_FILE: ${{ runner.temp }}/ledgers.json
+          # The company's lab git mirror (agentlib/gitmirror.py, #2834): the
+          # clone comes from it when it is current, else from GitHub. Unset: GitHub.
+          GIT_MIRROR: ${{ vars.GIT_MIRROR }}
           # Checked here: the wide shell label is `<AGENT_SHELL>-any` or unset,
           # and every size label is `<AGENT_SHELL>-small|-large[-any]`.
           AGENT_SHELL: ${{ vars.AGENT_SHELL }}
@@ -604,6 +761,15 @@ jobs:
           compression-level: 1
           if-no-files-found: error
 
+      # What this job spent of GitHub's allowances (agentlib/ghspend.py; docs/shift-doctor.md,
+      # "GitHub spend by consumer"): counts only, as this job's output, for the run's line.
+      - name: Count this job's GitHub calls
+        id: github_spend
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 scripts/github_spend.py output
+
       - name: Remove the clone and the prompt
         if: always()
         run: |
@@ -613,6 +779,67 @@ jobs:
           # the run: the machine is thrown away after the job.
           chmod -R u+w "$RUNNER_TEMP/agent-in" "$RUNNER_TEMP/agent-in.tar" "$RUNNER_TEMP/prior" "$RUNNER_TEMP/prior-session" "$RUNNER_TEMP/agent-session-in.tar" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/agent-in" "$RUNNER_TEMP/agent-in.tar" "$RUNNER_TEMP/prior" "$RUNNER_TEMP/prior-session" "$RUNNER_TEMP/agent-session-in.tar" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  # The repository's dependency caches in the sandbox cache (docs/caches.md,
+  # "A repository's caches in a run"): which of the keys the
+  # prepare job worked out are kept, and their archives' SHA-256, for the
+  # model's job to start from. It runs no model, holds no GitHub token and
+  # has nothing of the repository on its machine: only the names and hashes
+  # the prepare job handed on. Never fails the run: without it the run
+  # downloads its dependencies as before.
+  # The model's job waits for it, and starts all the same when it was skipped:
+  # it runs only with something to ask (on 2026-12-22 it was a machine of its
+  # own for nothing in 8 of 8 runs looked at). With github-secrets the model's
+  # job would not start behind a skipped one, so there it always runs, and its
+  # steps do nothing without a broker (scripts/account_source.py).
+  cachelookup:
+    name: Look up the repository's caches
+    needs: prepare
+    if: vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.status == 'ready' && needs.prepare.outputs.in_id != '' && needs.prepare.outputs.repo_cache_ask != '' && needs.prepare.outputs.review_only != 'true'
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 5
+    outputs:
+      # What is kept (`found`, with each archive's SHA-256) and what is not
+      # (`missing`): one line of JSON (scripts/repo_cache_lookup.py).
+      repo_cache: ${{ steps.lookup.outputs.repo_cache }}
+    permissions:
+      contents: read
+      # accounts.source: broker. For one step, "Look up the repository's
+      # caches": it asks GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (work.yml, the
+      # environment `agents`) and answers with the hashes of the
+      # repository's archives in the sandbox cache, read only. Nothing else
+      # comes of it: no ticket, no feed, no write. This job may have the
+      # permission because it runs no model, holds no GitHub token and has
+      # nothing of the repository on its machine but the names and hashes
+      # the prepare job handed on.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        if: vars.AGENT_BROKER_URL != '' && needs.prepare.outputs.repo_cache_ask != '' && needs.prepare.outputs.review_only != 'true'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        if: vars.AGENT_BROKER_URL != '' && needs.prepare.outputs.repo_cache_ask != '' && needs.prepare.outputs.review_only != 'true'
+        continue-on-error: true
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Look up the repository's caches
+        id: lookup
+        if: vars.AGENT_BROKER_URL != '' && needs.prepare.outputs.repo_cache_ask != '' && needs.prepare.outputs.review_only != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          REPO_CACHE_ASK: ${{ needs.prepare.outputs.repo_cache_ask }}
+        run: python3 scripts/repo_cache_lookup.py
 
   # accounts.source: broker. Gets the one-time ticket that the `agent` job
   # exchanges for its account's Claude token. No model runs here, and nothing
@@ -635,10 +862,13 @@ jobs:
       contents: read
       # Asking GitHub for the identity token the broker checks.
       id-token: write
-    # Not a secret: good for one exchange, at the broker, from inside the
-    # lab, for a few hours. The model's job masks it before it uses it.
+    # Never the ticket itself: a job output is printed in the `env:` of the
+    # step that takes it. The ticket goes in this job's sealed file
+    # (agentlib/sealed.py), handed on as an artifact of this run; these are
+    # its id and hash (docs/security.md, "Nothing sensitive in a step's env").
     outputs:
-      ticket: ${{ steps.ticket.outputs.ticket }}
+      ticket: ${{ steps.upload_sealed.outputs.artifact-id }}
+      ticket_sha256: ${{ steps.ticket.outputs.ticket_sha256 }}
     defaults:
       run:
         shell: bash
@@ -662,11 +892,27 @@ jobs:
           # issue too, for its egress grant (scripts/account_ticket.py).
           # The label the model's job asks for, as its runs-on chooses it.
           EGRESS_TARGET: ${{ needs.prepare.outputs.shell || vars.AGENT_SHELL }}
+          RUN_OPEN_WEB: ${{ needs.prepare.outputs.open_web }}
+          RUN_COMPANY_READS: ${{ needs.prepare.outputs.company_reads }}
+          RUN_WORDS: ${{ needs.prepare.outputs.run_words }}
         run: python3 scripts/account_ticket.py
+
+      # The ticket goes on as a file of this run, never as a job output
+      # (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Hand the ticket on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-ticket-${{ steps.ticket.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
 
   agent:
     name: Agent
-    needs: [prepare, ticket]
+    # And the cachelookup job, whatever became of it: the prepared caches it
+    # announced, if any (`AGENT_REPO_CACHE` below).
+    needs: [prepare, cachelookup, ticket]
     if: always() && !cancelled() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.status == 'ready' && needs.prepare.outputs.in_id != '' && (needs.prepare.outputs.review_only == 'true' || (needs.ticket.result == 'success' && needs.ticket.outputs.ticket != ''))
     # The shell pool when the business has one (the repository variable
     # AGENT_SHELL): its only way out is the lane's egress proxy (the lab's
@@ -733,6 +979,31 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/session-in"
 
+      # A lab ticket on the shell set that reads the lab (orchestrator plan
+      # P2-7; agentlib/labread.py; docs/how-it-works.md, "Lab tickets run as
+      # ghosts"): a kubeconfig whose one context is `default`, from this
+      # pod's own ServiceAccount token (the cluster's `view`, never a
+      # Secret), and a Vault token for the role the prepare job named. Both
+      # stay in files under the runner's temp area; the writer's tools get
+      # their paths (`AGENT_LAB_READ_DIR`). Every other run skips it.
+      - name: Lab read access
+        id: labread
+        if: needs.prepare.outputs.lab_read != ''
+        env:
+          LAB_READ_ROLE: ${{ needs.prepare.outputs.lab_read }}
+        run: python3 "$RUNNER_TEMP/agent-area/control/scripts/agentlib/labread.py" setup
+
+      # accounts.source: broker. The ticket job's sealed file, by the id it
+      # announced: the ticket never comes through a step's env, which GitHub
+      # prints in the log (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch this job's ticket
+        id: ticket_in
+        if: needs.prepare.outputs.review_only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ticket.outputs.ticket }}
+          path: ${{ runner.temp }}/sealed-ticket
+
       # accounts.source: broker. This job's one-time ticket (the `ticket` job
       # got it; no model ran there) is exchanged at the account broker in the
       # lab for this account's Claude token. The ticket is masked first and is
@@ -743,7 +1014,8 @@ jobs:
         if: needs.prepare.outputs.review_only != 'true'
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-          ACCOUNT_TICKET: ${{ needs.ticket.outputs.ticket }}
+          # The sealed file's hash, which the ticket job announced: never the ticket.
+          ACCOUNT_TICKET_SHA256: ${{ needs.ticket.outputs.ticket_sha256 }}
         run: python3 "$RUNNER_TEMP/agent-area/control/scripts/account_token.py"
 
       # The pinned Claude Code CLI (scripts/agentlib/pins.py, checked against
@@ -764,14 +1036,32 @@ jobs:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
           # The model family that writes this run (docs/how-it-works.md, "Which model writes").
           WORK_FAMILY: ${{ inputs.family }}
+          # The MCP kit's archives and their hashes, from the prepare job: the
+          # ghosts tool's SDK from the sandbox cache, no apt and no PyPI
+          # (scripts/ensure-mcp.sh, agentlib/mcpkit.py `from_cache`; docs/caches.md, "The MCP kit in a run").
+          AGENT_MCP_CACHE: ${{ needs.prepare.outputs.mcp_kit }}
+          # The company's sandbox snapshot and its hash, from the prepare job:
+          # its tools on PATH and its settings, used only if the archive's
+          # hash is this one (agentlib/sandboxsnap.py `start_from`; docs/caches.md,
+          # "The company's sandbox snapshot").
+          AGENT_SANDBOX_SNAPSHOT: ${{ needs.prepare.outputs.sandbox_snapshot }}
+          # The repository's prepared caches and their hashes, from the
+          # cachelookup job: Go's module cache and pnpm's store from the
+          # sandbox cache, each used only if its hash is this one
+          # (agentlib/repocache.py `start_from`; docs/caches.md, "A repository's caches in a run").
+          AGENT_REPO_CACHE: ${{ needs.cachelookup.outputs.repo_cache }}
           # Why the prepare job handed no session when the trial's arm wanted one.
           REVIEW_ONLY: ${{ needs.prepare.outputs.review_only }}
           SESSION_WHY: ${{ needs.prepare.outputs.session_why }}
+          # The lab's reads for a lab ticket (the step above), else empty.
+          AGENT_LAB_READ_DIR: ${{ steps.labread.outputs.dir }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.account.outputs.token }}
           # A run on GPT or the lab's model (input `family: gpt` or `lab`): the
           # model gateway's key the broker gave for its `author-gpt` or
           # `author-local` ticket, in place of a Claude token.
           WORK_GATEWAY_KEY: ${{ steps.account.outputs.gateway_key }}
+          # Where the attempt started: the workspace hook keeps the work since then (agentlib/workspacekeep.py).
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
         run: python3 "$RUNNER_TEMP/agent-area/control/scripts/work.py" run
 
       # The workflow, not the model: the new commits as a git bundle, plus
@@ -780,6 +1070,16 @@ jobs:
         env:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
         run: python3 "$RUNNER_TEMP/agent-area/control/scripts/work.py" collect
+
+      # The workspace kept once more for the next attempt, also when the job
+      # was cancelled or the step before failed (agentlib/workspacekeep.py):
+      # through the media grant, to company storage. No GitHub credential.
+      - name: Keep the workspace for the next attempt
+        if: always()
+        timeout-minutes: 3
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+        run: python3 "$RUNNER_TEMP/agent-area/control/scripts/work.py" keep-workspace
 
       - name: Hand the result on
         id: upload
@@ -816,12 +1116,12 @@ jobs:
           # rm -rf fails on it and the finished run was thrown away with it. Make the
           # folders deletable first; a cleanup that still fails warns and never decides
           # the run: the machine is thrown away after the job.
-          chmod -R u+w "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/agent-out" "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/agent-cli" "$RUNNER_TEMP/agent-result" "$RUNNER_TEMP/agent-out.tar" "$RUNNER_TEMP/agent-run.json" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/agent-egress" "$RUNNER_TEMP/agent-session-in.tar" "$RUNNER_TEMP/agent-session-kept.tar" "$RUNNER_TEMP/session-in" "$RUNNER_TEMP/agent-session-restore" "$RUNNER_TEMP/agent-session-keep" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/agent-out" "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/agent-cli" "$RUNNER_TEMP/agent-result" "$RUNNER_TEMP/agent-out.tar" "$RUNNER_TEMP/agent-run.json" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/agent-egress" "$RUNNER_TEMP/agent-session-in.tar" "$RUNNER_TEMP/agent-session-kept.tar" "$RUNNER_TEMP/session-in" "$RUNNER_TEMP/agent-session-restore" "$RUNNER_TEMP/agent-session-keep" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+          chmod -R u+w "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/agent-out" "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/agent-cli" "$RUNNER_TEMP/agent-result" "$RUNNER_TEMP/agent-out.tar" "$RUNNER_TEMP/agent-run.json" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/agent-egress" "$RUNNER_TEMP/agent-session-in.tar" "$RUNNER_TEMP/agent-session-kept.tar" "$RUNNER_TEMP/session-in" "$RUNNER_TEMP/agent-session-restore" "$RUNNER_TEMP/agent-session-keep" "$RUNNER_TEMP/agent-depcache" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/agent-out" "$RUNNER_TEMP/agent-home" "$RUNNER_TEMP/agent-cli" "$RUNNER_TEMP/agent-result" "$RUNNER_TEMP/agent-out.tar" "$RUNNER_TEMP/agent-run.json" "$RUNNER_TEMP/in" "$RUNNER_TEMP/agent-media" "$RUNNER_TEMP/agent-session" "$RUNNER_TEMP/agent-egress" "$RUNNER_TEMP/agent-session-in.tar" "$RUNNER_TEMP/agent-session-kept.tar" "$RUNNER_TEMP/session-in" "$RUNNER_TEMP/agent-session-restore" "$RUNNER_TEMP/agent-session-keep" "$RUNNER_TEMP/agent-depcache" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
 
   verify:
     name: Check the commits
-    needs: [prepare, agent]
+    needs: [ledgers, prepare, agent]
     # Only after an agent job that finished: a job that failed, was cancelled
     # or timed out handed over nothing.
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.status == 'ready' && needs.agent.result == 'success' && needs.agent.outputs.out_id != ''
@@ -837,6 +1137,10 @@ jobs:
     outputs:
       state: ${{ steps.verify.outputs.state }}
       reason: ${{ steps.verify.outputs.reason }}
+      # Why the step failed, when the infrastructure did it (agentlib/failcause.py:
+      # `github_allowance`), so publish never calls committed work "no commit".
+      cause: ${{ steps.verify.outputs.cause }}
+      reset: ${{ steps.verify.outputs.reset }}
       # A "too large" change's lines per file, largest first (scripts/work.py `size_files_output`).
       size_files: ${{ steps.verify.outputs.size_files }}
       # `done` when what goes to the reviewer is the author's claim that the
@@ -852,11 +1156,17 @@ jobs:
       second: ${{ steps.verify.outputs.second }}
       handoff_sha256: ${{ steps.verify.outputs.handoff_sha256 }}
       # The acceptance contract's `check:` rows, for the tests job's QA step
-      # (scripts/agentlib/contract.py, the related change): the writer's text, run there
+      # (scripts/agentlib/contract.py): the writer's text, run there
       # with no credential, as its code is.
       qa: ${{ steps.verify.outputs.qa }}
       # `yes`: the tests job runs (the repository's test command, the contract's checks, or both).
       tests: ${{ steps.verify.outputs.tests }}
+      # Whether these commits wait for the lab's checks (projects.yml `lab_checks`).
+      lab_checks: ${{ steps.verify.outputs.lab_checks }}
+      # A public change against the private repositories' code (agentlib/privatecopy.py):
+      # clean, found or down, and the change's own copied lines.
+      copied: ${{ steps.verify.outputs.copied }}
+      copies: ${{ steps.verify.outputs.copies }}
       prompt_id: ${{ steps.upload.outputs.artifact-id }}
       prompt_sha256: ${{ steps.verify.outputs.prompt_sha256 }}
       # The fingerprint and size of the system's list of changed files: the
@@ -867,6 +1177,8 @@ jobs:
       # (scripts/agentlib/addressed.py): the second reviewer's approval
       # counts only when it names each.
       addressed: ${{ steps.verify.outputs.addressed }}
+      # What this job spent of GitHub's allowances, counts only (agentlib/ghspend.py).
+      github_spend: ${{ steps.github_spend.outputs.spend }}
     defaults:
       run:
         shell: bash
@@ -903,11 +1215,32 @@ jobs:
       # verify the bundle, check what it changes, and compute the diff the
       # reviewer gets. The hash of the archive is recorded for the job that
       # publishes.
+      # The ledgers this run's own `ledgers` job fetched from the lab before the
+      # agent ran: by id, then read only with the hash that job announced (no
+      # shell step hashes anything in a job that holds the agent's archive) and
+      # only if the file names this run and that job. The step takes a
+      # copy up to three hours old (work.py LEDGERS_COPY_MINUTES); what was
+      # written since is read from GitHub (the tail). None, or a mismatch:
+      # GitHub, as before. 2026-12-14: with no file this step read the Reviews
+      # and Unstick ledgers whole, ~116 calls a run of the workflow's own token,
+      # a third of its hour. Never a failed run.
+      - name: Take the ledgers from this run's ledgers job
+        if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ledgers.outputs.out_id }}
+          path: ${{ runner.temp }}/ledgers
+
       - name: Check the bundle and build the reviewer's prompt
         id: verify
         env:
           GH_TOKEN: ${{ steps.read-token.outputs.token }}
           CONTROL_TOKEN: ${{ github.token }}
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
+          # The ledgers job's file, read only with the hash it announced.
+          LEDGERS_SHA256: ${{ needs.ledgers.outputs.out_sha256 }}
           HANDOFF_TAR: ${{ runner.temp }}/out/agent-out.tar
           PREPARE_STATUS: ${{ needs.prepare.outputs.status }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
@@ -915,6 +1248,7 @@ jobs:
           SCOPE_DIGEST: ${{ needs.prepare.outputs.scope_digest }}
           ROUND_CONTRACT: ${{ needs.prepare.outputs.round_contract }}
           VOUCHED: ${{ needs.prepare.outputs.vouched }}
+          ITEM_TASK: ${{ needs.prepare.outputs.item_task }}
           PREPARE_TESTS: ${{ needs.prepare.outputs.tests }}
           GRANTED: ${{ needs.prepare.outputs.granted }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -930,6 +1264,15 @@ jobs:
           retention-days: 1
           compression-level: 1
           if-no-files-found: error
+
+      # What this job spent of GitHub's allowances (agentlib/ghspend.py; docs/shift-doctor.md,
+      # "GitHub spend by consumer"): counts only, as this job's output, for the run's line.
+      - name: Count this job's GitHub calls
+        id: github_spend
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 scripts/github_spend.py output
 
       - name: Remove what was handed over
         if: always()
@@ -949,7 +1292,7 @@ jobs:
   tests:
     name: Tests (sandbox, no credentials)
     needs: [prepare, agent, verify]
-    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.verify.outputs.tests == 'yes' && needs.agent.result == 'success' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.agent.outputs.out_id != ''
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.result == 'success' && needs.prepare.outputs.in_id != '' && needs.verify.outputs.tests == 'yes' && needs.agent.result == 'success' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.copied != 'found' && needs.verify.outputs.copied != 'down' && needs.agent.outputs.out_id != ''
     runs-on: ${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.runner }}
     timeout-minutes: 75
     # An empty job token: this job cannot read or write anything on GitHub,
@@ -994,6 +1337,14 @@ jobs:
           set -euo pipefail
           echo "${EXPECTED_SHA256}  $RUNNER_TEMP/out/agent-out.tar" | sha256sum -c -
 
+      # The prepare job left the checkout with no files in it: the verified
+      # commits go on it first, so the detection below reads the real
+      # go.mod and package.json (before, it found none and no toolchain was set up).
+      - name: Put the verified commits on the checkout
+        env:
+          VERIFIED_HEAD: ${{ needs.verify.outputs.head_sha }}
+        run: python3 "$RUNNER_TEMP/agent-area/control/scripts/work.py" tests-checkout
+
       - name: Prepare the test toolchains
         id: test-tools
         run: |
@@ -1002,8 +1353,40 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential
             echo 'go=true' >> "$GITHUB_OUTPUT"
           fi
-          if [ -f "$RUNNER_TEMP/agent-area/repo/pnpm-lock.yaml" ]; then
-            echo 'pnpm=true' >> "$GITHUB_OUTPUT"
+          # A Node project: the job's Node here; the package manager its
+          # package.json pins (`packageManager`) is fetched, checked and put on
+          # the commands' PATH by work.py itself, with its frozen install,
+          # before any check runs (agentlib/nodepm.py).
+          if [ -f "$RUNNER_TEMP/agent-area/repo/package.json" ] || [ -f "$RUNNER_TEMP/agent-area/repo/pnpm-lock.yaml" ]; then
+            echo 'node=true' >> "$GITHUB_OUTPUT"
+          fi
+          # A Flutter project: a pubspec.yaml (at the top or one folder down)
+          # that depends on the Flutter SDK. Its version is the one the
+          # repository pins, first found of .fvmrc, .fvm/fvm_config.json,
+          # .flutter-version, an exact `flutter:` under the pubspec's
+          # `environment:`, and its own CI's `flutter-version:` (the highest);
+          # none pinned is the newest stable. Only an exact stable version
+          # (x.y.z) is taken: these files are the change's own. Flutter ships
+          # Linux SDKs for x64 only; elsewhere the tests say `flutter` is missing.
+          repo="$RUNNER_TEMP/agent-area/repo"
+          pubspec="$(find "$repo" -maxdepth 2 -name pubspec.yaml -not -path '*/.*' -exec grep -Eqs '^[[:space:]]+sdk:[[:space:]]*.?flutter.?[[:space:]]*(#.*)?$' {} \; -print -quit 2>/dev/null || true)"
+          if [ -n "$pubspec" ] && [ "$(uname -m)" = x86_64 ]; then
+            pin=""
+            for found in \
+              "$(sed -nE 's/.*"flutter"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$repo/.fvmrc" 2>/dev/null | head -n1)" \
+              "$(sed -nE 's/.*"flutterSdkVersion"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$repo/.fvm/fvm_config.json" 2>/dev/null | head -n1)" \
+              "$(head -n1 "$repo/.flutter-version" 2>/dev/null | tr -d '[:space:]')" \
+              "$(sed -nE '/^environment[[:space:]]*:/,/^[^[:space:]#]/s/^[[:space:]]+flutter:[[:space:]]*.?([0-9][0-9.]*).?[[:space:]]*$/\1/p' "$pubspec" 2>/dev/null | head -n1)" \
+              "$(grep -rhoE 'flutter-version:[[:space:]]*.?[0-9]+\.[0-9]+\.[0-9]+' "$repo/.github" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"; do
+              if [[ "$found" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+                pin="$found"
+                break
+              fi
+            done
+            echo 'flutter=true' >> "$GITHUB_OUTPUT"
+            echo "flutter_version=$pin" >> "$GITHUB_OUTPUT"
+          elif [ -n "$pubspec" ]; then
+            echo "::warning::Flutter ships no Linux SDK for $(uname -m): it is not set up here."
           fi
 
       - name: Set up the repository's Go version
@@ -1013,19 +1396,75 @@ jobs:
           go-version-file: ${{ runner.temp }}/agent-area/repo/go.mod
           cache: false
 
-      - name: Set up pnpm for repository tests
-        if: steps.test-tools.outputs.pnpm == 'true'
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        with:
-          version: 11.5.3
-          dest: ${{ runner.temp }}/test-pnpm
-          run_install: false
-
-      - name: Set up Node.js for pnpm tests
-        if: steps.test-tools.outputs.pnpm == 'true'
+      - name: Set up Node.js for repository tests
+        if: steps.test-tools.outputs.node == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.22.1
+
+      # Flutter (2026-12-09: brodec#740 and #742 exited 127, `flutter` not
+      # found, and the planner held brodec). The release is Flutter's own
+      # archive from its manifest, checked against the manifest's SHA-256
+      # before it is unpacked. Fetched on every run, like Go: no workflow
+      # keeps a GitHub cache (test_workflows, "no workflow uses a cache"); the
+      # lab's sandbox caches (docs/caches.md) are where a kept copy would go.
+      # The lane's egress proxy must let storage.googleapis.com/flutter_infra_release/
+      # and pub.dev through (the lab's helm/egress-proxy, a business's extraHosts).
+      - name: Find the repository's Flutter release
+        id: flutter
+        if: steps.test-tools.outputs.flutter == 'true'
+        continue-on-error: true
+        env:
+          WANTED: ${{ steps.test-tools.outputs.flutter_version }}
+        run: |
+          set -euo pipefail
+          base="${FLUTTER_STORAGE_BASE_URL:-https://storage.googleapis.com}/flutter_infra_release/releases"
+          [[ "$WANTED" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})?$ ]]
+          manifest="$(curl -fsSL --retry 3 --connect-timeout 15 "$base/releases_linux.json")"
+          release="$(jq -c --arg v "$WANTED" '.current_release.stable as $newest
+            | [.releases[] | select(.channel == "stable" and (.dart_sdk_arch // "x64") == "x64"
+                and (if $v == "" then .hash == $newest else .version == $v end))][0] // empty' <<<"$manifest")"
+          if [ -z "$release" ]; then
+            echo "::warning::Flutter ${WANTED:-stable} is not in Flutter's release manifest for Linux x64."
+            exit 1
+          fi
+          version="$(jq -r .version <<<"$release")"
+          archive="$(jq -r .archive <<<"$release")"
+          sha256="$(jq -r .sha256 <<<"$release")"
+          [[ "$version" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          [[ "$archive" =~ ^stable/linux/flutter_linux_[0-9.]+-stable\.tar\.xz$ ]]
+          [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]
+          {
+            echo "version=$version"
+            echo "archive=$archive"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "$WANTED" ]; then echo "Flutter $version, as the repository pins it."; else echo "Flutter $version, the newest stable: the repository pins none."; fi
+
+      - name: Install Flutter and put it on PATH
+        if: steps.flutter.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.flutter.outputs.version }}
+          ARCHIVE: ${{ steps.flutter.outputs.archive }}
+          SHA256: ${{ steps.flutter.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          base="${FLUTTER_STORAGE_BASE_URL:-https://storage.googleapis.com}/flutter_infra_release/releases"
+          file="$RUNNER_TEMP/${ARCHIVE##*/}"
+          curl -fsSL --retry 3 --connect-timeout 15 -o "$file" "$base/$ARCHIVE"
+          echo "$SHA256  $file" | sha256sum -c --quiet -
+          sdk="$RUNNER_TOOL_CACHE/flutter/$VERSION-x64"
+          rm -rf "$sdk"
+          mkdir -p "$sdk"
+          if command -v xz >/dev/null; then
+            tar -xJf "$file" -C "$sdk"
+          else
+            python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="tar")' "$file" "$sdk"
+          fi
+          CI=true "$sdk/flutter/bin/flutter" --version
+          rm -f "$file"
+          echo "$sdk/flutter/bin" >> "$GITHUB_PATH"
 
       - name: Run the repository's tests and the contract's checks
         env:
@@ -1050,6 +1489,56 @@ jobs:
           chmod -R u+w "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/out" "$RUNNER_TEMP/tests-out" "$RUNNER_TEMP/tests-home" "$RUNNER_TEMP/tests-out.tar" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/agent-area" "$RUNNER_TEMP/out" "$RUNNER_TEMP/tests-out" "$RUNNER_TEMP/tests-home" "$RUNNER_TEMP/tests-out.tar" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
 
+  # The full suite before the review (docs/how-it-works.md, "The full suite
+  # before review"; control#2863): off unless projects.yml names the
+  # repository's `lab_checks`. The commits that passed every check of the verify
+  # job go to the lab forge's runners as `candidate/issue-<N>`, made there by
+  # the account broker, and this job waits for what they say (scripts/
+  # lab_check.py): green, the gate is asked; red, the failure is the writer's
+  # next findings and no reviewer is asked; no runner in 45 minutes, or no
+  # answer, `late`: the review goes ahead and its approval is held.
+  labcheck:
+    name: Wait for the lab's checks
+    needs: [prepare, verify, tests]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.copied != 'found' && needs.verify.outputs.copied != 'down' && needs.verify.outputs.prompt_id != '' && needs.verify.outputs.lab_checks == 'yes' && needs.tests.result != 'failure' && needs.tests.result != 'cancelled'
+    runs-on: ${{ inputs.review_runner }}
+    environment: agents
+    timeout-minutes: 85   # lab_check.py: 45 for a runner, 30 more once all have one
+    outputs:
+      state: ${{ steps.wait.outputs.state }}
+      # The failed checks' names, one line of JSON; read against projects.yml's own.
+      failed: ${{ steps.wait.outputs.failed }}
+    permissions:
+      contents: read
+      # accounts.source: broker. For the step that waits for the lab's checks:
+      # it asks GitHub for identity tokens (OIDC) made out to the account
+      # broker, one an ask, which checks that each is this job's (work.yml,
+      # the environment `agents`), has the lab forge start its checks on the
+      # commit the verify job passed, and answers with their names and words.
+      # Nothing else comes of it: no ticket, no feed, no token of the forge.
+      # This job may have the permission because it runs no model, holds no
+      # GitHub token and has nothing of the repository on its machine but the
+      # commit's number.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Wait for the lab's checks
+        id: wait
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          VERIFIED_HEAD: ${{ needs.verify.outputs.head_sha }}
+        run: python3 scripts/lab_check.py wait
+
   # accounts.source: broker. The gate's one-time ticket (purpose
   # `review-gate`), which the `gate` job exchanges at the account broker
   # for the business's model-gateway key: no model key is kept in GitHub
@@ -1058,8 +1547,8 @@ jobs:
   # (account 0 means no Claude reviewer; account 1 supplies identity only).
   gateticket:
     name: Ticket (review-gate)
-    needs: [prepare, verify, tests]
-    if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.prompt_id != '' && needs.tests.result != 'failure' && needs.tests.result != 'cancelled'
+    needs: [prepare, verify, tests, labcheck]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.copied != 'found' && needs.verify.outputs.copied != 'down' && needs.verify.outputs.prompt_id != '' && needs.tests.result != 'failure' && needs.tests.result != 'cancelled' && needs.labcheck.outputs.state != 'red'
     runs-on: ${{ inputs.review_runner }}
     environment: agent-account-${{ inputs.account == '0' && '1' || inputs.account }}
     timeout-minutes: 10
@@ -1068,8 +1557,10 @@ jobs:
       contents: read
       # Asking GitHub for the identity token the broker checks.
       id-token: write
+    # The sealed file's id and hash: never the ticket itself.
     outputs:
-      ticket: ${{ steps.ticket.outputs.ticket }}
+      ticket: ${{ steps.upload_sealed.outputs.artifact-id }}
+      ticket_sha256: ${{ steps.ticket.outputs.ticket_sha256 }}
     defaults:
       run:
         shell: bash
@@ -1090,6 +1581,17 @@ jobs:
           TICKET_PURPOSE: review-gate
         run: python3 scripts/account_ticket.py
 
+      # The ticket goes on as a file of this run, never as a job output
+      # (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Hand the ticket on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-gateticket-${{ steps.ticket.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
   # The gate (docs/security.md, "The gate's key"): asks the pre-filter and
   # the gate reviewer over HTTP, through the in-cluster gateway, so it is on
   # the lane. It holds the gateway key and no GitHub credential at all (an
@@ -1099,8 +1601,8 @@ jobs:
   # environment's REVIEW_GATEWAY_KEY, the one secret it names.
   gate:
     name: Gate (pre-filter and gate reviewer)
-    needs: [prepare, verify, tests, gateticket]
-    if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.prompt_id != '' && needs.tests.result != 'failure' && needs.tests.result != 'cancelled' && needs.gateticket.result == 'success' && needs.gateticket.outputs.ticket != ''
+    needs: [prepare, verify, tests, labcheck, gateticket]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.copied != 'found' && needs.verify.outputs.copied != 'down' && needs.verify.outputs.prompt_id != '' && needs.tests.result != 'failure' && needs.tests.result != 'cancelled' && needs.labcheck.outputs.state != 'red' && needs.gateticket.result == 'success' && needs.gateticket.outputs.ticket != ''
     runs-on: ${{ inputs.review_runner }}
     timeout-minutes: 50
     permissions: {}
@@ -1130,7 +1632,7 @@ jobs:
           tar -xf "$RUNNER_TEMP/in/review-in.tar" -C "$RUNNER_TEMP/review-area"
           rm -rf "$RUNNER_TEMP/in"
 
-      # What the tests job's QA step found (the related change): hostile data, read
+      # What the tests job's QA step found: hostile data, read
       # field by field into the gate's facts.
       - name: Fetch the contract's checks
         if: needs.tests.result == 'success' && needs.tests.outputs.out_id != ''
@@ -1140,6 +1642,16 @@ jobs:
           artifact-ids: ${{ needs.tests.outputs.out_id }}
           path: ${{ runner.temp }}/tests
 
+      # accounts.source: broker. The ticket job's sealed file, by the id it
+      # announced: the ticket never comes through a step's env, which GitHub
+      # prints in the log (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch this job's ticket
+        id: ticket_in
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gateticket.outputs.ticket }}
+          path: ${{ runner.temp }}/sealed-ticket
+
       - name: Ask the pre-filter and the gate reviewer
         id: gate
         timeout-minutes: 45
@@ -1147,7 +1659,8 @@ jobs:
           # accounts.source: broker. The gateway key, from the account broker
           # for this run's `review-gate` ticket; no model key is kept in GitHub.
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-          GATE_TICKET: ${{ needs.gateticket.outputs.ticket }}
+          # The sealed file's hash (the step before fetched it): never the ticket.
+          GATE_TICKET_SHA256: ${{ needs.gateticket.outputs.ticket_sha256 }}
           TESTS_TAR: ${{ runner.temp }}/tests/tests-out.tar
           SECOND: ${{ needs.verify.outputs.second }}
         run: python3 "$RUNNER_TEMP/review-area/control/scripts/work.py" gate
@@ -1174,11 +1687,11 @@ jobs:
 
   review:
     name: Review (record the gate's verdict)
-    needs: [prepare, verify, gate, tests]
+    needs: [ledgers, prepare, verify, gate, tests, labcheck]
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.verify.outputs.state == 'review' && needs.verify.outputs.prompt_id != ''
     runs-on: ${{ inputs.review_runner }}
     environment: agents
-    timeout-minutes: 10
+    timeout-minutes: 25   # work.py LIMIT_WAITS["review"]: up to 15 minutes for GitHub's allowance
     permissions:
       contents: read
       # Recording the verdict in the Reviews issue.
@@ -1190,9 +1703,19 @@ jobs:
       # The proposed tickets the gate struck (agentlib/ghosttickets.py).
       strikes: ${{ steps.review.outputs.strikes }}
       second_strikes: ${{ steps.review.outputs.second_strikes }}
+      # Why no review could be had, when the infrastructure was at fault
+      # (one word of agentlib/failcause.py CAUSES; finish checks it).
+      cause: ${{ steps.review.outputs.cause }}
+      reset: ${{ steps.review.outputs.reset }}
+      # And the program the runner lacked, for `tool_missing` (finish checks its shape).
+      tool: ${{ steps.review.outputs.tool }}
       # Seconds the gate waited on a gateway that could not serve: not
       # counted against the attempt's time limit (work.py start_round).
       waited: ${{ steps.review.outputs.waited }}
+      # The ChatGPT plan's windows the gate's answer gave: numbers, which finish checks and writes down.
+      plan_windows: ${{ steps.review.outputs.plan_windows }}
+      # What this job spent of GitHub's allowances, counts only (agentlib/ghspend.py).
+      github_spend: ${{ steps.github_spend.outputs.spend }}
     defaults:
       run:
         shell: bash
@@ -1223,6 +1746,22 @@ jobs:
           artifact-ids: ${{ needs.gate.outputs.out_id }}
           path: ${{ runner.temp }}/gate
 
+      # The ledgers this run's own `ledgers` job fetched before the agent ran: by
+      # id, read only with the hash that job announced (LEDGERS_SHA256: no shell
+      # step hashes anything in a job that holds the tests' and the gate's
+      # archives), a copy up to four hours old (work.py LEDGERS_COPY_MINUTES),
+      # what was written since read from GitHub. 2026-12-14: with no file this
+      # step read the Reviews ledger whole, ~72 calls a run of the workflow's own
+      # token. None, or a mismatch: GitHub, as before. Never a failed run.
+      - name: Take the ledgers from this run's ledgers job
+        if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ledgers.outputs.out_id }}
+          path: ${{ runner.temp }}/ledgers
+
       # The script reads the verdict only if the archive has the hash the
       # gate job announced. It holds this repository's own token (for the
       # ledger), no model key and no token for the target.
@@ -1230,9 +1769,16 @@ jobs:
         id: review
         env:
           CONTROL_TOKEN: ${{ github.token }}
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
+          # The ledgers job's file, read only with the hash it announced.
+          LEDGERS_SHA256: ${{ needs.ledgers.outputs.out_sha256 }}
           SCOPE_DIGEST: ${{ needs.prepare.outputs.scope_digest }}
           TESTS_RESULT: ${{ needs.tests.result }}
           TESTS_TAR: ${{ runner.temp }}/tests/tests-out.tar
+          COPIED: ${{ needs.verify.outputs.copied }}
+          COPIES: ${{ needs.verify.outputs.copies }}
+          LAB_STATE: ${{ needs.labcheck.outputs.state }}
+          LAB_FAILED: ${{ needs.labcheck.outputs.failed }}
           GATE_RESULT: ${{ needs.gate.result }}
           GATE_TAR: ${{ runner.temp }}/gate/gate-out.tar
           GATE_SHA256: ${{ needs.gate.outputs.out_sha256 }}
@@ -1241,6 +1787,15 @@ jobs:
           VERIFIED_BASE: ${{ needs.verify.outputs.base_tip }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/work.py review
+
+      # What this job spent of GitHub's allowances (agentlib/ghspend.py; docs/shift-doctor.md,
+      # "GitHub spend by consumer"): counts only, as this job's output, for the run's line.
+      - name: Count this job's GitHub calls
+        id: github_spend
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 scripts/github_spend.py output
 
       - name: Remove the verdict
         if: always()
@@ -1273,10 +1828,13 @@ jobs:
       contents: read
       # Asking GitHub for the identity token the broker checks.
       id-token: write
-    # Not a secret: good for one exchange, at the broker, from inside the
-    # lab, for a few hours. The model's job masks it before it uses it.
+    # Never the ticket itself: a job output is printed in the `env:` of the
+    # step that takes it. The ticket goes in this job's sealed file
+    # (agentlib/sealed.py), handed on as an artifact of this run; these are
+    # its id and hash (docs/security.md, "Nothing sensitive in a step's env").
     outputs:
-      ticket: ${{ steps.ticket.outputs.ticket }}
+      ticket: ${{ steps.upload_sealed.outputs.artifact-id }}
+      ticket_sha256: ${{ steps.ticket.outputs.ticket_sha256 }}
     defaults:
       run:
         shell: bash
@@ -1298,12 +1856,28 @@ jobs:
           TICKET_PURPOSE: second-review
         run: python3 scripts/account_ticket.py
 
+      # The ticket goes on as a file of this run, never as a job output
+      # (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Hand the ticket on
+        id: upload_sealed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-ticketreview-${{ steps.ticket.outputs.suffix }}
+          path: ${{ runner.temp }}/sealed-out/sealed.json
+          retention-days: 1
+          if-no-files-found: error
+
   claude:
     name: Second review (Claude, no tools)
     needs: [prepare, verify, review, ticketreview]
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.verify.result == 'success' && needs.review.result == 'success' && needs.review.outputs.state == 'second' && needs.verify.outputs.prompt_id != '' && needs.ticketreview.result == 'success' && needs.ticketreview.outputs.ticket != ''
-    # The shell pool when there is one, like the agent's job.
-    runs-on: ${{ vars.AGENT_SHELL || inputs.review_runner }}
+    # The shell pool when there is one, on the set the agent's job had: the
+    # run's own (prepare's `shell`, the planner's pick), which the planner
+    # already counts the run on. AGENT_SHELL alone (one set of 4) until
+    # 2026-12-11 queued every work run's second review on one set; at 40
+    # runs over 19 shells it would have waited there. It reads text only, so
+    # either architecture serves; the author's job is done by then.
+    runs-on: ${{ needs.prepare.outputs.shell || vars.AGENT_SHELL || inputs.review_runner }}
     timeout-minutes: 20
     # An empty job token: this job cannot read or write anything on GitHub,
     # and cannot ask GitHub for an identity token.
@@ -1334,6 +1908,16 @@ jobs:
           rm -rf "$RUNNER_TEMP/in"
           bash "$RUNNER_TEMP/review-area/control/scripts/ensure-runner.sh" --bubblewrap
 
+      # accounts.source: broker. The ticket job's sealed file, by the id it
+      # announced: the ticket never comes through a step's env, which GitHub
+      # prints in the log (docs/security.md, "Nothing sensitive in a step's env").
+      - name: Fetch this job's ticket
+        id: ticket_in
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ticketreview.outputs.ticket }}
+          path: ${{ runner.temp }}/sealed-ticket
+
       # accounts.source: broker. This job's one-time ticket (the `ticketreview` job
       # got it; no model ran there) is exchanged at the account broker in the
       # lab for this account's Claude token. The ticket is masked first and is
@@ -1343,7 +1927,8 @@ jobs:
         id: account
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-          ACCOUNT_TICKET: ${{ needs.ticketreview.outputs.ticket }}
+          # The sealed file's hash, which the ticket job announced: never the ticket.
+          ACCOUNT_TICKET_SHA256: ${{ needs.ticketreview.outputs.ticket_sha256 }}
         run: python3 "$RUNNER_TEMP/review-area/control/scripts/account_token.py"
 
       - name: Ask Claude (no tools)
@@ -1378,36 +1963,51 @@ jobs:
           chmod -R u+w "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/review-result" "$RUNNER_TEMP/review-home" "$RUNNER_TEMP/review-cli" "$RUNNER_TEMP/review-empty" "$RUNNER_TEMP/review-out.tar" "$RUNNER_TEMP/in" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/review-area" "$RUNNER_TEMP/review-result" "$RUNNER_TEMP/review-home" "$RUNNER_TEMP/review-cli" "$RUNNER_TEMP/review-empty" "$RUNNER_TEMP/review-out.tar" "$RUNNER_TEMP/in" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
 
-  # The ledgers again, for publish and record (the related change): the first
+  # The ledgers again, for publish and record: the first
   # `ledgers` job's copy is more than two ticks old by the time this run
   # publishes, so publish read every ledger whole from GitHub (22 to 40 pages
-  # a run on 3 Dec 2026). The same job as `ledgers`, run just before
-  # `finish`: identity only, no GitHub token, no secret it names, no model,
+  # a run on 3 Dec 2026). The same job as `ledgers`, run beside `review`
+  # since 23 Dec 2026 (after it until then: a run stood still for a minute
+  # and more): `finish` waits for both, and reads what the review wrote
+  # meanwhile from GitHub, as every line newer than the copy
+  # (agentlib/ledgerread.py). A second review takes long enough to make the
+  # copy old, so after one `finish` takes no file. Identity only, no GitHub token, no secret it names, no model,
   # nothing of a target repository; one file, this run's own artifact, which
   # names this run and this job, and `finish` takes only that job's
   # (scripts/work.py LEDGERS_JOBS). Never a failed run: without it, publish
   # reads GitHub, as before.
   ledgers_publish:
     name: Fetch the ledgers for publish
-    needs: [prepare, agent, verify, review, claude]
+    needs: [ledgers, prepare, agent, verify, gate, labcheck]
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.outputs.start != ''
     runs-on: ${{ inputs.runner }}
     environment: agents
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       out_id: ${{ steps.upload.outputs.artifact-id }}
       out_sha256: ${{ steps.fetch.outputs.out_sha256 }}
+      # The lab's checks as they are now, when the review did not wait for them to end.
+      lab_state: ${{ steps.lab.outputs.state }}
+      lab_failed: ${{ steps.lab.outputs.failed }}
+      # This run's pass: the sealed file's id and hash, and what opens it.
+      pass_id: ${{ steps.upload_pass.outputs.artifact-id }}
+      pass_sha256: ${{ steps.pass.outputs.sha256 }}
+      pass_pad: ${{ steps.pass.outputs.pad }}
     permissions:
       contents: read
-      # accounts.source: broker. For one step, "Fetch the ledgers": it asks
-      # GitHub for identity tokens (OIDC) made out to the account broker,
-      # which checks that each is this job's (this workflow, the environment
-      # `agents`) and answers with the ledgers' lines the session store
-      # holds, read only. Nothing else comes of it: no ticket, no feed, no
-      # write. This job may have the permission because it runs no model,
-      # holds no GitHub token and has nothing of a target repository on its
-      # machine; the job it hands its one file to holds the GitHub token and
-      # never an identity token.
+      # accounts.source: broker. For the steps that reach the broker, "Fetch
+      # the ledgers" (and in work.yml's first such job "Look up the MCP
+      # kit"): they ask GitHub for identity tokens (OIDC) made out to the
+      # account broker, which checks that each is this job's (this workflow,
+      # the environment `agents`) and answers with the ledgers' lines the
+      # session store holds, or the hashes of the MCP kit's archives in the
+      # sandbox cache, read only. "Ask for this run's pass" gets the one thing
+      # that writes: a pass good for this run's own ledger lines, sealed for
+      # the job that writes them (docs/security.md, "A run's pass"). Nothing
+      # else comes of it: no ticket, no feed. This job may have the permission
+      # because it runs no model, holds no GitHub token and has nothing of a
+      # target repository on its machine; the jobs it hands its files to hold
+      # the GitHub token and never an identity token.
       id-token: write
     defaults:
       run:
@@ -1426,10 +2026,50 @@ jobs:
         id: fetch
         if: vars.AGENT_BROKER_URL != ''
         continue-on-error: true
+        timeout-minutes: 4
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          # Only the lines since the first fetch are read. This job may ask for
+          # an identity token, so it takes no artifact: it is told where that
+          # fetch ended and its file's hash; `finish` puts the two together.
+          LEDGERS_NEWEST: ${{ needs.ledgers.outputs.newest }}
+          LEDGERS_FIRST_SHA256: ${{ needs.ledgers.outputs.out_sha256 }}
+        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers/ledgers.json" --only runs,reviews,accounts,plane,linear,tracker,grants,lead,ghost_tickets,choices,unstick,split,trials
+
+      # An approval is published only once they are green (work.py finish).
+      - name: Read the lab's checks once more
+        id: lab
+        if: vars.AGENT_BROKER_URL != '' && needs.verify.outputs.lab_checks == 'yes' && needs.labcheck.outputs.state != 'green' && needs.labcheck.outputs.state != 'red'
+        continue-on-error: true
         timeout-minutes: 2
         env:
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
-        run: python3 scripts/ledgers_fetch.py fetch "$RUNNER_TEMP/ledgers/ledgers.json" --only runs,reviews,accounts,plane,linear,tracker,grants,lead,ghost_tickets,choices,unstick
+          VERIFIED_HEAD: ${{ needs.verify.outputs.head_sha }}
+        run: python3 scripts/lab_check.py look
+
+      # For the one job of this run that writes its ledger lines and may not
+      # prove itself: docs/security.md, "A run's pass". The artifact and the
+      # output each say nothing without the other. None: that job writes as before.
+      - name: Ask for this run's pass
+        id: pass
+        if: vars.AGENT_BROKER_URL != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+        run: python3 scripts/ledger_pass.py ask
+
+      - name: Seal the pass for the job that writes the ledgers
+        id: upload_pass
+        if: steps.pass.outputs.sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: ledger-pass-${{ steps.pass.outputs.suffix }}
+          path: ${{ runner.temp }}/ledger-pass/pass.sealed
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Hand them to this run's next job
         id: upload
@@ -1446,7 +2086,7 @@ jobs:
 
   finish:
     name: Publish and record
-    needs: [prepare, agent, verify, review, claude, ledgers_publish]
+    needs: [ledgers, prepare, cachelookup, agent, verify, review, claude, labcheck, ledgers_publish]
     if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.outputs.start != ''
     runs-on: ${{ inputs.runner }}
     environment: agents
@@ -1454,6 +2094,12 @@ jobs:
     # allowance (scripts/work.py LIMIT_WAITS; docs/how-it-works.md, "GitHub's
     # rate limit"): a run whose work is done is not lost to the hour's limit.
     timeout-minutes: 95
+    outputs:
+      # An approved change that goes through the lab: the file for the `labpr` job.
+      lab_pr_id: ${{ steps.upload.outputs.artifact-id }}
+      lab_pr_sha256: ${{ steps.finish.outputs.lab_pr_sha256 }}
+      # The Runs and Accounts lines this job could write nowhere.
+      ledger_lost: ${{ steps.ledger_lost.outputs.lost }}
     permissions:
       contents: read
       # The Accounts, Reviews and Runs issues in this repository.
@@ -1473,6 +2119,25 @@ jobs:
       - name: Check the runner
         run: bash scripts/ensure-runner.sh
 
+      # This run's pass, for the ledger lines below (docs/security.md, "A run's pass").
+      - name: Fetch this run's pass
+        if: always() && needs.ledgers_publish.result == 'success' && needs.ledgers_publish.outputs.pass_id != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ledgers_publish.outputs.pass_id }}
+          path: ${{ runner.temp }}/ledger-pass
+
+      - name: Open this run's pass
+        if: always() && needs.ledgers_publish.result == 'success' && needs.ledgers_publish.outputs.pass_id != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PASS_SHA256: ${{ needs.ledgers_publish.outputs.pass_sha256 }}
+          PASS_PAD: ${{ needs.ledgers_publish.outputs.pass_pad }}
+        run: python3 scripts/ledger_pass.py take
+
       # The only write token in an agent run. One repository, by name. No
       # `workflows` permission exists on the App at all.
       - name: Mint the App token for the target repository
@@ -1490,7 +2155,7 @@ jobs:
       # Read-only, and scoped BY NAME to this repository: publish and record
       # read this repository's ledgers and runs with the workflow's own
       # token, and with this one when that is out of its allowance; every
-      # write stays on the workflow's own (agentlib/controlreads.py; the related change).
+      # write stays on the workflow's own (agentlib/controlreads.py).
       - name: Mint a read-only App token for this repository
         id: control-read-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -1537,14 +2202,15 @@ jobs:
       # one that job hashed. Every check runs again first. One branch, never
       # the default one, never forced. The stages' states count only if
       # their jobs succeeded.
-      # The ledgers the `ledgers_publish` job fetched just before this job
-      # (the related change): by the id its upload step reported, after it succeeded.
+      # The ledgers the `ledgers_publish` job fetched beside the review
+      #: by the id its upload step reported, after it succeeded.
       # No shell hashes or opens anything in this job (it also holds the
       # agent's archive): the script reads the file only if it has the hash
       # that job announced and names this run and that job. None, or a
-      # mismatch: GitHub, as before.
+      # mismatch: GitHub, as before. After a second review none is taken: it
+      # was fetched before that review began.
       - name: Take the ledgers from this run's ledgers_publish job
-        if: needs.ledgers_publish.result == 'success' && needs.ledgers_publish.outputs.out_id != ''
+        if: needs.ledgers_publish.result == 'success' && needs.ledgers_publish.outputs.out_id != '' && needs.review.outputs.state != 'second'
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1552,16 +2218,33 @@ jobs:
           artifact-ids: ${{ needs.ledgers_publish.outputs.out_id }}
           path: ${{ runner.temp }}/ledgers
 
+      # The first fetch's file, which that one goes on from: it has only the
+      # lines since and names this file's hash (ledgerread.py `_first`), and
+      # without this one its ledgers are not taken.
+      - name: Take the ledgers from this run's first ledgers job
+        if: needs.ledgers.result == 'success' && needs.ledgers.outputs.out_id != '' && needs.ledgers_publish.result == 'success' && needs.ledgers_publish.outputs.out_id != '' && needs.review.outputs.state != 'second'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ledgers.outputs.out_id }}
+          path: ${{ runner.temp }}/ledgers/first
+
       - name: Publish if approved, then label and record
         id: finish
         env:
           # The ledgers_publish job's file, read only with the hash it
-          # announced (store-first; the related change).
+          # announced (store-first).
           LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
           LEDGERS_SHA256: ${{ needs.ledgers_publish.outputs.out_sha256 }}
+          # And the first fetch's, beside it, only with the hash its own job announced.
+          LEDGERS_FIRST_SHA256: ${{ needs.ledgers.outputs.out_sha256 }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           CONTROL_TOKEN: ${{ github.token }}
           CONTROL_READ_TOKEN: ${{ steps.control-read-token.outputs.token }}
+          # Its reads of this repository on the App's token first: the workflow's own is for
+          # the writes and the tick's dispatches (agentlib/controlreads.py FIRST).
+          CONTROL_READS_FIRST: app
           HANDOFF_TAR: ${{ runner.temp }}/out/agent-out.tar
           HANDOFF_SHA256: ${{ needs.verify.outputs.handoff_sha256 }}
           CLAUDE_TAR: ${{ runner.temp }}/claude-out/review-out.tar
@@ -1571,8 +2254,10 @@ jobs:
           LEAD_SCOPE: ${{ needs.prepare.outputs.lead_scope }}
           SCOPE_DIGEST: ${{ needs.prepare.outputs.scope_digest }}
           VOUCHED: ${{ needs.prepare.outputs.vouched }}
+          ITEM_TASK: ${{ needs.prepare.outputs.item_task }}
           GRANTED: ${{ needs.prepare.outputs.granted }}
           CALL: ${{ needs.prepare.outputs.call }}
+          SUBJECT: ${{ needs.prepare.outputs.subject }}
           STARTED: ${{ needs.prepare.outputs.started }}
           STARTED_ISO: ${{ needs.prepare.outputs.started_iso }}
           AGENT_RESULT: ${{ needs.agent.result }}
@@ -1585,24 +2270,50 @@ jobs:
           VERIFY_STATE: ${{ needs.verify.outputs.state }}
           VERIFY_CLAIM: ${{ needs.verify.outputs.claim }}
           VERIFY_REASON: ${{ needs.verify.outputs.reason }}
+          COPIED: ${{ needs.verify.outputs.copied }}
+          VERIFY_CAUSE: ${{ needs.verify.outputs.cause }}
+          VERIFY_RESET: ${{ needs.verify.outputs.reset }}
           SIZE_FILES: ${{ needs.verify.outputs.size_files }}
           VERIFICATION: ${{ needs.verify.outputs.verification }}
           VERIFIED_HEAD: ${{ needs.verify.outputs.head_sha }}
           VERIFIED_BASE: ${{ needs.verify.outputs.base_tip }}
           REVIEW_RESULT: ${{ needs.review.result }}
           REVIEW_STATE: ${{ needs.review.outputs.state }}
+          REVIEW_CAUSE: ${{ needs.review.outputs.cause }}
+          REVIEW_RESET: ${{ needs.review.outputs.reset }}
+          REVIEW_TOOL: ${{ needs.review.outputs.tool }}
           REVIEW_STRIKES: ${{ needs.review.outputs.strikes }}
           SECOND_STRIKES: ${{ needs.review.outputs.second_strikes }}
           REVIEW_WAITED: ${{ needs.review.outputs.waited }}
+          # The lab's checks: what the wait saw, then the look beside the review.
+          LAB_STATE: ${{ needs.ledgers_publish.outputs.lab_state || needs.labcheck.outputs.state }}
+          LAB_FAILED: ${{ needs.ledgers_publish.outputs.lab_failed || needs.labcheck.outputs.failed }}
           # Asked for its start time only (GET /healthz): a restart while a
-          # model's job held its grants takes the start back.
+          # model's job held its grants takes the start back. And where this run's ledger lines go.
           AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
+          # The ChatGPT plan's reading from the gate's answer, for the Accounts ledger.
+          PLAN_WINDOWS: ${{ needs.review.outputs.plan_windows }}
           CLAUDE_RESULT: ${{ needs.claude.result }}
           CHANGED_PATHS_SHA256: ${{ needs.verify.outputs.paths_sha256 }}
           CHANGED_PATHS_COUNT: ${{ needs.verify.outputs.paths_count }}
           ADDRESSED: ${{ needs.verify.outputs.addressed }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LAB_PR_FILE: ${{ runner.temp }}/lab-pr/lab-pr.json
         run: python3 scripts/work.py finish
+
+      # The approved change's text for its lab pull request, for the `labpr` job
+      # (the forge phase F4; docs/merge-queue.md, "The lab forge's lane").
+      - name: Hand the lab pull request to this run's last job
+        id: upload
+        if: steps.finish.outputs.lab_pr_sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: lab-pr-${{ needs.prepare.outputs.suffix }}
+          path: ${{ runner.temp }}/lab-pr/lab-pr.json
+          retention-days: 1
+          if-no-files-found: error
 
       # The fix rounds ran out on commits every check passed: the agent's
       # archive, the same bytes the verify job hashed, is kept for 14 days
@@ -1644,15 +2355,60 @@ jobs:
         continue-on-error: true
         env:
           # The ledgers_publish job's file, read only with the hash it
-          # announced (store-first; the related change).
+          # announced (store-first).
           LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
           LEDGERS_SHA256: ${{ needs.ledgers_publish.outputs.out_sha256 }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           CONTROL_TOKEN: ${{ github.token }}
           CONTROL_READ_TOKEN: ${{ steps.control-read-token.outputs.token }}
+          # Its reads of this repository on the App's token first: the workflow's own is for
+          # the writes and the tick's dispatches (agentlib/controlreads.py FIRST).
+          CONTROL_READS_FIRST: app
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
           KEPT_ID: ${{ steps.keep.outputs.artifact-id }}
           KEPT_SESSION_ID: ${{ steps.keep_session.outputs.artifact-id }}
         run: python3 scripts/work.py kept
+
+      # A key the prepare job worked out that the broker does not keep: the
+      # repository's lock files or toolchain changed since its caches were
+      # built, or they never were. cache.yml is started for it, once per key
+      # a day (an `agent-cache-build` line on the Runs ledger), so the next
+      # run starts from the rebuilt store (docs/caches.md, "A repository's
+      # caches in a run"). This workflow's own token; never fails the job.
+      - name: Rebuild the repository's changed caches
+        if: always() && needs.cachelookup.outputs.repo_cache != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
+          LEDGERS_SHA256: ${{ needs.ledgers_publish.outputs.out_sha256 }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
+          REPO_CACHE: ${{ needs.cachelookup.outputs.repo_cache }}
+          CACHE_RUNNER: ${{ inputs.runner }}
+        run: python3 scripts/repo_cache_rebuild.py
+
+      # This week's sandbox snapshot when the broker does not keep it: the
+      # company's sandbox.yml changed, or a new week began. cache.yml
+      # (ecosystem sandbox) is started for it once per key a day.
+      # This workflow's own token; never fails the job.
+      - name: Build the company's sandbox snapshot
+        if: always() && needs.prepare.outputs.sandbox_snapshot != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          LEDGERS_FILE: ${{ runner.temp }}/ledgers/ledgers.json
+          LEDGERS_SHA256: ${{ needs.ledgers_publish.outputs.out_sha256 }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
+          SANDBOX_SNAPSHOT: ${{ needs.prepare.outputs.sandbox_snapshot }}
+          CACHE_RUNNER: ${{ inputs.runner }}
+        run: python3 scripts/sandbox_lookup.py rebuild
 
       # The run ended: the tick retries a failed one, asks about a blocked
       # one and shows the result now, not at the next beat. Never fails the
@@ -1664,6 +2420,30 @@ jobs:
           CONTROL_TOKEN: ${{ github.token }}
         run: python3 scripts/wake_tick.py work
 
+      # What this run spent of GitHub's allowances, by job: one line in this repository's
+      # `GitHub spend` ledger, with this workflow's own token (agentlib/ghspend.py;
+      # docs/shift-doctor.md, "GitHub spend by consumer"). A measurement: never a failed run.
+      - name: Write down what this run spent of GitHub's allowances
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          CONTROL_TOKEN: ${{ github.token }}
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          AGENT_LEDGER_PATIENCE: 40
+          LEDGER_PASS_FILE: ${{ runner.temp }}/ledger-pass/pass
+          SPEND_PREPARE: ${{ needs.prepare.outputs.github_spend }}
+          SPEND_VERIFY: ${{ needs.verify.outputs.github_spend }}
+          SPEND_REVIEW: ${{ needs.review.outputs.github_spend }}
+        run: python3 scripts/github_spend.py write finish
+
+      # A line of the Runs or Accounts ledger that is written nowhere fails the run, in a job of its own
+      # after this one, so nothing this job still had to do is lost with it (scripts/ledger_lost.py).
+      - name: Say which ledger lines were lost
+        id: ledger_lost
+        if: always()
+        run: python3 scripts/ledger_lost.py out
+
       - name: Remove what was handed over
         if: always()
         run: |
@@ -1671,5 +2451,75 @@ jobs:
           # rm -rf fails on it and the finished run was thrown away with it. Make the
           # folders deletable first; a cleanup that still fails warns and never decides
           # the run: the machine is thrown away after the job.
-          chmod -R u+w "$RUNNER_TEMP/out" "$RUNNER_TEMP/claude-out" "$RUNNER_TEMP/finish" "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept-session" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/claude-out" "$RUNNER_TEMP/finish" "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept-session" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+          chmod -R u+w "$RUNNER_TEMP/out" "$RUNNER_TEMP/claude-out" "$RUNNER_TEMP/finish" "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept-session" "$RUNNER_TEMP/ledger-pass" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/claude-out" "$RUNNER_TEMP/finish" "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept-session" "$RUNNER_TEMP/ledger-pass" || echo "::warning::Cleanup could not remove everything; the runner is thrown away after the job."
+
+  ledgerlines:
+    name: Ledger lines were lost
+    needs: [prepare, finish]
+    if: always() && vars.AGENTS_ENABLED == 'true' && needs.prepare.outputs.start != '' && needs.finish.outputs.ledger_lost != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out this repository's scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Fail the run, naming them
+        env:
+          LOST: ${{ needs.finish.outputs.ledger_lost }}
+        run: python3 scripts/ledger_lost.py fail
+
+  # An approved change that goes to GitHub through the lab (F4; docs/merge-
+  # queue.md, "The lab forge's lane"): the account broker opens its pull request
+  # on the lab forge as the writer's ghost and approves it as the reviewer's, at
+  # exactly the commit the review approved (scripts/lab_pr.py). The lab merge
+  # queue's lane, which lands it, can do neither.
+  labpr:
+    name: Open the lab pull request
+    needs: [finish]
+    if: always() && vars.AGENTS_ENABLED == 'true' && vars.AGENT_BROKER_URL != '' && needs.finish.result == 'success' && needs.finish.outputs.lab_pr_id != '' && needs.finish.outputs.lab_pr_sha256 != ''
+    runs-on: ${{ inputs.runner }}
+    environment: agents
+    timeout-minutes: 20   # lab_pr.py: asks again for 12
+    permissions:
+      contents: read
+      # accounts.source: broker. For the step that opens the lab pull request:
+      # it asks GitHub for identity tokens (OIDC) made out to the account
+      # broker, one an ask, which checks that each is this job's (work.yml,
+      # the environment `agents`), then opens the approved change's pull
+      # request on the lab forge and approves it at that commit, as the two
+      # ghosts. Nothing else comes of it: no ticket, no feed, no token of the
+      # forge. This job may have the permission because it runs no model,
+      # holds no GitHub token and has nothing of the repository on its machine
+      # but the finish job's one file, read only with the hash it announced.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the runner
+        run: bash scripts/ensure-runner.sh --check-only
+
+      - name: Take the file from this run's finish job
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.finish.outputs.lab_pr_id }}
+          path: ${{ runner.temp }}/lab-pr
+
+      - name: Open and approve it
+        env:
+          AGENT_BROKER_URL: ${{ vars.AGENT_BROKER_URL }}
+          LAB_PR_SHA256: ${{ needs.finish.outputs.lab_pr_sha256 }}
+        run: python3 scripts/lab_pr.py "$RUNNER_TEMP/lab-pr/lab-pr.json"

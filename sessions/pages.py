@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
 
 try:
     import diagram
@@ -44,7 +46,7 @@ OWNERS_ANCHOR = "pages:owners"
 KIND = "pages"
 
 KINDS = ("number", "series", "bars", "table", "list", "checklist", "note", "embed", "html", "decisions", "email", "progress", "video", "flow",
-         "heatmap", "timeline", "board", "diagram")
+         "heatmap", "timeline", "board", "diagram", "picture")
 SIZES = ("compact", "standard", "wide", "tall", "large")
 LAYOUTS = ("grid", "column", "document", "deck")
 # A live number in a note's words (docs/pages.md, "A written document"): `{{widget-id}}`, the id of a number widget on the page.
@@ -56,6 +58,9 @@ FORMATS = ("count", "percent", "money", "duration", "number")
 NEEDS_SOURCE = ("number", "series", "bars", "table", "list", "email", "progress", "flow", "heatmap")
 MAY_SOURCE = ("checklist", "html", "board", "timeline")
 MAX_MOMENTS = 100
+# A written moment's title and detail line, at most (check_options, "A timeline"); writers clip to these
+# (scripts/agentlib/pagefile.py MAX_MOMENT_TITLE, MAX_MOMENT_DETAIL).
+MAX_MOMENT_TITLE, MAX_MOMENT_DETAIL = 120, 300
 # A written moment's time: a date, or a date and time in UTC.
 MOMENT_AT_RE = re.compile(r"20[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])(?:T[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?Z)?")
 # What each kind's map may name, and which of them it needs.
@@ -64,7 +69,9 @@ MAP_FIELDS = {
     "series": ({"select", "x", "y"}, {"select", "x", "y"}),
     "bars": ({"select", "label", "value"}, {"select", "label", "value"}),
     "table": ({"select", "columns"}, {"select", "columns"}),
-    "list": ({"select", "title", "detail", "state", "link", "who"}, {"select", "title"}),
+    # `spark` (docs/pages.md, "Gauges, sparklines and renders"): a path in each row to its sparkline's points, numbers or
+    # objects whose `spark_value` field is the number.
+    "list": ({"select", "title", "detail", "state", "link", "who", "project", "spark", "spark_value"}, {"select", "title"}),
     "checklist": ({"select", "text", "done"}, {"select", "text", "done"}),
     "html": ({"select"}, set()),
     # An email card (docs/pages.md, "Email cards"): each field a path in one message of the list; the defaults are EMAIL_MAP's.
@@ -73,16 +80,16 @@ MAP_FIELDS = {
               {"select"}),
     # Progress toward a goal (docs/pages.md, "Progress toward a goal"): the value now, before, and a target read live.
     "progress": ({"select", "value", "previous", "target"}, {"value"}),
-    # A board (docs/pages.md, "A board"; the related change): rows of a source grouped into columns, or columns written on the page.
+    # A board (docs/pages.md, "A board"): rows of a source grouped into columns, or columns written on the page.
     "board": ({"select", "title", "column", "detail", "who", "link"}, {"select", "title", "column"}),
-    # Live visual kinds (docs/pages.md, "Flows, heatmaps and timelines"; the related change): rows of a source, mapped.
+    # Live visual kinds (docs/pages.md, "Flows, heatmaps and timelines"): rows of a source, mapped.
     "flow": ({"select", "from", "to", "value"}, {"select", "from", "to", "value"}),
     "heatmap": ({"select", "column", "row", "value"}, {"select", "column", "row", "value"}),
     "timeline": ({"select", "at", "title", "detail", "link"}, {"select", "at", "title"}),
 }
 # Where an email card reads each field in one message when its map does not say (the stand-in's shape, docs/pages.md).
-# Where an email card reads each field in one message when its map does not say: EXAMPLECO's `list_lifecycle_messages`
-# (exampleco-admin #516, the related change): `key`, `kind`, `status`, `subject`, `preheader`, `sends`, `delivered`, `converted`,
+# Where an email card reads each field in one message when its map does not say: NORTHWIND's `list_lifecycle_messages`
+# (northwind-admin #516, ticket 2034): `key`, `kind`, `status`, `subject`, `preheader`, `sends`, `delivered`, `converted`,
 # `held_out`, `lift`, `lift_verdict`, `first_party_clicks`, `updated_at`, `console_url`; counts of 1 or 2 come as "<3".
 EMAIL_MAP = {"id": "key", "name": "kind", "status": "status", "subject": "subject", "preheader": "preheader", "body": "text", "sent": "sends",
              "delivered": "delivered", "converted": "converted", "held_out": "held_out", "lift": "lift", "verdict": "lift_verdict",
@@ -94,7 +101,19 @@ MAX_EMAIL_CARDS = 30
 # (`<company>/<run>-<attempt>/<name>.png`, what `media email-shot` made and `media upload` stored).
 MESSAGE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PICTURE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}/[0-9]{1,15}-[0-9]{1,3}/[a-z0-9][a-z0-9_-]{0,63}\.(?:png|jpg|webp)")
-PROGRESS_LOOKS = ("meter", "coins")
+# `gauge` (docs/pages.md, "Gauges, sparklines and renders"): the goal on a dial, with its bands.
+PROGRESS_LOOKS = ("meter", "coins", "gauge")
+# A gauge's bands (docs/pages.md, "Gauges, sparklines and renders"): rising fractions of the target where its dial changes
+# colour (behind, close, on target); written in `options.bands`, these when it says none.
+GAUGE_BANDS = (0.5, 0.8)
+MAX_GAUGE_BANDS = 3
+# A sparkline's points in a list row, at most.
+MAX_SPARK = 60
+# A render widget's ticket: a GitHub issue (`repo#n`, `org/repo#n`) or a tracker item (`ABC-12`), and the word its
+# picture's file name holds when it says one (`after`, `theme`).
+RENDER_TICKET_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,100}/)?[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,8}|[A-Z][A-Z0-9]{0,11}-[1-9][0-9]{0,8}")
+RENDER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+RENDER_FILE_RE = re.compile(r".+\.(?:png|jpg|webp)")
 MAX_BOARD_COLUMNS = 8
 MAX_BOARD_CARDS = 60
 MAX_MILESTONES = 8
@@ -102,11 +121,20 @@ MAX_MILESTONES = 8
 # made the page (never a link outside), played only when someone clicks.
 VIDEO_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}/[0-9]{1,15}-[0-9]{1,3}/[a-z0-9][a-z0-9_-]{0,63}\.(?:mp4|webm)")
 MAX_CLIPS = 12
+# Pictures on a page (docs/pages.md, "Pictures"): each a picture the page's own run made and recorded in company storage
+# (a PNG, JPEG or WebP: PICTURE_KEY_RE), with a caption; never a link outside. Checked against the store's record of the
+# file when the page is saved.
+MAX_PICTURES = 12
+MAX_PICTURE_BYTES = 8 * 1024 * 1024
 MAX_WIDGETS = 24
 MAX_DECLARATION_BYTES = 256 * 1024
 MAX_HTML_BYTES = 64 * 1024
 MAX_NOTE = 4000
 MAX_VERSIONS = 500
+# Live pages a company's ghosts may keep (docs/pages.md, "Ghosts and pages"): a ghost's new page past it is
+# refused (`ghost_pages_full`); a person's or VECTOR's never is. A company's own is `tenants.<slug>.ghost_pages_max`.
+MAX_GHOST_PAGES = 60
+MAX_SHELF_ORDER = 99
 MAX_ROWS = 200
 MAX_READING_BYTES = 64 * 1024
 MAX_READINGS = 50
@@ -159,7 +187,7 @@ STORE_SOURCES = {
                       "keys": ["items", "count", "by_group", "by_state", "by_assignee", "overdue.count", "overdue.items"],
                       "every": 60},
     "store.prs": {"about": "Pull requests: open now by project, merged and closed in the window, each with its work and its ghost",
-                  "params": {"days": [7, 14, 28]},
+                  "params": {"days": [7, 1, 14, 28]},
                   "keys": ["open", "open_items", "merged", "closed", "by_repo", "display", "title", "url", "ghost", "repo"],
                   "every": 60},
     "store.mail": {"about": "The mailbox: what the mail keeper did in each mailbox and why, what needs the founder, and Undo on each act (owners only)",
@@ -169,7 +197,7 @@ STORE_SOURCES = {
                     "params": {},
                     "keys": ["plans", "id", "family", "name", "state", "until", "windows", "week", "by_day", "by_company", "by_kind", "fallbacks"],
                     "every": 60},
-    # For the visual kinds (docs/pages.md, "Flows, heatmaps and timelines"; the related change).
+    # For the visual kinds (docs/pages.md, "Flows, heatmaps and timelines").
     "store.activity": {"about": "When the ghosts work: runs started by day of the week and hour, in the company's time zone",
                        "params": {"days": [7, 14, 28]},
                        "keys": ["runs", "day", "hour", "count", "zone", "total"],
@@ -178,6 +206,18 @@ STORE_SOURCES = {
                    "params": {"days": [7, 14, 28]},
                    "keys": ["steps", "from", "to", "count", "sessions"],
                    "every": 300},
+    # A goal's progress for a gauge (docs/pages.md, "Gauges, sparklines and renders").
+    "store.goals": {"about": "The company's goals: each objective of its goals file, its check, and its tickets done of all its tickets (by the "
+                             "objective's label)",
+                    "params": {},
+                    "keys": ["goals", "by_id", "lead", "count", "id", "text", "check", "north_star", "done", "open", "total", "fraction"],
+                    "every": 300},
+    # What shipped since the founders' last call (sessions/shipped.py; docs/meetings.md, "Before the call").
+    "store.shipped": {"about": "What shipped since the last call: the tracker's items closed since then, which are live and verified, by feature",
+                      "params": {"since": ["last_call", "7d", "14d"]},
+                      "keys": ["since", "since_why", "previous_call", "closed", "closed_count", "live", "live_count", "features", "moments",
+                               "ref", "title", "state", "feature", "link", "detail", "at", "key", "count"],
+                      "every": 300},
     "store.work": {"about": "Work: what needs you and who is stuck, what stopped and why, what the lead set aside, what is going on now, what was done",
                    "params": {"days": [7, 1, 14]},
                    "keys": ["needs_you", "now", "done", "counts.needs_you", "counts.now", "counts.done", "stuck", "stuck_count", "stopped", "stopped_count",
@@ -256,7 +296,10 @@ def _line(value, limit: int, where: str, redact, required: bool = False) -> str 
     if not text and required:
         raise Invalid(f"{where}_missing")
     if len(text) > limit:
-        raise Invalid(f"{where}_too_long")
+        if len(" ".join(_CONTROL_RE.sub("", value).split())) > limit:
+            raise Invalid(f"{where}_too_long")
+        # The writer's words fit; the store's own markers made them longer ("[name taken out]"): cut, never refused.
+        text = _clip(text, limit)
     return text
 
 
@@ -265,8 +308,17 @@ def _text(value, limit: int, where: str, redact) -> str:
         raise Invalid(f"{where}_not_text")
     text = redact(_CONTROL_RE.sub("", value.replace("\r\n", "\n"))).strip()
     if len(text) > limit:
-        raise Invalid(f"{where}_too_long")
+        if len(_CONTROL_RE.sub("", value.replace("\r\n", "\n")).strip()) > limit:
+            raise Invalid(f"{where}_too_long")
+        text = _clip(text, limit)
     return text
+
+
+def _clip(text: str, limit: int) -> str:
+    """A text the screen or the redaction made longer than `limit`, cut at
+    a word to fit, with an ellipsis."""
+    cut = text[:limit - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut else cut).rstrip() + "…"
 
 
 def _whole(value) -> bool:
@@ -300,13 +352,13 @@ def _path(value, where: str) -> str:
 
 def check_widget(raw, redact) -> dict:
     """One widget, cleaned, or Invalid with the reason."""
-    if not isinstance(raw, dict) or set(raw) - {"id", "kind", "title", "size", "hint", "source", "map", "options", "every"}:
+    if not isinstance(raw, dict) or set(raw) - set(WIDGET_FIELDS):
         raise Invalid("widget_not_valid")
     wid = raw.get("id")
     if not isinstance(wid, str) or not WIDGET_ID_RE.fullmatch(wid):
         raise Invalid("widget_id_not_valid")
     kind = raw.get("kind")
-    if kind not in KINDS:
+    if kind not in KINDS and kind != "render":
         raise Invalid("widget_kind_not_known")
     where = f"widget_{wid}"
     out = {"id": wid, "kind": kind, "title": _line(raw.get("title"), 80, f"{where}_title", redact, required=True),
@@ -316,6 +368,11 @@ def check_widget(raw, redact) -> dict:
     hint = _line(raw.get("hint"), 160, f"{where}_hint", redact)
     if hint:
         out["hint"] = hint
+    # Its place in the priority order (docs/pages.md, "Priority order"): 1 first, for the phone's one column and the watch's top one or two.
+    if "priority" in raw:
+        if not _whole(raw["priority"]) or not 1 <= raw["priority"] <= MAX_WIDGETS:
+            raise Invalid(f"{where}_priority_not_valid")
+        out["priority"] = raw["priority"]
     source = raw.get("source")
     # A written table (docs/pages.md, "Free-form"): its columns and rows carried in its
     # options, built by a job's code, no source.
@@ -323,7 +380,10 @@ def check_widget(raw, redact) -> dict:
     if kind in NEEDS_SOURCE and source is None and not written:
         raise Invalid(f"{where}_needs_a_source")
     if source is not None:
-        if kind not in NEEDS_SOURCE + MAY_SOURCE:
+        if kind == "diagram":
+            if not isinstance(source, dict) or source.get("name") != "store.flow":
+                raise Invalid(f"{where}_takes_no_source")
+        elif kind not in NEEDS_SOURCE + MAY_SOURCE:
             raise Invalid(f"{where}_takes_no_source")
         if not isinstance(source, dict) or set(source) - {"name", "params"} or not isinstance(source.get("name"), str) \
                 or not SOURCE_RE.fullmatch(source["name"]):
@@ -348,6 +408,8 @@ def check_widget(raw, redact) -> dict:
         allowed, needed = MAP_FIELDS[kind]
         if not isinstance(mapping, dict) or set(mapping) - allowed or needed - set(mapping):
             raise Invalid(f"{where}_map_not_valid")
+        if "spark_value" in mapping and "spark" not in mapping:
+            raise Invalid(f"{where}_map_not_valid")
         clean = {}
         for name, value in mapping.items():
             if name == "y" or name == "columns":
@@ -360,7 +422,17 @@ def check_widget(raw, redact) -> dict:
         out["map"] = clean
     elif mapping is not None:
         raise Invalid(f"{where}_takes_no_map")
-    out["options"] = check_options(kind, raw.get("options"), where, redact, written=written)
+    options = raw.get("options")
+    if kind == "diagram" and source is not None:
+        if options is not None and (not isinstance(options, dict) or set(options) - {"caption"}):
+            raise Invalid(f"{where}_options_not_valid")
+        caption = _line((options or {}).get("caption"), 200, f"{where}_caption", redact)
+        out["options"] = {"caption": caption} if caption else {}
+        return out
+    if kind == "render" or (kind == "picture" and isinstance(options, dict) and "ticket" in options):
+        out["kind"] = "picture"
+        return {**out, "options": check_options("render", options, where, redact)}
+    out["options"] = check_options(kind, options, where, redact, written=written)
     if kind == "board" and source is None and not out["options"].get("lanes"):
         raise Invalid(f"{where}_board_needs_lanes_or_a_source")
     if kind == "timeline" and source is None and not out["options"].get("moments"):
@@ -377,7 +449,25 @@ def check_options(kind: str, raw, where: str, redact, written: bool = False) -> 
     allowed = {"unit", "format", "currency", "limit", "stacked", "text", "items", "html", "page", "lower_is_better", "pictures", "changes", "message", "cents",
                "target", "target_scale", "target_hint", "agreed", "milestones", "look", "goal", "decimals"} | ({"columns", "rows"} if written else set()) \
         | ({"lanes"} if kind == "board" else set()) \
-        | ({"moments"} if kind == "timeline" else set())
+        | ({"moments"} if kind == "timeline" else set()) \
+        | ({"bands"} if kind == "progress" else set())
+    if kind == "render":
+        # A ticket's latest render (docs/pages.md, "Gauges, sparklines and renders"): the ticket, the word its picture's
+        # name holds, and a caption; read by the store from the ticket's own stored pictures when the page is read.
+        if not isinstance(raw, dict) or set(raw) - {"ticket", "name", "caption"}:
+            raise Invalid(f"{where}_options_not_valid")
+        ticket = raw.get("ticket")
+        if not isinstance(ticket, str) or not RENDER_TICKET_RE.fullmatch(ticket):
+            raise Invalid(f"{where}_render_needs_a_ticket")
+        out = {"ticket": ticket}
+        if raw.get("name") is not None:
+            if not isinstance(raw["name"], str) or not RENDER_NAME_RE.fullmatch(raw["name"]):
+                raise Invalid(f"{where}_render_name_not_valid")
+            out["name"] = raw["name"]
+        caption = _line(raw.get("caption"), 120, f"{where}_render_caption", redact)
+        if caption:
+            out["caption"] = caption
+        return out
     if kind == "diagram":
         # A diagram (docs/pages.md, "Diagrams"): its source as text, drawn by the store in the house look.
         if not isinstance(raw, dict) or set(raw) - diagram.OPTION_KEYS:
@@ -472,6 +562,22 @@ def check_options(kind: str, raw, where: str, redact, written: bool = False) -> 
                 if line:
                     entry[name] = line
             out["items"].append(entry)
+    elif kind == "picture":
+        # Pictures, written on the page: a stored file (the page's own run's, checked at the save), a caption and a detail line.
+        items = raw.get("items")
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_PICTURES:
+            raise Invalid(f"{where}_items_not_valid")
+        out["items"] = []
+        for item in items:
+            if not isinstance(item, dict) or set(item) - {"picture", "caption", "detail"}:
+                raise Invalid(f"{where}_picture_not_valid")
+            if not isinstance(item.get("picture"), str) or not PICTURE_KEY_RE.fullmatch(item["picture"]):
+                raise Invalid(f"{where}_picture_not_a_stored_file")
+            entry = {"picture": item["picture"], "caption": _line(item.get("caption"), 120, f"{where}_picture_caption", redact, required=True)}
+            detail = _line(item.get("detail"), 160, f"{where}_picture_detail", redact)
+            if detail:
+                entry["detail"] = detail
+            out["items"].append(entry)
     elif kind == "decisions":
         # A decision log (docs/pages.md, "Free-form"): what was decided, who
         # decided, when, and why; the newest last. Written on the page.
@@ -522,6 +628,15 @@ def check_options(kind: str, raw, where: str, redact, written: bool = False) -> 
     elif any(raw.get(k) is not None for k in ("pictures", "changes", "message")):
         raise Invalid(f"{where}_only_on_an_email_card")
     progress_options = ("target", "target_scale", "target_hint", "agreed", "milestones", "look", "goal")
+    if kind == "progress" and raw.get("bands") is not None:
+        # A gauge (`look: gauge`) reads as progress does, with bands where its dial changes colour.
+        if raw.get("look") != "gauge":
+            raise Invalid(f"{where}_bands_only_on_a_gauge")
+        bands = raw["bands"]
+        if (not isinstance(bands, list) or not 1 <= len(bands) <= MAX_GAUGE_BANDS
+                or not all(not isinstance(b, bool) and isinstance(b, (int, float)) and 0 < b <= 1 for b in bands) or bands != sorted(set(bands))):
+            raise Invalid(f"{where}_bands_not_valid")
+        out["bands"] = bands
     if kind == "progress":
         # A goal: a written target, or one read live (`map.target`, times `target_scale`); agreed or not; its milestones.
         for name in ("target", "target_scale"):
@@ -585,8 +700,8 @@ def check_options(kind: str, raw, where: str, redact, written: bool = False) -> 
         for m in moments:
             if not isinstance(m, dict) or set(m) - {"at", "title", "detail", "link"} or not isinstance(m.get("at"), str) or not MOMENT_AT_RE.fullmatch(m["at"]):
                 raise Invalid(f"{where}_moment_not_valid")
-            made = {"at": m["at"], "title": _line(m.get("title"), 120, f"{where}_moment_title", redact, required=True)}
-            detail = _line(m.get("detail"), 300, f"{where}_moment_detail", redact)
+            made = {"at": m["at"], "title": _line(m.get("title"), MAX_MOMENT_TITLE, f"{where}_moment_title", redact, required=True)}
+            detail = _line(m.get("detail"), MAX_MOMENT_DETAIL, f"{where}_moment_detail", redact)
             if detail:
                 made["detail"] = detail
             if m.get("link") is not None:
@@ -601,6 +716,82 @@ def check_options(kind: str, raw, where: str, redact, written: bool = False) -> 
     elif raw.get("page") is not None:
         raise Invalid(f"{where}_page_only_on_embed")
     return out
+
+
+WIDGET_FIELDS = ("id", "kind", "title", "size", "hint", "priority", "source", "map", "options", "every")
+# What a refusal's last words mean, for a person or a model putting a page together (`refused_say`).
+_SAID = (("_title_missing", "needs a `title`"), ("_title_too_long", "has a `title` over 80 characters"), ("_title_not_text", "has a `title` that isn't text"),
+         ("_size_not_valid", f"has a `size` that isn't one of {', '.join(SIZES)}"), ("_needs_a_source", "needs a `source`: {name, params}"),
+         ("_takes_no_source", "is of a kind that takes no `source`"), ("_source_not_valid", "has a `source` that isn't {name, params}"),
+         ("_source_not_known", "names a `source` the store doesn't have"), ("_param_not_allowed", "gives its `source` a param or a value it doesn't take"),
+         ("_every_not_valid", f"has an `every` that isn't whole seconds from {MIN_EVERY} to {MAX_EVERY}"), ("_every_without_source", "has an `every` but no `source`"),
+         ("_takes_no_map", "is of a kind that takes no `map`"), ("_options_not_valid", "has `options` its kind doesn't take"),
+         ("_embed_needs_a_page", "needs `options.page`, the page it shows"),
+         ("_priority_not_valid", f"has a `priority` that isn't a whole number from 1 to {MAX_WIDGETS} (1 is drawn first)"))
+
+
+def refused_say(data, reason: str) -> str:
+    """A save's refusal in words that name the field, for whoever wrote the declaration: `error.message` stays the
+    reason other code reads. Only field names, kinds and the store's own lists are said, a widget by its place and its
+    id once that is a valid one: never what a field holds. At most 300 characters."""
+    widgets = data.get("widgets") if isinstance(data, dict) and isinstance(data.get("widgets"), list) else []
+
+    def named(at: int) -> str:
+        wid = widgets[at].get("id") if isinstance(widgets[at], dict) else None
+        return f"Widget {at + 1}" + (f" (`{wid}`)" if isinstance(wid, str) and WIDGET_ID_RE.fullmatch(wid) else "")
+
+    words = ""
+    if reason in ("widget_not_valid", "widget_id_not_valid", "widget_kind_not_known"):
+        for at, w in enumerate(widgets):
+            extra = sorted(str(k) for k in set(w) - set(WIDGET_FIELDS)) if isinstance(w, dict) else []
+            shown = ", ".join(f"`{k}`" for k in extra[:3] if WIDGET_ID_RE.fullmatch(k))
+            if reason == "widget_not_valid" and not isinstance(w, dict):
+                words = f"{named(at)} isn't an object. A widget has {', '.join(WIDGET_FIELDS)}"
+            elif reason == "widget_not_valid" and extra:
+                words = f"{named(at)} has {shown or 'a field'} that a widget doesn't take. A widget has {', '.join(WIDGET_FIELDS)}; a note's words go in `options.text`"
+            elif not isinstance(w, dict):
+                continue
+            elif reason == "widget_id_not_valid" and not (isinstance(w.get("id"), str) and WIDGET_ID_RE.fullmatch(w["id"])):
+                words = f"{named(at)} needs an `id`: a small letter, then up to 31 small letters, digits, - or _"
+            elif reason == "widget_kind_not_known" and w.get("kind") not in KINDS:
+                words = f"{named(at)}: `kind` is one of {', '.join(KINDS)}"
+            if words:
+                break
+    elif reason == "widget_ids_repeat":
+        words = "Two widgets have the same `id`"
+    elif reason.startswith("widget_"):
+        at = next((n for n, w in enumerate(widgets) if isinstance(w, dict) and isinstance(w.get("id"), str) and reason.startswith(f"widget_{w['id']}_")), None)
+        if at is not None:
+            kind = widgets[at].get("kind")
+            rest = reason[len(f"widget_{widgets[at]['id']}"):]
+            said = next((text for end, text in _SAID if rest == end), None)
+            if rest == "_map_not_valid" and kind in MAP_FIELDS:
+                allowed, needed = MAP_FIELDS[kind]
+                more = sorted(allowed - needed)
+                said = (f"has a `map` that doesn't fit: {kind} needs {', '.join(sorted(needed)) or 'none'}"
+                        + (f" and may have {', '.join(more)}" if more else "") + ", each a dotted path in the source's answer")
+            words = f"{named(at)} {said}" if said else f"{named(at)}: {rest.strip('_').replace('_', ' ')}"
+            if rest == "_source_not_known":
+                words += f". The store's own: {', '.join(sorted(STORE_SOURCES))}"
+    elif reason == "widgets_not_valid":
+        words = f"`widgets` is a list of at most {MAX_WIDGETS}"
+    elif reason == "home_not_valid":
+        words = '`home` is {"kind": "company"}, or a call or session with its `ref`'
+    elif reason == "layout_not_valid":
+        words = f"`layout` is one of {', '.join(LAYOUTS)}"
+    elif reason == "audience_not_valid":
+        words = f"`audience` is one of {', '.join(AUDIENCES)}"
+    text = f"Not saved: {words or reason.replace('_', ' ')}."
+    return text if len(text) <= 300 else _clip(text, 300)
+
+
+def priority_order(declaration: dict) -> list:
+    """The widgets' ids in the order a client draws them (docs/pages.md, "Priority order"): those with a `priority`
+    first, the lowest number first, then the rest; a tie, or no priority at all, keeps the stored order. A merge of two
+    writers' versions may leave two widgets on one number: neither is lost."""
+    widgets = declaration.get("widgets") or []
+    ranked = sorted(range(len(widgets)), key=lambda at: (widgets[at].get("priority") is None, widgets[at].get("priority") or 0, at))
+    return [widgets[at]["id"] for at in ranked]
 
 
 def check_declaration(data: dict, redact) -> dict:
@@ -650,11 +841,130 @@ def check_declaration(data: dict, redact) -> dict:
     return declaration
 
 
+HTML_VOID = set("area base br col embed hr img input link meta param source track wbr".split())
+HTML_NON_CONTENT = {"script", "style", "template", "noscript"}
+HTML_FIELDS = {"button", "input", "select", "textarea"}
+HTML_TEXT_ROLES = set("button checkbox link menuitem menuitemcheckbox menuitemradio option radio switch tab treeitem".split())
+HTML_FIELD_ROLES = set("combobox listbox searchbox slider spinbutton textbox".split())
+HTML_HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important\s*)?(?:;|$)", re.I)
+
+
+def _html_has_words(text: str) -> bool:
+    return bool(re.search(r"[^\s\u200b-\u200f\u2060\ufeff]", text))
+
+
+class _HtmlElement:
+    def __init__(self, tag, attrs, position, parent):
+        self.tag = tag
+        self.attrs = {name: value or "" for name, value in attrs}
+        self.position = position
+        self.role = self.attrs.get("role", "").strip().lower()
+        self.input_type = self.attrs.get("type", "").lower() if tag == "input" else ""
+        self.hidden = (tag in HTML_NON_CONTENT or self.input_type == "hidden" or "hidden" in self.attrs
+                       or self.attrs.get("aria-hidden", "").strip().lower() == "true" or bool(HTML_HIDDEN_STYLE.search(self.attrs.get("style", ""))))
+        self.visible = not self.hidden and (parent is None or parent.visible)
+        self.text = _html_has_words(self.attrs.get("aria-label", "")) or (tag == "img" and _html_has_words(self.attrs.get("alt", "")))
+        self.label = parent.label if parent else None
+        self.wraps = None
+
+    def control(self):
+        return (self.tag in HTML_FIELDS or (self.tag in ("a", "area") and "href" in self.attrs)
+                or self.role in HTML_TEXT_ROLES or self.role in HTML_FIELD_ROLES)
+
+    def named(self, ids, labelled):
+        if _html_has_words(self.attrs.get("aria-label", "")) or _html_has_words(self.attrs.get("title", "")) or (self.tag in HTML_FIELDS and self in labelled):
+            return True
+        if any(ref in ids and ids[ref].text for ref in self.attrs.get("aria-labelledby", "").split()):
+            return True
+        if self.input_type in ("button", "submit", "reset"):
+            return _html_has_words(self.attrs.get("value", "")) or (self.input_type != "button" and "value" not in self.attrs)
+        if self.input_type == "image" or self.tag == "area":
+            return _html_has_words(self.attrs.get("alt", ""))
+        return self.text and (self.tag in ("button", "a") or self.role in HTML_TEXT_ROLES)
+
+
+class _HtmlPart(HTMLParser):
+    """Keep text presence, not text. Resolve labels after the whole frame, including forward references."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.ids = {}
+        self.labels = []
+        self.targets = []
+
+    def handle_starttag(self, tag, attrs):
+        node = _HtmlElement(tag, attrs, self.getpos(), self.stack[-1] if self.stack else None)
+        if node.attrs.get("id"):
+            self.ids.setdefault(node.attrs["id"], node)
+        if tag == "label":
+            self.labels.append(node)
+            node.label = node
+        elif tag in HTML_FIELDS and node.input_type != "hidden" and node.label and not node.label.wraps:
+            node.label.wraps = node
+        if node.visible and (tag == "img" or node.control()):
+            self.targets.append(node)
+        self.stack.append(node)
+        if tag in HTML_VOID:
+            self.finish()
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1].tag not in HTML_NON_CONTENT and _html_has_words(data):
+            self.stack[-1].text = True
+
+    def finish(self):
+        node = self.stack.pop()
+        if self.stack and not node.hidden and node.text and node.tag not in HTML_FIELDS:
+            self.stack[-1].text = True
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index].tag == tag:
+                while len(self.stack) > index:
+                    self.finish()
+                break
+
+    def warnings(self, widget):
+        while self.stack:
+            self.finish()
+        labelled = {self.ids.get(label.attrs["for"]) if "for" in label.attrs else label.wraps
+                    for label in self.labels if label.text}
+        groups = {}
+        for node in self.targets:
+            if node.tag == "img" and node.attrs.get("alt") != "" and not _html_has_words(node.attrs.get("alt", "")):
+                code = "missing_alt"
+            elif node.control() and not node.named(self.ids, labelled):
+                code = "missing_accessible_name"
+            else:
+                continue
+            line, offset = node.position
+            group = groups.setdefault((node.tag, code), {"widget": widget, "tag": node.tag, "code": code,
+                                                         "line": line, "column": offset + 1, "count": 0})
+            group["count"] += 1
+        return list(groups.values())
+
+
+def html_warnings(widgets: list) -> list:
+    """Check each HTML part independently without running it or returning its text."""
+    warnings = []
+    for widget in widgets:
+        if widget["kind"] == "html":
+            part = _HtmlPart()
+            try:
+                part.feed(widget["options"]["html"])
+                part.close()
+            except ValueError:
+                logging.getLogger(__name__).warning("HTML accessibility check incomplete: invalid value while reading a part")
+                continue
+            warnings.extend(part.warnings(widget["id"]))
+    return warnings
+
+
 def check_save(data, redact, writer: bool = False) -> dict:
     """A save's body (a person's, or the desk's through the broker). The
     widgets are checked by check_declaration."""
     allowed = {"schema", "key", "page", "name", "home", "title", "audience", "pinned", "why", "state", "layout", "widgets", "about", "topics", "base",
-               "time_zone", "because", "forked_from", "template_for"}
+               "time_zone", "because", "forked_from", "template_for", "order"}
     if writer:
         allowed |= {"by", "call", "for", "checkpoint"}
     if not isinstance(data, dict) or set(data) - allowed:
@@ -674,6 +984,9 @@ def check_save(data, redact, writer: bool = False) -> dict:
         raise Invalid("audience_not_valid")
     if data.get("pinned") is not None and not isinstance(data["pinned"], bool):
         raise Invalid("pinned_not_valid")
+    # Where it sits among the pinned on the shelf (docs/pages.md, "The shelf's order"): 1 first.
+    if data.get("order") is not None and (not _whole(data["order"]) or not 1 <= data["order"] <= MAX_SHELF_ORDER):
+        raise Invalid("order_not_valid")
     home = data.get("home")
     if home is not None:
         if not isinstance(home, dict) or set(home) - {"kind", "ref"}:
@@ -701,14 +1014,18 @@ def check_save(data, redact, writer: bool = False) -> dict:
         raise Invalid("forked_from_not_valid")
     if writer and data.get("checkpoint") is not None and not (isinstance(data["checkpoint"], str) and re.fullmatch(r"run:[0-9]{1,15}\.[0-9]{1,4}", data["checkpoint"])):
         raise Invalid("checkpoint_not_valid")
-    return {"key": key, "page": data.get("page"), "name": data.get("name"), "home": home, "audience": data.get("audience"), "base": base,
+    save = {"key": key, "page": data.get("page"), "name": data.get("name"), "home": home, "audience": data.get("audience"), "base": base,
             # Who VECTOR acted for: one of the company's own people, from the desk's
             # people list, so secrets out but never the name screen.
             "for": _line(data.get("for"), 80, "for", getattr(redact, "redact", redact)) if writer else None, "checkpoint": data.get("checkpoint") if writer else None,
-            "pinned": data.get("pinned"), "why": _line(data.get("why") or data.get("because"), 200, "why", redact), "by": data.get("by"),
+            "pinned": data.get("pinned"), "order": data.get("order"), "why": _line(data.get("why") or data.get("because"), 200, "why", redact), "by": data.get("by"),
             "call": data.get("call"), "because": _line(data.get("because"), 200, "because", redact), "forked_from": forked,
             "template_for": template_for, "template_set": "template_for" in data,
             "declaration": check_declaration(data, redact)}
+    warnings = html_warnings(save["declaration"]["widgets"])
+    if warnings:
+        save["warnings"] = warnings
+    return save
 
 
 TEMPLATE_LINE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}")
@@ -872,7 +1189,7 @@ def apply_map(widget: dict, answer) -> dict:
     if kind == "email":
         return email_read(widget, answer)
     if kind == "progress":
-        return progress_of(widget, answer)
+        return gauge_of(widget, answer) if (widget.get("options") or {}).get("look") == "gauge" else progress_of(widget, answer)
     if kind in ("flow", "heatmap", "timeline"):
         return visual_of(widget, answer)
     if kind == "board":
@@ -898,12 +1215,14 @@ def apply_map(widget: dict, answer) -> dict:
             if not isinstance(r, dict):
                 continue
             item = {"title": _plain(pick(r, mapping["title"]))}
-            for name in ("detail", "state", "who"):
+            for name in ("detail", "state", "who", "project"):
                 if mapping.get(name):
                     item[name] = _plain(pick(r, mapping[name]))
             if mapping.get("link"):
                 link = pick(r, mapping["link"])
                 item["link"] = link if isinstance(link, str) and LINK_RE.fullmatch(link) else None
+            if mapping.get("spark"):
+                item["spark"] = spark_of(pick(r, mapping["spark"]), mapping.get("spark_value"))
             items.append(item)
         if rows and all(i["title"] is None for i in items):
             raise Missing(mapping["title"])
@@ -934,7 +1253,7 @@ def _count(value):
 
 def email_read(widget: dict, answer) -> dict:
     """An email widget's reading: the cards, and what the read says of itself: when it was read (`as_of`), its window
-    in days, its console page, and why it has nothing yet (`unavailable`: EXAMPLECO's `not_stored` is "no copy yet")."""
+    in days, its console page, and why it has nothing yet (`unavailable`: NORTHWIND's `not_stored` is "no copy yet")."""
     why = answer.get("unavailable") if isinstance(answer, dict) else None
     try:
         out = {"cards": email_cards(widget, answer)}
@@ -1027,6 +1346,25 @@ def progress_of(widget: dict, answer) -> dict:
             "crossed": sorted(set(crossed)), "next": min((m for m in marks + ([target] if target else []) if value is None or m > value), default=None)}
 
 
+def gauge_of(widget: dict, answer) -> dict:
+    """A progress widget drawn as a gauge (`look: gauge`): everything `progress_of` reads, and the band its dial is in:
+    how many of the bands' fractions of the target the value has passed (0 behind, the last on target). With no target
+    it says no band, never a guess."""
+    read = progress_of(widget, answer)
+    bands = list((widget.get("options") or {}).get("bands") or GAUGE_BANDS)
+    fraction = read["fraction"]
+    band = sum(1 for b in bands if fraction >= b) if fraction is not None else None
+    return read | {"bands": bands, "band": band, "on_target": band == len(bands) if band is not None else None}
+
+
+def spark_of(points, field: str | None = None) -> list | None:
+    """A list row's sparkline: its last MAX_SPARK points, each a number or, when `field` names one, that field of each
+    point; a point that is no number is a gap (null). Anything but a list is no sparkline (None)."""
+    if not isinstance(points, list):
+        return None
+    return [_number(pick(p, field) if field else p) for p in points[-MAX_SPARK:]]
+
+
 def board_of(widget: dict, answer) -> dict:
     """A board over a source: each row a card in the column its `column` field names, the columns in the order the
     widget's `lanes` give (their cards dropped) and then as the rows first name them, at most MAX_BOARD_COLUMNS columns
@@ -1114,6 +1452,60 @@ def visual_of(widget: dict, answer) -> dict:
     return {"moments": moments[-MAX_ROWS:]}
 
 
+def flow_diagram(answer: dict) -> dict:
+    """Draw the store's fixed stage names and counts in stable order, independent of the order of tied rows."""
+    steps = sorted((step["from"], step["to"], step["count"]) for step in answer["steps"])
+    if not steps:
+        return {"lang": "d2", "source": 'empty: "No work in this window"'}
+    labels = sorted({label for start, end, _count in steps for label in (start, end)})
+    nodes = {label: f"stage{index}" for index, label in enumerate(labels)}
+    lines = ["direction: right"]
+    lines.extend(f"{node}: {json.dumps(label)}" for label, node in nodes.items())
+    lines.extend(f"{nodes[start]} -> {nodes[end]}: {count}" for start, end, count in steps)
+    return {"lang": "d2", "source": "\n".join(lines)}
+
+
+def newest_render(rows, slug: str, name: str | None = None) -> dict | None:
+    """The newest picture among a ticket's stored files (`rows`: id, key, name, sha256, created_at, newest first): a PNG,
+    JPEG or WebP under this company's own prefix, whose name holds `name` when the widget says one; or None."""
+    for art_id, key, file_name, digest, at in rows:
+        if not isinstance(key, str) or key.split("/", 1)[0] != slug or not RENDER_FILE_RE.fullmatch(file_name or ""):
+            continue
+        if name and name not in file_name:
+            continue
+        return {"picture_id": art_id, "key": key, "name": file_name, "sha256": digest, "at": at}
+    return None
+
+
+def render_reading(conn, tenant, audience: str, options: dict) -> dict:
+    """A render widget's reading (docs/pages.md, "Gauges, sparklines and renders"): the newest picture stored by the work
+    on its ticket (every session of that ticket's work), its id, the address that streams it and its checksum, so a viewer
+    shows a new picture when one is recorded. Match the page's audience, since copies keep the reading. `waiting` until the
+    ticket has a picture, or until the store knows the ticket."""
+    def waiting(why: str) -> dict:
+        return {"state": "waiting", "why": why, "as_of": None, "age_s": None, "stale": False, "data": {"ticket": options["ticket"], "pictures": []}}
+
+    first = _session_of_ref(conn, tenant.id, options["ticket"])
+    if first is None:
+        return waiting("no render of this ticket yet")
+    rows = conn.execute("SELECT a.id, a.key, a.name, a.sha256, a.created_at FROM artifact a JOIN session s ON s.tenant_id = a.tenant_id AND s.id = a.session_id "
+                        "WHERE a.tenant_id = %s AND (s.id = %s OR s.work_id = (SELECT work_id FROM session WHERE tenant_id = %s AND id = %s)) "
+                        "AND (%s OR s.audience IS DISTINCT FROM 'owners') AND a.kind = 'render' AND a.bytes BETWEEN 1 AND %s "
+                        "AND split_part(a.key, '/', 1) = %s AND a.key ~ %s AND strpos(a.name, %s) > 0 "
+                        "ORDER BY a.created_at DESC, a.recorded_seq DESC, a.id DESC LIMIT 1",
+                        (tenant.id, first, tenant.id, first, audience == "owners", MAX_PICTURE_BYTES, tenant.slug,
+                         "^" + PICTURE_KEY_RE.pattern + "$", options.get("name", ""))).fetchall()
+    found = newest_render(rows, tenant.slug, options.get("name"))
+    if found is None:
+        return waiting("no render of this ticket yet" + (f' whose name holds "{options["name"]}"' if options.get("name") else ""))
+    at = found.pop("at")
+    caption = options.get("caption") or "Latest design render"
+    picture = {"picture": found["key"], "picture_id": found["picture_id"], "caption": caption}
+    return {"state": "ok", "why": None, "as_of": _iso(at), "age_s": None, "stale": False,
+            "data": {"ticket": options["ticket"], **found, "url": f"/v1/t/{tenant.slug}/renders/{found['picture_id']}", "caption": caption,
+                     "pictures": [picture]}}
+
+
 def _roots(widget: dict) -> set:
     """The answer's fields a widget reads: its map's paths, whole (`unit_economics.cac`)."""
     out = set()
@@ -1134,7 +1526,7 @@ def source_notes(widget: dict, answer) -> dict:
     """What a source says of its own answer, kept with the widget that reads it (docs/pages.md, "What a source says of
     itself"): why a part it reads is missing (`unavailable: [{section, reason}]`: shown, never as a zero), whether one is
     stale, which of its figures are estimates (`estimates: [{key, basis}]`, on hover), and the source's own page (`url`,
-    https only). EXAMPLECO's money_counts answers so; a source that says none of it adds nothing."""
+    https only). NORTHWIND's money_counts answers so; a source that says none of it adds nothing."""
     if not isinstance(answer, dict):
         return {}
     roots = _roots(widget)
@@ -1197,7 +1589,9 @@ def store_answer(name: str, params: dict, compute) -> dict:
         return compute("plans", params)
     if name == "store.mail":
         return compute("mail", params)
-    if name in ("store.activity", "store.flow"):
+    if name == "store.goals":
+        return goals_answer(compute("goals", params), compute("tracker", {"open": False}).get("items") or [])
+    if name in ("store.activity", "store.flow", "store.shipped"):
         return compute(name.split(".", 1)[1], params)
     if name == "store.work":
         answer = compute("command", params)
@@ -1215,11 +1609,56 @@ def store_answer(name: str, params: dict, compute) -> dict:
     raise KeyError(name)
 
 
+def goals_answer(objectives: list, items: list) -> dict:
+    """`store.goals`: each objective (the latest `goals.synced`, in its file's order) with its tickets: those whose labels
+    name its id (`O13`, any case), `done` the completed ones, `open` the rest, cancelled ones not counted, and `fraction`
+    done of all (None with no ticket). `by_id` the same by id, `lead` the first objective, so a gauge reads one goal."""
+    goals = []
+    for o in objectives or []:
+        if not isinstance(o, dict) or not o.get("id"):
+            continue
+        key = str(o["id"]).casefold()
+        mine = [i for i in items if isinstance(i, dict) and i.get("group") != "cancelled"
+                and any(str(label).casefold() == key for label in i.get("labels") or [])]
+        done = sum(1 for i in mine if i.get("group") == "completed")
+        goals.append({"id": str(o["id"]), "text": o.get("text"), "check": o.get("check"), "north_star": o.get("north_star"),
+                      "done": done, "open": len(mine) - done, "total": len(mine), "fraction": round(done / len(mine), 4) if mine else None})
+    return {"goals": goals, "by_id": {g["id"]: g for g in goals}, "lead": goals[0] if goals else None, "count": len(goals)}
+
+
 # ------------------------------------------------------------------ the rows
+
+def named(who: dict) -> dict:
+    """`{"name": "Builder · Max"}` for a ghost author whose writer named it (sessions.py, from the run's
+    session ghost), else {}: a page's author is never "a ghost" on any screen (docs/ghosts.md)."""
+    name = who.get("name") if isinstance(who, dict) and who.get("kind") == "ghost" else None
+    return {"name": str(name)[:60]} if isinstance(name, str) and name else {}
+
+
+def with_inline(widgets: list) -> list:
+    """A note's live numbers (docs/pages.md, "A written document"): each `{{id}}`
+    it says, with that number widget's reading, written into the note's reading
+    as `data.inline`. `widgets` are the live read's, each with its reading."""
+    by_id = {w["id"]: w for w in widgets}
+    for w in widgets:
+        names = INLINE_RE.findall((w.get("options") or {}).get("text") or "") if w["kind"] == "note" else []
+        if names:
+            inline = {}
+            for name in dict.fromkeys(names):
+                other = by_id.get(name) or {}
+                reading = other.get("reading") or {}
+                inline[name] = {"value": (reading.get("data") or {}).get("value"), "state": reading.get("state"), "as_of": reading.get("as_of"),
+                                "title": other.get("title"), "options": other.get("options") or {},
+                                "source": (other.get("source") or {}).get("name")}
+            w["reading"] = {**w["reading"], "data": {"inline": inline}}
+    return widgets
+
 
 def page_row(row) -> dict:
     """page columns: id, name, title, home_kind, home_ref, call_date, made_by,
-    audience, pinned, version, state, created_at, updated_at."""
+    audience, pinned, version, state, created_at, updated_at, about, topics.
+    (Code that selects more columns after these reads them by position: add
+    a column of the page's own elsewhere, as `shelf_order` is.)"""
     return {"page_id": row[0], "name": row[1], "title": row[2],
             "home": {"kind": row[3], "ref": row[4]}, "call": row[5].isoformat() if isinstance(row[5], date) else None,
             "made_by": row[6], "audience": row[7], "pinned": row[8], "version": row[9], "state": row[10],
@@ -1337,11 +1776,13 @@ def allowed_list(store, tenant) -> list:
     return [{"name": r[0], "by": r[1], "at": _iso(r[2])} for r in rows]
 
 
-def cleaner(store, tenant, redact, ghost_names=()) -> Cleaner:
+def cleaner(store, tenant, redact, ghost_names=(), own=()) -> Cleaner:
+    """`own`: the business's own names (products, plans, features), kept
+    whole (screen.py); the lead sends them with a founder question."""
     import screen as name_screen
 
     extra = [r["name"] for r in allowed_list(store, tenant)]
-    return Cleaner(redact, name_screen.Screen(name_screen.allowed_names(tenant, ghost_names, extra)))
+    return Cleaner(redact, name_screen.Screen(name_screen.allowed_names(tenant, ghost_names, extra), own))
 
 
 def screened(answer: tuple, clean: Cleaner, words: bool) -> tuple:
@@ -1419,6 +1860,39 @@ def digest_of(declaration: dict) -> str:
     return sha({k: v for k, v in declaration.items() if k != "wrote"})
 
 
+def check_pictures(conn, tenant, declaration: dict, before: dict | None, home: dict, who: dict, grant_session: str | None,
+                   run: str | None) -> str | None:
+    """Each picture a save adds (docs/pages.md, "Pictures"), against the store's
+    record of the file: this company's, recorded, at most MAX_PICTURE_BYTES, and
+    made by the run writing the page: its key's `<run>-<attempt>` is that run's
+    and attempt's (`run`, the writers' port's `Session-Run` as `<run>.<attempt>`),
+    and it was recorded in the page's own session or that run's. A save with no
+    run (a person's) adds none. None when all hold, else the reason. A
+    picture the page already held is not checked again, so a person's edit of
+    a run's page keeps its pictures."""
+    had = {item["picture"] for w in (before or {}).get("widgets", ()) if w["kind"] == "picture" for item in w["options"].get("items", ())}
+    own = {s for s in (home.get("ref") if home.get("kind") == "session" else None, grant_session if who["kind"] != "person" else None) if s}
+    for widget in declaration["widgets"]:
+        if widget["kind"] != "picture":
+            continue
+        where = f"widget_{widget['id']}"
+        for item in widget["options"].get("items", ()):
+            key = item["picture"]
+            if key in had:
+                continue
+            if key.split("/", 1)[0] != tenant.slug:
+                return f"{where}_picture_of_another_company"
+            # Its type is the key's (PICTURE_KEY_RE): the store records a file only under a key that ends in its name (`append`).
+            found = conn.execute("SELECT session_id, bytes FROM artifact WHERE tenant_id = %s AND key = %s", (tenant.id, key)).fetchall()
+            if not found:
+                return f"{where}_picture_not_recorded"
+            if any(size > MAX_PICTURE_BYTES for _, size in found):
+                return f"{where}_picture_too_large"
+            if run is None or key.split("/")[1] != run.replace(".", "-") or not all(session in own for session, _ in found):
+                return f"{where}_picture_not_from_this_pages_run"
+    return None
+
+
 def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str | None = None) -> tuple:
     """One version of a page (made, or the next of one that exists).
     `who` is {kind: person, id: sub, role} or {kind: vector|ghost, id}.
@@ -1437,6 +1911,7 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
     if body.get("audience") == "owners" and who["kind"] == "person" and role != "owner":
         return 403, _error("forbidden", "only an owner makes a page for owners")
     declaration = {k: v for k, v in body["declaration"].items() if k != "wrote"}
+    advice = {"warnings": body["warnings"]} if body.get("warnings") else {}
     digest = digest_of(declaration)
     waiting = []
     with store.pool.connection() as conn, conn.transaction():
@@ -1462,6 +1937,9 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             if who["kind"] == "person" and not may_read(row[7], role):
                 return NOT_FOUND
             return 409, _error("conflict", "this page was deleted: restore it first, or make it under another name")
+        rebuilding = who["kind"] in AGENT_KINDS and body.get("base") is None
+        revisions = {}
+        incoming = declaration
         if row is not None:
             current = page_row(row)
             if who["kind"] == "person" and not may_read(current["audience"], role):
@@ -1480,13 +1958,13 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             if seen is not None:
                 if seen[1] != digest:
                     return 409, _error("conflict", "this key was used for another version")
-                return 200, {"schema": 1, "status": "duplicate", "page_id": pid, "version": seen[0], "sha256": digest}
+                return 200, {"schema": 1, "status": "duplicate", "page_id": pid, "version": seen[0], "sha256": digest, **advice}
             # Widget by widget (docs/pages.md, "Recall and edit"): a save from an older
             # version lands as the widgets its writer changed since then, onto the latest.
             base = body.get("base")
-            if base is None and who["kind"] != "person":
+            if rebuilding:
                 # An agent's next pass builds on its own last version in this run, else on its own last version of the
-                # page at all (a job's rebuild, a ghost's next edit): what people changed since then stands (the related change).
+                # page at all (a job's rebuild, a ghost's next edit): what people changed since then stands.
                 found = conn.execute("SELECT max(number) FROM page_version WHERE tenant_id = %s AND page_id = %s AND checkpoint = %s",
                                      (tenant.id, pid, body["checkpoint"])).fetchone()[0] if body.get("checkpoint") else None
                 if found is None:
@@ -1500,18 +1978,25 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             if base is not None and not 1 <= base <= current["version"]:
                 return 400, _error("bad_request", "base_not_a_version_of_this_page")
             kept = []
-            incoming = declaration
-            if base is not None and base != current["version"]:
-                rows = conn.execute("SELECT number, declaration, by_who FROM page_version WHERE tenant_id = %s AND page_id = %s AND number >= %s "
-                                    "ORDER BY number", (tenant.id, pid, base)).fetchall()
-                merged, kept, clash = merge_versions([(r[1], r[2]) for r in rows], declaration, who["kind"])
+            latest, latest_declaration, revisions = conn.execute(
+                "SELECT sha256, declaration, panel_revisions FROM page_version WHERE tenant_id = %s AND page_id = %s AND number = %s",
+                (tenant.id, pid, current["version"])).fetchone()
+            if revisions is None:
+                revisions = read_panel_revisions(conn, tenant.id, pid, current["version"])
+            if rebuilding or (base is not None and base != current["version"]):
+                rows = conn.execute(
+                    "SELECT declaration, by_who, rebuild_input FROM page_version WHERE tenant_id = %s AND page_id = %s AND number >= %s "
+                    "ORDER BY number", (tenant.id, pid, base)).fetchall()
+                baseline = rows[0][2] if rebuilding and found is not None else None
+                protected = {wid for wid, widget in _widgets(latest_declaration).items()
+                             if widget["kind"] == "note" and revisions[wid]["by"] == "person"} if rebuilding else ()
+                merged, kept, clash = merge_versions([(r[0], r[1]) for r in rows], declaration, who["kind"],
+                                                      baseline=baseline, protected=protected)
                 if clash:
                     return 409, {**_error("stale_version", "someone changed the same widget since this edit began"), "current_version": current["version"],
                                  "widgets": clash}
                 declaration = {k: v for k, v in merged.items() if k != "wrote"}
                 digest = digest_of(declaration)
-            latest, latest_declaration = conn.execute("SELECT sha256, declaration FROM page_version WHERE tenant_id = %s AND page_id = %s AND number = %s",
-                                                      (tenant.id, pid, current["version"])).fetchone()
             # What VECTOR gave way on is set aside beside its widget, never lost;
             # a widget that changes now drops what was set aside for it.
             aside = dict(conn.execute("SELECT set_aside FROM page WHERE tenant_id = %s AND id = %s AND deleted_at IS NULL", (tenant.id, pid)).fetchone()[0] or {})
@@ -1522,10 +2007,11 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
                 aside[wid] = {"widget": _widgets(incoming).get(wid), "by": {"kind": who["kind"], **({"for": body["for"]} if body.get("for") else {})},
                               "at": _iso(now)}
             conn.execute("UPDATE page SET set_aside = %s WHERE tenant_id = %s AND id = %s", (Jsonb(aside), tenant.id, pid))
+            current["order"] = conn.execute("SELECT shelf_order FROM page WHERE tenant_id = %s AND id = %s", (tenant.id, current["page_id"])).fetchone()[0]
             if (latest == digest and body.get("audience") in (None, current["audience"]) and body.get("pinned") in (None, current["pinned"])
-                    and not body.get("template_set")):
+                    and body.get("order") in (None, current["order"]) and not body.get("template_set")):
                 # The same page again: no new version.
-                return 200, {"schema": 1, "status": "unchanged", "page_id": pid, "version": current["version"], "sha256": digest, "kept": kept}
+                return 200, {"schema": 1, "status": "unchanged", "page_id": pid, "version": current["version"], "sha256": digest, "kept": kept, **advice}
             if current["version"] >= MAX_VERSIONS:
                 return 409, _error("conflict", f"a page keeps at most {MAX_VERSIONS} versions; make a new page")
             previous = conn.execute("SELECT sha256 FROM page_version WHERE tenant_id = %s AND page_id = %s AND number = %s",
@@ -1533,6 +2019,14 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             number = current["version"] + 1
         else:
             current, previous, number, kept = None, None, 1, []
+            if who["kind"] == "ghost":
+                # A ghost's new page counts against the company's limit; the tenant row's lock above keeps two runs from both taking the last one.
+                limit = tenant.ghost_pages_max
+                live = conn.execute("SELECT count(*) FROM page WHERE tenant_id = %s AND deleted_at IS NULL AND made_by->>'kind' = 'ghost'",
+                                    (tenant.id,)).fetchone()[0]
+                if live >= limit:
+                    return 409, {**_error("ghost_pages_full", f"the company's ghosts keep at most {limit} pages: change one of them "
+                                                              "(`pages`, then `page_edit`), or ask a person to delete one"), "limit": limit}
             # Agents make pages faster than they find them (docs/pages.md, "Life of a page"):
             # VECTOR opens a close one, or says why it needs a new one; a person is told.
             forked = body.get("forked_from")
@@ -1573,14 +2067,19 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
                 if digest == latest:
                     # Nothing else changed: no new version; VECTOR is told whom it waits for.
                     return 200, {"schema": 1, "status": "unchanged", "page_id": pid, "version": current["version"], "sha256": digest, "kept": kept,
-                                 "waiting": waiting}
+                                 "waiting": waiting, **advice}
         declaration = mark_written(declaration, latest_declaration if current is not None else None, who["kind"])
         for widget in declaration["widgets"]:
             if widget["kind"] == "embed":
                 if widget["options"]["page"] == pid or conn.execute("SELECT 1 FROM page WHERE tenant_id = %s AND id = %s AND deleted_at IS NULL",
                                                                     (tenant.id, widget["options"]["page"])).fetchone() is None:
                     return 400, _error("bad_request", f"widget {widget['id']}: embed names no other page of this company")
-        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **({"for": body["for"]} if body.get("for") else {})}
+        refused = check_pictures(conn, tenant, declaration, latest_declaration if current is not None else None,
+                                 home if current is None else current["home"], who, grant_session,
+                                 body["checkpoint"][len("run:"):] if who["kind"] != "person" and (body.get("checkpoint") or "").startswith("run:") else None)
+        if refused:
+            return 400, _error("bad_request", refused)
+        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who), **({"for": body["for"]} if body.get("for") else {})}
         checkpoint = body.get("checkpoint") or (f"edit:{body['key']}" if who["kind"] == "person" else None)
         # Every source has a minimum audience (docs/pages.md, "Audience"): a page
         # its members open may not bind a source for owners only, made or widened.
@@ -1600,9 +2099,9 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             call_date = home_ref if home_kind == "call" else body.get("call")
             audience, pinned = body.get("audience") or "members", bool(body.get("pinned"))
             conn.execute("INSERT INTO page (tenant_id, id, anchor, name, title, home_kind, home_ref, call_date, made_by, audience, pinned, version, state, "
-                         "viewed_at, created_at, updated_at, about, topics) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)",
+                         "viewed_at, created_at, updated_at, about, topics, shelf_order) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s)",
                          (tenant.id, pid, anchor, body["name"], declaration["title"], home_kind, home_ref, call_date, Jsonb(by), audience, pinned,
-                          declaration["state"], now, now, now, declaration.get("about"), declaration.get("topics") or []))
+                          declaration["state"], now, now, now, declaration.get("about"), declaration.get("topics") or [], body.get("order")))
             if body.get("template_for"):
                 # Kept as a template for a line of work or a call series (docs/pages.md, "Templates").
                 conn.execute("UPDATE page SET template_for = %s WHERE tenant_id = %s AND id = %s", (Jsonb(body["template_for"]), tenant.id, pid))
@@ -1611,9 +2110,10 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
             home_kind, home_ref, call_date = current["home"]["kind"], current["home"]["ref"], current["call"]
             audience = body.get("audience") or current["audience"]
             pinned = current["pinned"] if body.get("pinned") is None else body["pinned"]
-            conn.execute("UPDATE page SET title = %s, audience = %s, pinned = %s, version = %s, state = %s, updated_at = %s, about = %s, topics = %s "
-                         "WHERE tenant_id = %s AND id = %s", (declaration["title"], audience, pinned, number, declaration["state"], now,
-                                                             declaration.get("about"), declaration.get("topics") or [], tenant.id, pid))
+            order = current.get("order") if body.get("order") is None else body["order"]
+            conn.execute("UPDATE page SET title = %s, audience = %s, pinned = %s, version = %s, state = %s, updated_at = %s, about = %s, topics = %s, "
+                         "shelf_order = %s WHERE tenant_id = %s AND id = %s", (declaration["title"], audience, pinned, number, declaration["state"], now,
+                                                                              declaration.get("about"), declaration.get("topics") or [], order, tenant.id, pid))
             if body.get("template_set"):
                 conn.execute("UPDATE page SET template_for = %s WHERE tenant_id = %s AND id = %s",
                              (Jsonb(body["template_for"]) if body.get("template_for") else None, tenant.id, pid))
@@ -1632,9 +2132,11 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
                                f"call/{call_date}/page/{name}.page/{digest}#v{number}",
                                {"name": f"{name}.page", "title": declaration["title"], "version": number, "sha256": digest, "previous_sha256": previous,
                                 "kind": "page", "page_id": pid}, now, actor={"kind": "person" if by["kind"] == "person" else "vector", "id": by["id"]})
+        revisions = advance_panel_revisions(revisions, latest_declaration if current else {}, declaration, by["kind"], now)
         conn.execute("INSERT INTO page_version (tenant_id, page_id, number, declaration, sha256, by_who, why, save_key, session_id, seq, created_at, "
-                     "checkpoint) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                     (tenant.id, pid, number, Jsonb(declaration), digest, Jsonb(by), body.get("why"), body["key"], session_id, seq, now, checkpoint))
+                     "checkpoint, panel_revisions, rebuild_input) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                     (tenant.id, pid, number, Jsonb(declaration), digest, Jsonb(store.through(by)), body.get("why"), body["key"], session_id, seq, now,
+                      checkpoint, Jsonb(revisions), Jsonb(incoming) if rebuilding else None))
         if number == 1 and body.get("forked_from"):
             # Its source, in the company's one graph: page:<new> forked_from page:<source> (docs/sessions.md, "Links").
             import links as links_mod
@@ -1647,13 +2149,13 @@ def save(store, tenant, who: dict, body: dict, now: datetime, grant_session: str
         answer_similar = {"similar": close}
     else:
         answer_similar = {}
-    return 200, {"schema": 1, "status": "saved", "page_id": pid, "version": number, "sha256": digest, **answer_similar,
+    return 200, {"schema": 1, "status": "saved", "page_id": pid, "version": number, "sha256": digest, **answer_similar, **advice,
                  **({"waiting": waiting} if waiting else {}),
                  "event": {"session_id": session_id, "seq": seq, "owners_only": quiet},
                  **({"kept": kept} if current is not None and kept else {})}
 
 
-# Searching what pages say (docs/pages.md, "Searching what pages say"; the related change): the latest version of at most
+# Searching what pages say (docs/pages.md, "Searching what pages say"): the latest version of at most
 # SEARCH_PAGES pages, newest first, each read for its words; at most SEARCH_HITS places a page.
 SEARCH_PAGES = 400
 SEARCH_HITS = 3
@@ -1758,9 +2260,10 @@ def listing(store, tenant, role: str, q: str | None, call: str | None, pinned: b
     where.append("deleted_at IS NULL")
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
-        rows = conn.execute(f"SELECT {PAGE_COLUMNS} FROM page WHERE {' AND '.join(where)} ORDER BY pinned DESC, updated_at DESC LIMIT %s",
+        rows = conn.execute(f"SELECT {PAGE_COLUMNS}, shelf_order FROM page WHERE {' AND '.join(where)} "
+                            "ORDER BY pinned DESC, CASE WHEN pinned THEN shelf_order END ASC NULLS LAST, updated_at DESC LIMIT %s",
                             (*values, limit)).fetchall()
-    pages = [page_row(r) for r in rows]
+    pages = [dict(page_row(r), order=r[15]) for r in rows]
     if pages and role != "viewer":
         with store.pool.connection() as conn, conn.transaction():
             _as_tenant(conn, tenant.id)
@@ -1795,6 +2298,43 @@ def one(store, tenant, role: str, pid: str, number: int | None = None) -> tuple:
                  "versions": [{"version": v[0], "sha256": v[1], "by": v[2], "why": v[3], "at": _iso(v[4]), "checkpoint": v[5]} for v in versions]}
 
 
+def streamable_picture(company: str, key: str, size: int | None) -> bool:
+    return (PICTURE_KEY_RE.fullmatch(key) is not None and key.split("/", 1)[0] == company
+            and size is not None and 0 < size <= MAX_PICTURE_BYTES)
+
+
+def picture_file(store, tenant, role: str, pid: str, artifact_id: str, version: int | None) -> tuple:
+    """Resolve a picture in a readable page version to its recorded file."""
+    with store.pool.connection() as conn, conn.transaction():
+        _as_tenant(conn, tenant.id)
+        page = conn.execute(
+            "SELECT p.audience, v.declaration FROM page p JOIN page_version v "
+            "ON v.tenant_id = p.tenant_id AND v.page_id = p.id AND v.number = COALESCE(%s, p.version) "
+            "WHERE p.tenant_id = %s AND p.id = %s AND p.deleted_at IS NULL",
+            (version, tenant.id, pid),
+        ).fetchone()
+        if page is None or not may_read(page[0], role):
+            return NOT_FOUND
+        record = conn.execute("SELECT key, bytes, bucket FROM artifact WHERE tenant_id = %s AND id = %s",
+                              (tenant.id, artifact_id)).fetchone()
+        if record is None:
+            return NOT_FOUND
+        key, size, bucket = record
+        if not streamable_picture(tenant.slug, key, size):
+            return NOT_FOUND
+        for widget in page[1]["widgets"]:
+            if widget["kind"] != "picture":
+                continue
+            options = widget["options"]
+            if "ticket" in options:
+                if render_reading(conn, tenant, page[0], options)["data"].get("picture_id") != artifact_id:
+                    continue
+            elif not any(item["picture"] == key for item in options["items"]):
+                continue
+            return 200, {"key": key, "name": key.rsplit("/", 1)[1], "bytes": size, "bucket": bucket}
+    return NOT_FOUND
+
+
 def diagram_drawing(store, tenant, role: str, pid: str, wid: str, look: str, theme: str, number: int | None = None,
                     detail: str = "route") -> tuple:
     """A diagram widget drawn (docs/pages.md, "Diagrams"): `GET …/pages/{pg}/widgets/{id}/diagram?look=&theme=&detail=&version=`.
@@ -1811,6 +2351,10 @@ def diagram_drawing(store, tenant, role: str, pid: str, wid: str, look: str, the
     widget = next((w for w in (found[0]["widgets"] if found else []) if w["id"] == wid and w["kind"] == "diagram"), None)
     if widget is None:
         return NOT_FOUND
+    if widget.get("source"):
+        days = widget["source"]["params"].get("days", STORE_SOURCES["store.flow"]["params"]["days"][0])
+        answer = flow_answer(store.pool, tenant, days, datetime.now(timezone.utc))
+        widget["options"].update(flow_diagram(answer))
     try:
         drawn = diagram.render(widget["options"], look, theme, detail)
     except diagram.Unrenderable as why:
@@ -1833,18 +2377,23 @@ def sources(store, tenant) -> dict:
             "kinds": list(KINDS), "sizes": list(SIZES)}
 
 
-def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool = True) -> tuple:
+def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool = True, sub: str | None = None) -> tuple:
     """The page's latest version with each widget's reading: the store's
     own sources computed now, the broker's from its last reading, each
     with its age and state. Opening a page makes its broker sources wanted."""
+    import audience_review
+
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
         row = conn.execute(f"SELECT {PAGE_COLUMNS}, viewed_at FROM page WHERE tenant_id = %s AND id = %s AND deleted_at IS NULL", (tenant.id, pid)).fetchone()
         if row is None or not may_read(row[7], role):
             return NOT_FOUND
         page = page_row(row)
-        declaration, version_by = conn.execute("SELECT declaration, by_who FROM page_version WHERE tenant_id = %s AND page_id = %s AND number = %s",
-                                               (tenant.id, pid, page["version"])).fetchone()
+        declaration, version_by, revisions = conn.execute(
+            "SELECT declaration, by_who, panel_revisions FROM page_version WHERE tenant_id = %s AND page_id = %s AND number = %s",
+            (tenant.id, pid, page["version"])).fetchone()
+        if revisions is None:
+            revisions = read_panel_revisions(conn, tenant.id, pid, page["version"])
         # Who wrote what is shown (docs/pages.md, "Free-form"): a renderer keeps
         # the links a model wrote inert, and shows a person's as links.
         page["version_by"] = (version_by or {}).get("kind")
@@ -1860,6 +2409,9 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
         page["rights"] = rights_of(conn.execute("SELECT rights FROM page WHERE tenant_id = %s AND id = %s", (tenant.id, pid)).fetchone()[0])
         page["may"] = mays(page["rights"], {"kind": "person", "role": role}) if role in ("owner", "member") else {k: False for k in RIGHTS}
         registry_row = conn.execute("SELECT registry FROM page_source WHERE tenant_id = %s", (tenant.id,)).fetchone()
+        # A person made a member whose owners have not yet said who may see the members' sources
+        # (docs/pages.md, "When someone joins"): held from them, and only from them.
+        held = role != "owner" and audience_review.held(conn, tenant.id, sub)
         aside = conn.execute("SELECT set_aside FROM page WHERE tenant_id = %s AND id = %s AND deleted_at IS NULL", (tenant.id, pid)).fetchone()[0] or {}
         wanted = [w["source"] for w in declaration["widgets"] if w.get("source") and not is_local(w["source"]["name"])]
         # The work made from this page (docs/pages.md, "Links"), for a `page.items` widget.
@@ -1875,9 +2427,14 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
         picture_keys = sorted({k for w in declaration["widgets"] if w["kind"] == "email" for k in (w.get("options", {}).get("pictures") or {}).values()
                                if k.split("/", 1)[0] == tenant.slug}
                               | {item[f] for w in declaration["widgets"] if w["kind"] == "video" for item in w.get("options", {}).get("items") or ()
-                                 for f in ("video", "poster") if item[f].split("/", 1)[0] == tenant.slug})
+                                 for f in ("video", "poster") if item[f].split("/", 1)[0] == tenant.slug}
+                              | {item["picture"] for w in declaration["widgets"] if w["kind"] == "picture" for item in w.get("options", {}).get("items") or ()
+                                 if item["picture"].split("/", 1)[0] == tenant.slug})
         picture_ids = dict(conn.execute("SELECT key, id FROM artifact WHERE tenant_id = %s AND key = ANY(%s)", (tenant.id, picture_keys)).fetchall()) \
             if picture_keys else {}
+        # Each render widget's ticket's newest picture, read now, so the page shows a new one as soon as it is recorded.
+        renders = {w["id"]: render_reading(conn, tenant, page["audience"], w["options"]) for w in declaration["widgets"]
+                   if w["kind"] == "picture" and "ticket" in w["options"]}
         # Only a person's look counts (never VECTOR's desk or a ghost reading it).
         if seen and role not in ("service", "ghost") and (row[15] is None or row[15] < now - timedelta(seconds=VIEWED_EVERY_SECONDS)):
             conn.execute("UPDATE page SET viewed_at = %s WHERE tenant_id = %s AND id = %s", (now, tenant.id, pid))
@@ -1885,9 +2442,10 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
     answers = {}
     widgets = []
     for widget in declaration["widgets"]:
-        shown = {k: widget[k] for k in ("id", "kind", "title", "size", "hint", "source", "every", "options") if k in widget}
+        shown = {k: widget[k] for k in ("id", "kind", "title", "size", "hint", "priority", "source", "every", "options") if k in widget}
+        shown["revision"] = revisions[widget["id"]]
         if widget["id"] in aside:
-            # "VECTOR also changed this": its version, set aside, is on the page's read (`set_aside`).
+            # The proposed version is on the page's read (`set_aside`).
             shown["set_aside"] = {"by": aside[widget["id"]].get("by"), "at": aside[widget["id"]].get("at")}
         if (declaration.get("wrote") or {}).get(widget["id"]) in ("vector", "ghost"):
             # VECTOR (or a ghost) wrote this widget as it stands: a figure in its text was typed, not read (docs/pages.md, "Typed figures").
@@ -1904,13 +2462,25 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
             shown["reading"] = {"state": "ok", "as_of": None, "age_s": None, "stale": False, "data": {"clips": clips}}
             widgets.append(shown)
             continue
+        if widget["id"] in renders:
+            shown["reading"] = renders[widget["id"]]
+            widgets.append(shown)
+            continue
+        if source is None and widget["kind"] == "picture":
+            # Each picture by its stored file's key and id (the store's `renders/<id>`): only this company's, and only one the
+            # store has recorded (the save checked it was the page's own run's).
+            shown_pictures = [dict(item, picture_id=picture_ids[item["picture"]]) for item in widget["options"]["items"]
+                              if item["picture"].split("/", 1)[0] == tenant.slug and item["picture"] in picture_ids]
+            shown["reading"] = {"state": "ok", "as_of": None, "age_s": None, "stale": False, "data": {"pictures": shown_pictures}}
+            widgets.append(shown)
+            continue
         if source is None and widget["kind"] == "timeline":
             # A timeline written on the page reads as one read from a source: its moments, oldest first.
             moments = sorted(widget["options"]["moments"], key=lambda m: m["at"])
             shown["reading"] = {"state": "ok", "as_of": None, "age_s": None, "stale": False, "data": {"moments": moments}}
             widgets.append(shown)
             continue
-        if widget["kind"] == "diagram":
+        if widget["kind"] == "diagram" and source is None:
             # Its hit map and state; the drawings come from the widget's own route (`diagram_drawing`).
             shown["reading"] = diagram.reading(widget["options"])
             widgets.append(shown)
@@ -1945,6 +2515,8 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
             elif entry.get("people"):
                 reading, data_from = {"state": "not_allowed", "why": "its answers could name people; pages show aggregates only", "as_of": None,
                                       "age_s": None, "stale": False}, None
+            elif held and entry.get("audience") == "members":
+                reading, data_from = {"state": "not_allowed", "why": audience_review.HELD_WHY, "as_of": None, "age_s": None, "stale": False}, None
             elif not broker_params_ok(entry, params):
                 reading, data_from = {"state": "not_listed", "why": "these parameters are not among the source's", "as_of": None, "age_s": None,
                                       "stale": False}, None
@@ -1960,7 +2532,10 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
                     reading = {"state": state, "why": why, "as_of": _iso(shown_at), "age_s": age,
                                "stale": age is not None and age > 2 * widget.get("every", DEFAULT_EVERY), "tried_at": _iso(as_of)}
                     data_from = data if state == "ok" else good
-        if data_from is not None:
+        if widget["kind"] == "diagram" and data_from is not None:
+            shown["options"] = {**widget["options"], **flow_diagram(data_from)}
+            reading.update(diagram.reading(shown["options"]), as_of=_iso(now), age_s=0)
+        elif data_from is not None:
             try:
                 reading["data"] = apply_map(widget, data_from)
                 reading.update(source_notes(widget, data_from))
@@ -1984,25 +2559,13 @@ def live(store, tenant, role: str, pid: str, compute, now: datetime, seen: bool 
             reading["data"] = None
         shown["reading"] = reading
         widgets.append(shown)
-    # A note's live numbers (docs/pages.md, "A written document"): each `{{id}}` it says, with that number widget's reading.
-    by_id = {w["id"]: w for w in widgets}
-    for w in widgets:
-        names = INLINE_RE.findall((w.get("options") or {}).get("text") or "") if w["kind"] == "note" else []
-        if names:
-            inline = {}
-            for name in dict.fromkeys(names):
-                other = by_id.get(name) or {}
-                reading = other.get("reading") or {}
-                inline[name] = {"value": (reading.get("data") or {}).get("value"), "state": reading.get("state"), "as_of": reading.get("as_of"),
-                                "title": other.get("title"), "options": other.get("options") or {},
-                                "source": (other.get("source") or {}).get("name")}
-            w["reading"] = {**w["reading"], "data": {"inline": inline}}
+    with_inline(widgets)
     every = [w["every"] for w in declaration["widgets"] if w.get("every")]
     # How often a view rereads it while no stream tells it: every second or
     # so while it is being made, else the shortest interval its widgets state.
     refresh = 5 if page["state"] == "making" else max(MIN_EVERY, min(every) if every else MIN_EVERY)
-    return 200, {"schema": 1, "page": page, "layout": declaration["layout"], "widgets": widgets, "refresh_s": refresh, "generated_at": _iso(now),
-                 "time_zone": declaration.get("time_zone") or "UTC"}
+    return 200, {"schema": 1, "page": page, "layout": declaration["layout"], "widgets": widgets, "order": priority_order(declaration),
+                 "refresh_s": refresh, "generated_at": _iso(now), "time_zone": declaration.get("time_zone") or "UTC"}
 
 
 # ----------------------------------------------------------------- as shown
@@ -2050,7 +2613,7 @@ def keep_shown(store, tenant, who: dict, live_answer: dict, occasion: str, call_
         if count >= MAX_SHOWN_A_PAGE:
             return 409, _error("conflict", f"a page keeps at most {MAX_SHOWN_A_PAGE} copies as shown")
         number = count + 1
-        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
         conn.execute("INSERT INTO page_shown (tenant_id, page_id, number, version, occasion, call_date, label, by_who, readings, capped, bytes, save_key, "
                      "shown_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                      (tenant.id, pid, number, version, occasion, call_date, label, Jsonb(by), Jsonb(readings), Jsonb(capped), total, key, now))
@@ -2096,7 +2659,7 @@ def shown_one(store, tenant, role: str, pid: str, number: int) -> tuple:
         page["about"] = declaration["about"]
     widgets = []
     for widget in declaration["widgets"]:
-        shown = {k: widget[k] for k in ("id", "kind", "title", "size", "hint", "source", "every", "options") if k in widget}
+        shown = {k: widget[k] for k in ("id", "kind", "title", "size", "hint", "priority", "source", "every", "options") if k in widget}
         if (declaration.get("wrote") or {}).get(widget["id"]) in ("vector", "ghost"):
             shown["wrote"] = declaration["wrote"][widget["id"]]
         kept = readings.get(widget["id"]) or {"state": "ok"}
@@ -2104,8 +2667,8 @@ def shown_one(store, tenant, role: str, pid: str, number: int) -> tuple:
                             "data": kept.get("data")}
         widgets.append(shown)
     titles = {w["id"]: w.get("title") for w in declaration["widgets"]}
-    return 200, {"schema": 1, "page": page, "layout": declaration["layout"], "widgets": widgets, "time_zone": declaration.get("time_zone") or "UTC",
-                 "refresh_s": None, "generated_at": _iso(at),
+    return 200, {"schema": 1, "page": page, "layout": declaration["layout"], "widgets": widgets, "order": priority_order(declaration),
+                 "time_zone": declaration.get("time_zone") or "UTC", "refresh_s": None, "generated_at": _iso(at),
                  "shown": {"number": number, "version": version, "occasion": occasion, "call": call_date.isoformat() if call_date else None, "label": label,
                            "by": {"kind": (by or {}).get("kind")}, "at": _iso(at), "bytes": size},
                  "capped": [{"widget": c["widget"], "title": titles.get(c["widget"]), "bytes": c["bytes"]} for c in capped or []],
@@ -2466,23 +3029,42 @@ def shares(store, tenant, who: dict, pid: str | None = None) -> tuple:
 
 def shared_with(store, tenant, sub: str, role: str) -> list:
     """The pages shared with this person inside the company, the latest
-    first, never one they may not open."""
+    first, never one they may not open. Every page a founders' call made
+    (its call date set: VECTOR's from the desk, a person's with the call as
+    its home) is shared with the company by default, so it is listed
+    without anyone sharing it (`with: call`); outside stays a person's act."""
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
         rows = conn.execute("SELECT s.page_id, s.kind, s.target, s.created_at, p.title, p.audience FROM page_share s JOIN page p ON p.tenant_id = s.tenant_id "
                             "AND p.id = s.page_id WHERE s.tenant_id = %s AND s.state = 'shared' AND p.deleted_at IS NULL ORDER BY s.created_at DESC LIMIT 200",
                             (tenant.id,)).fetchall()
-        seen, out = set(), []
-        for page_id_, kind, target, at, title, audience in rows:
-            if page_id_ in seen or not may_read(audience, role):
-                continue
-            if kind == "person" and sub not in (target or "").split(","):
-                continue
-            if kind == "line" and sub not in line_people(conn, tenant, target or ""):
-                continue
-            seen.add(page_id_)
-            out.append({"page_id": page_id_, "title": title, "with": kind, "line": target if kind == "line" else None, "at": _iso(at)})
-    return out
+        called = conn.execute("SELECT id, call_date, created_at, title, audience FROM page WHERE tenant_id = %s AND call_date IS NOT NULL "
+                              "AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 200", (tenant.id,)).fetchall()
+        return shared_rows(rows, called, sub, role, lambda line: line_people(conn, tenant, line))
+
+
+def shared_rows(rows, called, sub: str, role: str, people_of) -> list:
+    """`shared_with`'s list from the shares (page, kind, target, when, title,
+    audience) and the call's pages (page, call date, when made, title,
+    audience): one row a page, a person's own share before the call's
+    default, never a page this reader may not open, the latest first."""
+    seen, out = set(), []
+    for page_id_, kind, target, at, title, audience in rows:
+        if page_id_ in seen or not may_read(audience, role):
+            continue
+        if kind == "person" and sub not in (target or "").split(","):
+            continue
+        if kind == "line" and sub not in people_of(target or ""):
+            continue
+        seen.add(page_id_)
+        out.append({"page_id": page_id_, "title": title, "with": kind, "line": target if kind == "line" else None, "at": at})
+    for page_id_, call_date, at, title, audience in called:
+        if page_id_ in seen or not may_read(audience, role):
+            continue
+        seen.add(page_id_)
+        out.append({"page_id": page_id_, "title": title, "with": "call", "line": None, "call": str(call_date), "at": at})
+    out.sort(key=lambda x: x["at"], reverse=True)
+    return [{**x, "at": _iso(x["at"])} for x in out]
 
 
 def share_tick(store, tenant, now: datetime, notify) -> dict:
@@ -2685,23 +3267,24 @@ def deleted(store, tenant, role: str) -> dict:
 def purge(owner_conn, now: datetime, log) -> list:
     """The store's clock, as the database owner: a tombstone past its window
     is removed for good with everything of its own, unless it is pinned or
-    has an open item (one not done). Logs ids and titles only."""
+    has an open item (one not done). Logs the company and page ID."""
     removed = []
-    rows = owner_conn.execute("SELECT tenant_id, id, title, pinned FROM page WHERE deleted_at IS NOT NULL AND restore_until <= %s ORDER BY restore_until LIMIT 50",
+    rows = owner_conn.execute("SELECT p.tenant_id, p.id, t.slug, p.pinned FROM page p JOIN tenant t ON t.id = p.tenant_id "
+                              "WHERE p.deleted_at IS NOT NULL AND p.restore_until <= %s ORDER BY p.restore_until LIMIT 50",
                               (now,)).fetchall()
-    for tenant_id, pid, title, pinned in rows:
+    for tenant_id, pid, slug, pinned in rows:
         items = items_of(owner_conn, tenant_id, pid)
         open_items = [i for i in items if i.get("state") not in ("done", "dropped")]
         shared = owner_conn.execute("SELECT count(*) FROM page_share WHERE tenant_id = %s AND page_id = %s AND state IN ('pending', 'live', 'revoking', 'lapsing')",
                                     (tenant_id, pid)).fetchone()[0]
         if pinned or open_items or shared:
-            log(event="pages", result="kept_past_window", page=pid, title=title[:120], pinned=pinned, open_items=len(open_items))
+            log(event="pages", result="kept_past_window", tenant=slug, page=pid, pinned=pinned, open_items=len(open_items))
             continue
         with owner_conn.transaction():
             for table in ("page_widget_lock", "page_share", "page_comment", "page_shown", "page_item", "page_group_member", "page_version"):
                 owner_conn.execute(f"DELETE FROM {table} WHERE tenant_id = %s AND page_id = %s", (tenant_id, pid))
             owner_conn.execute("DELETE FROM page WHERE tenant_id = %s AND id = %s", (tenant_id, pid))
-        log(event="pages", result="removed", page=pid, title=title[:120])
+        log(event="pages", result="removed", tenant=slug, page=pid)
         removed.append(pid)
     return removed
 
@@ -2875,10 +3458,10 @@ def add_comment(store, tenant, who: dict, pid: str, comment: dict, now: datetime
         if count >= MAX_COMMENTS_A_PAGE:
             return 409, _error("conflict", f"a page keeps at most {MAX_COMMENTS_A_PAGE} comments")
         number = count + 1
-        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
         conn.execute("INSERT INTO page_comment (tenant_id, page_id, number, parent, widget_id, version, by_who, body, to_vector, direction_id, save_key, "
                      "created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                     (tenant.id, pid, number, parent, widget, page["version"], Jsonb(by), comment["body"], comment["to_vector"], direction_id,
+                     (tenant.id, pid, number, parent, widget, page["version"], Jsonb(store.through(by)), comment["body"], comment["to_vector"], direction_id,
                       comment["key"], now))
         _comment_event(store, conn, tenant, page["audience"], {"page_id": pid, "number": number, "parent": parent, "widget": widget, "action": "made",
                                                                "by_kind": who["kind"], "to_vector": comment["to_vector"], "direction_id": direction_id},
@@ -2908,7 +3491,7 @@ def comment_state(store, tenant, who: dict, pid: str, number: int, state: str, n
             return 403, _error("forbidden", "VECTOR resolves only what was asked of it")
         if found[1] == state:
             return 200, {"schema": 1, "status": "unchanged", "page_id": pid, "number": number, "state": state}
-        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+        by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
         conn.execute("UPDATE page_comment SET state = %s, resolved_at = %s, resolved_by = %s WHERE tenant_id = %s AND page_id = %s AND number = %s",
                      (state, now if state == "resolved" else None, Jsonb(by) if state == "resolved" else None, tenant.id, pid, number))
         _comment_event(store, conn, tenant, row[7], {"page_id": pid, "number": number, "parent": None, "widget": None,
@@ -2937,7 +3520,8 @@ def comments(store, tenant, role: str, pid: str, only_open_to_vector: bool = Fal
     threads, out = {}, []
     for number, parent, widget, version, by, body, to_vector, state, at, resolved_at in rows:
         item = {"number": number, "parent": parent, "widget": widget, "version": version, "by": {"kind": (by or {}).get("kind"),
-                **({"id": by.get("id")} if (by or {}).get("kind") == "person" else {})}, "body": body, "to_vector": to_vector, "at": _iso(at)}
+                **({"id": by.get("id")} if (by or {}).get("kind") == "person" else {}), **named(by or {})}, "body": body, "to_vector": to_vector,
+                "at": _iso(at)}
         if parent is None:
             anchor = "page" if widget is None else "here" if widget in now_widgets else "gone"
             item.update(state=state, resolved_at=_iso(resolved_at), anchor=anchor, replies=[])
@@ -2962,7 +3546,7 @@ def wanted(store, tenant, now: datetime) -> dict:
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
         # How much each page's reads matter when the day's read budget runs short (docs/pages.md, "When the reads run
-        # short"; the related change): a live call's page (being made, or a call's page of today open now) first, then a page open
+        # short"): a live call's page (being made, or a call's page of today open now) first, then a page open
         # or changed now, then a pinned one.
         rows = conn.execute("SELECT v.declaration, p.audience, (p.pinned AND p.state <> 'making' AND p.updated_at < %s AND (p.viewed_at IS NULL OR p.viewed_at < %s)), "
                             "CASE WHEN p.state = 'making' OR (p.call_date = %s AND p.viewed_at >= %s) THEN 'live' "
@@ -3006,7 +3590,7 @@ def wanted(store, tenant, now: datetime) -> dict:
 
 def tracker_links(store, tenant) -> list:
     """Pages whose home is a tracker item's work and that the item does not
-    point at yet (the related change): {page_id, title, project, ref}, for the broker
+    point at yet: {page_id, title, project, ref}, for the broker
     to add one keyed "Live page" link on the item. Members' pages only: an
     owners' page's title never goes onto a tracker item."""
     with store.pool.connection() as conn, conn.transaction():
@@ -3071,15 +3655,19 @@ def take_readings(store, tenant, data: dict, now: datetime) -> dict:
     `page.data` event only when what a widget would show changed."""
     from psycopg.types.json import Jsonb
 
+    import audience_review
+
     results, changed = [], 0
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
         conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
         if data["registry"] is not None:
             digest = sha(data["registry"])
+            # An owner's "owners only" (docs/pages.md, "When someone joins") holds over what the broker says.
+            registry = audience_review.with_overrides(data["registry"], audience_review.overrides(conn, tenant.id))
             conn.execute("INSERT INTO page_source (tenant_id, registry, digest, synced_at) VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id) DO UPDATE "
                          "SET registry = EXCLUDED.registry, digest = EXCLUDED.digest, synced_at = EXCLUDED.synced_at",
-                         (tenant.id, Jsonb(data["registry"]), digest, now))
+                         (tenant.id, Jsonb(registry), digest, now))
         session_id = None
         for r in data["readings"]:
             if r["as_of"] > now + timedelta(minutes=5):
@@ -3124,7 +3712,7 @@ def take_readings(store, tenant, data: dict, now: datetime) -> dict:
 
 # ------------------------------------------------------- bindings that break
 
-# A widget whose source stops answering what it reads (docs/pages.md, "When a binding breaks"; the related change).
+# A widget whose source stops answering what it reads (docs/pages.md, "When a binding breaks").
 BROKEN_STATES = ("broken", "not_listed", "not_allowed")
 BINDING_WORDS = {"broken": "no longer answers what it reads", "not_listed": "is no longer listed by the company's broker",
                  "not_allowed": "is no longer allowed on this page"}
@@ -3225,10 +3813,10 @@ def _session_of_ref(conn, tenant_id: str, ref: str | None) -> str | None:
     issue, `PROJ-n` by its tracker item."""
     if not ref:
         return None
-    if _REPO_REF_RE.fullmatch(ref):
+    if _REPO_REF_RE.fullmatch(ref) or ("/" in ref and RENDER_TICKET_RE.fullmatch(ref)):
         row = conn.execute("SELECT entity_type, entity_id FROM provider_ref WHERE tenant_id = %s AND provider = 'github' AND native_kind = 'issue' "
-                           "AND (lower(display) = lower(%s) OR lower(display) LIKE lower(%s)) ORDER BY created_at DESC LIMIT 1",
-                           (tenant_id, ref, "%/" + ref)).fetchone()
+                           "AND (lower(display) = lower(%s) OR (%s AND lower(split_part(display, '/', 2)) = lower(%s))) ORDER BY created_at DESC LIMIT 1",
+                           (tenant_id, ref, "/" not in ref, ref)).fetchone()
     elif _PLANE_REF_RE.fullmatch(ref):
         row = conn.execute("SELECT entity_type, entity_id FROM provider_ref WHERE tenant_id = %s AND provider = 'plane' AND native_kind = 'ref' "
                            "AND native_id = %s ORDER BY created_at DESC LIMIT 1", (tenant_id, ref)).fetchone()
@@ -3360,13 +3948,47 @@ def _order(declaration: dict) -> list:
 AGENT_KINDS = frozenset({"vector", "ghost"})
 
 
-def merge_versions(versions: list, incoming: dict, saver: str) -> tuple:
+def _written_table(*widgets) -> bool:
+    """Whether any of `widgets` is a written table (no source, its rows in its options). Its rows have no ids, so a
+    cell is its row's place: an edit from an older version cannot be laid onto rows someone inserted, replaced or
+    reordered since (control#4400). A person's such edit is a clash, and VECTOR's or a ghost's gives way."""
+    return any(isinstance(w, dict) and w.get("kind") == "table" and w.get("source") is None
+               and isinstance(w.get("options"), dict) and "rows" in w["options"] for w in widgets)
+
+
+def advance_panel_revisions(revisions: dict, before: dict, after: dict, by: str, now: datetime) -> dict:
+    """Advance content revisions only. Deleted IDs keep their counter for restoration."""
+    previous, current = _widgets(before), _widgets(after)
+    out = dict(revisions)
+    for wid in set(previous) | set(current):
+        if previous.get(wid) != current.get(wid):
+            out[wid] = {"number": revisions.get(wid, {}).get("number", 0) + 1, "by": by, "at": _iso(now)}
+    return out
+
+
+def read_panel_revisions(conn, tenant_id: str, pid: str, number: int) -> dict:
+    """Derive revisions for versions saved before panel revisions were recorded."""
+    rows = conn.execute(
+        "SELECT declaration, by_who->>'kind', created_at FROM page_version WHERE tenant_id = %s AND page_id = %s AND number <= %s ORDER BY number",
+        (tenant_id, pid, number)).fetchall()
+    revisions, before = {}, {}
+    for declaration, by, at in rows:
+        revisions = advance_panel_revisions(revisions, before, declaration, by, at)
+        before = declaration
+    return revisions
+
+
+def merge_versions(versions: list, incoming: dict, saver: str, *, baseline: dict | None = None, protected=()) -> tuple:
     """`versions` is [(declaration, by)] from the saver's base to the latest.
     Returns (merged declaration, kept, clash): the latest with the widgets
     (and page fields, and order) the saver changed since its base. On a
     widget both changed, a person's change stands: VECTOR's is dropped and
-    listed in `kept`; two people on one widget is a clash."""
-    base, latest = versions[0][0], versions[-1][0]
+    listed in `kept`; two people on one widget is a clash, and so is a
+    person's change to a written table anyone changed since (`_written_table`)."""
+    latest = versions[-1][0]
+    # A rebuild's intent comes from its last submission. Conflicts are measured
+    # against the effective stored history, which can contain other authors' edits.
+    base = baseline if baseline is not None else versions[0][0]
     base_w, latest_w, new_w = _widgets(base), _widgets(latest), _widgets(incoming)
     # Who changed each widget (and the page's fields) after the base.
     changed_by: dict = {}
@@ -3385,9 +4007,11 @@ def merge_versions(versions: list, incoming: dict, saver: str) -> tuple:
         if base_w.get(wid) == new_w.get(wid):
             continue                      # the saver did not touch it
         others = changed_by.get(wid)
-        if not others:
+        if wid in protected and latest_w.get(wid) != new_w.get(wid):
+            kept.append(wid)
+        elif not others:
             take.add(wid)
-        elif saver == "person" and others <= AGENT_KINDS:
+        elif saver == "person" and others <= AGENT_KINDS and not _written_table(latest_w.get(wid), new_w.get(wid)):
             take.add(wid)                 # a person's change stands over VECTOR's or a ghost's
         elif saver != "person":
             kept.append(wid)              # VECTOR's change gives way: someone changed it since
@@ -3505,6 +4129,9 @@ def check_group(data, redact, writer: bool = False) -> dict:
         raise Invalid("kind_not_valid")
     if data.get("pinned") is not None and not isinstance(data["pinned"], bool):
         raise Invalid("pinned_not_valid")
+    # Where it sits among the pinned on the shelf (docs/pages.md, "The shelf's order"): 1 first.
+    if data.get("order") is not None and (not _whole(data["order"]) or not 1 <= data["order"] <= MAX_SHELF_ORDER):
+        raise Invalid("order_not_valid")
     match = data.get("match") or {}
     if not isinstance(match, dict) or set(match) - {"topics", "calls"}:
         raise Invalid("match_not_valid")
@@ -3550,7 +4177,7 @@ def save_group(store, tenant, who: dict, body: dict, now: datetime) -> tuple:
 
     if who["kind"] == "person" and who.get("role") not in ("owner", "member"):
         return 403, _error("forbidden", "a viewer does not group pages")
-    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
     gid = group_id(tenant.id, body["name"])
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
@@ -3585,7 +4212,7 @@ def save_group(store, tenant, who: dict, body: dict, now: datetime) -> tuple:
 
 def member(store, tenant, who: dict, gid: str, page: str, remove: bool, now: datetime) -> tuple:
     """A person or VECTOR adds a page to a group, or takes it out (kept as removed)."""
-    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)
         conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
@@ -3842,7 +4469,7 @@ def set_owner(store, tenant, who: dict, page_id_: str, position: int, owner: dic
         direction_id = direction(words[:1900])
         if direction_id is None:
             return 409, _error("conflict", "the lead could not be asked; nothing was changed")
-    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80]}
+    by = {"kind": who["kind"], "id": str(who.get("id") or who["kind"])[:80], **named(who)}
     action = "opened" if owner["kind"] == "open" else "handed" if item[2] != "open" and (item[2], item[3]) != (owner["kind"], owner["id"]) else "assigned"
     with store.pool.connection() as conn, conn.transaction():
         _as_tenant(conn, tenant.id)

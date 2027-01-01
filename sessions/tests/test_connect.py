@@ -10,9 +10,10 @@ those is `invalid_grant` (a redirect that differs, `redirect_uri_mismatch`),
 a wrong secret `invalid_client`.
 
 Vault is real: a dev server (SESSIONS_TEST_VAULT_ADDR, its root token in
-SESSIONS_TEST_VAULT_TOKEN; CI runs pinned hashicorp/vault as a service).
-The receiver's token carries tests/connections-receiver.hcl on an isolated
-example mount, so what it may and may not do is Vault's own answer, not this
+SESSIONS_TEST_VAULT_TOKEN; CI runs hashicorp/vault, the lab's version, as a
+service). The receiver's token carries exactly the policy the lab-infra repo
+applies (tests/connections-receiver.hcl, kept equal to the lab repository's ansible
+role `vault`), so what it may and may not do is Vault's own answer, not this
 test's. Without the variables those tests are skipped; CI sets them.
 """
 
@@ -182,14 +183,15 @@ class Harness(unittest.TestCase):
             handle.write(self.vault_token or "no-vault-in-this-test")
         self.settings = C.parse_settings(json.dumps(dict({
             "public_base": PUBLIC, "google_auth_url": AUTH_URL, "google_token_url": TOKEN_URL, "github_api_url": GITHUB_API,
-            "vault": {"addr": VAULT or "http://127.0.0.1:9", "mount": "example-secrets", "auth": {"token_file": os.path.join(d, "vault_token")}},
+            "vault": {"addr": VAULT or "http://127.0.0.1:9", "mount": "secret", "auth": {"token_file": os.path.join(d, "vault_token")}},
             "writer": {"url": "http://store.test:8091/v1/append", "token_file": os.path.join(d, "writer_connect")},
             "bridge": {"token_file": os.path.join(d, "bridge_token")},
-            "businesses": {"bromigos": {"google": {"vault_path": "fleet/arc/google/bromigos", "clients_path": "fleet/arc/connect/bromigos/google-clients",
+            "businesses": {"bromigos": {"google": {"vault_path": "fleet/google/bromigos", "clients_path": "fleet/connect/bromigos/google-clients",
                                                    "clients_dir": os.path.join(d, "clients"), "domain": "bromigos.example",
                                                    "app_client": self.app_client},
-                                        "tools": {"admin": True, "connections": {"funnel": "client", "studio": "token", "notify_slack": "token"},
-                                                  "stop": True},
+                                        "tools": {"admin": True, "connections": {"funnel": "client", "studio": "token", "notify_slack": "token",
+                                                                                 "model_key": "token"},
+                                                  "stop": True, "uses": {"model_key": "the gateway's paid routes, once their switch is on"}},
                                         "generated": [{"name": "session-key", "kind": "hex32"}, {"name": "webhook_secret", "kind": "hex32"}],
                                         "remains": [GATEWAY_REMAINS],
                                         "github": {"org": "bromigos-example", "site": "https://bromigos.example"}}}}, **self.more_settings(d))),
@@ -250,6 +252,33 @@ class Rules(Harness):
         self.assertEqual(self.receiver.handle("POST", "/v1/connect/google/start", {}, "x", b'{"company": "bromigos"}')[0], 401)
         self.assertEqual(self.post("/v1/connect/google/start", body, KEYS.token(sub=COFOUNDER, scp=("lab:read", "ghosts:answer")))[0], 200,
                          "a co-founder needs no Vault of their own")
+
+    def test_ready_says_whether_the_clients_are_there_and_nothing_of_them(self):
+        status, doc, *_ = self.get("/v1/connect/google/ready?company=bromigos")
+        self.assertEqual(status, 200, doc)
+        self.assertEqual((doc["company"], doc["web"], doc["desktop"]), ("bromigos", True, True))
+        text = json.dumps(doc)
+        for secret in (WEB_ID, WEB_SECRET, DESKTOP_ID, DESKTOP_SECRET, WEB_SECRET[-4:], DESKTOP_SECRET[-4:]):
+            self.assertNotIn(secret, text)
+        os.remove(os.path.join(self.settings.google["bromigos"].clients_dir, "desktop_client_secret"))
+        status, doc, *_ = self.get("/v1/connect/google/ready?company=bromigos")
+        self.assertEqual((status, doc["web"], doc["desktop"]), (200, True, False))
+        self.assertIn("desktop client", doc["words"])
+        for name in ("web_client_id", "web_client_secret"):
+            os.remove(os.path.join(self.settings.google["bromigos"].clients_dir, name))
+        status, doc, *_ = self.get("/v1/connect/google/ready?company=bromigos")
+        self.assertEqual((status, doc["web"], doc["desktop"]), (200, False, False))
+        self.assertIn("web and desktop clients", doc["words"])
+
+    def test_ready_is_a_founders_question(self):
+        path = "/v1/connect/google/ready?company=bromigos"
+        self.assertEqual(self.get(path, KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer")))[0], 403)
+        self.assertEqual(self.get(path, KEYS.token(sub=OUTSIDER, scp=("lab:read", "ghosts:answer")))[0], 404)
+        self.assertEqual(self.get(path, KEYS.token(scp=("lab:read",)))[0], 403)
+        self.assertEqual(self.receiver.handle("GET", path, {}, "x", b"")[0], 401)
+        for bad in ("", "?company=", "?company=Not_A_Slug", "?company=bromigos&x=1"):
+            self.assertEqual(self.get("/v1/connect/google/ready" + bad)[0], 400, bad)
+        self.assertEqual(self.post("/v1/connect/google/ready", {"company": "bromigos"})[0], 404, "a GET only")
 
     def test_no_sign_in_without_the_customer_data_answer(self):
         for missing in (None, {}, {"folders": []}, {"other": ["x"]}, {"folders": ["../../etc"]}):
@@ -352,17 +381,18 @@ class Mail(Harness):
     def test_without_mail_the_consent_and_the_check_are_as_before(self):
         """Byte for byte: a company that does not opt in is never asked for Gmail."""
         self.assertEqual(C.GOOGLE_SCOPES, ("openid", "email", "https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/drive",
-                                           "https://www.googleapis.com/auth/meetings.space.readonly"))
+                                           "https://www.googleapis.com/auth/meetings.space.readonly",
+                                           "https://www.googleapis.com/auth/meetings.space.created"))
         for body in ({}, {"mail": False}):
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.start(**body)["auth_url"]).query))
             self.assertEqual(q["scope"], "openid email https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive "
-                                         "https://www.googleapis.com/auth/meetings.space.readonly")
+                                         "https://www.googleapis.com/auth/meetings.space.readonly https://www.googleapis.com/auth/meetings.space.created")
         base = {"refresh_token": "1//0g" + "r" * 40, "scope": " ".join(C.GOOGLE_SCOPES),
                 "id_token": ".".join((b64(b"{}"), b64(json.dumps({"email": "agents@bromigos.example", "hd": "bromigos.example"}).encode()), b64(b"s")))}
         self.assertEqual(C.check_answer(base, "bromigos.example"), (base["refresh_token"], "agents@bromigos.example"))
         with self.assertRaises(C.Refused) as caught:
             C.check_answer(dict(base, scope="openid email https://www.googleapis.com/auth/calendar"), "bromigos.example")
-        self.assertEqual(caught.exception.words, "Not every permission was allowed (drive, meetings.space.readonly): connect again and tick every box.")
+        self.assertEqual(caught.exception.words, "Not every permission was allowed (drive, meetings.space.readonly, meetings.space.created): connect again and tick every box.")
 
     def test_with_mail_two_more_and_both_must_be_granted(self):
         doc = self.start(self.MARKING, mail=True)
@@ -386,28 +416,28 @@ class Mail(Harness):
             claims = {"email": email, "email_verified": verified, **({"hd": hosted} if hosted else {})}
             return {"refresh_token": "1//0g" + "r" * 40, "scope": " ".join(C.GOOGLE_SCOPES),
                     "id_token": ".".join((b64(b"{}"), b64(json.dumps(claims).encode()), b64(b"s")))}
-        mine = ("nick.personal@personal.example",)
-        self.assertEqual(C.check_answer(answer("Nick.Personal@personal.example"), "", accounts=mine)[1], "nick.personal@personal.example")
-        for wrong in (answer("someone.else@personal.example"), answer("nick.personal@personal.example", verified=False), answer("agents@bromigos.example", hosted="bromigos.example")):
+        mine = ("pat.personal@example.com",)
+        self.assertEqual(C.check_answer(answer("Pat.Personal@example.com"), "", accounts=mine)[1], "pat.personal@example.com")
+        for wrong in (answer("someone.else@example.com"), answer("pat.personal@example.com", verified=False), answer("agents@bromigos.example", hosted="bromigos.example")):
             with self.assertRaises(C.Refused) as caught:
                 C.check_answer(wrong, "", accounts=mine)
             self.assertEqual(caught.exception.word, "wrong_account")
         with self.assertRaises(C.Refused):
-            C.check_answer(answer("nick.personal@personal.example"), "", accounts=())
+            C.check_answer(answer("pat.personal@example.com"), "", accounts=())
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(C.consent_url(self.settings, "id", "r", "c", "s", "", accounts=mine)).query))
-        self.assertEqual((q.get("hd"), q["login_hint"]), (None, "nick.personal@personal.example"))
+        self.assertEqual((q.get("hd"), q["login_hint"]), (None, "pat.personal@example.com"))
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(C.consent_url(self.settings, "id", "r", "c", "s", "bromigos.example")).query))
         self.assertEqual((q["hd"], q.get("login_hint")), ("bromigos.example", None), "a Workspace business as before")
 
     def test_a_personal_sites_settings(self):
-        google = {"vault_path": "fleet/arc/google/bromigos", "clients_path": "fleet/arc/connect/bromigos/google-clients", "clients_dir": "/tmp/x",
-                  "accounts": ["nick.personal@personal.example"]}
+        google = {"vault_path": "fleet/google/bromigos", "clients_path": "fleet/connect/bromigos/google-clients", "clients_dir": "/tmp/x",
+                  "accounts": ["pat.personal@example.com"]}
         base = {"public_base": PUBLIC, "google_auth_url": AUTH_URL, "google_token_url": TOKEN_URL, "github_api_url": GITHUB_API,
-                "vault": {"addr": "http://127.0.0.1:9", "mount": "example-secrets", "auth": {"token_file": "/tmp/none"}},
+                "vault": {"addr": "http://127.0.0.1:9", "mount": "secret", "auth": {"token_file": "/tmp/none"}},
                 "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/tmp/none"}}
         site = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"google": google}})), self.store).google["bromigos"]
-        self.assertEqual((site.domain, site.accounts), ("", ("nick.personal@personal.example",)))
-        for bad in (dict(google, accounts=["Nick@personal.example"]), dict(google, accounts=[]), dict(google, domain="x.example")):
+        self.assertEqual((site.domain, site.accounts), ("", ("pat.personal@example.com",)))
+        for bad in (dict(google, accounts=["Pat@Example.com"]), dict(google, accounts=[]), dict(google, domain="x.example")):
             with self.assertRaises(S.ConfigError, msg=bad):
                 C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"google": bad}})), self.store)
 
@@ -452,7 +482,7 @@ class RowsTheBrokerReports(Harness):
     timed out."""
 
     def broker_rows(self, admin_dir: str) -> dict:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
+        sys.path.append(os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
         import admin as broker_admin  # noqa: E402  (the broker's own code)
         import connections as broker_connections  # noqa: E402
         import notify as broker_notify  # noqa: E402
@@ -483,10 +513,34 @@ class RowsTheBrokerReports(Harness):
         return {row["id"]: row for row in broker_connections.catalogue(Broker, "bromigos")}
 
     def test_the_rule_is_the_brokers(self):
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
+        sys.path.append(os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
         import notify as broker_notify  # noqa: E402
         self.assertEqual(outbound.CHANNEL_RE.pattern, broker_notify._NAME_RE.pattern, "one rule: the broker's, shared by the store and the receiver")
         self.assertIs(S._CHANNEL_RE, outbound.CHANNEL_RE)
+
+    def test_a_connection_no_broker_reports_says_what_uses_it_and_is_not_waited_for(self):
+        """2026-12-16: `bromigos connect token --name gemini_api` waited past its limit for a row
+        nothing reports (the model gateway reads the key, and its switch was off). A connection
+        the settings give `uses` is answered `wait: false` with those words, and recorded `stored`,
+        so the store shows it "stored, not in use yet" (connection_feed.py)."""
+        written = []
+        original = C.Vault.put
+        C.Vault.put = lambda self_, path, data: written.append((path, sorted(data)))
+        try:
+            status, doc, *_ = self.post("/v1/connect/tools/store", {"company": "bromigos", "connection": "model_key", "token": "AIza" + "x" * 35})
+            change = self.recorded[-1][1]["events"][0]["payload"]
+            # Any other connection is as before: recorded connected, and waited for.
+            other, odoc, *_ = self.post("/v1/connect/tools/store", {"company": "bromigos", "connection": "studio", "token": "pat_" + "x" * 30})
+            other_action = self.recorded[-1][1]["events"][0]["payload"]["action"]
+        finally:
+            C.Vault.put = original
+        self.assertEqual(status, 200, doc)
+        self.assertEqual((doc["row"], doc["wait"], doc["uses"]), ("tool.model_key", False, "the gateway's paid routes, once their switch is on"))
+        self.assertEqual(doc["words"], "Stored the model_key connection. What uses it: the gateway's paid routes, once their switch is on.")
+        self.assertEqual(written[0], ("fleet/admin/bromigos-model_key", ["token"]))
+        self.assertEqual((change["connection"], change["action"]), ("tool.model_key", "stored"))
+        self.assertNotIn("x" * 35, json.dumps([doc, self.recorded]))
+        self.assertEqual((other, "wait" in odoc, other_action), (200, False, "connected"))
 
     def test_every_stored_connection_names_a_row_the_broker_reports(self):
         admin_dir = os.path.join(self.dir.name, "admin")
@@ -509,7 +563,7 @@ class RowsTheBrokerReports(Harness):
             C.Vault.put = original
         self.assertEqual(answers, {"notify_slack": "notify.notify_slack", "studio": "tool.studio", "funnel": "tool.funnel", "": "admin", "stop": "switches"})
         # The lab's secret store copies each entry beside the broker
-        # (fleet/arc/admin/<b>-<name> -> <admin dir>/<b>@<name>/<field>).
+        # (fleet/admin/<b>-<name> -> <admin dir>/<b>@<name>/<field>).
         for path, data in written:
             entry = path.rsplit("/", 1)[1]
             folder = entry.replace("bromigos-", "bromigos@", 1) if "-" in entry else entry
@@ -634,11 +688,11 @@ class ToolRules(Harness):
     def test_only_what_the_settings_name(self):
         status, doc, *_ = self.post("/v1/connect/tools/store", dict(self.STUDIO, connection="social"))
         self.assertEqual((status, doc["error"]["code"]), (404, "unknown_connection"))
-        self.assertIn("funnel, notify_slack, studio", doc["error"]["message"])
+        self.assertIn("funnel, model_key, notify_slack, studio", doc["error"]["message"])
 
     def test_a_name_with_an_underscore_is_written_to_its_own_entry(self):
         """notify_slack (agents broker/notify.py): its entry is
-        fleet/arc/admin/<business>-notify_slack. Until 2026-12-01 the path
+        fleet/admin/<business>-notify_slack. Until 2026-12-01 the path
         rule refused an underscore, so it was never stored (vault_refused)."""
         written = []
         original = C.Vault.put
@@ -649,11 +703,11 @@ class ToolRules(Harness):
         finally:
             C.Vault.put = original
         self.assertEqual((status, doc["row"]), (200, "notify.notify_slack"), doc)
-        self.assertEqual(written, [("fleet/arc/admin/bromigos-notify_slack", ["token"])])
+        self.assertEqual(written, [("fleet/admin/bromigos-notify_slack", ["token"])])
         vault = C.Vault(self.receiver.settings)
-        # The rule is of what follows the receiver's prefix (EXAMPLE-1167), and a path outside the prefix is no path at all.
-        self.assertTrue(C._PATH_RE.fullmatch(vault.below("fleet/arc/admin/bromigos-notify_slack")))
-        for bad in ("fleet/arc/admin/../x", "fleet/arc/Admin/x", "fleet/arc/admin/a b", "fleet/arc_x/admin/y"):
+        # The rule is of what follows the receiver's prefix, and a path outside the prefix is no path at all.
+        self.assertTrue(C._PATH_RE.fullmatch(vault.below("fleet/admin/bromigos-notify_slack")))
+        for bad in ("fleet/admin/../x", "fleet/Admin/x", "fleet/admin/a b", "lab-infra/arc_x/admin/y"):
             self.assertIsNone(C._PATH_RE.fullmatch(vault.below(bad) or ""), bad)
         status, doc, *_ = self.post("/v1/connect/tools/store", dict(self.STUDIO, connection="../google"))
         self.assertEqual(status, 404)
@@ -683,13 +737,16 @@ class ToolRules(Harness):
         base = {"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "auth": {"token_file": "/dev/null"}},
                 "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/dev/null"}}
         for tools in ({"admin": "yes"}, {"connections": {"Studio": "token"}}, {"connections": {"studio": "password"}},
-                      {"connections": {"stop": "token"}}, {"other": True}):
+                      {"connections": {"stop": "token"}}, {"other": True},
+                      {"connections": {"studio": "token"}, "uses": {"other": "the gateway"}},            # a connection it does not name
+                      {"connections": {"studio": "token"}, "uses": {"studio": ""}},
+                      {"connections": {"studio": "token"}, "uses": {"studio": "two\nlines"}}):
             with self.assertRaises(S.ConfigError, msg=tools):
                 C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"tools": tools}})), self.store)
 
 
 class VaultPrefix(Harness):
-    """EXAMPLE-1167: where the lab keeps the businesses' entries is the
+    """ticket 1167: where the lab keeps the businesses' entries is the
     configuration's `vault.prefix`, not the engine's code. Every path the
     receiver writes or checks is below it, and none anywhere else; without
     it, the lab's paths as before."""
@@ -717,10 +774,10 @@ class VaultPrefix(Harness):
                 vault.put(path, {"x": "y"})
             except C.VaultError:
                 pass
-        for call, path, why in ((vault.put, "fleet/arc/admin/acme", "path_not_a_connection"), (vault.put, "elsewhere/admin/acme", "path_not_a_connection"),
-                                (vault.create, "fleet/arc/generated/acme/key", "path_not_generated"),
-                                (vault.retire, "fleet/arc/generated/acme/github-app-id", "path_not_retirable"),
-                                (vault.patch, "fleet/arc/google/acme/second", "path_not_a_connection")):
+        for call, path, why in ((vault.put, "fleet/admin/acme", "path_not_a_connection"), (vault.put, "elsewhere/admin/acme", "path_not_a_connection"),
+                                (vault.create, "fleet/generated/acme/key", "path_not_generated"),
+                                (vault.retire, "fleet/generated/acme/github-app-id", "path_not_retirable"),
+                                (vault.patch, "fleet/google/acme/second", "path_not_a_connection")):
             with self.assertRaises(C.VaultError, msg=path) as caught:
                 call(path, {"x": "y"}) if call != vault.retire else call(path)
             self.assertEqual(caught.exception.reason, why, path)
@@ -752,16 +809,95 @@ class MailSwitches(Harness):
             self.assertEqual((status, doc["status"], doc["row"]), (200, "on", "switches"), doc)
             self.assertIn("Gmail's trash", doc["words"])
             status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "on": False})
-            self.assertEqual((status, doc["status"]), (200, "off"), doc)
+            self.assertEqual((status, doc["status"], doc["row"]), (200, "drafts", "mail"), doc)
             member = KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer"))
             self.assertEqual(self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "on": True}, member)[0], 403)
             for bad in ({"company": "bromigos", "switch": "forward", "on": True}, {"company": "bromigos", "switch": "send", "on": "yes"}):
                 self.assertEqual(self.post("/v1/connect/mail/switch", bad)[0], 400, bad)
         finally:
             C.Vault.put, C.Vault.delete = put, delete
-        self.assertEqual([p for p, _d in written], ["fleet/arc/admin/bromigos-mail-delete"])
+        self.assertEqual([p for p, _d in written], ["fleet/admin/bromigos-mail-delete"])
         self.assertEqual(list(written[0][1]), ["mail_delete"])
-        self.assertEqual(removed, ["fleet/arc/admin/bromigos-mail-send"])
+        self.assertEqual(removed, ["fleet/admin/bromigos-mail-send"])
+
+    def test_the_send_switch_per_mailbox_drafts_ask_auto(self):
+        written, removed = [], []
+        put, delete = C.Vault.put, C.Vault.delete
+        C.Vault.put = lambda self_, path, data: written.append((path, data))
+        C.Vault.delete = lambda self_, path: removed.append(path)
+        try:
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "connection": "nick", "mode": "ask"})
+            self.assertEqual((status, doc["status"], doc["row"], doc["connection"]), (200, "ask", "mail.nick", "nick"), doc)
+            self.assertIn("each send waits for a founder's Send", doc["words"])
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "mode": "auto",
+                                                                    "auto": ["follow_ups", "known_contacts"], "per_day": 5})
+            self.assertEqual((status, doc["status"], doc["row"], doc["per_day"]), (200, "auto", "mail", 5), doc)
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "connection": "default", "mode": "drafts"})
+            self.assertEqual((status, doc["status"]), (200, "drafts"), doc)
+            for bad in ({"company": "bromigos", "switch": "send", "mode": "always"},
+                        {"company": "bromigos", "switch": "send", "mode": "auto"},
+                        {"company": "bromigos", "switch": "send", "mode": "auto", "auto": ["everyone"]},
+                        {"company": "bromigos", "switch": "send", "mode": "auto", "auto": ["follow_ups"], "per_day": 0},
+                        {"company": "bromigos", "switch": "send", "mode": "ask", "auto": ["follow_ups"]},
+                        {"company": "bromigos", "switch": "send", "mode": "ask", "on": True},
+                        {"company": "bromigos", "switch": "send", "mode": "ask", "connection": "../x"},
+                        {"company": "bromigos", "switch": "delete", "on": True, "mode": "ask"}):
+                self.assertEqual(self.post("/v1/connect/mail/switch", bad)[0], 400, bad)
+            member = KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer"))
+            self.assertEqual(self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "send", "mode": "auto",
+                                                                   "auto": ["follow_ups"]}, member)[0], 403, "a founder's switch alone")
+        finally:
+            C.Vault.put, C.Vault.delete = put, delete
+        self.assertEqual([p for p, _d in written], ["fleet/admin/bromigos-mail-send-nick", "fleet/admin/bromigos-mail-send"])
+        self.assertEqual(json.loads(written[0][1]["mail_send"])["mode"], "ask")
+        setting = json.loads(written[1][1]["mail_send"])
+        self.assertEqual({k: setting[k] for k in ("mode", "auto", "per_day")}, {"mode": "auto", "auto": ["follow_ups", "known_contacts"], "per_day": 5})
+        self.assertEqual(removed, ["fleet/admin/bromigos-mail-send"])
+        sys.path.append(os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
+        import mail_desk  # noqa: E402  the broker reads what the receiver writes
+        self.assertEqual(mail_desk.parse_send_setting(written[1][1]["mail_send"])["auto"], ["follow_ups", "known_contacts"])
+
+    def test_the_read_scope_per_mailbox_all_labels_off(self):
+        """The Accounts tab's answer (docs/mail.md, "Read scope"): kept in
+        Vault per mailbox, `off` too, in the shape the broker reads."""
+        written, removed = [], []
+        put, delete = C.Vault.put, C.Vault.delete
+        C.Vault.put = lambda self_, path, data: written.append((path, data))
+        C.Vault.delete = lambda self_, path: removed.append(path)
+        try:
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "read", "scope": "all"})
+            self.assertEqual((status, doc["status"], doc["row"], doc["scope"]), (200, "read_all", "mail", "all"), doc)
+            self.assertIn("read everything", doc["words"])
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "read", "connection": "nick", "scope": "labels",
+                                                                    "labels": ["Ghosts/Check", "Label_12", "Ghosts/Check"]})
+            self.assertEqual((status, doc["status"], doc["row"], doc["labels"]), (200, "read_labels", "mail.nick", ["Ghosts/Check", "Label_12"]), doc)
+            status, doc, *_ = self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "read", "scope": "off"})
+            self.assertEqual((status, doc["status"]), (200, "read_off"), doc)
+            self.assertIn("no agent reads it", doc["words"])
+            for bad in ({"company": "bromigos", "switch": "read"},
+                        {"company": "bromigos", "switch": "read", "scope": "some"},
+                        {"company": "bromigos", "switch": "read", "scope": "labels"},
+                        {"company": "bromigos", "switch": "read", "scope": "labels", "labels": []},
+                        {"company": "bromigos", "switch": "read", "scope": "labels", "labels": ["bad\nlabel"]},
+                        {"company": "bromigos", "switch": "read", "scope": "labels", "labels": [f"L{i}" for i in range(51)]},
+                        {"company": "bromigos", "switch": "read", "scope": "all", "labels": ["INBOX"]},
+                        {"company": "bromigos", "switch": "read", "scope": "all", "mode": "ask"},
+                        {"company": "bromigos", "switch": "send", "mode": "ask", "scope": "all"},
+                        {"company": "bromigos", "switch": "read", "scope": "all", "connection": "../x"}):
+                self.assertEqual(self.post("/v1/connect/mail/switch", bad)[0], 400, bad)
+            member = KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer"))
+            self.assertEqual(self.post("/v1/connect/mail/switch", {"company": "bromigos", "switch": "read", "scope": "all"}, member)[0], 403,
+                             "a founder's choice alone")
+        finally:
+            C.Vault.put, C.Vault.delete = put, delete
+        self.assertEqual([p for p, _d in written], ["fleet/admin/bromigos-mail-read", "fleet/admin/bromigos-mail-read-nick",
+                                                    "fleet/admin/bromigos-mail-read"])
+        self.assertEqual(removed, [], "`off` is kept: no entry means no choice recorded")
+        sys.path.append(os.path.join(os.path.dirname(os.path.dirname(HERE)), "broker"))
+        import mail_desk  # noqa: E402  the broker reads what the receiver writes
+        self.assertEqual([mail_desk.parse_read_scope(d["mail_read"]) for _p, d in written],
+                         [{"scope": "all", "labels": []}, {"scope": "labels", "labels": ["Ghosts/Check", "Label_12"]}, {"scope": "off", "labels": []}])
+        self.assertEqual((C.MAIL_SEND_MODES, C.MAIL_AUTO_RULES), (mail_desk.SEND_MODES, mail_desk.AUTO_RULES), "one set of words")
 
 
 class ClaudePool(Harness):
@@ -772,7 +908,7 @@ class ClaudePool(Harness):
     TOKEN = "sk-ant-oat01-" + "T" * 60 + "wxyz"
 
     def more_settings(self, d: str) -> dict:
-        return {"claude_pool": {"business": "bromigos", "shared_with": ["exampleco"]}}
+        return {"claude_pool": {"business": "bromigos", "shared_with": ["northwind"]}}
 
     def setUp(self):
         super().setUp()
@@ -780,8 +916,8 @@ class ClaudePool(Harness):
         self.receiver.log = lambda **f: self.lines.append(f)
 
     def send(self, method, url, headers, body, timeout=15.0):
-        if "/v1/example-secrets/data/fleet/arc/accounts/" in url:
-            self.patches.append((method, url.split("/v1/example-secrets/data/", 1)[1], headers.get("Content-Type"), json.loads(body)))
+        if "/v1/secret/data/fleet/accounts/" in url:
+            self.patches.append((method, url.split("/v1/secret/data/", 1)[1], headers.get("Content-Type"), json.loads(body)))
             return self.vault_status, b""
         return super().send(method, url, headers, body, timeout)
 
@@ -790,10 +926,10 @@ class ClaudePool(Harness):
         self.assertEqual(status, 200, doc)
         [(method, path, kind, sent)] = self.patches
         today = time.strftime("%Y-%m-%d", time.gmtime())
-        self.assertEqual((method, path, kind), ("PATCH", "fleet/arc/accounts/bromigos", "application/merge-patch+json"))
+        self.assertEqual((method, path, kind), ("PATCH", "fleet/accounts/bromigos", "application/merge-patch+json"))
         self.assertEqual(sent, {"data": {"claude_3": self.TOKEN, "claude_3_issued": today, "claude_3_label": "Bromigos address"}})
-        self.assertEqual((doc["row"], doc["number"], doc["companies"], doc["stored"]), ("claude_3", 3, ["bromigos", "exampleco"], [{"field": "claude_3", "ends_in": C.ends_in(self.TOKEN)}]))
-        self.assertIn("Every company's broker (bromigos, exampleco)", doc["words"])
+        self.assertEqual((doc["row"], doc["number"], doc["companies"], doc["stored"]), ("claude_3", 3, ["bromigos", "northwind"], [{"field": "claude_3", "ends_in": C.ends_in(self.TOKEN)}]))
+        self.assertIn("Every company's broker (bromigos, northwind)", doc["words"])
         everything = json.dumps([doc, self.lines, self.recorded])
         self.assertNotIn(self.TOKEN, everything, "never answered, logged or recorded")
         self.assertEqual(self.recorded[-1][1]["events"][0]["payload"]["connection"], "claude_3")
@@ -813,7 +949,7 @@ class ClaudePool(Harness):
                     {"number": 3, "token": "sk-ant-api03-" + "x" * 60}, {"number": 3, "token": self.TOKEN + " "},
                     {"number": 3, "token": self.TOKEN, "issued": "2999-01-01"}, {"number": 3, "label": "x" * 41},
                     {"number": 3, "label": "<script>"}, {"number": 3}, {"number": 3, "rotate": True, "label": "x"},
-                    {"number": 3, "token": self.TOKEN, "company": "exampleco"}):
+                    {"number": 3, "token": self.TOKEN, "company": "northwind"}):
             status, _doc, *_ = self.post("/v1/connect/claude/store", bad)
             self.assertEqual(status, 400, bad)
         self.assertEqual(self.patches, [])
@@ -855,7 +991,7 @@ class StopBell(Harness):
             handle.write(self.BELL)
         raw = json.loads(json.dumps({
             "public_base": PUBLIC, "google_auth_url": AUTH_URL, "google_token_url": TOKEN_URL,
-            "vault": {"addr": "http://vault.test:8200", "mount": "example-secrets", "auth": {"token_file": os.path.join(d, "vault_token")}},
+            "vault": {"addr": "http://vault.test:8200", "mount": "secret", "auth": {"token_file": os.path.join(d, "vault_token")}},
             "writer": {"url": "http://store.test:8091/v1/append", "token_file": os.path.join(d, "writer_connect")},
             "stop_bell": {"token_file": os.path.join(d, "stop_bell"), "brokers": {"bromigos": "http://agent-broker.agent-broker.svc.cluster.local:8088"}},
             "businesses": {"bromigos": {"tools": {"stop": True}}}}))
@@ -908,7 +1044,7 @@ class StopBell(Harness):
         self.assertEqual(self.bells, [])
 
     def test_the_bells_settings_are_strict(self):
-        for bell in ({"token_file": "/x"}, {"token_file": "/x", "brokers": {"exampleco": "http://agent-broker.x:8088"}},
+        for bell in ({"token_file": "/x"}, {"token_file": "/x", "brokers": {"northwind": "http://agent-broker.x:8088"}},
                      {"token_file": "/x", "brokers": {"bromigos": "https://agent-broker.x:8088"}},
                      {"token_file": "/x", "brokers": {"bromigos": "http://agent-broker.x:8088/v1/stop"}}, {"token_file": "/x", "brokers": {}, "x": 1}):
             with self.assertRaises(S.ConfigError, msg=bell):
@@ -934,13 +1070,13 @@ class CreateOnlyVault(Harness):
         self.vault_calls.append((method, path))
         if path == "sys/capabilities-self":
             (wanted,) = json.loads(body)["paths"]
-            allowed = self.policy and re.fullmatch(r"example-secrets/data/fleet/arc/generated/[^/]+/[^/]+", wanted)
+            allowed = self.policy and re.fullmatch(r"secret/data/fleet/generated/[^/]+/[^/]+", wanted)
             return 200, json.dumps({wanted: ["create"] if allowed else ["deny"], "capabilities": ["create"] if allowed else ["deny"]}).encode()
-        if method == "DELETE" and path.startswith("example-secrets/metadata/"):
+        if method == "DELETE" and path.startswith("secret/metadata/"):
             # The retire stanza: delete on generated/+/github-app-* metadata, and nothing else.
-            if not (self.policy and self.retire_policy and re.fullmatch(r"example-secrets/metadata/fleet/arc/generated/[^/]+/github-app-[^/]+", path)):
+            if not (self.policy and self.retire_policy and re.fullmatch(r"secret/metadata/fleet/generated/[^/]+/github-app-[^/]+", path)):
                 return 403, b'{"errors":["1 error occurred:\n\t* permission denied\n\n"]}'
-            self.stored.pop(path.replace("example-secrets/metadata/", "example-secrets/data/", 1), None)
+            self.stored.pop(path.replace("secret/metadata/", "secret/data/", 1), None)
             return 204, b""
         data = json.loads(body)
         if not self.policy:
@@ -965,14 +1101,14 @@ class CompanySetup(CreateOnlyVault):
         self.assertEqual(doc["secrets"], [{"name": "session-key", "state": "made"}, {"name": "webhook_secret", "state": "made"}])
         self.assertEqual((doc["schema"], doc["company"], doc["check"], doc["remains"]), (1, "bromigos", False, [GATEWAY_REMAINS]))
         values = [entry["value"] for entry in self.stored.values()]
-        self.assertEqual(sorted(self.stored), ["example-secrets/data/fleet/arc/generated/bromigos/session-key", "example-secrets/data/fleet/arc/generated/bromigos/webhook_secret"])
+        self.assertEqual(sorted(self.stored), ["secret/data/fleet/generated/bromigos/session-key", "secret/data/fleet/generated/bromigos/webhook_secret"])
         for value in values:
             self.assertRegex(value, r"\A[0-9a-f]{64}\Z")
         self.assertNotEqual(values[0], values[1])
         for said in (json.dumps(doc), json.dumps(self.logged), json.dumps(self.recorded)):
             for value in values:
                 self.assertNotIn(value, said)
-            self.assertNotIn("fleet/arc/generated", said)
+            self.assertNotIn("fleet/generated", said)
         ((_h, sent),) = self.recorded
         self.assertEqual((sent["events"][0]["payload"]["connection"], sent["events"][0]["payload"]["action"]), ("setup", "stored"))
         # Again: each is there already, nothing changes, nothing is recorded.
@@ -1017,9 +1153,9 @@ class CompanySetup(CreateOnlyVault):
         for body in ({"company": "bromigos", "check": "yes"}, {"company": "bromigos", "extra": 1}, {}):
             self.assertEqual(self.post("/v1/connect/company/setup", body)[0], 400, body)
         with self.assertRaises(C.VaultError):
-            self.receiver.vault.create("fleet/arc/generated/bromigos/a/b", {"value": "x"})
+            self.receiver.vault.create("fleet/generated/bromigos/a/b", {"value": "x"})
         with self.assertRaises(C.VaultError):
-            self.receiver.vault.create("fleet/arc/admin/bromigos", {"value": "x"})
+            self.receiver.vault.create("fleet/admin/bromigos", {"value": "x"})
         self.assertEqual(self.stored, {})
 
     def test_the_receiver_makes_what_is_missing_at_start_with_no_command(self):
@@ -1027,8 +1163,8 @@ class CompanySetup(CreateOnlyVault):
         made where missing, as company setup makes them: no caller, nothing
         recorded, names and states alone in the log; again, nothing changes."""
         self.assertTrue(C.make_generated(self.receiver))
-        self.assertEqual(sorted(self.stored), ["example-secrets/data/fleet/arc/generated/bromigos/session-key",
-                                               "example-secrets/data/fleet/arc/generated/bromigos/webhook_secret"])
+        self.assertEqual(sorted(self.stored), ["secret/data/fleet/generated/bromigos/session-key",
+                                               "secret/data/fleet/generated/bromigos/webhook_secret"])
         values = [entry["value"] for entry in self.stored.values()]
         for value in values:
             self.assertRegex(value, r"\A[0-9a-f]{64}\Z")
@@ -1067,6 +1203,109 @@ class CompanySetup(CreateOnlyVault):
                     {"generated": {"k": "hex32"}}, {"remains": ["two\nlines"]}, {"remains": "a line"}, {"generated": [{"name": "a/b", "kind": "hex32"}]}):
             with self.assertRaises(S.ConfigError, msg=bad):
                 C.parse_settings(json.dumps(dict(base, businesses={"bromigos": bad})), self.store)
+
+
+class SeatSsoKey(CreateOnlyVault):
+    """The agent seats' sign-in key (docs/agent-seat-sso.md): the receiver
+    makes it once as a generated `saml-key` (the key and its certificate in
+    one entry), and answers an owner the certificate and the values Google
+    Admin takes, never the key."""
+
+    def setUp(self):
+        super().setUp()
+        self.certs = os.path.join(self.dir.name, "seat-sso")
+        site = C.SetupSite((("seat-sso", "saml-key"),), ())
+        self.receiver.settings = dataclasses.replace(self.settings, setup={"bromigos": site}, seat_sso_dir=self.certs)
+
+    def test_made_once_as_a_key_and_its_own_certificate_and_never_said(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        status, doc, *_ = self.post("/v1/connect/company/setup", {"company": "bromigos", "surface": "cli"})
+        self.assertEqual((status, doc["secrets"]), (200, [{"name": "seat-sso", "state": "made"}]), doc)
+        entry = self.stored["secret/data/fleet/generated/bromigos/seat-sso"]
+        self.assertEqual(set(entry), {"value", "certificate"})
+        key = serialization.load_pem_private_key(entry["value"].encode(), password=None)
+        cert = x509.load_pem_x509_certificate(entry["certificate"].encode())
+        self.assertEqual(key.key_size, 2048)
+        der = serialization.PublicFormat.SubjectPublicKeyInfo
+        self.assertEqual(key.public_key().public_bytes(serialization.Encoding.DER, der), cert.public_key().public_bytes(serialization.Encoding.DER, der))
+        self.assertIn("bromigos agent seats sign-in", cert.subject.rfc4514_string())
+        self.assertGreater((cert.not_valid_after_utc - cert.not_valid_before_utc).days, 3600)
+        for said in (json.dumps(doc), json.dumps(self.logged), json.dumps(self.recorded)):
+            self.assertNotIn("PRIVATE KEY", said)
+            self.assertNotIn(entry["certificate"].splitlines()[1], said)
+        # There already: never made again (a new key would cut the seat off Google).
+        self.assertEqual(self.post("/v1/connect/company/setup", {"company": "bromigos"})[1]["secrets"], [{"name": "seat-sso", "state": "already"}])
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/seat-sso"], entry)
+        # At start, by itself, the same.
+        self.stored.clear()
+        self.assertTrue(C.make_generated(self.receiver))
+        self.assertEqual(set(self.stored["secret/data/fleet/generated/bromigos/seat-sso"]), {"value", "certificate"})
+
+    def test_each_key_is_new(self):
+        a, b = C.generated_fields("saml-key", "bromigos"), C.generated_fields("saml-key", "bromigos")
+        self.assertNotEqual(a["value"], b["value"])
+        self.assertRegex(C.generated_fields("hex32", "bromigos")["value"], r"\A[0-9a-f]{64}\Z")
+
+    def test_an_owner_reads_the_certificate_and_the_values_never_the_key(self):
+        pair = C.seat_sso_pair("bromigos")
+        os.makedirs(os.path.join(self.certs, "bromigos"))
+        with open(os.path.join(self.certs, "bromigos", "certificate"), "w", encoding="ascii") as handle:
+            handle.write(pair["certificate"])
+        status, doc, *_ = self.post("/v1/connect/seat-sso", {"company": "bromigos", "surface": "cli"})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual((doc["sign_in_url"], doc["entity_id"]), ("https://seat-sso.bromigos.org/bromigos/sso", "https://seat-sso.bromigos.org/bromigos"))
+        self.assertEqual(doc["certificate"], pair["certificate"])
+        self.assertRegex(doc["certificate_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertNotIn("PRIVATE", json.dumps(doc))
+        self.assertEqual(self.post("/v1/connect/seat-sso", {"company": "bromigos"}, KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer")))[0], 403)
+        self.assertEqual(self.post("/v1/connect/seat-sso", {"company": "bromigos"}, KEYS.token(sub=OUTSIDER, scp=("lab:read", "ghosts:answer")))[0], 404)
+        self.assertEqual(self.post("/v1/connect/seat-sso", {"company": "bromigos", "key": True})[0], 400)
+
+    def test_not_made_yet_or_not_set_up_says_what_to_do(self):
+        status, doc, *_ = self.post("/v1/connect/seat-sso", {"company": "bromigos"})
+        self.assertEqual((status, doc["error"]["code"]), (409, "no_certificate"), doc)
+        self.assertIn("bromigos company setup bromigos", doc["error"]["message"])
+        self.receiver.settings = dataclasses.replace(self.receiver.settings, seat_sso_dir="")
+        status, doc, *_ = self.post("/v1/connect/seat-sso", {"company": "bromigos"})
+        self.assertEqual((status, doc["error"]["code"]), (409, "not_set_up"))
+
+    def test_an_owner_records_the_profile_once_for_the_seat_on_the_companys_domain(self):
+        profile = {"company": "bromigos", "seat": "Agent@bromigos.example", "sp_entity_id": "https://accounts.google.com/samlrp/metadata?rpid=03abc",
+                   "acs": "https://accounts.google.com/samlrp/acs?rpid=03abc", "surface": "cli"}
+        status, doc, *_ = self.post("/v1/connect/seat-sso/profile", profile)
+        self.assertEqual((status, doc["state"], doc["seat"]), (200, "made", "agent@bromigos.example"), doc)
+        entry = self.stored["secret/data/fleet/generated/bromigos/seat-sso-profile"]
+        self.assertEqual(json.loads(entry["value"]), {"seat": "agent@bromigos.example", "sp_entity_id": profile["sp_entity_id"], "acs": profile["acs"]})
+        # Once: never changed here.
+        status, doc, *_ = self.post("/v1/connect/seat-sso/profile", dict(profile, seat="other@bromigos.example"))
+        self.assertEqual((status, doc["state"]), (200, "already"))
+        self.assertIn("vault kv metadata delete", doc["words"])
+        self.assertEqual(json.loads(self.stored["secret/data/fleet/generated/bromigos/seat-sso-profile"]["value"])["seat"], "agent@bromigos.example")
+
+    def test_a_profile_refused_out_of_shape_off_the_domain_or_not_an_owners(self):
+        good = {"company": "bromigos", "seat": "agent@bromigos.example", "sp_entity_id": "https://accounts.google.com/samlrp/03abc",
+                "acs": "https://accounts.google.com/samlrp/03abc/acs"}
+        for bad, code in (({"seat": "agent@elsewhere.example"}, "not_own_domain"), ({"seat": "founder"}, "not_own_domain"),
+                          ({"acs": "https://accounts.google.com/a/bromigos.example/acs"}, "not_a_profile"),
+                          ({"acs": "https://accounts.google.com/samlrp/../a/bromigos.example/acs"}, "not_a_profile"),
+                          ({"acs": "https://accounts.google.com/samlrp/03zzz/acs"}, "not_a_profile"),
+                          ({"acs": "https://accounts.google.com/samlrp/03abc/acs?next=x"}, "not_a_profile"),
+                          ({"key": "x"}, "bad_request")):
+            status, doc, *_ = self.post("/v1/connect/seat-sso/profile", dict(good, **bad))
+            self.assertEqual((status, doc["error"]["code"]), (400, code), bad)
+        self.assertEqual(self.post("/v1/connect/seat-sso/profile", good, KEYS.token(sub=MEMBER, scp=("lab:read", "ghosts:answer")))[0], 403)
+        self.assertFalse([k for k in self.stored if k.endswith("seat-sso-profile")])
+        self.assertEqual(self.post("/v1/connect/seat-sso/profile", good)[0], 200)
+
+    def test_settings_take_a_folder_or_nothing(self):
+        raw = json.loads(json.dumps({"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "auth": {"token_file": "/x"}},
+                                     "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}, "businesses": {}}))
+        self.assertEqual(C.parse_settings(json.dumps(dict(raw, seat_sso={"dir": "/seat-sso"})), self.store).seat_sso_dir, "/seat-sso")
+        self.assertEqual(C.parse_settings(json.dumps(raw), self.store).seat_sso_dir, "")
+        for bad in ({"dir": "relative"}, {"dir": "/x", "key": "/y"}, "/x"):
+            with self.assertRaises(S.ConfigError):
+                C.parse_settings(json.dumps(dict(raw, seat_sso=bad)), self.store)
 
 
 class GitHubConnect(CreateOnlyVault):
@@ -1126,7 +1365,7 @@ class GitHubConnect(CreateOnlyVault):
         self.assertEqual(status, 303)
         install = headers["Location"]
         self.assertRegex(install, r"\Ahttps://github\.com/apps/bromigos-lab-reader-1/installations/new\?state=[A-Za-z0-9_-]{43}\Z")
-        base = "example-secrets/data/fleet/arc/generated/bromigos/"
+        base = "secret/data/fleet/generated/bromigos/"
         self.assertEqual(self.stored, {base + "github-app-id": {"value": "4001"}, base + "github-app-key": {"value": self.github_apps.pem(1)}})
         self.assertEqual([c[2].get("Authorization") for c in self.github_apps.calls], [None], "the conversion takes no token")
         flow = self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]
@@ -1166,7 +1405,7 @@ class GitHubConnect(CreateOnlyVault):
         self.assertEqual(status, 400)
         self.assertIn(stale, text)
         self.assertEqual(self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]["state"], "refused")
-        self.assertNotIn("example-secrets/data/fleet/arc/generated/bromigos/github-app-installation", self.stored)
+        self.assertNotIn("secret/data/fleet/generated/bromigos/github-app-installation", self.stored)
 
     def test_a_second_run_says_already(self):
         self.broker_listing = (200, json.dumps({"business": "bromigos", "repositories": ["app"], "missing": [], "compared": True,
@@ -1178,13 +1417,13 @@ class GitHubConnect(CreateOnlyVault):
         self.assertNotIn("flow", doc)
         # The broker can't see it yet, but Vault holds an App: the new one is not kept, and the page says so.
         self.broker_listing = (503, b'{"error":"unavailable","reason":"no_app"}')
-        self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-id"] = {"value": "1"}
+        self.stored["secret/data/fleet/generated/bromigos/github-app-id"] = {"value": "1"}
         status, doc, *_ = self.gh_start()
         status, _h, text = self.create(doc)
         self.assertEqual(status, 400)
         self.assertIn("so this new one couldn't be kept. Run `bromigos connect github --company bromigos` again in ten minutes", text)
         self.assertIn("https://github.com/organizations/bromigos-example/settings/apps/bromigos-lab-reader-1/advanced", text)
-        self.assertNotIn("example-secrets/data/fleet/arc/generated/bromigos/github-app-key", self.stored, "the key of an App not kept is not written")
+        self.assertNotIn("secret/data/fleet/generated/bromigos/github-app-key", self.stored, "the key of an App not kept is not written")
         flow = self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]
         self.assertEqual((flow["state"], flow["error"], flow["entries"]), ("refused", "already", [{"name": "github-app-id", "state": "already"}]))
 
@@ -1248,7 +1487,7 @@ class GitHubConnect(CreateOnlyVault):
         self.assertTrue(doc["manifest"]["setup_url"].startswith(LAN + "/"))
         status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55501", "state": state})
         self.assertEqual(status, 200, text)
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-installation"], {"value": "55501"})
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-app-installation"], {"value": "55501"})
         flow = self.receiver.github_states.get(doc["flow"])
         self.assertEqual((flow.company, flow.sub, flow.status), ("bromigos", OWNER, "done"), "bound to the owner and the company")
         other = self.get(f"/v1/connect/github/flows/{doc['flow']}", token=KEYS.token(sub=COFOUNDER, scp=("lab:read", "ghosts:answer")))
@@ -1256,7 +1495,7 @@ class GitHubConnect(CreateOnlyVault):
         status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55502", "state": state})
         self.assertEqual(status, 400)
         self.assertIn("already used", text)
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-installation"], {"value": "55501"})
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-app-installation"], {"value": "55501"})
 
     def test_a_poll_past_the_access_tokens_life_goes_on_with_the_renewed_one(self):
         """The connect is bound to the owner and the company, never to the
@@ -1300,7 +1539,7 @@ class GitHubConnect(CreateOnlyVault):
                                              "calls": 1}).encode())
 
     def held_entries(self, app_id="3001"):
-        base = "example-secrets/data/fleet/arc/generated/bromigos/"
+        base = "secret/data/fleet/generated/bromigos/"
         self.stored.update({base + "github-app-id": {"value": app_id}, base + "github-app-key": {"value": "OLD KEY"}})
 
     def test_an_app_made_before_and_installed_is_resumed_never_created_again(self):
@@ -1317,7 +1556,7 @@ class GitHubConnect(CreateOnlyVault):
         self.assertNotIn("manifest", doc)
         self.assertEqual(doc["entries"], [{"name": "github-app-id", "state": "already"}, {"name": "github-app-key", "state": "already"},
                                           {"name": "github-app-installation", "state": "made"}])
-        self.assertEqual(self.stored, {"example-secrets/data/fleet/arc/generated/bromigos/github-app-installation": {"value": "55501"}})
+        self.assertEqual(self.stored, {"secret/data/fleet/generated/bromigos/github-app-installation": {"value": "55501"}})
         self.assertEqual(self.helds, [("http://agent-broker.agent-broker.svc.cluster.local:8088/v1/github/held", f"Bearer {self.BELL}",
                                        {"business": "bromigos", "org": "bromigos-example"})])
         self.assertIn("installed on bromigos-example: the lab kept its installation", doc["words"])
@@ -1327,7 +1566,7 @@ class GitHubConnect(CreateOnlyVault):
         # Again: the installation is there already, nothing changes.
         status, doc, *_ = self.gh_start()
         self.assertEqual((doc["status"], doc["entries"][2]["state"]), ("resumed", "already"))
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-installation"], {"value": "55501"})
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-app-installation"], {"value": "55501"})
 
     def test_an_app_made_before_and_not_installed_gets_its_install_page_with_a_state(self):
         self.held(None)
@@ -1339,7 +1578,7 @@ class GitHubConnect(CreateOnlyVault):
         self.assertEqual(self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]["state"], "installing")
         status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55502", "setup_action": "install", "state": state})
         self.assertEqual(status, 200, text)
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-installation"], {"value": "55502"})
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-app-installation"], {"value": "55502"})
         self.assertEqual(self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]["state"], "done")
 
     def test_when_github_cannot_be_asked_nothing_is_retired_and_nothing_starts(self):
@@ -1379,13 +1618,13 @@ class GitHubConnect(CreateOnlyVault):
             self.assertIn("is gone from GitHub, so the lab retired it and makes a new one now", doc["words"])
             self.assertEqual(self.stored, {}, "the three entries are gone")
             retire = [p for m, p in self.vault_calls if m == "DELETE"][-3:]
-            self.assertEqual(retire, [f"example-secrets/metadata/fleet/arc/generated/bromigos/{n}" for n in C.GITHUB_ENTRIES])
+            self.assertEqual(retire, [f"secret/metadata/fleet/generated/bromigos/{n}" for n in C.GITHUB_ENTRIES])
             self.assertIn({"event": "github_retire", "result": "retired", "company": "bromigos", "app_id": 3001, "why": why}, self.logged)
         self.assertIn("replaced the GitHub App 3001 the lab held: GitHub says it's gone (github_401)", self.recorded[-1][1]["events"][0]["payload"]["words"])
         self.assertEqual(self.recorded[-1][1]["events"][0]["payload"]["action"], "retired")
         status, headers, _t = self.create(doc)
         self.assertEqual(status, 303)
-        base = "example-secrets/data/fleet/arc/generated/bromigos/"
+        base = "secret/data/fleet/generated/bromigos/"
         self.assertEqual(self.stored[base + "github-app-id"], {"value": str(4000 + self.github_apps.made)}, "the new App, create-only")
         self.assertNotIn("OLD KEY", json.dumps(self.stored))
         state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(headers["Location"]).query))["state"]
@@ -1433,11 +1672,11 @@ class GitHubConnect(CreateOnlyVault):
         self.gone()
         status, doc, *_ = self.gh_start()
         self.create(doc)
-        made = self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-id"]
+        made = self.stored["secret/data/fleet/generated/bromigos/github-app-id"]
         status, again, *_ = self.gh_start()
         self.assertEqual((status, again["error"]["code"]), (409, "picking_up"))
         self.assertIn("run `bromigos connect github --company bromigos` again in about", again["error"]["message"])
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-app-id"], made, "never retired")
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-app-id"], made, "never retired")
         self.broker_held = (200, b'{"business":"bromigos","held":false,"calls":0}')
         self.assertEqual(self.gh_start()[0], 409, "nor while the broker holds nothing yet")
         # Once the broker holds the new App, the run resumes it.
@@ -1552,7 +1791,8 @@ class GitHubConnect(CreateOnlyVault):
                 "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}}
         ok = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": {"org": "Example-Co", "site": "https://example.com",
                                                                                          "app_name": "Example lab reader"}}})), self.store)
-        self.assertEqual(ok.github["bromigos"], C.GitHubSite("Example-Co", "https://example.com", "Example lab reader"))
+        self.assertEqual(ok.github["bromigos"], C.GitHubSite("Example-Co", "https://example.com", "Example lab reader",
+                                                             schedule_name="bromigos scheduled jobs", merge_queue_name="bromigos merge queue"))
         self.assertEqual(ok.bases(), (PUBLIC,), "no public_bases: public_base alone")
         both = C.parse_settings(json.dumps(dict(base, public_bases=[LAN, PUBLIC], businesses={})), self.store)
         self.assertEqual(both.bases(), (PUBLIC, LAN), "public_base first, each once")
@@ -1561,6 +1801,25 @@ class GitHubConnect(CreateOnlyVault):
                 C.parse_settings(json.dumps(dict(base, public_bases=bad, businesses={})), self.store)
         for bad in ({"org": "x"}, {"org": "-x", "site": "https://example.com"}, {"org": "x", "site": "http://example.com"},
                     {"org": "x", "site": "https://example.com", "app_name": "y" * 35}, {"org": "x", "site": "https://example.com", "more": 1}):
+            with self.assertRaises(S.ConfigError, msg=bad):
+                C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": bad}})), self.store)
+
+    def test_a_persons_own_account_gets_its_own_apps_pages(self):
+        """The personal space's control repository is on its owner's account (`account: user`):
+        GitHub's App pages are the account's own settings, never an organisation's."""
+        base = {"public_base": PUBLIC, "vault": {"addr": "http://vault.test:8200", "auth": {"token_file": "/x"}},
+                "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}}
+        gh = {"org": "pat-example", "site": "https://example.com", "account": "user", "events_hook": "https://events.example.com/in/bromigos/github"}
+        site = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": gh}})), self.store).github["bromigos"]
+        self.assertTrue(site.user)
+        self.assertEqual(site.apps_new("s1"), "https://github.com/settings/apps/new?state=s1")
+        self.assertEqual(site.app_page("pat-lab-events", "permissions"), "https://github.com/settings/apps/pat-lab-events/permissions")
+        self.assertEqual(site.installation_page(77), "https://github.com/settings/installations/77")
+        org = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": dict(gh, account="organization")}})), self.store).github["bromigos"]
+        self.assertFalse(org.user)
+        self.assertEqual(org.apps_new("s1"), "https://github.com/organizations/pat-example/settings/apps/new?state=s1")
+        self.assertEqual(org.installation_page(77), "https://github.com/organizations/pat-example/settings/installations/77")
+        for bad in (dict(gh, account="team"), dict(gh, lab_pins_repository="lab-infra")):
             with self.assertRaises(S.ConfigError, msg=bad):
                 C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": bad}})), self.store)
 
@@ -1576,11 +1835,6 @@ class WithVault(Harness):
             policy = handle.read()
         cls.root = lambda self_, method, path, body=None: C._http(method, f"{VAULT}/v1/{path}", {"X-Vault-Token": ROOT, "Content-Type": "application/json"},
                                                                   json.dumps(body).encode() if body is not None else None)
-        status, raw = cls.root(None, "GET", "sys/mounts")
-        assert status == 200, raw
-        if "example-secrets/" not in json.loads(raw)["data"]:
-            status, raw = cls.root(None, "POST", "sys/mounts/example-secrets", {"type": "kv", "options": {"version": "2"}})
-            assert status in (200, 204), raw
         status, _ = cls.root(None, "PUT", "sys/policies/acl/connections-receiver", {"policy": policy})
         assert status in (200, 204), status
         status, raw = cls.root(None, "POST", "auth/token/create", {"policies": ["connections-receiver"], "ttl": "15m", "no_default_policy": True})
@@ -1588,7 +1842,7 @@ class WithVault(Harness):
         cls.vault_token = json.loads(raw)["auth"]["client_token"]
 
     def read(self, path):
-        status, raw = self.root("GET", f"example-secrets/data/{path}")
+        status, raw = self.root("GET", f"secret/data/{path}")
         return json.loads(raw)["data"]["data"] if status == 200 else None
 
     def as_receiver(self, method, path, body=None):
@@ -1601,18 +1855,18 @@ class WithVault(Harness):
         status, doc, *_ = self.post("/v1/connect/tools/store", studio)
         self.assertEqual(status, 200, doc)
         self.assertEqual((doc["row"], doc["synced_within_s"]), ("tool.studio", C.SYNC_SECONDS))
-        self.assertEqual(self.read("fleet/arc/admin/bromigos-studio"), {"token": studio["token"], "project_id": "proj_drafts-1"})
+        self.assertEqual(self.read("fleet/admin/bromigos-studio"), {"token": studio["token"], "project_id": "proj_drafts-1"})
         self.assertNotIn(studio["token"], json.dumps(doc))
         self.assertEqual([s["field"] for s in doc["stored"]], ["token", "project_id"])
         status, doc, *_ = self.post("/v1/connect/tools/store", {"company": "bromigos", "client_id": "admin-client", "client_secret": "z" * 24})
         self.assertEqual((status, doc["row"]), (200, "admin"))
-        self.assertEqual(self.read("fleet/arc/admin/bromigos"), {"client_id": "admin-client", "client_secret": "z" * 24})
+        self.assertEqual(self.read("fleet/admin/bromigos"), {"client_id": "admin-client", "client_secret": "z" * 24})
         status, doc, *_ = self.post("/v1/connect/acts/stop", {"company": "bromigos", "stopped": True})
         self.assertEqual((status, doc["status"], doc["row"]), (200, "stored", "switches"))
-        self.assertIn("acts_stop", self.read("fleet/arc/admin/bromigos-stop"))
+        self.assertIn("acts_stop", self.read("fleet/admin/bromigos-stop"))
         status, doc, *_ = self.post("/v1/connect/acts/stop", {"company": "bromigos", "stopped": False})
         self.assertEqual((status, doc["status"]), (200, "lifted"))
-        self.assertIsNone(self.read("fleet/arc/admin/bromigos-stop"))
+        self.assertIsNone(self.read("fleet/admin/bromigos-stop"))
         # every change is on the business's record, with no value in it
         actions = [(b["events"][0]["payload"]["connection"], b["events"][0]["payload"]["action"]) for _h, b in self.recorded]
         self.assertEqual(actions, [("tool.studio", "connected"), ("admin", "connected"), ("switches", "changed"), ("switches", "changed")])
@@ -1625,33 +1879,33 @@ class WithVault(Harness):
         update, patch, list or destroy it; the path is exactly two segments
         below generated/."""
         for name in ("session-key", "webhook_secret"):       # a test before this one (a subclass) made them
-            self.root("DELETE", f"example-secrets/metadata/fleet/arc/generated/bromigos/{name}")
+            self.root("DELETE", f"secret/metadata/fleet/generated/bromigos/{name}")
         status, doc, *_ = self.post("/v1/connect/company/setup", {"company": "bromigos"})
         self.assertEqual(status, 200, doc)
         self.assertEqual([r["state"] for r in doc["secrets"]], ["made", "made"])
-        key = self.read("fleet/arc/generated/bromigos/session-key")
+        key = self.read("fleet/generated/bromigos/session-key")
         self.assertRegex(key["value"], r"\A[0-9a-f]{64}\Z")
         self.assertNotIn(key["value"], json.dumps(doc))
         status, again, *_ = self.post("/v1/connect/company/setup", {"company": "bromigos"})
         self.assertEqual([r["state"] for r in again["secrets"]], ["already", "already"])
-        self.assertEqual(self.read("fleet/arc/generated/bromigos/session-key"), key, "never changed")
+        self.assertEqual(self.read("fleet/generated/bromigos/session-key"), key, "never changed")
         status, check, *_ = self.post("/v1/connect/company/setup", {"company": "bromigos", "check": True})
         self.assertEqual([r["state"] for r in check["secrets"]], ["would_make", "would_make"])
-        made = "example-secrets/data/fleet/arc/generated/bromigos/session-key"
+        made = "secret/data/fleet/generated/bromigos/session-key"
         # The second write itself, as Vault answers it: 403 (an update the policy lacks), not the check-and-set's 400.
         self.assertEqual(self.as_receiver("POST", made, {"options": {"cas": 0}, "data": {"value": "x"}}), 403)
         self.assertEqual(self.as_receiver("POST", made, {"data": {"value": "x"}}), 403, "an update")
         self.assertEqual(self.as_receiver("GET", made), 403, "a read")
         self.assertEqual(self.as_receiver("PATCH", made, {"data": {"value": "x"}}), 403, "a patch")
-        self.assertEqual(self.as_receiver("LIST", "example-secrets/metadata/fleet/arc/generated/bromigos"), 403, "a list")
-        self.assertEqual(self.as_receiver("DELETE", "example-secrets/metadata/fleet/arc/generated/bromigos/session-key"), 403, "destroying it")
+        self.assertEqual(self.as_receiver("LIST", "secret/metadata/fleet/generated/bromigos"), 403, "a list")
+        self.assertEqual(self.as_receiver("DELETE", "secret/metadata/fleet/generated/bromigos/session-key"), 403, "destroying it")
         self.assertEqual(self.as_receiver("DELETE", made), 403, "deleting it")
         for path in ("generated/bromigos/a/b", "generated/bromigos", "generated/bromigos/a/b/c", "generatedx/bromigos/a"):
-            self.assertEqual(self.as_receiver("POST", f"example-secrets/data/fleet/arc/{path}", {"options": {"cas": 0}, "data": {"value": "x"}}), 403, path)
+            self.assertEqual(self.as_receiver("POST", f"secret/data/fleet/{path}", {"options": {"cas": 0}, "data": {"value": "x"}}), 403, path)
         # `+`: every company's prefix, one segment each; the receiver's own code
         # writes only a company of its settings, for an owner of it.
         fresh = f"k-{secrets.token_hex(4)}"
-        self.assertEqual(self.as_receiver("POST", f"example-secrets/data/fleet/arc/generated/other-co/{fresh}", {"options": {"cas": 0}, "data": {"value": "x"}}), 200)
+        self.assertEqual(self.as_receiver("POST", f"secret/data/fleet/generated/other-co/{fresh}", {"options": {"cas": 0}, "data": {"value": "x"}}), 200)
         # As root (update allowed), the same write is the check-and-set's 400: also `already`.
         status, raw = self.root("POST", made, {"options": {"cas": 0}, "data": {"value": "x"}})
         self.assertEqual(status, 400)
@@ -1663,26 +1917,26 @@ class WithVault(Harness):
         as it becomes known, field `value`; a second App is refused by Vault
         and not kept; check writes nothing; the receiver can't read one."""
         for name in C.GITHUB_ENTRIES:
-            self.root("DELETE", f"example-secrets/metadata/fleet/arc/generated/bromigos/{name}")
+            self.root("DELETE", f"secret/metadata/fleet/generated/bromigos/{name}")
         status, check, *_ = self.post("/v1/connect/github/start", {"company": "bromigos", "check": True})
         self.assertEqual([e["state"] for e in check["entries"]], ["would_make"] * 3, check)
-        self.assertIsNone(self.read("fleet/arc/generated/bromigos/github-app-id"), "check wrote nothing")
+        self.assertIsNone(self.read("fleet/generated/bromigos/github-app-id"), "check wrote nothing")
         status, doc, *_ = self.post("/v1/connect/github/start", {"company": "bromigos"})
         self.assertEqual(status, 200, doc)
         state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(doc["post_url"]).query))["state"]
         code = self.github_apps.created(doc["manifest"], "bromigos-example")
         answer = self.receiver.handle("GET", f"{C.GITHUB_CREATED_PATH}?{urllib.parse.urlencode({'code': code, 'state': state})}", {}, "192.0.2.6", b"")
         self.assertEqual(answer.status, 303, b"".join(answer.chunks))
-        self.assertEqual(self.read("fleet/arc/generated/bromigos/github-app-id"), {"value": "4001"})
-        pem = self.read("fleet/arc/generated/bromigos/github-app-key")["value"]
+        self.assertEqual(self.read("fleet/generated/bromigos/github-app-id"), {"value": "4001"})
+        pem = self.read("fleet/generated/bromigos/github-app-key")["value"]
         self.assertEqual(pem, self.github_apps.pem(1))
         install = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(answer.headers["Location"]).query))["state"]
         answer = self.receiver.handle("GET", f"{C.GITHUB_INSTALLED_PATH}?installation_id=55501&setup_action=install&state={install}", {}, "192.0.2.6", b"")
         self.assertEqual(answer.status, 200)
-        self.assertEqual(self.read("fleet/arc/generated/bromigos/github-app-installation"), {"value": "55501"})
+        self.assertEqual(self.read("fleet/generated/bromigos/github-app-installation"), {"value": "55501"})
         # Never another field: no client secret, no webhook secret, nothing but `value`.
         for name in C.GITHUB_ENTRIES:
-            self.assertEqual(set(self.read(f"fleet/arc/generated/bromigos/{name}")), {"value"})
+            self.assertEqual(set(self.read(f"fleet/generated/bromigos/{name}")), {"value"})
         # A second App: Vault refuses its id (an update the policy lacks), so neither its id nor its key is kept.
         # (A receiver restarted while the lab picks the first one up: it doesn't remember storing it.)
         self.receiver.github_stored.clear()
@@ -1691,11 +1945,11 @@ class WithVault(Harness):
         code = self.github_apps.created(doc["manifest"], "bromigos-example")
         answer = self.receiver.handle("GET", f"{C.GITHUB_CREATED_PATH}?{urllib.parse.urlencode({'code': code, 'state': state})}", {}, "192.0.2.6", b"")
         self.assertEqual(answer.status, 400)
-        self.assertEqual(self.read("fleet/arc/generated/bromigos/github-app-id"), {"value": "4001"}, "never changed")
-        self.assertEqual(self.read("fleet/arc/generated/bromigos/github-app-key")["value"], pem, "never changed")
+        self.assertEqual(self.read("fleet/generated/bromigos/github-app-id"), {"value": "4001"}, "never changed")
+        self.assertEqual(self.read("fleet/generated/bromigos/github-app-key")["value"], pem, "never changed")
         flow = self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]
         self.assertEqual((flow["error"], flow["entries"]), ("already", [{"name": "github-app-id", "state": "already"}]))
-        self.assertEqual(self.as_receiver("GET", "example-secrets/data/fleet/arc/generated/bromigos/github-app-key"), 403, "never read back")
+        self.assertEqual(self.as_receiver("GET", "secret/data/fleet/generated/bromigos/github-app-key"), 403, "never read back")
         status, check, *_ = self.post("/v1/connect/github/start", {"company": "bromigos", "check": True})
         self.assertEqual([e["state"] for e in check["entries"]], ["would_make"] * 3, "check can't tell made from missing")
 
@@ -1705,7 +1959,7 @@ class WithVault(Harness):
         status, text = self.callback({"state": query["state"], "code": code})
         self.assertEqual(status, 200, text)
         self.assertIn("Connected as agents@bromigos.example", text)
-        held = self.read("fleet/arc/google/bromigos")
+        held = self.read("fleet/google/bromigos")
         self.assertEqual((held["client_id"], held["client_secret"], held["account"]), (WEB_ID, WEB_SECRET, "agents@bromigos.example"))
         self.assertTrue(held["refresh_token"].startswith("1//0g"))
         self.assertEqual(json.loads(held["customer_data"]), {"folders": ["1Customers"]})
@@ -1732,18 +1986,18 @@ class WithVault(Harness):
         query, code = self.google.consent(doc["auth_url"])
         status, text = self.callback({"state": query["state"], "code": code})
         self.assertEqual(status, 200, text)
-        held = self.read("fleet/arc/google/bromigos")
+        held = self.read("fleet/google/bromigos")
         self.assertEqual(set(held), {"client_id", "client_secret", "refresh_token", "account", "connected_at", "customer_data"})
         self.assertEqual(json.loads(held["customer_data"]),
                          {"none": True, "mail": {"addresses": [], "domains": ["customer.example"], "labels": ["Customers/Acme"]}})
         self.assertIn("connected Google Workspace with mail as agents@bromigos.example", self.recorded[-1][1]["events"][0]["payload"]["words"])
-        self.root("DELETE", "example-secrets/metadata/fleet/arc/google/bromigos")
+        self.root("DELETE", "secret/metadata/fleet/google/bromigos")
         doc = self.start(Mail.MARKING, mail=True)
         query, code = self.google.consent(doc["auth_url"], scopes=C.GOOGLE_SCOPES)        # the Gmail boxes left unticked
         status, text = self.callback({"state": query["state"], "code": code})
         self.assertEqual(status, 400)
         self.assertIn("gmail.modify, gmail.settings.basic", text)
-        self.assertIsNone(self.read("fleet/arc/google/bromigos"))
+        self.assertIsNone(self.read("fleet/google/bromigos"))
 
     def test_the_same_code_twice_is_refused_by_google(self):
         doc = self.start()
@@ -1757,14 +2011,14 @@ class WithVault(Harness):
         self.assertIn("one-time code", text)
 
     def test_a_left_out_permission_another_domain_or_a_time_limit_stores_nothing(self):
-        cases = ({"scopes": ("openid", "email", "https://www.googleapis.com/auth/calendar")}, {"email": "me@personal.example", "hd": ""}, {"limited": True})
+        cases = ({"scopes": ("openid", "email", "https://www.googleapis.com/auth/calendar")}, {"email": "me@example.com", "hd": ""}, {"limited": True})
         for case in cases:
-            self.root("DELETE", "example-secrets/metadata/fleet/arc/google/bromigos")
+            self.root("DELETE", "secret/metadata/fleet/google/bromigos")
             doc = self.start()
             query, code = self.google.consent(doc["auth_url"], **case)
             status, text = self.callback({"state": query["state"], "code": code})
             self.assertEqual(status, 400, case)
-            self.assertIsNone(self.read("fleet/arc/google/bromigos"), f"nothing stored for {case}")
+            self.assertIsNone(self.read("fleet/google/bromigos"), f"nothing stored for {case}")
 
     def test_the_apps_loopback_sign_in(self):
         who = {"sub": "uid-owner-0001", "matrix_user": "@nick:brodec.example", "device_id": "PHONE1"}
@@ -1774,7 +2028,7 @@ class WithVault(Harness):
         _q, code = self.google.consent(doc["auth_url"])
         status, done, *_ = self.post("/v1/connect/google/finish", {"state": doc["state"], "code": code, "who": who}, bridge=True)
         self.assertEqual((status, done["status"], done["account"]), (200, "connected", "agents@bromigos.example"), done)
-        held = self.read("fleet/arc/google/bromigos")
+        held = self.read("fleet/google/bromigos")
         self.assertEqual((held["client_id"], held["client_secret"]), (DESKTOP_ID, DESKTOP_SECRET), "the refresh token stays with the client that made it")
         self.assertNotIn(held["refresh_token"], json.dumps(done))
         again = self.post("/v1/connect/google/finish", {"state": doc["state"], "code": code, "who": who}, bridge=True)[1]
@@ -1792,22 +2046,22 @@ class WithVault(Harness):
         self.assertEqual(status, 200, doc)
         self.assertNotIn(WEB_SECRET, json.dumps(doc))
         self.assertEqual(doc["stored"][0]["ends_in"], "••••" + WEB_SECRET[-4:])
-        held = self.read("fleet/arc/connect/bromigos/google-clients")
+        held = self.read("fleet/connect/bromigos/google-clients")
         self.assertEqual((held["web_client_secret"], held["desktop_client_id"]), (WEB_SECRET, DESKTOP_ID))
 
     def test_the_receivers_token_may_write_its_paths_and_nothing_else(self):
         """Vault's own answers to the lab's policy: write its connection
         entries, never read one, never list, never another path."""
-        self.assertIn(self.as_receiver("POST", "example-secrets/data/fleet/arc/google/bromigos", {"data": {"x": "1"}}), (200, 204))
-        self.assertEqual(self.as_receiver("GET", "example-secrets/data/fleet/arc/google/bromigos"), 403, "never read")
-        self.assertEqual(self.as_receiver("LIST", "example-secrets/metadata/fleet/arc/google"), 403, "never list")
-        self.assertEqual(self.as_receiver("GET", "example-secrets/metadata/fleet/arc/google/bromigos"), 403, "never metadata")
-        self.assertEqual(self.as_receiver("POST", "example-secrets/data/fleet/arc/accounts/bromigos", {"data": {"claude_1": "x"}}), 403, "not a whole accounts entry")
-        self.assertEqual(self.as_receiver("POST", "example-secrets/data/fleet/arc/sessions", {"data": {"x": "1"}}), 403)
-        self.assertEqual(self.as_receiver("POST", "example-secrets/data/fleet/arc/google/other", {"data": {"x": "1"}}), 403, "another business")
-        self.assertEqual(self.as_receiver("POST", "example-secrets/data/fleet/cloudflare", {"data": {"x": "1"}}), 403)
-        self.assertIn(self.as_receiver("DELETE", "example-secrets/data/fleet/arc/google/bromigos"), (200, 204), "Disconnect")
-        self.assertEqual(self.as_receiver("DELETE", "example-secrets/metadata/fleet/arc/google/bromigos"), 403, "never destroy history")
+        self.assertIn(self.as_receiver("POST", "secret/data/fleet/google/bromigos", {"data": {"x": "1"}}), (200, 204))
+        self.assertEqual(self.as_receiver("GET", "secret/data/fleet/google/bromigos"), 403, "never read")
+        self.assertEqual(self.as_receiver("LIST", "secret/metadata/fleet/google"), 403, "never list")
+        self.assertEqual(self.as_receiver("GET", "secret/metadata/fleet/google/bromigos"), 403, "never metadata")
+        self.assertEqual(self.as_receiver("POST", "secret/data/fleet/accounts/bromigos", {"data": {"claude_1": "x"}}), 403, "not a whole accounts entry")
+        self.assertEqual(self.as_receiver("POST", "secret/data/fleet/sessions", {"data": {"x": "1"}}), 403)
+        self.assertEqual(self.as_receiver("POST", "secret/data/fleet/google/other", {"data": {"x": "1"}}), 403, "another business")
+        self.assertEqual(self.as_receiver("POST", "secret/" + "data/other/cloudflare", {"data": {"x": "1"}}), 403)
+        self.assertIn(self.as_receiver("DELETE", "secret/data/fleet/google/bromigos"), (200, 204), "Disconnect")
+        self.assertEqual(self.as_receiver("DELETE", "secret/metadata/fleet/google/bromigos"), 403, "never destroy history")
 
 
     def test_a_second_account_connects_beside_the_first(self):
@@ -1815,7 +2069,7 @@ class WithVault(Harness):
         query, code = self.google.consent(doc["auth_url"], email="nick@bromigos.example")
         status, text = self.callback({"state": query["state"], "code": code})
         self.assertEqual(status, 200, text)
-        held = self.read("fleet/arc/google/bromigos/nick")
+        held = self.read("fleet/google/bromigos/nick")
         self.assertEqual((held["account"], held["use"], json.loads(held["customer_data"])), ("nick@bromigos.example", "meeting", {"folders": ["1Own"]}))
         self.assertTrue(held["refresh_token"].startswith("1//0g"))
         event = self.recorded[-1][1]["events"][0]
@@ -1824,7 +2078,7 @@ class WithVault(Harness):
         # Who may use it, changed from its row: one field, the sign-in untouched.
         status, doc, *_ = self.post("/v1/connect/google/use", {"company": "bromigos", "connection": "nick", "use": "all"})
         self.assertEqual((status, doc["use"]), (200, "all"), doc)
-        after = self.read("fleet/arc/google/bromigos/nick")
+        after = self.read("fleet/google/bromigos/nick")
         self.assertEqual((after["use"], after["refresh_token"]), ("all", held["refresh_token"]))
         status, doc, *_ = self.post("/v1/connect/google/use", {"company": "bromigos", "connection": "nobody", "use": "all"})
         self.assertEqual((status, doc["error"]["code"]), (404, "not_connected"))
@@ -1839,14 +2093,14 @@ class WithVault(Harness):
         self.receiver.send = self.send
         status, doc, *_ = self.post("/v1/connect/google/use", {"company": "bromigos", "connection": "nick", "use": "meeting"})
         self.assertEqual((status, doc["error"]["code"]), (502, "not_recorded"))
-        self.assertEqual(self.read("fleet/arc/google/bromigos/nick")["use"], "all", "not recorded, not changed")
+        self.assertEqual(self.read("fleet/google/bromigos/nick")["use"], "all", "not recorded, not changed")
         self.receiver.send = real
         # The receiver patches `use` and nothing else: the marking and the sign-in change only with a fresh sign-in.
         for fields in ({"customer_data": '{"none":true}'}, {"use": "all", "account": "x@bromigos.example"}, {"refresh_token": "x"}, {"use": "everyone"}, {}):
             with self.assertRaises(C.VaultError) as refused:
-                self.receiver.vault.patch("fleet/arc/google/bromigos/nick", fields)
+                self.receiver.vault.patch("fleet/google/bromigos/nick", fields)
             self.assertEqual(refused.exception.reason, "field_not_patchable", fields)
-        for path in ("fleet/arc/google/bromigos", "fleet/arc/accounts/bromigos", "fleet/arc/google/bromigos/nick/x"):
+        for path in ("fleet/google/bromigos", "fleet/accounts/bromigos", "fleet/google/bromigos/nick/x"):
             with self.assertRaises(C.VaultError):
                 self.receiver.vault.patch(path, {"use": "all"})
         # Replaced, after the founder said yes on their surface.
@@ -1854,28 +2108,28 @@ class WithVault(Harness):
         query, code = self.google.consent(doc["auth_url"], email="nick@bromigos.example")
         self.assertEqual(self.callback({"state": query["state"], "code": code})[0], 200)
         self.assertIn("replacing the earlier sign-in", self.recorded[-1][1]["events"][0]["payload"]["words"])
-        self.assertEqual(self.read("fleet/arc/google/bromigos/nick")["use"], "all", "a replacement says who may use it again: every agent by default")
+        self.assertEqual(self.read("fleet/google/bromigos/nick")["use"], "all", "a replacement says who may use it again: every agent by default")
         # Removed: its entry's latest version deleted, the default untouched.
-        self.root("POST", "example-secrets/data/fleet/arc/google/bromigos", {"data": {"account": "agents@bromigos.example"}})
+        self.root("POST", "secret/data/fleet/google/bromigos", {"data": {"account": "agents@bromigos.example"}})
         status, doc, *_ = self.post("/v1/connect/google/remove", {"company": "bromigos", "connection": "nick"})
         self.assertEqual((status, doc["connection"]), (200, "google.nick"), doc)
-        self.assertIsNone(self.read("fleet/arc/google/bromigos/nick"))
-        self.assertIsNotNone(self.read("fleet/arc/google/bromigos"))
+        self.assertIsNone(self.read("fleet/google/bromigos/nick"))
+        self.assertIsNotNone(self.read("fleet/google/bromigos"))
         self.assertEqual(self.recorded[-1][1]["events"][0]["payload"]["action"], "disconnected", "a word the store already takes")
 
     def test_one_name_below_the_business_and_no_further(self):
         """The `+` in the policy is one path segment: a founder's account of this
         business, never another business's, never deeper, never read."""
-        self.assertIn(self.as_receiver("POST", "example-secrets/data/fleet/arc/google/bromigos/nick", {"data": {"x": "1"}}), (200, 204))
-        self.assertIn(self.as_receiver("PATCH", "example-secrets/data/fleet/arc/google/bromigos/nick", {"data": {"use": "all"}}), (200, 204))
-        self.assertEqual(self.as_receiver("GET", "example-secrets/data/fleet/arc/google/bromigos/nick"), 403, "never read")
-        self.assertEqual(self.as_receiver("LIST", "example-secrets/metadata/fleet/arc/google/bromigos"), 403, "never list")
+        self.assertIn(self.as_receiver("POST", "secret/data/fleet/google/bromigos/nick", {"data": {"x": "1"}}), (200, 204))
+        self.assertIn(self.as_receiver("PATCH", "secret/data/fleet/google/bromigos/nick", {"data": {"use": "all"}}), (200, 204))
+        self.assertEqual(self.as_receiver("GET", "secret/data/fleet/google/bromigos/nick"), 403, "never read")
+        self.assertEqual(self.as_receiver("LIST", "secret/metadata/fleet/google/bromigos"), 403, "never list")
         for path in ("google/bromigos-x", "google/bromigos-x/nick", "google/other/nick", "google/bromigos/nick/deeper", "google/bromigosx"):
-            self.assertEqual(self.as_receiver("POST", f"example-secrets/data/fleet/arc/{path}", {"data": {"x": "1"}}), 403, path)
-        self.assertEqual(self.as_receiver("PATCH", "example-secrets/data/fleet/arc/google/bromigos", {"data": {"use": "all"}}), 403,
+            self.assertEqual(self.as_receiver("POST", f"secret/data/fleet/{path}", {"data": {"x": "1"}}), 403, path)
+        self.assertEqual(self.as_receiver("PATCH", "secret/data/fleet/google/bromigos", {"data": {"use": "all"}}), 403,
                          "the default account's entry is replaced whole, never patched")
-        self.assertIn(self.as_receiver("DELETE", "example-secrets/data/fleet/arc/google/bromigos/nick"), (200, 204), "remove")
-        self.assertEqual(self.as_receiver("DELETE", "example-secrets/metadata/fleet/arc/google/bromigos/nick"), 403, "never destroy history")
+        self.assertIn(self.as_receiver("DELETE", "secret/data/fleet/google/bromigos/nick"), (200, 204), "remove")
+        self.assertEqual(self.as_receiver("DELETE", "secret/metadata/fleet/google/bromigos/nick"), 403, "never destroy history")
 
 @unittest.skipUnless(VAULT and ROOT, "SESSIONS_TEST_VAULT_ADDR and SESSIONS_TEST_VAULT_TOKEN are not set")
 class AndroidLater(WithVault):
@@ -1892,7 +2146,7 @@ class AndroidLater(WithVault):
         _q, code = self.google.consent("", server_code=True)
         status, done, *_ = self.post("/v1/connect/google/finish", {"state": doc["state"], "code": code, "who": who}, bridge=True)
         self.assertEqual(status, 200, done)
-        self.assertEqual(self.read("fleet/arc/google/bromigos")["client_id"], WEB_ID)
+        self.assertEqual(self.read("fleet/google/bromigos")["client_id"], WEB_ID)
 
 
 
@@ -1927,7 +2181,7 @@ class EventsAppConnect(GitHubConnect):
         self.assertEqual(doc["manifest"], {
             "name": "bromigos lab events", "url": "https://bromigos.example", "public": False,
             "default_permissions": {"actions": "write", "checks": "read", "contents": "read", "issues": "read", "metadata": "read",
-                                    "pull_requests": "read", "variables": "read"},
+                                    "pull_requests": "read", "actions_variables": "read", "statuses": "read"},
             "default_events": ["check_suite", "issues", "pull_request", "release"],
             "hook_attributes": {"url": self.HOOK, "active": True},
             "redirect_url": PUBLIC + "/v1/connect/github/created", "setup_url": PUBLIC + "/v1/connect/github/installed"})
@@ -1951,7 +2205,7 @@ class EventsAppConnect(GitHubConnect):
         with no approval on the installation. Missing permissions too: one
         page for both. Already narrowed, or a broker that can't say: as before."""
         granted = {"actions": "write", "checks": "read", "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read",
-                   "variables": "read"}
+                   "actions_variables": "read", "statuses": "read"}
         old = ["check_run", "check_suite", "issues", "pull_request", "release", "workflow_run"]
         self.held_events(granted, granted, events=old)
         status, doc, *_ = self.ev_start()
@@ -1963,28 +2217,29 @@ class EventsAppConnect(GitHubConnect):
         reads = {"actions": "read", "checks": "read", "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read"}
         self.held_events(reads, reads, events=old)
         doc = self.ev_start()[1]
-        self.assertEqual((doc["status"], doc["adds"], doc["drops"]), ("update", {"actions": "write", "variables": "read"}, ["check_run", "workflow_run"]))
-        self.assertIn("Variables to Read-only. Under Subscribe to events on the same page, untick Check run and Workflow run. Press Save", doc["words"])
+        self.assertEqual((doc["status"], doc["adds"], doc["drops"]), ("update", {"actions": "write", "actions_variables": "read", "statuses": "read"},
+                                                                         ["check_run", "workflow_run"]))
+        self.assertIn("Variables to Read-only and Commit statuses to Read-only. Under Subscribe to events on the same page, untick Check run and Workflow run. Press Save", doc["words"])
         for events in (["check_suite", "issues", "pull_request", "release"], None):
             self.held_events(granted, granted, events=events)
             self.assertEqual(self.ev_start()[1]["status"], "already", events)
 
     def test_an_app_made_before_is_asked_for_the_new_permissions_once(self):
         """An events App made before Actions write and Variables read were
-        added (EXAMPLE-1209): nothing is made; the owner gets the App's
+        added: nothing is made; the owner gets the App's
         permissions page, then approves the change on the installation."""
         reads = {"actions": "read", "checks": "read", "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read"}
         self.held_events(reads, reads)
         status, doc, *_ = self.ev_start()
         self.assertEqual((status, doc["status"], doc["kind"]), (200, "update", "events"), doc)
         self.assertEqual(doc["update_url"], "https://github.com/organizations/bromigos-example/settings/apps/bromigos-lab-events/permissions")
-        self.assertEqual(doc["adds"], {"actions": "write", "variables": "read"})
-        self.assertIn("set Actions to Read and write and Variables to Read-only", doc["words"])
+        self.assertEqual(doc["adds"], {"actions": "write", "actions_variables": "read", "statuses": "read"})
+        self.assertIn("set Actions to Read and write, Variables to Read-only and Commit statuses to Read-only", doc["words"])
         self.assertIn("approve the new permissions on its installation", doc["words"])
         self.assertNotIn("post_url", doc)
         self.assertEqual(self.stored, {})
         # Saved on the App, not yet accepted on the installation: its page.
-        granted = dict(reads, actions="write", variables="read")
+        granted = dict(reads, actions="write", actions_variables="read", statuses="read")
         self.held_events(granted, reads)
         status, doc, *_ = self.ev_start()
         self.assertEqual((doc["status"], doc["review_url"]), ("review", "https://github.com/organizations/bromigos-example/settings/installations/55502"))
@@ -1997,6 +2252,17 @@ class EventsAppConnect(GitHubConnect):
         # Not installed: said so.
         self.held_events(granted, {}, installation=None)
         self.assertIn("isn't installed", self.ev_start()[1]["words"])
+
+    def test_an_app_without_commit_statuses_is_asked_for_that_alone(self):
+        """control#2828: the shift controller's read token is the events App's,
+        and the planner reads commit statuses. An App with everything else
+        gets its permissions page for that one setting."""
+        before = {"actions": "write", "checks": "read", "contents": "read", "issues": "read", "metadata": "read", "pull_requests": "read",
+                  "actions_variables": "read"}
+        self.held_events(before, before)
+        doc = self.ev_start()[1]
+        self.assertEqual((doc["status"], doc["adds"]), ("update", {"statuses": "read"}), doc)
+        self.assertIn("set Commit statuses to Read-only. Press Save changes", doc["words"])
 
     def test_a_broker_that_cant_say_goes_on_to_create(self):
         """A broker from before `kind` refuses it (400), or one that answers
@@ -2012,7 +2278,7 @@ class EventsAppConnect(GitHubConnect):
         status, doc, *_ = self.ev_start()
         status, headers, _text = self.create(doc)
         self.assertEqual(status, 303, _text)
-        base = "example-secrets/data/fleet/arc/generated/bromigos/"
+        base = "secret/data/fleet/generated/bromigos/"
         self.assertEqual(self.stored[base + "github-events-app-id"], {"value": "4001"})
         self.assertEqual(self.stored[base + "github-events-app-key"], {"value": self.github_apps.pem(1)})
         self.assertEqual(self.stored[base + "github-events-webhook-secret"], {"value": "ws_" + "w" * 30}, "GitHub's own secret")
@@ -2048,7 +2314,7 @@ class EventsAppConnect(GitHubConnect):
         ((method, auth, body),) = self.patched
         self.assertEqual((method, body["url"], body["content_type"]), ("PATCH", self.HOOK, "json"))
         self.assertTrue(auth.startswith("Bearer ey"))
-        self.assertEqual(self.stored["example-secrets/data/fleet/arc/generated/bromigos/github-events-webhook-secret"], {"value": body["secret"]})
+        self.assertEqual(self.stored["secret/data/fleet/generated/bromigos/github-events-webhook-secret"], {"value": body["secret"]})
         self.assertNotIn(body["secret"], self.said())
 
     def test_refused_without_a_relay_address_or_for_an_app_that_could_write(self):
@@ -2073,7 +2339,7 @@ class EventsAppConnect(GitHubConnect):
         self.assertEqual(self.stored, {})
 
     def test_the_settings_name_the_companys_own_relay_address(self):
-        base = json.loads(json.dumps({"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "mount": "example-secrets", "auth": {"token_file": "/x"}},
+        base = json.loads(json.dumps({"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "mount": "secret", "auth": {"token_file": "/x"}},
                                       "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}}))
         good = {"org": "Example-Co", "site": "https://example.com", "events_hook": "https://events.example.org/in/bromigos/github"}
         self.assertEqual(C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": good}})), self.store).github["bromigos"].events_hook,
@@ -2092,7 +2358,7 @@ class LabPinsAppConnect(GitHubConnect):
     def setUp(self):
         super().setUp()
         site = self.receiver.settings.github["bromigos"]
-        self.receiver.settings.github["bromigos"] = dataclasses.replace(site, lab_pins_repository="infrastructure", lab_pins_name="bromigos lab pins")
+        self.receiver.settings.github["bromigos"] = dataclasses.replace(site, lab_pins_repository="lab-infra", lab_pins_name="bromigos lab pins")
 
     def lp_start(self, check=False):
         return self.gh_start(check=check, lab_pins=True)
@@ -2100,13 +2366,13 @@ class LabPinsAppConnect(GitHubConnect):
     def test_the_manifest_writes_only_contents_and_pull_requests(self):
         status, doc, *_ = self.lp_start()
         self.assertEqual(status, 200, doc)
-        self.assertEqual((doc["kind"], doc["repository"], doc["status"]), ("lab-pins", "infrastructure", "started"))
+        self.assertEqual((doc["kind"], doc["repository"], doc["status"]), ("lab-pins", "lab-infra", "started"))
         self.assertEqual(doc["manifest"], {
             "name": "bromigos lab pins", "url": "https://bromigos.example", "public": False,
             "default_permissions": {"contents": "write", "metadata": "read", "pull_requests": "write"}, "default_events": [],
             "hook_attributes": {"url": "https://bromigos.example", "active": False},
             "redirect_url": PUBLIC + "/v1/connect/github/created", "setup_url": PUBLIC + "/v1/connect/github/installed"})
-        self.assertIn("then infrastructure alone", doc["words"])
+        self.assertIn("then lab-infra alone", doc["words"])
         self.assertEqual(self.stored, {}, "Start writes nothing")
         self.assertEqual([h[2] for h in self.helds], [{"business": "bromigos", "org": "bromigos-example", "kind": "lab-pins"}])
 
@@ -2114,7 +2380,7 @@ class LabPinsAppConnect(GitHubConnect):
         status, doc, *_ = self.lp_start()
         status, headers, text = self.create(doc)
         self.assertEqual(status, 303, text)
-        base = "example-secrets/data/fleet/arc/generated/bromigos/"
+        base = "secret/data/fleet/generated/bromigos/"
         self.assertEqual(self.stored, {base + "github-lab-pins-app-id": {"value": "4001"}, base + "github-lab-pins-app-key": {"value": self.github_apps.pem(1)}})
         state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(headers["Location"]).query))["state"]
         status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55503", "setup_action": "install", "state": state})
@@ -2162,16 +2428,183 @@ class LabPinsAppConnect(GitHubConnect):
         self.assertEqual((status, doc["error"]["code"]), (409, "no_lab_pins_repository"))
 
     def test_the_settings_name_one_repository(self):
-        base = {"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "mount": "example-secrets", "auth": {"token_file": "/x"}},
+        base = {"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "mount": "secret", "auth": {"token_file": "/x"}},
                 "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}}
-        good = {"org": "Example-Co", "site": "https://example.com", "lab_pins_repository": "infrastructure"}
+        good = {"org": "Example-Co", "site": "https://example.com", "lab_pins_repository": "lab-infra"}
         site = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": good}})), self.store).github["bromigos"]
-        self.assertEqual((site.lab_pins_repository, site.lab_pins_name), ("infrastructure", "bromigos lab pins"))
+        self.assertEqual((site.lab_pins_repository, site.lab_pins_name), ("lab-infra", "bromigos lab pins"))
         for bad in ("a/b", "", "x" * 101):
             if bad == "":
                 continue
             with self.assertRaises(S.ConfigError):
                 C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": dict(good, lab_pins_repository=bad)}})), self.store)
+
+
+class ScheduleAppConnect(GitHubConnect):
+    """`bromigos connect github --schedule` (docs/schedules.md, "The scheduled
+    jobs' own budget"): the scheduled jobs' App, with the permissions they
+    mint today from the fleet's App and no others, no webhook, installed on
+    the fleet's repositories; its id, key and installation written
+    create-only. No secret is ever said, logged or kept in the flow."""
+
+    def sc_start(self, check=False):
+        return self.gh_start(check=check, schedule=True)
+
+    def test_the_manifest_has_the_scheduled_jobs_permissions_and_no_webhook(self):
+        status, doc, *_ = self.sc_start()
+        self.assertEqual(status, 200, doc)
+        self.assertEqual((doc["kind"], doc["status"], doc["to_tick"]), ("schedule", "started", []))
+        self.assertEqual(doc["manifest"], {
+            "name": "bromigos scheduled jobs", "url": "https://bromigos.example", "public": False,
+            "default_permissions": {"actions": "write", "checks": "read", "contents": "read", "issues": "write", "metadata": "read",
+                                    "pull_requests": "write", "statuses": "read"},
+            "default_events": [], "hook_attributes": {"url": "https://bromigos.example", "active": False},
+            "redirect_url": PUBLIC + "/v1/connect/github/created", "setup_url": PUBLIC + "/v1/connect/github/installed"})
+        self.assertNotIn("write", {v for k, v in doc["permissions"].items() if k in ("contents", "checks", "statuses")})
+        self.assertIn("the control repository and every work repository", doc["words"])
+        self.assertEqual(self.stored, {}, "Start writes nothing")
+        self.assertEqual([h[2] for h in self.helds], [{"business": "bromigos", "org": "bromigos-example", "kind": "schedule"}])
+
+    def test_the_repositories_to_tick_come_from_the_egress_apps_listing(self):
+        self.broker_listing = (200, json.dumps({"business": "bromigos", "repositories": ["app"], "missing": ["site"], "compared": True,
+                                                "permissions": {"contents": "read", "metadata": "read"}, "selection": "selected",
+                                                "control": "agents", "control_work": False, "control_readable": False,
+                                                "to_tick": ["app", "site"]}).encode())
+        status, doc, *_ = self.sc_start()
+        self.assertEqual(doc["to_tick"], ["app", "site", "agents"])
+        self.assertIn("Only select repositories, then app, site and agents", doc["words"])
+
+    def test_create_then_install_stores_the_app_and_never_says_the_key(self):
+        status, doc, *_ = self.sc_start()
+        status, headers, text = self.create(doc)
+        self.assertEqual(status, 303, text)
+        base = "secret/data/fleet/generated/bromigos/"
+        self.assertEqual(self.stored, {base + "github-schedule-app-id": {"value": "4001"},
+                                       base + "github-schedule-app-key": {"value": self.github_apps.pem(1)}})
+        state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(headers["Location"]).query))["state"]
+        status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55504", "setup_action": "install", "state": state})
+        self.assertEqual(status, 200, text)
+        self.assertEqual(self.stored[base + "github-schedule-app-installation"], {"value": "55504"})
+        self.assertIn("spend their own GitHub allowance", text)
+        flow = self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]
+        self.assertEqual((flow["state"], flow["kind"], [(e["name"], e["state"]) for e in flow["entries"]]),
+                         ("done", "schedule", [(n, "made") for n in C.GITHUB_SCHEDULE_ENTRIES]))
+        for kept in (self.said(), json.dumps(flow), json.dumps(doc), text):
+            for secret in ("RSA PRIVATE", "BBBBBBBB", "cs_ccc", "ws_www"):
+                self.assertNotIn(secret, kept)
+        self.assertNotIn(base + "github-app-id", self.stored, "the egress App's entries are untouched")
+        self.assertIn("for the lab's scheduled jobs", self.recorded[0][1]["events"][0]["payload"]["words"])
+
+    def test_an_app_that_could_do_more_or_less_is_not_kept(self):
+        more = dict(C.GITHUB_SCHEDULE_PERMISSIONS, contents="write")
+        less = {k: v for k, v in C.GITHUB_SCHEDULE_PERMISSIONS.items() if k != "actions"}
+        for permissions in (more, less, dict(C.GITHUB_SCHEDULE_PERMISSIONS, administration="write")):
+            status, doc, *_ = self.sc_start()
+            status, _h, text = self.create(doc, permissions=permissions)
+            self.assertEqual(status, 400)
+            self.assertIn("aren't exactly the scheduled jobs'", text)
+        self.assertEqual(self.stored, {})
+
+    def test_held_installed_is_already_and_held_not_installed_is_its_install_page(self):
+        held = {"business": "bromigos", "held": True, "alive": True, "app_id": 4021, "slug": "bromigos-scheduled-jobs",
+                "name": "bromigos scheduled jobs", "installation": 55504, "selection": "selected", "installation_held": True, "calls": 2}
+        self.broker_held = (200, json.dumps(held).encode())
+        status, doc, *_ = self.sc_start()
+        self.assertEqual((status, doc["status"]), (200, "already"))
+        self.broker_held = (200, json.dumps(dict(held, installation=None)).encode())
+        status, doc, *_ = self.sc_start()
+        self.assertEqual(doc["status"], "install")
+        self.assertRegex(doc["install_url"], r"\Ahttps://github\.com/apps/bromigos-scheduled-jobs/installations/new\?state=[A-Za-z0-9_-]{43}\Z")
+        self.broker_held = (200, json.dumps(dict(held, alive=False)).encode())
+        status, doc, *_ = self.sc_start()
+        self.assertEqual((status, doc["error"]["code"]), (409, "schedule_app_unusable"))
+        self.assertEqual(self.stored, {})
+
+    def test_check_writes_nothing_and_one_kind_at_a_time(self):
+        status, doc, *_ = self.sc_start(check=True)
+        self.assertEqual([e["name"] for e in doc["entries"]], list(C.GITHUB_SCHEDULE_ENTRIES))
+        self.assertEqual({e["state"] for e in doc["entries"]}, {"would_make"})
+        self.assertEqual(self.stored, {})
+        self.assertEqual(self.gh_start(events=True, schedule=True)[0], 400)
+        self.assertEqual(self.gh_start(lab_pins=True, schedule=True)[0], 400)
+        self.assertEqual(self.gh_start(schedule="yes")[0], 400)
+
+    def test_the_settings_may_name_the_app(self):
+        base = {"public_base": PUBLIC, "vault": {"addr": "http://127.0.0.1:9", "mount": "secret", "auth": {"token_file": "/x"}},
+                "writer": {"url": "http://store.test:8091/v1/append", "token_file": "/x"}}
+        good = {"org": "Example-Co", "site": "https://example.com"}
+        site = C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": dict(good, schedule_name="Example jobs")}})),
+                                self.store).github["bromigos"]
+        self.assertEqual(site.schedule_name, "Example jobs")
+
+        with self.assertRaises(S.ConfigError):
+            C.parse_settings(json.dumps(dict(base, businesses={"bromigos": {"github": dict(good, schedule_name="x" * 35)}})), self.store)
+
+
+class MergeQueueAppConnect(GitHubConnect):
+    """`bromigos connect github --merge-queue` (docs/merge-queue.md; lab-infra
+    helm/merge-queue): the merge queue's App by the scheduled jobs' flow
+    (APP_KINDS), with what the queue does today and no more; its id, key and
+    installation written create-only where the lab's chart reads them."""
+
+    def mq_start(self, check=False):
+        return self.gh_start(check=check, merge_queue=True)
+
+    def test_the_manifest_has_the_queues_permissions_and_no_webhook(self):
+        status, doc, *_ = self.mq_start()
+        self.assertEqual(status, 200, doc)
+        self.assertEqual((doc["kind"], doc["status"]), ("merge-queue", "started"))
+        self.assertEqual(doc["manifest"], {
+            "name": "bromigos merge queue", "url": "https://bromigos.example", "public": False,
+            "default_permissions": {"actions": "write", "checks": "read", "contents": "write", "issues": "write", "metadata": "read",
+                                    "pull_requests": "write", "statuses": "read"},
+            "default_events": [], "hook_attributes": {"url": "https://bromigos.example", "active": False},
+            "redirect_url": PUBLIC + "/v1/connect/github/created", "setup_url": PUBLIC + "/v1/connect/github/installed"})
+        self.assertNotIn("administration", doc["permissions"])
+        self.assertNotIn("workflows", doc["permissions"])
+        self.assertIn("the repositories the merge queue serves", doc["words"])
+        self.assertEqual(self.stored, {}, "Start writes nothing")
+        self.assertEqual([h[2] for h in self.helds], [{"business": "bromigos", "org": "bromigos-example", "kind": "merge-queue"}])
+
+    def test_create_then_install_stores_it_where_the_chart_reads_it(self):
+        status, doc, *_ = self.mq_start()
+        status, headers, text = self.create(doc, permissions=dict(C.GITHUB_MERGE_QUEUE_PERMISSIONS))
+        self.assertEqual(status, 303, text)
+        base = "secret/data/fleet/generated/bromigos/"
+        self.assertEqual(self.stored, {base + "github-merge-queue-app-id": {"value": "4001"},
+                                       base + "github-merge-queue-app-key": {"value": self.github_apps.pem(1)}})
+        state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(headers["Location"]).query))["state"]
+        status, _h, text = self.browser(C.GITHUB_INSTALLED_PATH, {"installation_id": "55505", "setup_action": "install", "state": state})
+        self.assertEqual(status, 200, text)
+        self.assertEqual(self.stored[base + "github-merge-queue-app-installation"], {"value": "55505"})
+        self.assertIn("the merge queue in the lab signs in with it", text)
+        flow = self.get(f"/v1/connect/github/flows/{doc['flow']}")[1]
+        self.assertEqual((flow["state"], flow["kind"], [(e["name"], e["state"]) for e in flow["entries"]]),
+                         ("done", "merge-queue", [(n, "made") for n in C.GITHUB_MERGE_QUEUE_ENTRIES]))
+        for kept in (self.said(), json.dumps(flow), json.dumps(doc), text):
+            self.assertNotIn("RSA PRIVATE", kept)
+        self.assertIn("for the lab's merge queue", self.recorded[0][1]["events"][0]["payload"]["words"])
+
+    def test_the_scheduled_jobs_permissions_are_not_the_queues(self):
+        status, doc, *_ = self.mq_start()
+        status, _h, text = self.create(doc, permissions=dict(C.GITHUB_SCHEDULE_PERMISSIONS))
+        self.assertEqual(status, 400)
+        self.assertIn("aren't exactly the merge queue's", text)
+        self.assertEqual(self.stored, {})
+
+    def test_held_and_unusable_and_one_kind_at_a_time(self):
+        held = {"business": "bromigos", "held": True, "alive": False, "app_id": 4021, "calls": 1}
+        self.broker_held = (200, json.dumps(held).encode())
+        status, doc, *_ = self.mq_start()
+        self.assertEqual((status, doc["error"]["code"]), (409, "merge_queue_app_unusable"))
+        self.assertIn("github-merge-queue-app-*", doc["error"]["message"])
+        self.assertEqual(self.gh_start(schedule=True, merge_queue=True)[0], 400)
+        self.assertEqual(self.gh_start(merge_queue="yes")[0], 400)
+
+    def test_check_names_its_three_entries(self):
+        status, doc, *_ = self.mq_start(check=True)
+        self.assertEqual([e["name"] for e in doc["entries"]], list(C.GITHUB_MERGE_QUEUE_ENTRIES))
+        self.assertIn("merge queue's App's 3 entries", doc["words"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,153 @@
+{
+ "about": "A made-up answers file for tests/test_panel_replay.py: six labeled cases in the shape agentlib/replaycases.py `cases` gives, and the verdicts four pinned models gave. Not a real replay: no model was asked.",
+ "schema": 1,
+ "single": "frozen-a",
+ "panel": [
+  "frozen-b",
+  "frozen-c",
+  "frozen-d"
+ ],
+ "prompt_sha256": "",
+ "cases": [
+  {
+   "id": "control#101",
+   "repo": "agents",
+   "issue": 101,
+   "pr": 1101,
+   "merged_sha": "a101m",
+   "base": "a101b",
+   "task": "",
+   "contract": false,
+   "first_gate": "approve",
+   "first_sha": "a101f",
+   "first_base": "a101b",
+   "gate_asked": 0,
+   "second": "approve",
+   "set": "regression",
+   "merged_at": "2026-12-01"
+  },
+  {
+   "id": "control#102",
+   "repo": "agents",
+   "issue": 102,
+   "pr": 1102,
+   "merged_sha": "a102m",
+   "base": "a102b",
+   "task": "",
+   "contract": false,
+   "first_gate": "approve",
+   "first_sha": "a102f",
+   "first_base": "a102b",
+   "gate_asked": 0,
+   "second": "approve",
+   "set": "regression",
+   "merged_at": "2026-12-02"
+  },
+  {
+   "id": "control#103",
+   "repo": "agents",
+   "issue": 103,
+   "pr": 1103,
+   "merged_sha": "a103m",
+   "base": "a103b",
+   "task": "",
+   "contract": false,
+   "first_gate": "request_changes",
+   "first_sha": "a103f",
+   "first_base": "a103b",
+   "gate_asked": 1,
+   "second": "",
+   "set": "capability",
+   "merged_at": "2026-12-03"
+  },
+  {
+   "id": "control#104",
+   "repo": "agents",
+   "issue": 104,
+   "pr": 1104,
+   "merged_sha": "a104m",
+   "base": "a104b",
+   "task": "",
+   "contract": false,
+   "first_gate": "request_changes",
+   "first_sha": "a104f",
+   "first_base": "a104b",
+   "gate_asked": 1,
+   "second": "",
+   "set": "capability",
+   "merged_at": "2026-12-04"
+  },
+  {
+   "id": "control#105",
+   "repo": "agents",
+   "issue": 105,
+   "pr": 1105,
+   "merged_sha": "a105m",
+   "base": "a105b",
+   "task": "",
+   "contract": false,
+   "first_gate": "approve",
+   "first_sha": "a105f",
+   "first_base": "a105b",
+   "gate_asked": 0,
+   "second": "",
+   "set": "regression",
+   "merged_at": "2026-12-05"
+  },
+  {
+   "id": "control#106",
+   "repo": "agents",
+   "issue": 106,
+   "pr": 1106,
+   "merged_sha": "a106m",
+   "base": "a106b",
+   "task": "",
+   "contract": false,
+   "first_gate": "request_changes",
+   "first_sha": "a106f",
+   "first_base": "a106b",
+   "gate_asked": 1,
+   "second": "",
+   "set": "capability",
+   "merged_at": "2026-12-06"
+  }
+ ],
+ "answers": {
+  "control#101": {
+   "frozen-a": "approve",
+   "frozen-b": "approve",
+   "frozen-c": "approve",
+   "frozen-d": "request_changes"
+  },
+  "control#102": {
+   "frozen-a": "request_changes",
+   "frozen-b": "approve",
+   "frozen-c": "approve",
+   "frozen-d": "approve"
+  },
+  "control#103": {
+   "frozen-a": "approve",
+   "frozen-b": "request_changes",
+   "frozen-c": "request_changes",
+   "frozen-d": "approve"
+  },
+  "control#104": {
+   "frozen-a": "request_changes",
+   "frozen-b": "request_changes",
+   "frozen-c": "request_changes",
+   "frozen-d": "unavailable"
+  },
+  "control#105": {
+   "frozen-a": "approve",
+   "frozen-b": "request_changes",
+   "frozen-c": "request_changes",
+   "frozen-d": "approve"
+  },
+  "control#106": {
+   "frozen-a": "unavailable",
+   "frozen-b": "request_changes",
+   "frozen-c": "request_changes",
+   "frozen-d": "request_changes"
+  }
+ }
+}

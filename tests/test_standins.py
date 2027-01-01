@@ -1,4 +1,4 @@
-"""The stand-in check (agentlib/standins.py; EXAMPLE-600, EXAMPLE-920): what code
+"""The stand-in check (agentlib/standins.py): what code
 keeps of the lab model's answer, and how a kept hit is recorded."""
 
 import json
@@ -32,7 +32,6 @@ class Parse(unittest.TestCase):
             {"kind": "weakened", "path": "tests/test_client.py", "line": True, "why": "a bool is no line"},
             {"kind": "weakened", "path": "tests/test_client.py", "line": "12", "why": "a string is no line"},
             {"kind": "weakened", "path": "tests/test_client.py", "line": 3, "why": ""},
-            {"kind": "weakened", "path": "tests/test_client.py", "line": 3, "why": "x" * (standins.MAX_WHY_CHARS + 1)},
             {"kind": "standin", "path": "tests/fakes/server.py", "line": 3, "why": "no `real`"},
             {"kind": "weakened", "path": "tests/test_client.py", "line": 4, "why": "token ghp_" + "a" * 36},
             {"kind": "weakened", "path": "tests/test_client.py", "line": 5, "why": "hidden​words"},
@@ -40,6 +39,14 @@ class Parse(unittest.TestCase):
         ]
         self.assertEqual(standins.parse(answer(good, *dropped), CHANGED), [good])
         self.assertEqual(standins.parse(answer(good, good), CHANGED), [good], "each (kind, file, line) once")
+
+    def test_long_words_are_cut_and_the_finding_is_kept(self):
+        """Until 2026-12-17 a finding over 400 characters was dropped with nothing said."""
+        hit = {"kind": "standin", "path": "tests/fakes/server.py", "line": 3, "why": "It takes a name of any length, " * 20, "real": "docs/api.md:12 " * 40}
+        (kept,) = standins.parse(answer(hit), CHANGED)
+        self.assertEqual((len(kept["why"]), len(kept["real"])), (standins.MAX_WHY_CHARS, standins.MAX_REAL_CHARS))
+        secret = {**hit, "why": "It is long, " * 60 + "ghp_" + "a" * 36}
+        self.assertEqual(standins.parse(answer(secret), CHANGED), [], "a credential past the cut still refuses it")
 
     def test_no_repro_only_when_the_change_has_no_test(self):
         hit = {"kind": "no_repro", "path": "src/api/client.py", "line": 30, "why": "The issue reports a crash; nothing reproduces it."}

@@ -2,8 +2,9 @@
 app"; deskview.py): a desk grant the store signed opens a view-only sign-in
 with no token behind it, or an owner's wheel as a grant of its own; each
 grant once, five minutes at most, for this viewer and company only, and a
-resolution's signature is never a grant. And the page's own sign-in, with
-the Bromigos code on the website, kept by its refresh token until sign-out.
+resolution's signature is never a grant. And the page's own sign-in: the
+account's redirect (authorization code with PKCE) in one click, or the
+Bromigos code on the website, kept by its refresh token until sign-out.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ import sys
 import threading
 import time
 import unittest
+import http.client
 import http.server
+import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -57,10 +60,25 @@ class Keys(T.Store):
         return super().do_GET()
 
 
+def id_token(**claims) -> str:
+    """An ID token's shape (the view reads its claims for the page alone, never trusts them)."""
+    part = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")  # noqa: E731
+    return f"{part({'alg': 'RS256'})}.{part(claims)}.c2ln"
+
+
+WEB_CLIENT = "bromigos-deskview"
+WEB_REFRESH = "refresh-" + "w" * 30
+
+
 class Auth(http.server.BaseHTTPRequestHandler):
     """The account's sign-in service: a device code, approved on the second
-    poll; and a refresh token that renews an expired access token."""
+    poll; a refresh token that renews an expired access token; and the
+    view's own client's authorization code, traded once for its PKCE
+    verifier."""
     polls = 0
+    challenge = ""          # the code_challenge the view sent to /oauth2/auth (the test reads it from the redirect)
+    traded: list = []       # each authorization code traded
+    refreshed_by: list = []  # the client of each refresh
 
     def log_message(self, *_a):
         pass
@@ -74,7 +92,21 @@ class Auth(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
-        form = dict(p.split("=", 1) for p in self.rfile.read(int(self.headers["Content-Length"])).decode().split("&"))
+        raw = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        form = dict(p.split("=", 1) for p in raw.split("&"))
+        plain = dict(urllib.parse.parse_qsl(raw))
+        if plain.get("client_id") == WEB_CLIENT and self.path == "/oauth2/token":
+            if plain.get("grant_type") == "refresh_token" and plain.get("refresh_token") == WEB_REFRESH:
+                Auth.refreshed_by.append(plain["client_id"])
+                return self._send(200, {"access_token": T.MEMBER_TOKEN, "refresh_token": WEB_REFRESH})
+            if plain.get("grant_type") != "authorization_code" or plain.get("code") in Auth.traded:
+                return self._send(400, {"error": "invalid_grant"})
+            made = base64.urlsafe_b64encode(hashlib.sha256(plain.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
+            if plain.get("code") != "code-" + "1" * 20 or made != Auth.challenge or plain.get("redirect_uri") != "https://desk.example/signin/callback":
+                return self._send(400, {"error": "invalid_grant"})
+            Auth.traded.append(plain["code"])
+            return self._send(200, {"access_token": EXPIRED_TOKEN, "refresh_token": WEB_REFRESH, "token_type": "bearer",
+                                    "id_token": id_token(sub="sub-member", preferred_username="nick")})
         if form.get("client_id") != "bromigos-cli":
             return self._send(401, {"error": "invalid_client"})
         if self.path == "/oauth2/device/auth":
@@ -84,8 +116,10 @@ class Auth(http.server.BaseHTTPRequestHandler):
             Auth.polls += 1
             if Auth.polls < 2:
                 return self._send(400, {"error": "authorization_pending"})
-            return self._send(200, {"access_token": EXPIRED_TOKEN, "refresh_token": "refresh-" + "r" * 30, "token_type": "bearer"})
+            return self._send(200, {"access_token": EXPIRED_TOKEN, "refresh_token": "refresh-" + "r" * 30, "token_type": "bearer",
+                                    "id_token": id_token(sub="sub-member", email="member@example.org")})
         if self.path == "/oauth2/token" and form.get("grant_type") == "refresh_token" and form.get("refresh_token") == "refresh-" + "r" * 30:
+            Auth.refreshed_by.append(form["client_id"])
             return self._send(200, {"access_token": T.MEMBER_TOKEN, "refresh_token": "refresh-" + "s" * 30})
         return self._send(400, {"error": "invalid_grant"})
 
@@ -113,6 +147,24 @@ class GrantTest(T.ViewTest):
         cls.auth = T.serve(Auth)
         cls.config.store = f"http://127.0.0.1:{cls.store.server_address[1]}"
         cls.config.auth_issuer = f"http://127.0.0.1:{cls.auth.server_address[1]}"
+        cls.config.web_client = WEB_CLIENT
+
+    def raw_get(self, path, cookie=""):
+        """A GET with every Set-Cookie it answers (a redirect sign-in sets two)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path, headers={"Cookie": cookie} if cookie else {})
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status, response.getheader("Location") or "", response.msg.get_all("Set-Cookie") or []
+
+    def start_web(self, path="/signin/start"):
+        status, where, cookies = self.raw_get(path)
+        self.assertEqual(status, 303)
+        asked = urllib.parse.urlsplit(where)
+        query = dict(urllib.parse.parse_qsl(asked.query))
+        Auth.challenge = query.get("code_challenge", "")
+        return asked, query, cookies
 
     def grant(self, minted):
         status, data, cookie = self.request("POST", "/api/grant", minted)
@@ -148,18 +200,22 @@ class GrantTest(T.ViewTest):
         self.assertIn("403", head.split("\r\n")[0])
         status, data, wheel = self.grant(mint("wheel", "owner"))
         self.assertEqual((status, data["kind"]), (200, "wheel"))
-        sock, head, _k = self.websocket(wheel, "control")
+        ticket = self.request("POST", "/api/wheel/ticket", {}, cookie=wheel)[1]["ticket"]
+        sock, head, _k = self.websocket(wheel, f"control&ticket={ticket}")
         self.assertIn("101", head.split("\r\n")[0])
         self.assertEqual(self.read_server_frame(sock)[1], b"RFB 003.008\nCONTROL")
         sock.close()
         self.assertEqual(self.grant(mint("wheel", "member"))[0], 403, "a member's wheel grant is never taken")
 
     def test_only_this_viewer_this_company_fresh_once_and_never_a_resolution(self):
-        once = mint("view", "member")
+        once = mint("wheel", "owner")
         self.assertEqual(self.grant(once)[0], 200)
-        self.assertEqual(self.grant(once)[0], 403, "each grant once")
-        for bad in (mint(tenant="exampleco"), mint(aud="something-else"), mint(seconds=301 + 60, iat=int(time.time())),
-                    mint(iat=int(time.time()) - 400, seconds=300), mint(kind="admin"),
+        self.assertEqual(self.grant(once)[0], 403, "a wheel link once")
+        link = mint("view", "member", seconds=12 * 3600)
+        self.assertEqual((self.grant(link)[0], self.grant(link)[0]), (200, 200), "a view link, opened again until it expires")
+        for bad in (mint(tenant="northwind"), mint(aud="something-else"), mint("wheel", "owner", seconds=301 + 60, iat=int(time.time())),
+                    mint("wheel", "owner", iat=int(time.time()) - 400, seconds=300), mint(kind="admin"),
+                    mint("view", "member", seconds=deskview.VIEW_GRANT_MOST_SECONDS + 61),
                     mint(domain=RESOLUTION_DOMAIN), mint(key=Ed25519PrivateKey.generate())):
             self.assertEqual(self.grant(bad)[0], 403, bad)
         # A grant's signature never checks as a resolution's either: the two prefixes differ.
@@ -180,7 +236,7 @@ class GrantTest(T.ViewTest):
         status, data, _c = self.request("POST", "/api/signin/code/poll", {"flow": started["flow"]})
         self.assertEqual((status, data["state"]), (202, "pending"))
         status, data, cookie = self.request("POST", "/api/signin/code/poll", {"flow": started["flow"]})
-        self.assertEqual((status, data["role"]), (200, "member"), data)
+        self.assertEqual((status, data["role"], data["name"]), (200, "member", "member@example.org"), data)
         cookie = cookie.split(";")[0]
         # The access token has expired by the next read: the refresh token renews it, once, and the read goes on.
         self.assertEqual(self.request("GET", "/api/pages", cookie=cookie)[0], 200)
@@ -189,6 +245,78 @@ class GrantTest(T.ViewTest):
         self.assertEqual((entry["token"], entry["refresh"]), (T.MEMBER_TOKEN, "refresh-" + "s" * 30), "renewed in place, rotated refresh kept")
         self.assertEqual(self.request("POST", "/api/signin/code/poll", {"flow": started["flow"]})[0], 410, "a code is used once")
         self.assertEqual(self.request("POST", "/api/signin/code/poll", {"flow": "nope"})[0], 410)
+
+
+    def test_one_click_signs_in_through_the_accounts_redirect_with_pkce(self):
+        """A browser signed in to Bromigos goes straight through: the account's authorization code, with PKCE S256,
+        traded once by the view's own client, checked with the store, and the page says who signed in."""
+        Auth.traded = []
+        self.assertEqual(self.request("GET", "/api/signin/ways")[:2], (200, {"web": True, "code": True}), "asked before anyone signs in")
+        asked, query, cookies = self.start_web()
+        self.assertEqual(f"{asked.scheme}://{asked.netloc}{asked.path}", f"{self.config.auth_issuer}/oauth2/auth")
+        self.assertEqual({k: query[k] for k in ("response_type", "client_id", "redirect_uri", "code_challenge_method")},
+                         {"response_type": "code", "client_id": WEB_CLIENT, "redirect_uri": "https://desk.example/signin/callback",
+                          "code_challenge_method": "S256"})
+        self.assertIn("lab:read", query["scope"].split())
+        self.assertRegex(query["code_challenge"], r"^[A-Za-z0-9_-]{43}$")
+        self.assertNotIn("code_verifier", query, "the verifier stays in the view")
+        flow = cookies[0].split(";")[0]
+        self.assertEqual(flow, f"{deskview.FLOW_COOKIE}={query['state']}")
+        self.assertIn("SameSite=Lax", cookies[0])
+        self.assertIn("Path=/signin/callback", cookies[0])
+        back = f"/signin/callback?code={'code-' + '1' * 20}&state={query['state']}"
+        # Another browser (no flow cookie) is refused, and never spends this browser's sign-in.
+        status, where, _c = self.raw_get(back)
+        self.assertEqual((status, where), (303, "/?signin_error=expired"))
+        status, where, cookies = self.raw_get(back, cookie=flow)
+        self.assertEqual((status, where), (303, "/?signed_in=1"))
+        session = next(c for c in cookies if c.startswith("deskview="))
+        self.assertIn("SameSite=Strict", session)
+        self.assertTrue(any(c.startswith(f"{deskview.FLOW_COOKIE}=;") and "Max-Age=0" in c for c in cookies), "the flow's cookie is cleared")
+        session = session.split(";")[0]
+        me = self.request("GET", "/api/me", cookie=session)[1]
+        self.assertEqual((me["role"], me["name"], me["kind"]), ("member", "nick", "token"))
+        # Its access token has expired by the next read: renewed with the view's own client, not the code's.
+        Auth.refreshed_by = []
+        self.assertEqual(self.request("GET", "/api/pages", cookie=session)[0], 200)
+        self.assertEqual(Auth.refreshed_by, [WEB_CLIENT])
+        # A code is traded once, and a used state is gone.
+        self.assertEqual(self.raw_get(back, cookie=flow)[1], "/?signin_error=expired")
+
+    def test_a_redirect_sign_in_that_is_declined_or_tampered_with_says_so(self):
+        _a, query, cookies = self.start_web()
+        flow = cookies[0].split(";")[0]
+        self.assertEqual(self.raw_get(f"/signin/callback?error=access_denied&state={query['state']}", cookie=flow)[1], "/?signin_error=declined")
+        _a, query, cookies = self.start_web()
+        flow = cookies[0].split(";")[0]
+        self.assertEqual(self.raw_get(f"/signin/callback?code=code-{'9' * 20}&state={query['state']}", cookie=flow)[1], "/?signin_error=refused",
+                         "the account refuses a code it did not make")
+        _a, query, cookies = self.start_web()
+        self.assertEqual(self.raw_get(f"/signin/callback?code=code-{'1' * 20}&state={query['state']}", cookie=f"{deskview.FLOW_COOKIE}=another")[1],
+                         "/?signin_error=expired", "a state this browser did not start")
+
+    def test_a_redirect_sign_in_goes_back_where_it_was_asked_and_only_here(self):
+        Auth.traded = []
+        _a, query, cookies = self.start_web(f"/signin/start?next=%2Fpages%2F{T.PAGE}")
+        status, where, _c = self.raw_get(f"/signin/callback?code=code-{'1' * 20}&state={query['state']}", cookie=cookies[0].split(";")[0])
+        self.assertEqual((status, where), (303, f"/?signed_in=1&next=%2Fpages%2F{T.PAGE}"))
+        for elsewhere in ("//evil.example/x", "https://evil.example/", "/\\evil.example"):
+            _a, query, cookies = self.start_web("/signin/start?next=" + urllib.parse.quote(elsewhere, safe=""))
+            Auth.traded = []
+            where = self.raw_get(f"/signin/callback?code=code-{'1' * 20}&state={query['state']}", cookie=cookies[0].split(";")[0])[1]
+            self.assertEqual(where, "/?signed_in=1", elsewhere)
+
+    def test_without_its_own_client_the_view_offers_the_code_alone(self):
+        self.config.web_client = ""
+        self.addCleanup(setattr, self.config, "web_client", WEB_CLIENT)
+        self.assertEqual(self.request("GET", "/api/signin/ways")[1], {"web": False, "code": True})
+        self.assertEqual(self.raw_get("/signin/start")[:2], (303, "/?signin=code"))
+
+    def test_who_signed_in_is_read_from_the_id_token_for_the_page_alone(self):
+        self.assertEqual(deskview.token_name({"id_token": id_token(preferred_username="nick", email="n@example.org")}), "nick")
+        self.assertEqual(deskview.token_name({"id_token": id_token(email="n@example.org")}), "n@example.org")
+        for bad in ({}, {"id_token": "x"}, {"id_token": "a.%%%.c"}, {"id_token": id_token(name="")}, {"id_token": id_token(name="x" * 200)}, None):
+            self.assertEqual(deskview.token_name(bad), "", bad)
 
 
 for _name in dir(T.ViewTest):

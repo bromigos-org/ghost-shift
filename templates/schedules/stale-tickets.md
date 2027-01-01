@@ -9,4 +9,4 @@ may_file: 0
 model: local
 skip_unchanged: true
 ---
-List the open issues and pull requests nobody touched in 14 days, one table per repository: the item, who opened it, when it last moved, and one line on what would unstick it (an owner, a decision, a close). End with the three that matter most. Never close or relabel anything.
+List the open issues and pull requests nobody touched in 14 days, one table per repository: the item, who opened it, when it last moved, and one line on what would unstick it (an owner, a decision, a close). End with the three that matter most. Never close or relabel anything. Under 300 words.

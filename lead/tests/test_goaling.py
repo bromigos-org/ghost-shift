@@ -25,7 +25,7 @@ TEXT = "Add an objective for the goals: a weekly retro of the engine, done when 
 
 def goal_reading(**changes) -> dict:
     base = {"action": "add", "section": "objectives", "id": None, "text": "A weekly retro of the engine.", "check": "a retro digest lands every Friday.",
-            "goal": "G1", "quarter": None}
+            "goal": "G1", "quarter": None, "order": None}
     base.update(changes)
     return base
 
@@ -63,6 +63,19 @@ class Goals(Base):
                                                        "check": "a retro digest lands every Friday.", "goal": "G1"})
         outcome = [e for e in self.log_entries() if e.get("event") == "outcome"][-1]
         self.assertEqual((outcome["kind"], outcome["paths"]), ("goal-change", ["goals.md"]), "what a follow-up of the owner's yes reuses")
+
+    def test_he_puts_the_goals_in_order(self):
+        said = goal_reading(action="order", section=None, text=None, check=None, goal=None, order=["O1", "G1"])
+        self.local_goal, self.frontier_goal = said, dict(said)
+        answer = self.process()
+        self.assertEqual(answer["outcome"], "proposing", answer)
+        self.assertIn("put the goals in this order: 1. ", answer["line"])
+        self.assertEqual(json.loads(self.taken[-1]["body"]), {"goals_edit": 1, "action": "order", "order": ["O1", "G1"]})
+
+    def test_two_orders_that_differ_draft_nothing(self):
+        self.local_goal = goal_reading(action="order", section=None, text=None, check=None, goal=None, order=["O1", "G1"])
+        self.frontier_goal = dict(self.local_goal, order=["G1", "O1"])
+        self.assertEqual(self.process()["outcome"], "kept")
 
     def test_readings_that_disagree_draft_nothing(self):
         for change in ({"section": "priorities", "check": None, "goal": None}, {"goal": "G2"}, {"action": "remove", "section": None, "id": "O1", "text": None,

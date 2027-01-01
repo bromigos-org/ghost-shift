@@ -1,0 +1,298 @@
+{
+ "ghost_ids": [
+  "analyst",
+  "architect",
+  "archivist",
+  "artist",
+  "bacchus_fuze",
+  "baron_corbeau",
+  "builder",
+  "chimera",
+  "ci_doctor",
+  "colonel_rourke",
+  "deepwire",
+  "designer",
+  "desk",
+  "dynamo",
+  "exo_ronin",
+  "failsafe",
+  "fandroid",
+  "gatekeeper",
+  "ghost_leopard",
+  "governor_voss",
+  "jinx",
+  "judge",
+  "koschei",
+  "lin_yao",
+  "mail",
+  "master_flint",
+  "meeting_host",
+  "mimic_cuttlefish",
+  "nightshade",
+  "nixie",
+  "ops",
+  "plan_reviewer",
+  "planner",
+  "president_johnson",
+  "professor_arc",
+  "redline",
+  "release",
+  "researcher",
+  "reviewer",
+  "revolver_lynx",
+  "risk_reviewer",
+  "sable",
+  "sage",
+  "scout",
+  "security",
+  "shift_doctor",
+  "sibyl",
+  "sigil",
+  "steel_cobra",
+  "storm_ronin",
+  "tester",
+  "triage",
+  "tsarina",
+  "vector",
+  "verifier",
+  "writer"
+ ],
+ "history": {
+  "access_key_file": "/history/access_key",
+  "bucket": "session-histories",
+  "endpoint": "http://rustfs-svc.rustfs.svc.cluster.local:9000",
+  "max_account_bytes": 10737418240,
+  "max_session_bytes": 1073741824,
+  "region": "us-east-1",
+  "secret_key_file": "/history/secret_key"
+ },
+ "introspect": {
+  "key_file": "/introspect/introspect_key",
+  "url": "https://account.example.org/api/tokens/introspect"
+ },
+ "media": {
+  "access_key_file": "/media/access_key",
+  "bucket": "agent-media",
+  "endpoint": "http://rustfs-svc.rustfs.svc.cluster.local:9000",
+  "region": "us-east-1",
+  "secret_key_file": "/media/secret_key"
+ },
+ "notify": {
+  "link_base": "https://board.example.org/#"
+ },
+ "own_gateway": {
+  "key_file": "/own-gateway/gateway_key",
+  "subs": [
+   "acctOwner0000000000000000000"
+  ],
+  "url": "https://litellm.ts.example.org/v1"
+ },
+ "publish": {
+  "public_base": "https://proof.example.org"
+ },
+ "readers": {
+  "board": {
+   "profile": "board",
+   "tenants": [
+    "example",
+    "example-co"
+   ],
+   "token_file": "/readers/reader_board"
+  },
+  "bridge": {
+   "profile": "bridge",
+   "subs": [
+    "acctOwner0000000000000000000"
+   ],
+   "tenants": [
+    "example",
+    "personal"
+   ],
+   "token_file": "/readers/reader_bridge"
+  }
+ },
+ "resolution_key_file": "/keys/resolution_key",
+ "tenants": {
+  "example": {
+   "color": 0,
+   "desk_view": "https://desk.example.org",
+   "members": [
+    {
+     "role": "owner",
+     "sub": "acctOwner0000000000000000000",
+     "tracker_names": [
+      "owner"
+     ]
+    },
+    {
+     "role": "member",
+     "sub": "acctMember000000000000000000"
+    },
+    {
+     "role": "member",
+     "seat": "vector",
+     "sub": "acctVector000000000000000000"
+    }
+   ],
+   "name": "Example"
+  },
+  "example-co": {
+   "color": 1,
+   "desk_view": "https://desk-example-co.example.org",
+   "members": [
+    {
+     "role": "owner",
+     "sub": "acctOwner0000000000000000000",
+     "tracker_names": [
+      "owner"
+     ]
+    },
+    {
+     "role": "member",
+     "sub": "acctVector000000000000000000"
+    }
+   ],
+   "name": "Example Co"
+  },
+  "personal": {
+   "color": 2,
+   "members": [
+    {
+     "role": "owner",
+     "sub": "acctOwner0000000000000000000"
+    }
+   ],
+   "name": "Personal"
+  },
+  "sandbox": {
+   "color": 7,
+   "members": [
+    {
+     "role": "owner",
+     "sub": "acctTester000000000000000000"
+    }
+   ],
+   "name": "Sandbox"
+  }
+ },
+ "traces": {
+  "endpoint": "http://traces-collector.traces.svc.cluster.local:4318"
+ },
+ "writers": {
+  "bridge": {
+   "profile": "bridge",
+   "subs": [
+    "acctOwner0000000000000000000"
+   ],
+   "tenants": [
+    "example",
+    "personal"
+   ],
+   "token_file": "/writers/writer_bridge"
+  },
+  "broker": {
+   "profile": "relay",
+   "tenants": [
+    "example"
+   ],
+   "token_file": "/writers/writer_broker"
+  },
+  "broker-ghosts": {
+   "profile": "ghost",
+   "tenants": [
+    "example"
+   ],
+   "token_file": "/writers/writer_broker_ghosts"
+  },
+  "broker-example-co": {
+   "profile": "relay",
+   "tenants": [
+    "example-co"
+   ],
+   "token_file": "/writers/writer_broker_example-co"
+  },
+  "broker-example-co-ghosts": {
+   "profile": "ghost",
+   "tenants": [
+    "example-co"
+   ],
+   "token_file": "/writers/writer_broker_ghosts_example-co"
+  },
+  "broker-personal": {
+   "profile": "relay",
+   "tenants": [
+    "personal"
+   ],
+   "token_file": "/writers/writer_broker_personal"
+  },
+  "broker-sandbox": {
+   "profile": "relay",
+   "tenants": [
+    "sandbox"
+   ],
+   "token_file": "/writers/writer_broker_sandbox"
+  },
+  "broker-sandbox-ghosts": {
+   "profile": "ghost",
+   "tenants": [
+    "sandbox"
+   ],
+   "token_file": "/writers/writer_broker_ghosts_sandbox"
+  },
+  "connect": {
+   "profile": "connect",
+   "tenants": [
+    "example",
+    "example-co",
+    "personal",
+    "sandbox"
+   ],
+   "token_file": "/writers/writer_connect"
+  },
+  "lead-example": {
+   "profile": "lead",
+   "subs": [
+    "acctOwner0000000000000000000"
+   ],
+   "tenants": [
+    "example"
+   ],
+   "token_file": "/writers/writer_lead_example"
+  },
+  "lead-example-co": {
+   "profile": "lead",
+   "subs": [
+    "acctOwner0000000000000000000"
+   ],
+   "tenants": [
+    "example-co"
+   ],
+   "token_file": "/writers/writer_lead_example-co"
+  },
+  "lead-personal": {
+   "profile": "lead",
+   "subs": [
+    "acctOwner0000000000000000000"
+   ],
+   "tenants": [
+    "personal"
+   ],
+   "token_file": "/writers/writer_lead_personal"
+  },
+  "lead-sandbox": {
+   "profile": "lead",
+   "tenants": [
+    "sandbox"
+   ],
+   "token_file": "/writers/writer_lead_sandbox"
+  },
+  "publisher": {
+   "profile": "publisher",
+   "tenants": [
+    "example",
+    "example-co"
+   ],
+   "token_file": "/writers/writer_publisher"
+  }
+ }
+}

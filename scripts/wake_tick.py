@@ -31,7 +31,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agentlib import prompts, runtime  # noqa: E402
+from agentlib import prompts, runtime, starts  # noqa: E402
 
 TICK = "tick.yml"
 REASONS = ("review", "work")
@@ -62,7 +62,7 @@ def wake(gh, owner: str, repo: str, ref: str, by: str) -> str:
     in words. Never raises."""
     try:
         for run in gh.workflow_runs(owner, repo, TICK):
-            if run.get("status") in WAITING:
+            if run.get("status") in WAITING and starts.a_tick(run):
                 return f"A tick is already waiting to run (run {run.get('id')}): it will see this. None was started."
     except Exception as error:  # noqa: BLE001
         warn(f"the tick's runs could not be listed ({type(error).__name__}); starting one anyway (its concurrency group keeps one waiting)")

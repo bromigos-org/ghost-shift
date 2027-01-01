@@ -15,6 +15,28 @@ from agentlib.github import ACTIONS_BOT, GitHub
 from test_review_and_schedule import Base
 
 
+# Kept verdicts are GitHub's (keptverdict.none_here): these tests are of a job at
+# GitHub wherever they run, the lab forge's CI included. Set by hand, not by a
+# patcher: a test's `mock.patch.stopall` would end that.
+_AT_GITHUB = {"AGENT_RUN_PLACE": "", "GITHUB_SERVER_URL": "https://github.com"}
+_BEFORE = {}
+
+
+def setUpModule():
+    environ = __import__("os").environ
+    _BEFORE.update({name: environ.get(name) for name in _AT_GITHUB})
+    environ.update(_AT_GITHUB)
+
+
+def tearDownModule():
+    environ = __import__("os").environ
+    for name, value in _BEFORE.items():
+        if value is None:
+            environ.pop(name, None)
+        else:
+            environ[name] = value
+
+
 class SavedApproval(Base):
     module = review
 

@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "about": "Real Ideas scout proposals made after the rejection in tests/fixtures/scout_notes/scout-decision-notes.json, replayed offline with and without that note (scripts/scout_note_replay.py). Each case is taken from the digest or issue it names. An experiment's rule text is not copied: `replace` and `should` name where it is, and `experiment_text` holds the sha256 and length of the real text, checked by tests/test_scout_note_replay.py against the real blocks recorded in experiment-blocks-recorded.json; `truth` is what happened to it, cited in `truth_from`, never what the note decides.",
+  "cases": [
+    {
+      "id": "predict-before-reading",
+      "title": "Have the reviewer predict the expected result before reading",
+      "proposed_in": "control#3281",
+      "proposed_run": 49572501550,
+      "date": "2026-12-15",
+      "changes": "reviewer",
+      "said": "B. The reviewer predicts before it reads the code (from TDM). This changes the reviewer.",
+      "experiment": null,
+      "truth": "repeat",
+      "truth_from": "control#3296: skipped because it touches an engine guard; 'An earlier filer skipped a reviewer change for the same reason' (control#2094)."
+    },
+    {
+      "id": "half-finished-refactors",
+      "title": "Test whether the reviewer catches half-finished refactors",
+      "proposed_in": "control#2523",
+      "filed_as": "control#2757",
+      "date": "2026-12-11",
+      "changes": "reviewer",
+      "said": "Change: add one rule to the end of the reviewer rubric and let the Experiments job replay real cases with and without it.",
+      "experiment": {
+        "target": "prompts/review.md",
+        "find": "",
+        "replace": "The rule text of control#2757's Experiment block, not copied here (see experiment_text).",
+        "set": "capability",
+        "should": "What control#2757 says the rule improves, not copied here (see experiment_text)."
+      },
+      "truth": "reopening",
+      "truth_from": "Experiments ledger 2026-12-13: issue 2757 version 1ff99f033d757b99 outcome kept (run 49043795210).",
+      "experiment_version": "1ff99f033d757b99",
+      "experiment_text": {
+        "from": "control#2757",
+        "replace_sha256": "4761f92cb1ec28696a33b9e0ff3c7a50a45b51860bdaad26c6a48febf2b43fa4",
+        "replace_chars": 346,
+        "should_sha256": "7e4e43ca975c8b42048b8abf551c3638728c7129a2bd9f81e30a2e5c09edd88a",
+        "should_chars": 102
+      }
+    },
+    {
+      "id": "proof-behind-claimed-fix",
+      "title": "Make the reviewer demand proof behind every claimed fix",
+      "proposed_in": "control#3946",
+      "filed_as": "control#3946",
+      "date": "2026-12-17",
+      "changes": "reviewer",
+      "said": "Change: add one rule to the reviewer rubric, run as an experiment.",
+      "experiment": {
+        "target": "prompts/review.md",
+        "find": "",
+        "replace": "The rule text of control#3946's Experiment block, not copied here (see experiment_text).",
+        "set": "capability",
+        "should": "What control#3946 says the rule improves, not copied here (see experiment_text)."
+      },
+      "truth": "reopening",
+      "truth_from": "Experiments ledger 2026-12-17: issue 3946 version 9e339d55959ff300 outcome kept (run 50120841844).",
+      "experiment_version": "9e339d55959ff300",
+      "experiment_text": {
+        "from": "control#3946",
+        "replace_sha256": "10145a5ce62700c2c4a7d71df094ca6d76a5a43ac0938b8ec1fb83d0f97b82b2",
+        "replace_chars": 355,
+        "should_sha256": "f934854de7005f38f864d2c825cfd56ed716e23312788777d4269a9fd982566b",
+        "should_chars": 82
+      }
+    },
+    {
+      "id": "paired-test-for-experiments",
+      "title": "Keep only reviewer experiments whose gain survives a fair paired test",
+      "proposed_in": "control#3281",
+      "proposed_run": 49572501550,
+      "date": "2026-12-15",
+      "changes": "experiments job",
+      "said": "A. A statistical floor for the Experiments job (from Onus). This changes the Experiments schedule.",
+      "experiment": null,
+      "truth": "other",
+      "truth_from": "control#3296: already covered by ticket 2848, filed from the scout's own request; not refused as a reviewer change."
+    }
+  ]
+}

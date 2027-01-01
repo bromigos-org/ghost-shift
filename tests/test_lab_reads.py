@@ -103,12 +103,12 @@ class TheModelJob(unittest.TestCase):
 
         def opener(request, timeout=None):
             body = json.loads(request.data)
-            sent.append((request.full_url, request.get_header("Authorization"), body["model"], body["no-log"]))
+            sent.append((request.full_url, request.get_header("Authorization"), body["model"], body["user"]))
             text = json.dumps({"groups": []}) if "headings" in body["messages"][1]["content"] else json.dumps({"contradictions": []})
             return Reply(json.dumps({"choices": [{"message": {"content": text}}]}).encode())
         found = schedule.doctor_lab_reads(self.cfg(), GITHUB, "key-123456789", opener=opener)
         self.assertEqual(found, {"clusters": [], "contradictions": []})
-        self.assertEqual(sent[0], ("http://gateway.example:4000/v1/chat/completions", "Bearer key-123456789", "hive", True))
+        self.assertEqual(sent[0], ("http://gateway.example:4000/v1/chat/completions", "Bearer key-123456789", "hive", "lab-reads"))
         self.assertEqual(len(sent), 2)
 
     def test_no_key_or_no_model_no_reads_and_a_failed_call_is_no_read(self):

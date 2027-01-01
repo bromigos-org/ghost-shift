@@ -294,6 +294,71 @@ class Objects(MediaCase):
         self.assertEqual(self.port.body_limit("GET", "/v1/media/grant"), broker.MAX_BODY_BYTES)
 
 
+class Workspace(MediaCase):
+    """A stopped attempt's workspace (agents scripts/agentlib/stoppedwork.py):
+    kept per ticket, read back only by a run at the same ticket."""
+
+    ANCHOR, OTHER = "github:1475073738#12", "github:1475073738#13"
+
+    def anchored(self, anchor=ANCHOR, purpose="author", **changes) -> str:
+        status, body = self.ask(test_broker.sign(test_broker.claims(**changes)), purpose,
+                                json.dumps({"purpose": purpose, **({"session_anchor": anchor} if anchor else {})}).encode())
+        self.assertEqual(status, 200, self.last())
+        status, answer = self.redeem(body["ticket"])
+        self.assertEqual(status, 200)
+        return answer["media"]["grant"]
+
+    def test_a_run_keeps_its_workspace_under_its_ticket_and_the_next_one_reads_it(self):
+        first = self.anchored(run_id="11")
+        self.assertTrue(self.call("GET", "/v1/media/grant", first)[1]["workspace"])
+        body = b"# v2 git bundle\n" + os.urandom(500)
+        status, answer = self.call("PUT", "/v1/media/workspace/workspace.bundle", first, body, "application/x-git-bundle")
+        ticket = hashlib.sha256(self.ANCHOR.encode()).hexdigest()[:32]
+        self.assertEqual((status, answer["key"]), (200, f"example/workspaces/{ticket}/workspace.bundle"))
+        self.assertNotIn("1475073738", answer["key"], "never the anchor itself")
+        self.assertEqual(self.lab.calls[-1]["url"], f"http://rustfs-svc.rustfs.svc.cluster.local:9000/agent-media/example/workspaces/{ticket}/workspace.bundle")
+        again = self.call("PUT", "/v1/media/workspace/workspace.bundle", first, body, "application/x-git-bundle")
+        self.assertEqual(again[0], 200, "every turn writes it again; it counts once")
+        self.lab.storage_body = body
+        second = self.anchored(run_id="12")
+        status, raw, headers = self.call("GET", "/v1/media/workspace/workspace.bundle", second)
+        self.assertEqual((status, raw, headers["Content-Type"]), (200, body, "application/octet-stream"))
+        self.assertEqual((self.lab.calls[-1]["method"], self.lab.calls[-1]["url"]), ("GET", self.lab.calls[-2]["url"]))
+        other = self.anchored(self.OTHER, run_id="13")
+        self.call("GET", "/v1/media/workspace/workspace.bundle", other)
+        self.assertNotEqual(self.lab.calls[-1]["url"], self.lab.calls[-2]["url"], "another ticket reads its own, never this one")
+
+    def test_only_the_workspace_names_and_types_and_never_without_a_ticket(self):
+        grant = self.anchored()
+        for name in ("x.bundle", "../workspace.bundle", "workspace.tar", "a.mp4"):
+            self.assertEqual(self.call("PUT", f"/v1/media/workspace/{name}", grant, b"data", "application/x-git-bundle")[0], 400, name)
+        self.assertEqual(self.call("PUT", "/v1/media/workspace/ignored.tar", grant, b"data", "application/x-git-bundle")[0], 400)
+        self.assertEqual(self.call("PUT", "/v1/media/workspace/notes.md", grant, b"", "text/markdown; charset=utf-8")[0], 400)
+        self.assertEqual(self.call("DELETE", "/v1/media/workspace/notes.md", grant), broker.NOT_ALLOWED)
+        self.assertEqual(self.lab.calls, [])
+        bare = self.anchored(None, run_id="99")
+        self.assertFalse(self.call("GET", "/v1/media/grant", bare)[1]["workspace"])
+        self.assertEqual(self.call("GET", "/v1/media/workspace/workspace.bundle", bare), broker.FORBIDDEN)
+        self.assertEqual(self.media_line()["reason"], "no_ticket")
+
+    def test_missing_refused_and_down(self):
+        grant = self.anchored()
+        self.lab.storage_status = 404
+        self.assertEqual(self.call("GET", "/v1/media/workspace/notes.md", grant), broker.NOT_FOUND)
+        self.lab.storage_status = 403
+        self.assertEqual(self.call("PUT", "/v1/media/workspace/notes.md", grant, b"x", "text/markdown; charset=utf-8")[0], 502)
+        self.lab.down = True
+        self.assertEqual(self.call("GET", "/v1/media/workspace/notes.md", grant)[0], 502)
+        self.assertEqual(self.port.body_limit("PUT", "/v1/media/workspace/workspace.bundle"), broker.MAX_MEDIA_OBJECT_BYTES)
+
+    def test_the_grant_keeps_its_ticket_across_a_restart(self):
+        grant = self.anchored()
+        held = self.broker.media.grants.snapshot(self.now)
+        fresh = broker.MediaGrants()
+        self.assertEqual(fresh.restore(json.loads(json.dumps(held)), self.now), 1)
+        self.assertEqual(fresh.find(grant, self.now).workspace, hashlib.sha256(self.ANCHOR.encode()).hexdigest()[:32])
+
+
 class Signature(unittest.TestCase):
     def test_aws_published_example(self):
         """AWS's own example for Signature Version 4 (S3, GET Object with a Range header)."""
@@ -535,6 +600,180 @@ class Paint(MediaCase):
         self.lab.done = True
         status, _reason, kind, data = request("GET", f"/v1/media/image/{JOB}")
         self.assertEqual((status, kind, data), (200, "image/png", PNG))
+
+
+RENDERER = {"url": "http://blender-render.blender-render.svc.cluster.local:8080"}
+RJOB = "9" * 32
+GLB = b"glTF" + b"\x02\x00\x00\x00" + b"\x00" * 64
+MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+
+
+class FakeRenderer(FakeLab):
+    """the lab repository's helm/blender-render, as `send` sees it: /v1/jobs, /v1/jobs/<job>, its files."""
+
+    def __init__(self):
+        super().__init__()
+        self.state = "queued"
+        self.post_status, self.post_answer = 202, {"job": RJOB, "state": "queued", "position": 1}
+        self.owners = {}
+
+    def __call__(self, method, url, headers, body, timeout, max_bytes):
+        if "blender-render" not in url:
+            return super().__call__(method, url, headers, body, timeout, max_bytes)
+        self.calls.append({"method": method, "url": url, "headers": dict(headers), "body": body})
+        if self.down:
+            raise ConnectionRefusedError()
+        path = url.split("8080", 1)[1]
+        if method == "POST" and path == "/v1/jobs":
+            answer = dict(self.post_answer)
+            if self.post_status == 202:
+                if answer.get("job") == RJOB and RJOB in self.owners:
+                    answer["job"] = f"{len(self.owners) + 1:032x}"  # each later render its own job
+                self.owners[answer["job"]] = headers["X-Render-Owner"]
+            return self.post_status, {}, json.dumps(answer).encode()
+        job = path.split("/")[3]
+        if self.owners.get(job) != headers.get("X-Render-Owner"):
+            return 404, {}, b'{"error": "no such job of this run"}'
+        if path.endswith("/files/turntable.mp4"):
+            return 200, {"content-type": "video/mp4"}, MP4
+        if "/files/" in path:
+            return 404, {}, b"{}"
+        view = {"job": job, "state": self.state, "kind": "turntable"}
+        if self.state == "queued":
+            view["position"] = 2
+        if self.state == "failed":
+            view["error"] = "the render failed: --device gpu, and Cycles finds no GPU here"
+        if self.state == "done":
+            view.update(files=[{"name": "turntable.mp4", "bytes": len(MP4)}, {"name": "frames-frame_0001.png", "bytes": 9}, {"name": "../x", "bytes": 1}],
+                        result={"device": "optix", "frames": 120, "video": "turntable.mp4"}, seconds=41.5)
+        return 200, {}, json.dumps(view).encode()
+
+
+class Render(MediaCase):
+    """Renders on the lab's GPU render job: a business with `render` sends a model
+    and a recipe; the broker names the run as the job's owner, answers with a job,
+    and hands back only that run's own job and its files."""
+
+    def setUp(self):
+        super().setUp()
+        self.lab = FakeRenderer()
+        data = json.loads(json.dumps(MEDIA))
+        data["renderer"] = RENDERER
+        data["businesses"]["example"]["render"] = True
+        self.broker.media = broker.MediaDesk(broker.parse_media_config(json.dumps(data), BUSINESSES), self.keys, send=self.lab, clock=lambda: self.now)
+        self.port = broker.MediaPort(desk=self.broker.media, clock=lambda: self.now, log=lambda **f: self.lines.append(f))
+
+    def order(self, grant, model="ship.glb", recipe='{"kind": "turntable", "frames": 120}', body=GLB):
+        headers = {"authorization": f"Bearer {grant}", "content-type": "application/octet-stream", "x-render-model": model, "x-render-recipe": recipe}
+        return self.port.handle("POST", "/v1/media/render", headers, "192.0.2.20", body)
+
+    def test_the_model_and_recipe_go_to_the_job_with_the_run_as_owner(self):
+        grant = self.grant(run_id="4242", run_attempt="1")
+        self.assertEqual(self.order(grant), (202, {"job": RJOB, "state": "queued", "position": 1}))
+        sent = self.lab.calls[-1]
+        self.assertEqual((sent["method"], sent["url"]), ("POST", RENDERER["url"] + "/v1/jobs"))
+        self.assertEqual(sent["headers"]["X-Render-Owner"], "example/4242-1")
+        self.assertEqual(sent["headers"]["X-Render-Model"], "ship.glb")
+        self.assertEqual(json.loads(sent["headers"]["X-Render-Recipe"]), {"kind": "turntable", "frames": 120})
+        self.assertEqual(sent["body"], GLB)
+        line = self.media_line()
+        self.assertEqual((line["route"], line["decision"], line["job"], line["kind"]), ("render", "queued", RJOB, "turntable"))
+        answer = self.call("GET", "/v1/media/grant", grant)[1]
+        self.assertEqual((answer["render"], answer["renders"], answer["max_renders"]), (True, 1, broker.MAX_MEDIA_RENDERS))
+
+    def test_waiting_then_the_result_then_a_file(self):
+        grant = self.grant(run_id="4242", run_attempt="1")
+        self.order(grant)
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}", grant), (202, {"job": RJOB, "state": "queued", "position": 2}))
+        self.lab.state = "running"
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}", grant), (202, {"job": RJOB, "state": "running"}))
+        self.lab.state = "done"
+        status, answer = self.call("GET", f"/v1/media/render/{RJOB}", grant)
+        self.assertEqual((status, answer["state"], answer["seconds"]), (200, "done", 41.5))
+        self.assertEqual([f["name"] for f in answer["files"]], ["turntable.mp4", "frames-frame_0001.png"], "a name of another shape is dropped")
+        self.assertEqual(answer["result"]["device"], "optix")
+        status, raw, head = self.call("GET", f"/v1/media/render/{RJOB}/turntable.mp4", grant)
+        self.assertEqual((status, raw, head["Content-Type"]), (200, MP4, "video/mp4"))
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}/frames-frame_0009.png", grant), broker.NOT_FOUND)
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}/model.py", grant), broker.NOT_FOUND)
+
+    def test_a_failed_render_says_why(self):
+        grant = self.grant()
+        self.order(grant)
+        self.lab.state = "failed"
+        status, answer = self.call("GET", f"/v1/media/render/{RJOB}", grant)
+        self.assertEqual((status, answer["state"]), (200, "failed"))
+        self.assertIn("Cycles finds no GPU", answer["error"])
+
+    def test_only_this_run_s_own_job(self):
+        grant = self.grant(run_id="4242", run_attempt="1")
+        other = self.grant(run_id="5555", run_attempt="1")
+        self.order(grant)
+        self.lab.state = "done"
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}", other), broker.NOT_FOUND, "another run's job")
+        self.assertEqual(self.call("GET", f"/v1/media/render/{RJOB}/turntable.mp4", other), broker.NOT_FOUND)
+        for target in ("/v1/media/render/../jobs", f"/v1/media/render/{RJOB}/../../x", f"/v1/media/render/{RJOB[:-1]}"):
+            self.assertEqual(self.call("GET", target, grant), broker.NOT_FOUND, target)
+
+    def test_bad_requests_and_the_limits(self):
+        grant = self.grant()
+        for model in ("ship.gltf", "../ship.glb", "ship.py", "", "ship"):
+            self.assertEqual(self.order(grant, model=model)[0], 400, model)
+        for recipe in ("", "[]", "{}", "not json", "{" + '"kind": "still", "x": "' + "y" * 3000 + '"}'):
+            self.assertEqual(self.order(grant, recipe=recipe)[0], 400, recipe[:40])
+        self.assertEqual(self.order(grant, body=b"")[0], 400)
+        self.assertEqual(self.lab.calls, [], "nothing reached the job")
+        self.lab.post_status, self.lab.post_answer = 400, {"error": "unknown recipe keys: script"}
+        self.assertEqual(self.order(grant, recipe='{"kind": "still", "script": "x"}'), (400, {"error": "unknown recipe keys: script"}))
+        self.lab.post_status, self.lab.post_answer = 429, {"error": "the render queue is full: ask again later"}
+        self.assertEqual(self.order(grant)[0], 429)
+        self.lab.post_status, self.lab.post_answer = 202, {"job": RJOB, "state": "queued", "position": 1}
+        for _ in range(broker.MAX_MEDIA_RENDERS):
+            self.assertEqual(self.order(grant)[0], 202)
+        self.assertEqual(self.order(grant)[0], 429)
+        self.assertEqual(self.call("GET", "/v1/media/render", grant), broker.NOT_ALLOWED)
+        self.assertEqual(self.call("POST", f"/v1/media/render/{RJOB}", grant), broker.NOT_ALLOWED)
+        self.assertEqual(self.port.body_limit("POST", "/v1/media/render"), broker.MAX_MEDIA_MODEL_BYTES)
+
+    def test_a_job_that_is_down_or_gone(self):
+        grant = self.grant()
+        self.lab.down = True
+        self.assertEqual(self.order(grant)[0], 502)
+        self.lab.down = False
+        self.order(grant)
+        self.lab.owners.clear()
+        status, answer = self.call("GET", f"/v1/media/render/{RJOB}", grant)
+        self.assertEqual((status, answer["state"]), (200, "failed"))
+        self.assertIn("no longer has this render", answer["error"])
+
+    def test_without_render_the_route_is_refused(self):
+        self.broker.media = broker.MediaDesk(broker.parse_media_config(json.dumps(MEDIA), BUSINESSES), self.keys, send=self.lab, clock=lambda: self.now)
+        self.port = broker.MediaPort(desk=self.broker.media, clock=lambda: self.now, log=lambda **f: self.lines.append(f))
+        grant = self.grant()
+        self.assertEqual(self.order(grant)[0], 403)
+        self.assertFalse(self.call("GET", "/v1/media/grant", grant)[1]["render"])
+        self.assertEqual(self.lab.calls, [])
+
+    def test_the_jobs_outlive_a_restart(self):
+        grant = self.grant()
+        self.order(grant)
+        fresh = broker.MediaGrants()
+        fresh.restore(json.loads(json.dumps(self.broker.media.grants.snapshot(self.now))), self.now)
+        self.assertEqual(list(fresh.find(grant, self.now).renders), [RJOB])
+
+    def test_configuration(self):
+        data = json.loads(json.dumps(MEDIA))
+        data["businesses"]["example"]["render"] = True
+        with self.assertRaisesRegex(broker.ConfigError, "needs `media.renderer`"):
+            broker.parse_media_config(json.dumps(data), BUSINESSES)
+        for renderer in ({"url": "file:///x"}, {"url": RENDERER["url"], "token": "x"}, "http://x"):
+            data["renderer"] = renderer
+            with self.assertRaises(broker.ConfigError, msg=renderer):
+                broker.parse_media_config(json.dumps(data), BUSINESSES)
+        data["renderer"] = RENDERER
+        data["businesses"]["example"]["render"] = "yes"
+        with self.assertRaisesRegex(broker.ConfigError, "true or false"):
+            broker.parse_media_config(json.dumps(data), BUSINESSES)
 
 
 class MediaMain(unittest.TestCase):

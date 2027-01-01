@@ -162,8 +162,12 @@ class Planner(unittest.TestCase):
         p = self.plan()
         self.assertEqual([a for a in p["actions"] if a["type"] == "file_tracker_item"], [])
         self.assertTrue(any("not a run of `brief`" in note for note in p["tracker_notes"]))
+        # A job that leaves `file_to` out files to the tracker too when business.yml names one
+        # (agentlib/schedroute.py: never a GitHub issue); a job the tick does not know files nothing.
+        self.digest(self.wanted(1), run=self.run, number=51)
         plain = schedules.parse("brief", SCHEDULE.format(may_file=2).replace("file_to: tracker\n", ""))
-        p = self.plan(schedule_list=[plain])
+        self.assertTrue([a for a in self.plan(schedule_list=[plain])["actions"] if a["type"] == "file_tracker_item"])
+        p = self.plan(schedule_list=[])
         self.assertTrue(any("does not file to the tracker" in note for note in p["tracker_notes"]))
 
     def test_a_digest_someone_else_opened_counts_for_nothing(self):
@@ -194,6 +198,28 @@ class Planner(unittest.TestCase):
         # A digest schedule's identity counts for nothing.
         keys = [a["item"]["key"] for a in self.plan()["actions"] if a["type"] == "file_tracker_item"]
         self.assertTrue(keys and all(k.startswith("schedule/brief/") for k in keys), keys)
+
+    def test_a_wrap_ups_repeat_is_a_comment_on_the_item_by_its_number_never_a_new_item(self):
+        """agentlib/wrapup.py `repeats`: an ask already filed by hand becomes
+        "Also raised in the <date> call" on that item, keyed by the call, the
+        line and the item; only from a wrap-up's own run."""
+        wrap = schedules.parse("brief", SCHEDULE.format(may_file=3).replace("tools: [", "kind: wrapup\ntools: [meeting-read, "))
+        wanted = [{"ref": "ACME-41", "text": 'Also raised in the 2026-12-07 call: "large uploads keep failing" (line 120 of its record).',
+                   "identity": "meeting/2026-12-07/L0120"},
+                  {"ref": "bad ref", "text": "x", "identity": "meeting/2026-12-07/L0121"}]
+        body = "The wrap-up.\n\n---\n" + trackeritems.comment_block("brief", self.run, wanted)
+        self.gh.digest(50, "brief", body=body)
+        p = self.plan(schedule_list=[wrap])
+        self.assertEqual([a for a in p["actions"] if a["type"] == "file_tracker_item"], [], "nothing new is filed")
+        [update] = p["plane_updates"]
+        self.assertEqual((update["item"], update["project"], update["key"]), ("ref:ACME-41", "ACME", "repeat/2026-12-07/L0120/ACME-41"))
+        self.assertTrue(update["text"].startswith("Also raised in the 2026-12-07 call:"))
+        # The same request again (a later tick, another digest of the run): the same key, which the broker writes once.
+        self.gh.digest(51, "brief", body=body)
+        self.assertEqual([u["key"] for u in self.plan(schedule_list=[wrap])["plane_updates"]], ["repeat/2026-12-07/L0120/ACME-41"])
+        # A digest schedule, or a run of another schedule, asks for nothing.
+        self.assertEqual(self.plan()["plane_updates"], [])
+        self.assertTrue(any("not a wrap-up filing to the tracker" in note for note in self.plan()["tracker_notes"]))
 
     def test_a_security_jobs_items_are_keyed_by_their_finding_so_each_is_filed_once(self):
         """docs/security-ghost.md: a security finding's identity is its key,
@@ -284,7 +310,7 @@ class CreateStep(unittest.TestCase):
         self.assertEqual([len(sent["items"]) for _, sent in broker.bodies], [10, 3])
         self.assertEqual([i["key"] for _, sent in broker.bodies for i in sent["items"]], [f"schedule/brief/1/{n}" for n in range(1, 14)])
         self.assertEqual(len(results), 13)
-        self.assertEqual(results[0], {"kind": "plane", "key": "schedule/brief/1/1", "result": "created", "why": "ok", "ref": "OPS-1", "url": None, "assignee": "ok"})
+        self.assertEqual(results[0], {"kind": "plane", "key": "schedule/brief/1/1", "result": "created", "why": "ok", "ref": "OPS-1", "url": None, "assignee": "ok", "id": None})
         self.assertIn("created", printed)
 
     def test_a_refusal_is_a_warning_never_a_failure(self):

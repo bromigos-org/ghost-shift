@@ -1,0 +1,234 @@
+{
+ "about": "Made-up cases for tests/test_shadowdraft.py and a by-hand run of scripts/shadow_draft_replay.py (control#4356). Nothing here was recorded from a live model, and none could be: draftjudge is not wired to any model yet (scripts/agentlib/draftjudge.py, its docstring: wiring into the engine is a separate ticket), so there is no real judge call to record. Each judge recording is therefore written by hand in the shape the real call has, as defined in this repository's code: the adapter contract adapter(diff, RUBRIC) -> (raw answer, usage {model, input_tokens, output_tokens}) (scripts/agentlib/draftjudge.py `judge` and `cost`); one piece of text as the answer (scripts/agentlib/responses.py `response_text`, which raises NoAnswer otherwise); token counts as whole numbers under 10**10, cached ones part of the input (responses.py `usage_of`); a Claude account's window as usage.py's utilization before and after; a Copilot judge's `credits` as the gateway's count for the call (docs/copilot.md), here worked out by hand from GitHub's published per-token prices that docs/copilot.md cites. The stand-in (shadowdraft.recorded_judge) refuses what a real call never returns (shadowdraft.recording_fault: an unknown field, no model, an answer that is not text, a token count that is not a whole number), answers only its own diff under the rubric it names (rubric_sha256, shadowdraft.rubric_id of draftjudge.RUBRIC), and draftjudge.score reads its answer as untrusted text, accepting and refusing the shapes it does for a live answer. The tickets and diffs are invented, and the outcomes are labels, not history.",
+ "cases": [
+  {
+   "ticket": "app#01",
+   "item": {
+    "title": "Fix a typo in the shift doctor's notice",
+    "body": "",
+    "labels": []
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 120000,
+    "cached_tokens": 80000,
+    "output_tokens": 4000,
+    "diff": "--- a/docs/doctor.md\n+++ b/docs/doctor.md\n@@ -1 +1 @@\n-recieve\n+receive\n"
+   },
+   "judge": {
+    "model": "claude-sonnet-5-5",
+    "account": 2,
+    "answer": "4\nCorrect and complete.",
+    "input_tokens": 9000,
+    "output_tokens": 300,
+    "window": {
+     "before": 0.41,
+     "after": 0.412
+    },
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#02",
+   "item": {
+    "title": "Shorten the stuck card's reason",
+    "body": "### Size and risk\nSmall: about 20 lines in one file.\n",
+    "labels": []
+   },
+   "outcome": "reverted",
+   "draft": {
+    "model": "qwen3.8-flash-next",
+    "input_tokens": 60000,
+    "output_tokens": 3000,
+    "diff": "--- a/scripts/agentlib/stuck.py\n+++ b/scripts/agentlib/stuck.py\n@@ -1 +1 @@\n-reason = long\n+reason = short\n"
+   },
+   "judge": {
+    "model": "gpt-6.2-sol",
+    "answer": "Score: 3/5\nOne gap: no test.",
+    "input_tokens": 7000,
+    "output_tokens": 250,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#03",
+   "item": {
+    "title": "Word the merge notice plainly",
+    "body": "",
+    "labels": [
+     {
+      "name": "small"
+     }
+    ]
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "claude-haiku-5-5",
+    "account": 3,
+    "input_tokens": 90000,
+    "cached_tokens": 30000,
+    "output_tokens": 5000,
+    "window": {
+     "before": 0.2,
+     "after": 0.205
+    },
+    "diff": "--- a/docs/merge.md\n+++ b/docs/merge.md\n@@ -1 +1 @@\n-merged it\n+merged the change\n"
+   },
+   "judge": {
+    "model": "copilot-gemini-4-neon",
+    "answer": "2\nThe second notice is not changed.",
+    "input_tokens": 8000,
+    "output_tokens": 200,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4",
+    "credits": 2.7
+   }
+  },
+  {
+   "ticket": "app#04",
+   "item": {
+    "title": "Rename the pace helper",
+    "body": "",
+    "labels": [
+     {
+      "name": "quick"
+     }
+    ]
+   },
+   "outcome": "not_merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 50000,
+    "output_tokens": 2000,
+    "diff": "--- a/scripts/agentlib/pace.py\n+++ b/scripts/agentlib/pace.py\n@@ -1 +1 @@\n-def pace_of\n+def pace_for\n"
+   },
+   "judge": {
+    "model": "gpt-6.2-sol",
+    "answer": "5",
+    "input_tokens": 6000,
+    "output_tokens": 100,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#05",
+   "item": {
+    "title": "Fix the typo in the install line",
+    "body": "",
+    "labels": []
+   },
+   "outcome": "not_merged",
+   "draft": {
+    "model": "qwen3.8-flash-next",
+    "input_tokens": 40000,
+    "output_tokens": 1500,
+    "diff": "--- a/scripts/install.sh\n+++ b/scripts/install.sh\n@@ -1 +1 @@\n-intall\n+install\n"
+   },
+   "judge": {
+    "model": "claude-sonnet-5-5",
+    "account": 1,
+    "answer": "I think this is fine overall.",
+    "input_tokens": 5000,
+    "output_tokens": 120,
+    "window": {
+     "before": 0.3,
+     "after": 0.301
+    },
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#01",
+   "item": {
+    "title": "Fix a typo in the shift doctor's notice",
+    "body": "",
+    "labels": []
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 1,
+    "output_tokens": 1,
+    "diff": "--- a/docs/doctor.md\n+++ b/docs/doctor.md\n@@ -1 +1 @@\n-a\n+b\n"
+   },
+   "judge": {
+    "model": "claude-sonnet-5-5",
+    "answer": "1",
+    "input_tokens": 1,
+    "output_tokens": 1,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#06",
+   "item": {
+    "title": "Move the broker's admin reads behind the lead's mark",
+    "body": "### Size and risk\nMedium: about 300 lines.\n",
+    "labels": [
+     {
+      "name": "backend"
+     }
+    ]
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 300000,
+    "output_tokens": 20000,
+    "diff": "--- a/broker/admin.py\n+++ b/broker/admin.py\n@@ -1 +1 @@\n-a\n+b\n"
+   },
+   "judge": {
+    "model": "claude-sonnet-5-5",
+    "answer": "5",
+    "input_tokens": 20000,
+    "output_tokens": 400,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  },
+  {
+   "ticket": "app#07",
+   "item": {
+    "title": "Fix spelling in the tick's summary",
+    "body": "",
+    "labels": []
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 30000,
+    "output_tokens": 1000,
+    "diff": "--- a/scripts/agentlib/summary.py\n+++ b/scripts/agentlib/summary.py\n@@ -1 +1 @@\n-recieved\n+received\n"
+   },
+   "judge": {
+    "model": "copilot-claude-sonnet-5.5",
+    "answer": "3",
+    "input_tokens": 4000,
+    "output_tokens": 90,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4",
+    "credits": 0.89
+   }
+  },
+  {
+   "ticket": "app#08",
+   "item": {
+    "title": "Fix the typo in the README",
+    "body": "",
+    "labels": []
+   },
+   "outcome": "merged",
+   "draft": {
+    "model": "gpt-6.1-sol",
+    "input_tokens": 1000,
+    "output_tokens": 100,
+    "diff": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-teh\n+the\n"
+   },
+   "judge": {
+    "model": "claude-sonnet-5-5",
+    "answer": "5",
+    "input_tokens": 100,
+    "output_tokens": 10,
+    "rubric_sha256": "42d709abc3c81273c632eaaec0ab38a6da347e48f15a24a6251f1c41f559b6c4"
+   }
+  }
+ ]
+}

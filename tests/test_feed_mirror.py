@@ -39,7 +39,7 @@ class Broker:
     def __init__(self, case):
         self.answers = []
         self.seen = []
-        # What its /healthz says (None: no /healthz, as the stand-in had none before EXAMPLE-1243).
+        # What its /healthz says (None: no /healthz, as the stand-in had none before ticket 1243).
         self.health = None
         self.health_asked = 0
         outer = self
@@ -295,11 +295,10 @@ class Step(unittest.TestCase):
         with open(os.path.join(config.repo_root(), "broker", "broker.py"), encoding="utf-8") as handle:
             text = handle.read()
         # What this step sends a broker that does not say its limit (every one
-        # before EXAMPLE-1243) is no more than the broker takes.
+        # before ticket 1243) is no more than the broker takes.
         takes = int(re.search(r"(?m)^MAX_FEED_BYTES = ([0-9]+)$", text).group(1))
         self.assertLessEqual(getattr(feed_mirror, "SILENT_BROKER_FEED_BYTES", feed_mirror.MAX_FEED_BYTES), takes)
         self.assertEqual(int(re.search(r"(?m)^FEED_SCHEMA = ([0-9]+)$", text).group(1)), feed.SCHEMA)
-        self.assertGreater(feed_mirror.MAX_FEED_BYTES, feed.STATUS_BODY_LIMIT, "every feed that fits in the issue fits in the mirror")
 
     def big(self, entries: int) -> dict:
         """A feed of `entries` cards in each of three lists, about 2.2 KB a card."""
@@ -308,7 +307,7 @@ class Step(unittest.TestCase):
                 "proposed": [dict(card, issue=n) for n in range(entries)]}
 
     def test_the_copy_follows_what_the_broker_says_it_takes(self):
-        """EXAMPLE-1243: the file may be 1 MB, the broker in the lab may be one
+        """ticket 1243: the file may be 4 MB, the broker in the lab may be one
         from before that took 256 KiB. The copy is cut to what the broker
         says on /healthz, and to 256 KiB when it says nothing, so the file
         never waits on the broker's roll; the file is not changed."""
@@ -337,7 +336,7 @@ class Step(unittest.TestCase):
                 self.assertEqual(len(copy[name]) + copy["omitted"][name], 90, "and says what it left out")
         # A broker that says more than this step ever sends gets at most MAX_FEED_BYTES.
         self.broker.health = {"feed_max_bytes": 50 * 1048576}
-        self.left(self.big(160))       # about 1.06 MB
+        self.left(self.big(260))       # about 1.7 MB
         self.assertEqual(self.run_step()[0], 0)
         self.assertLessEqual(len(self.broker.seen[-1]["body"]), feed_mirror.MAX_FEED_BYTES)
         self.assertGreater(len(self.broker.seen[-1]["body"]), feed_mirror.SILENT_BROKER_FEED_BYTES)
@@ -347,8 +346,19 @@ class Step(unittest.TestCase):
         self.run_step()
         with open(self.file, "rb") as handle:
             self.assertEqual(handle.read(), before)
-        self.assertEqual((feed_mirror.MAX_FEED_BYTES, feed_mirror.SILENT_BROKER_FEED_BYTES), (1048576, 262144))
-        self.assertLessEqual(feed.FILE_FEED_BYTES, feed_mirror.MAX_FEED_BYTES, "a file the broker takes whole once it says 1 MiB")
+        self.assertEqual((feed_mirror.MAX_FEED_BYTES, feed_mirror.SILENT_BROKER_FEED_BYTES), (1572864, 262144))
+        self.assertLessEqual(feed_mirror.MAX_FEED_BYTES, 0.75 * 2 * 1048576, "the Lab board takes 2 MiB of an answer and shows nothing past it: the copy stays well under")
+
+    def test_the_image_jobs_expect_the_brokers_own_limit(self):
+        """They compare /healthz word for word, so a new limit went red only in the merge line (24 December 2026)."""
+        root = config.repo_root()
+        with open(os.path.join(root, "broker", "broker.py"), encoding="utf-8") as handle:
+            takes = re.search(r"(?m)^MAX_FEED_BYTES = ([0-9]+)$", handle.read()).group(1)
+        for path in (".github/workflows/broker.yml", ".forgejo/workflows/lab-images.yml"):
+            if path.startswith(".forgejo/") and not os.path.exists(os.path.join(root, path)):
+                continue  # a company's copy without the lab forge
+            with open(os.path.join(root, path), encoding="utf-8") as handle:
+                self.assertEqual(re.findall(r'"feed_max_bytes":([0-9]+)', handle.read()), [takes], path)
 
     def test_whatever_goes_wrong_is_a_warning_and_exit_zero(self):
         self.left(FEED)

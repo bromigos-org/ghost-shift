@@ -14,6 +14,11 @@ def queued(action: dict, run: int = 0) -> None:
     action["dispatch"] = {"state": "queued", **({"run": run} if run else {})}
 
 
+def asked(action: dict, why: str) -> None:
+    """A start whose answer never came: it may be on its way, and the next tick asks again (agentlib/forgestarts.py)."""
+    action["dispatch"] = {"state": "queued", "why": why, "answered": False}
+
+
 def finish(plan: dict, cfg: Config) -> None:
     actions = [a for a in plan.get("actions", []) if a.get("type") == "work"]
     accepted = [a for a in actions if (a.get("dispatch") or {}).get("state") == "queued"]
@@ -28,8 +33,38 @@ def finish(plan: dict, cfg: Config) -> None:
         "ready_started": len(started_ready) if selected == len(planned_ready) else None,
         "slots_in_use": len(active) + len(accepted) if isinstance(active, list) else None,
     }
+    if isinstance(plan.get("ready_held"), dict):
+        plan["ready_held"] = after_act(plan)
     if isinstance(plan.get("ready_held"), dict) and plan["ready_held"].get("line"):
         plan["ready_held"]["line"] = ready(plan)["line"]
+
+
+def refused_new(plan: dict) -> int:
+    """How many new starts of this plan Act refused for GitHub's allowance."""
+    return sum(1 for a in plan.get("actions") or [] if a.get("type") == "work" and a.get("mode") == "new"
+               and (a.get("dispatch") or {}).get("cause") == "allowance")
+
+
+def after_act(plan: dict) -> dict:
+    """The ready tickets' reading once Act has gone through the plan: the
+    new starts it refused for GitHub's allowance are held by that
+    (`allowance`), and give their slots back, so tickets the plan held for a
+    slot wait for the allowance too, as many as slots are free now. On
+    2026-12-23 the plan said "40 of 40 in use" and 19 ghosts worked."""
+    found = dict(plan["ready_held"])
+    held = dict(found.get("held") or {})
+    refused = refused_new(plan)
+    if not refused:
+        return found
+    now, waiting = slots(plan), held.get("queued-slots")
+    free = max(0, now["capacity"] - now["in_use"]) if isinstance(now.get("capacity"), int) and isinstance(now.get("in_use"), int) else 0
+    moved = min(waiting, free) if isinstance(waiting, int) else 0
+    if moved:
+        held["queued-slots"] = waiting - moved
+        if not held["queued-slots"]:
+            held.pop("queued-slots")
+    held["allowance"] = refused + moved
+    return {**found, "held": held}
 
 
 def started(plan: dict) -> int | None:
@@ -61,16 +96,23 @@ def ready(plan: dict) -> dict:
     dispatched = started(plan)
     found["selected"], found["started"] = selected, dispatched or 0
     found["held"] = dict(found.get("held") or {})
-    if isinstance(selected, int) and selected > (dispatched or 0):
-        found["held"]["dispatch"] = selected - (dispatched or 0)
+    unconfirmed = selected - (dispatched or 0) - (refused_new(plan) if found["held"].get("allowance") else 0) if isinstance(selected, int) else 0
+    if unconfirmed > 0:
+        found["held"]["dispatch"] = unconfirmed
     if isinstance(found.get("ready"), int):
         outcome = f"{dispatched} dispatched" if dispatched is not None else "dispatch unconfirmed"
         found["line"] = f"{found['ready']} ready, {selected} selected, {outcome} this tick"
         if found["held"]:
-            words = {**held.READY_HELD, "working": "marked working", "dispatch": "without a confirmed dispatch"}
+            words = {**held.READY_HELD, "working": "marked working", "dispatch": "without a confirmed dispatch",
+                     "allowance": "not started: what is left of GitHub's allowance is kept for the runs going (until its reset)"}
             found["line"] += "; held: " + ", ".join(f"{n} {words.get(kind, kind)}" for kind, n in found["held"].items())
+        now = slots(plan)
+        if isinstance(now.get("in_use"), int):
+            found["line"] += f". Work slots after Act: {now['in_use']} of {now['capacity']} in use"
         if found.get("plane"):
             found["line"] += ". " + found["plane"]
+        if found.get("forge"):
+            found["line"] += (" " if found.get("plane") else ". ") + found["forge"]
     return found
 
 

@@ -99,8 +99,8 @@ class Intake(unittest.TestCase):
         site = dataclasses.replace(fx.cfg(), public_sites=("blog",))
         self.assertEqual(self.decided([article("blog")], cfg=site), [("start", "start_alone.content")])
         self.assertEqual(self.decided([article("blog")]), [("propose", "kind-unknown")], "a private repository that is no public site")
-        leaky = article("blog", title="Write the guide: a tour of the sample-service machine")
-        self.assertEqual(self.decided([leaky], cfg=dataclasses.replace(site, public_terms=("sample-service",))), [("propose", "public.private-term")],
+        leaky = article("blog", title="Write the guide: a tour of the lanternfish machine")
+        self.assertEqual(self.decided([leaky], cfg=dataclasses.replace(site, public_terms=("lanternfish",))), [("propose", "public.private-term")],
                          "a private term")
 
     def test_another_kind_another_repository_or_a_wildcard_does_not(self):

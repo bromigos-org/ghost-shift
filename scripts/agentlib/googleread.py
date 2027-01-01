@@ -12,6 +12,10 @@ snapshot (`write_into`):
                         private and customer-calendar events as "Busy"
     _drive/<id>.md      each document's text, every line numbered
                         (`L0012 | ...`), as `meeting-read` writes a call
+    _claude.json        with `drive: [claude-imports]`: the Claude Team
+                        conversations and artifacts list the business took
+                        in since the job's last digest (docs/google.md,
+                        "Turning them into work"), each also in `_drive/`
     _google.json        what each read answered: ok, refused (and why), or
                         failed (`consent_needed`: a person must sign in again)
 
@@ -27,11 +31,17 @@ import os
 import re
 import zlib
 
-__all__ = ["reads", "pack", "unpack", "write_into", "drive_id", "CALENDAR_FILE", "STATUS_FILE", "DRIVE_DIR", "MAX_DRIVE", "MAX_PACKED_CHARS", "NOTE"]
+__all__ = ["reads", "pack", "unpack", "write_into", "drive_id", "CALENDAR_FILE", "STATUS_FILE", "DRIVE_DIR", "MAX_DRIVE", "MAX_PACKED_CHARS", "NOTE",
+           "CLAUDE_ENTRY", "CLAUDE_FILE", "CLAUDE_NOTE", "claude_marker", "claude_marked", "CLAUDE_MARKER_RE"]
 
 CALENDAR_FILE = "_calendar.json"
 STATUS_FILE = "_google.json"
 DRIVE_DIR = "_drive"
+CLAUDE_FILE = "_claude.json"
+# A `drive:` entry that is no file: the Claude documents taken in since the job's last digest.
+CLAUDE_ENTRY = "claude-imports"
+# What a digest says it read, so the next run starts after it (schedule.py `claude_since`).
+CLAUDE_MARKER_RE = re.compile(r"<!-- claude-read: ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) -->")
 MAX_DRIVE = 10
 CALENDAR_DAYS = 8
 MAX_PACKED_CHARS = 120 * 1024      # one environment string (Linux refuses over 128 KiB)
@@ -58,14 +68,29 @@ def drive_id(entry: str) -> str | None:
     return value if _ID.fullmatch(value) else None
 
 
-def reads(tools, drive) -> list:
-    """The reads a schedule's tools and `drive:` list ask for."""
+def reads(tools, drive, since: str = "") -> list:
+    """The reads a schedule's tools and `drive:` list ask for. `since`:
+    where a `claude-imports` read starts (the job's last digest's mark)."""
     out = []
     if "calendar-read" in tools:
         out.append({"op": "calendar", "args": {"days": CALENDAR_DAYS}})
     if "drive-read" in tools:
-        out += [{"op": "file", "args": {"file_id": drive_id(entry)}} for entry in drive if drive_id(entry)][:MAX_DRIVE]
+        if CLAUDE_ENTRY in drive:
+            out.append({"op": "claude", "args": {"since": since} if since else {}})
+        out += [{"op": "file", "args": {"file_id": drive_id(entry)}} for entry in drive if entry != CLAUDE_ENTRY and drive_id(entry)][:MAX_DRIVE]
     return out
+
+
+def claude_marker(taken: list) -> str:
+    """The digest's line saying up to when it read the Claude documents:
+    the newest `taken` time of those it read."""
+    newest = max((t for t in taken if isinstance(t, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", t)), default="")
+    return f"<!-- claude-read: {newest} -->" if newest else ""
+
+
+def claude_marked(bodies) -> str:
+    """The newest mark in these digests' bodies, or ""."""
+    return max((m for body in bodies for m in CLAUDE_MARKER_RE.findall(body or "")), default="")
 
 
 def pack(answer: dict) -> str:
@@ -121,6 +146,25 @@ def write_into(data_dir: str, answer: dict | None, wanted: list) -> str:
                 handle.write(_numbered(found.get("text") or ""))
             entry.update(file=name, title=found.get("name"), url=found.get("url"), truncated=found.get("truncated"))
             lines.append(f"- `{name}`: {found.get('name')} ({found.get('mime')})" + (", cut at its end" if found.get("truncated") else "") + ".")
+        elif read["op"] == "claude" and isinstance(data, dict):
+            os.makedirs(os.path.join(data_dir, DRIVE_DIR), exist_ok=True)
+            kept = []
+            for found in data.get("docs") or []:
+                if not isinstance(found, dict) or not found.get("read") or not _ID.fullmatch(str(found.get("id") or "")):
+                    continue
+                name = os.path.join(DRIVE_DIR, f"{found['id']}.md")
+                with open(os.path.join(data_dir, name), "w", encoding="utf-8") as handle:
+                    handle.write(_numbered(found.get("text") or ""))
+                call = found.get("call") if isinstance(found.get("call"), dict) else None
+                kept.append({"file": name, "title": found.get("name"), "url": found.get("url"), "kind": found.get("kind"), "taken": found.get("taken"),
+                             "call": call, "truncated": found.get("truncated")})
+                lines.append(f"- `{name}`: {found.get('name')} ({'the artifacts list' if found.get('kind') == 'artifacts' else 'a conversation'}"
+                             + (f", from the call of {call.get('date')}" if call else "") + (", cut at its end" if found.get("truncated") else "") + ").")
+            with open(os.path.join(data_dir, CLAUDE_FILE), "w", encoding="utf-8") as handle:
+                json.dump({"schema": 1, "docs": kept, "waiting": data.get("waiting", 0), "marker": claude_marker([d.get("taken") for d in kept])}, handle, indent=1)
+            entry.update(docs=len(kept), waiting=data.get("waiting", 0))
+            lines.append(f"- The Claude documents taken in since the last digest: {len(kept)}, `{CLAUDE_FILE}`"
+                         + (f"; {data.get('waiting')} more wait for the next run" if data.get("waiting") else "") + ".")
         else:
             lines.append(f"- {read['op']} {read.get('args', {}).get('file_id', '')}: {result.get('status')} ({result.get('why') or 'no data'}).".replace("  ", " "))
         status.append(entry)

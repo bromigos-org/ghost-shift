@@ -1,4 +1,4 @@
-"""What became of each work run, as scores on its trace (EXAMPLE-640;
+"""What became of each work run, as scores on its trace (ticket 640;
 agentlib/attemptscores.py): counted by code from the Runs and Reviews
 ledgers and GitHub's reverts, packed by the prepare job, sent by the observe
 job for the broker to write; and the attempt's own record on its root span.
@@ -114,7 +114,7 @@ class TheObserveJob(unittest.TestCase):
         sent = []
 
         def post(broker, path, token, body, timeout=None, max_bytes=None):
-            sent.append((path, token, len(body["scores"])))
+            sent.append((path, token(), len(body["scores"])))
             return 200, {"written": len(body["scores"]), "refused": 0}
         with mock.patch.object(brokerclient, "post", post):
             doctor.trace_scores("http://broker:8080", lambda broker: "id-token", attemptscores.pack(scores))

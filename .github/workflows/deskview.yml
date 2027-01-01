@@ -13,8 +13,8 @@ name: Desk view
 #            package registry as agent-deskview:sha-<commit>. The job
 #            summary has the digest; the lab pins that digest, never a tag.
 #
-# Like lead.yml this runs on GitHub-hosted runners in a public repository and on its own Docker runner in a private one, never a model lane, and gets nothing of the
-# agents': no environment, no secret, no variable but CI_RUNNER_DOCKER (a private repository's Docker runner label) and ENGINE_BUILDS. `publish` holds this
+# Like lead.yml this runs on hosted runners, never a lane, and gets nothing of the
+# agents': no environment, no secret, no variable but CI_RUNNER (a private repository's runner label; a public one always runs on GitHub's). `publish` holds this
 # run's own job token with `packages: write`.
 
 on:
@@ -28,25 +28,63 @@ on:
       - "deskview/**"
       - ".github/workflows/deskview.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "deskview/**"
       - ".github/workflows/deskview.yml"
   merge_group:
+  # All of main, four times a day, whatever changed: a push here runs this only for its own
+  # files, so two changes that break each other across suites would pass unseen
+  # (docs/merge-queue.md, "The safety net"). Tested, never published.
+  schedule:
+    - cron: "12 1,13,17,21 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: deskview-${{ github.ref }}
+  # the scheduled run in a group of its own: it never takes the place of a waiting push, which publishes
+  group: deskview-${{ github.event_name == 'schedule' && 'whole-main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  tested:
+    name: Did the merge queue test exactly this
+    # A push to main lands what the merge queue tested on a commit of its own: then only
+    # `publish` has work here (scripts/tested_tree.py; docs/merge-queue.md, "Main tests nothing twice").
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Ask
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py deskview.yml
+
   test:
     name: Tests and image build
     # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
     # is set on the engine's repository alone).
-    if: vars.ENGINE_BUILDS == 'true'
-    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
+    needs: tested
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event.pull_request.draft != true && needs.tested.outputs.same != 'yes')
+    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER || 'ghost-shift')) || 'ubuntu-latest' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -92,14 +130,20 @@ jobs:
           test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18095/novnc/core/rfb.js)" = 200
           test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18095/api/me)" = 401
           test "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18095/api/signin)" = 403
+          # The one-click sign-in: the account's own sign-in page, at the issuer config.example.json names.
+          issuer=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["signin"]["issuer"])' deskview/config.example.json)
+          test "$(curl -sS -m 5 -o /dev/null -w '%{redirect_url}' http://127.0.0.1:18095/signin/start | cut -d'?' -f1)" = "$issuer/oauth2/auth"
           test "$(docker inspect --format '{{.Config.User}}' agent-deskview:test)" = "65532:65532"
           if docker exec deskview /bin/sh -c true 2>/dev/null; then echo "::error::the image has a shell"; exit 1; fi
+          # The desk's end-to-end check, which the lab's check Job copies out of this image with its Python.
+          docker run --rm --entrypoint /usr/bin/python3 agent-deskview:test -c 'import ast; ast.parse(open("/app/check/deskcheck.py").read())'
 
   publish:
     name: Publish the image
-    needs: test
-    if: vars.ENGINE_BUILDS == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
+    needs: [tested, test]
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.tested.outputs.same == 'yes' || needs.test.result == 'success'))
+    # GitHub's hosted runner: the publish job's recorded choice.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read

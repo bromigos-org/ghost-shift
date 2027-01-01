@@ -35,7 +35,7 @@ import sources
 import stats
 import tracker
 
-__all__ = ["progress", "piece", "moved", "save_highlights", "PIECE_RE", "MIN_DAYS", "MAX_DAYS", "DEFAULT_DAYS"]
+__all__ = ["progress", "piece", "moved", "save_highlights", "PIECE_RE", "MIN_DAYS", "MAX_DAYS", "DEFAULT_DAYS", "BASIS"]
 
 UTC = timezone.utc
 MIN_DAYS, MAX_DAYS, DEFAULT_DAYS = 7, 90, 28
@@ -49,10 +49,20 @@ MAX_PIECES = 200
 MAX_TICKETS = 200
 MAX_CHANGES = 100
 MAX_TIMELINE = 150
-# A ticket in a parenthesis at a title's end, "(the related change, part)" or "(#12)": not for a highlight.
+# A ticket in a parenthesis at a title's end, "" or "(#12)": not for a highlight.
 _TAIL_IDS = re.compile(r"\s*\((?:[A-Z][A-Z0-9]{0,11}-[0-9]+|#[0-9]+)[^)]*\)\s*$")
 _ANY_ID = re.compile(r"\b(?:[A-Z][A-Z0-9]{1,11}-[0-9]+|ses_[0-9a-z]{26}|[0-9a-f]{12,40})\b")
 GROUP_LANE = {"completed": "done", "cancelled": "closed", "started": "working"}
+# What the roll-up's and a piece page's merge numbers count, said with every
+# answer (docs/sessions.md, "Progress"). A piece's merges are its whole
+# history, not only its period: an older merge is kept on purpose, and one no
+# release carried is counted with no release, never as shipped.
+BASIS = {
+    "merged": ("counts.merged and a piece's changes keep every merge of the piece's work, older ones from before the window "
+               "included on purpose: a piece counts its whole history, not only its period. An older merge that no release or "
+               "deploy carried is still counted, with release null; it is never called shipped"),
+    "shipped": "the releases and deploys inside the window that carried one of the piece's merges",
+}
 
 
 def iso(moment: datetime | None) -> str | None:
@@ -82,6 +92,26 @@ def _number(payload: dict) -> int | None:
     return pr if isinstance(pr, int) and not isinstance(pr, bool) else None
 
 
+# How many local days a piece's burn-up covers (`merged_by_day`).
+BURNUP_DAYS = 14
+
+
+def merged_by_day(times: list, now: datetime, tz_name: str, days: int = BURNUP_DAYS) -> list:
+    """`[{day, merged}]` for the last `days` days in the company's time zone,
+    oldest first, today last: how many of a piece's changes merged on each
+    (the desktop's burn-up on Progress). A day with none is 0."""
+    zone = overview.zone(tz_name)
+    today = now.astimezone(zone).date()
+    first = today - timedelta(days=days - 1)
+    counts: dict = {}
+    for t in times:
+        day = t.astimezone(zone).date()
+        if first <= day <= today:
+            counts[day] = counts.get(day, 0) + 1
+    return [{"day": (today - timedelta(days=back)).isoformat(), "merged": counts.get(today - timedelta(days=back), 0)}
+            for back in range(days - 1, -1, -1)]
+
+
 # ------------------------------------------------------------------ what one company holds
 
 class Company:
@@ -89,6 +119,7 @@ class Company:
 
     def __init__(self, conn, tenant, role, now: datetime, since: datetime, hidden=frozenset()):
         self.slug, self.now, self.since = tenant.slug, now, since
+        self.tz_name = stats.company_zone(conn, tenant)[0]
         found = tracker.entries(conn, tenant)
         self.has_tracker = bool(found["module"] or found["item"])
         self.modules = found["module"]
@@ -310,6 +341,7 @@ class Company:
         return {"company": self.slug, "kind": kind, "id": piece_id, "name": name, "objective": self.objective(items), "band": band,
                 "status_words": words, "progress": progress, "target": (module or {}).get("target"), "started_at": iso(started_at),
                 "last_change_at": iso(last_change), "shipped": shipped, "highlights": highlights,
+                "merged_by_day": merged_by_day([c[2] for c in merged], self.now, self.tz_name),
                 "next": ({"text": written["next"], "by": "job"} if written and written.get("next") else
                          {"text": _words(next_item.get("title"), 200)} if next_item else None),
                 "counts": {"tickets": len(live) if kind == "module" else None, "open": len(open_items) if kind == "module" else None, "merged": len(merged)}}
@@ -514,7 +546,7 @@ def progress(pool, tenants: list, now: datetime, days: int, hidden_of=_hidden) -
         pieces += found
     pieces.sort(key=_sort_key)
     return {"schema": 1, "generated_at": iso(now), "window": {"from": iso(since), "to": iso(now), "days": days},
-            "pieces": pieces[:MAX_PIECES], "truncated": len(pieces) > MAX_PIECES, "missing": missing}
+            "pieces": pieces[:MAX_PIECES], "truncated": len(pieces) > MAX_PIECES, "missing": missing, "basis": dict(BASIS)}
 
 
 def piece(pool, tenant, role, piece_id: str, now: datetime, days: int = DEFAULT_DAYS, hidden_of=_hidden) -> dict | None:
@@ -538,5 +570,6 @@ def piece(pool, tenant, role, piece_id: str, now: datetime, days: int = DEFAULT_
                 company.since = saved
             tickets = sorted((company.ticket(i) for i in items), key=lambda t: (t["group"] in ("completed", "cancelled"), t["short_id"] or ""))
             return {"schema": 1, "generated_at": iso(now), "piece": summary, "tickets": tickets[:MAX_TICKETS], "changes": changes,
-                    "page": company.page_of(summary["name"] if summary else "", sids), "timeline": company.timeline(module, items, sids, changes)}
+                    "page": company.page_of(summary["name"] if summary else "", sids), "timeline": company.timeline(module, items, sids, changes),
+                    "basis": dict(BASIS)}
     return None

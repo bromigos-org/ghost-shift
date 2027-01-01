@@ -72,6 +72,7 @@ SCOPES = (
     "https://www.googleapis.com/auth/calendar",
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/meetings.space.readonly",
+    "https://www.googleapis.com/auth/meetings.space.created",
 )
 # Mail, only with --mail (broker/google_desk.py MAIL_SCOPES; sessions/connect.py GOOGLE_MAIL_SCOPES).
 MAIL_SCOPES = (
@@ -456,7 +457,7 @@ def main(argv=None, open_browser=webbrowser.open, auth_url: str = AUTH_URL, toke
             raise SignInError("--domain is a domain name, e.g. example.com")
         accounts = tuple(dict.fromkeys(a.strip().lower() for a in args.account))
         if accounts and (domain or not all(_MAIL_ADDRESS_RE.fullmatch(a) for a in accounts)):
-            raise SignInError("--account is an exact address, e.g. name@example.com, given instead of --domain")
+            raise SignInError("--account is an exact address, e.g. you@example.com, given instead of --domain")
         address = vault_address()
         token = vault_token()
         target = f"{where}/{name}" if name else where

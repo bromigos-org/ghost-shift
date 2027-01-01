@@ -34,7 +34,8 @@ FROM = ("ticket", "scout", "correction", "person")
 REQUIRED = ("source-ticket", "source-run", "source-from")
 KEYS = REQUIRED + ("source-item", "source-link", "copied-from")
 MAX_VALUE = 300
-_TICKET = re.compile(r"^[A-Za-z0-9._-]{1,100}#[0-9]{1,9}$")
+# `<repo>#<issue>`, or for work with no issue (a Plane item's, P4b 3c-2) `<repo> plane:<REF>`.
+_TICKET = re.compile(r"^[A-Za-z0-9._-]{1,100}#[0-9]{1,9}$|^[A-Za-z0-9._-]{1,100} plane:[A-Z0-9]{1,12}-[1-9][0-9]{0,8}$")
 _RUN = re.compile(r"^[0-9]{1,15}$")
 _ITEM = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,9}-[0-9]{1,9}$|^[A-Za-z0-9._-]{1,100}#[0-9]{1,9}$")
 _PATH = re.compile(r"^[A-Za-z0-9._/+-]{1,255}$")
@@ -81,7 +82,13 @@ def _link_ok(link: str) -> bool:
     return parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc and not any(c.isspace() for c in link)
 
 
-def check(path: str, text: str | None, *, repo: str, issue: int, origin=None) -> str:
+def ticket_of(repo: str, issue: int, subject: str = "") -> str:
+    """What `source-ticket` says for this run's work: `<repo>#<issue>`, or
+    `<repo> plane:<REF>` for work with no issue."""
+    return f"{repo} {subject}" if subject and not int(issue) else f"{repo}#{int(issue)}"
+
+
+def check(path: str, text: str | None, *, repo: str, issue: int, origin=None, subject: str = "") -> str:
     """Why a knowledge file this change adds or edits is refused, or ''.
     `origin(path)`: the text of a file on the default branch, or None when
     it is not there (for `copied-from`)."""
@@ -91,8 +98,9 @@ def check(path: str, text: str | None, *, repo: str, issue: int, origin=None) ->
     if found is None or any(key not in found for key in REQUIRED):
         return (f"a knowledge file ({path}) does not say where it came from: it needs front matter with "
                 + ", ".join(f"`{key}`" for key in REQUIRED) + " (docs/how-it-works.md, \"Where a skill came from\")")
-    if not _TICKET.fullmatch(found["source-ticket"]) or found["source-ticket"].lower() != f"{repo}#{int(issue)}".lower():
-        return f"a knowledge file ({path}) names another ticket than this run's (`source-ticket: {repo}#{int(issue)}`)"
+    ticket = ticket_of(repo, issue, subject)
+    if not _TICKET.fullmatch(found["source-ticket"]) or found["source-ticket"].lower() != ticket.lower():
+        return f"a knowledge file ({path}) names another ticket than this run's (`source-ticket: {ticket}`)"
     if not _RUN.fullmatch(found["source-run"]):
         return f"a knowledge file ({path}) has a `source-run` that is not a run id"
     if found["source-from"] not in FROM:
@@ -116,7 +124,7 @@ def check(path: str, text: str | None, *, repo: str, issue: int, origin=None) ->
     return ""
 
 
-def playbook(repo: str, issue: int, run: str) -> str:
+def playbook(repo: str, issue: int, run: str, subject: str = "") -> str:
     """What the writer is told, so its knowledge files pass the check."""
     run_line = run if _RUN.fullmatch(str(run or "")) else "<this run's id>"
     return f"""
@@ -127,7 +135,7 @@ starts with front matter that says where it came from, or the change is refused:
 
 ```
 ---
-source-ticket: {repo}#{int(issue)}
+source-ticket: {ticket_of(repo, issue, subject)}
 source-run: {run_line}
 source-from: ticket
 ---

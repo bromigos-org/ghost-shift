@@ -1,12 +1,12 @@
 """This repository's client for a work run's steps (work.py): the workflow's
 own token, and for its reads the App's read-only token when the first is out
-of its allowance (the related change).
+of its allowance.
 
 The workflow's own token (`github.token`, CONTROL_TOKEN) has 5,000 calls an
 hour for this repository, shared by every job of every workflow here. On
 3 Dec 2026 it ran out every hour at about :10 to :25 (the reset at :35):
 the work runs' start checks and prepare steps failed on 403s ("work failed:
-the related change: 403"), and publish waited for the reset. The App has its own
+control#1300: 403"), and publish waited for the reset. The App has its own
 budget. As scripts/plan_kept.py does for the tick, a read the workflow's
 token is refused for its rate limit (RateLimited, or a 403 or 429 that says
 so) is asked again with CONTROL_READ_TOKEN: an App token minted in the same
@@ -47,20 +47,28 @@ Standard library only.
 from __future__ import annotations
 
 from . import runtime
-from .github import GitHub, GitHubError, RateLimited
+from .github import GitHub, GitHubError, RateLimited, api as github_api
 
-__all__ = ["READ_TOKEN", "READS", "rate_limited", "Fallback", "wrap", "from_env"]
+__all__ = ["READ_TOKEN", "FIRST", "READS", "rate_limited", "Fallback", "wrap", "from_env"]
 
 # The App's read-only token for this repository, minted in the same job.
 READ_TOKEN = "CONTROL_READ_TOKEN"
+# `app`: a step's reads go to the App's token first, not only once the workflow's own
+# is spent (2026-12-14: the workflow's own token, which the tick's dispatches need,
+# hit 0 at 19:53Z; a work run's publish step read about 15 of its 23 calls with it).
+FIRST = "CONTROL_READS_FIRST"
 # The client's methods that only read. Anything else goes to the workflow's
 # token alone.
 READS = frozenset((
     "get", "paginate", "text", "repo", "issue", "issues", "comments", "comments_many", "repo_comments", "issue_events", "issue_edits", "issue_trust",
-    "issue_reads", "labelled_issues_graphql", "labelled_issue_numbers_graphql", "closed_issues", "closed_issues_many", "closed_items",
+    "issue_reads", "who_wrote_many", "labelled_issues_graphql", "labelled_issue_numbers_graphql", "closed_issues", "closed_issues_many", "closed_items",
     "workflow_run", "workflow_runs", "workflow_runs_since", "run_jobs", "run_artifact", "run_artifacts", "artifact_zip", "job_log_tail",
     "branch_runs", "runs_for_sha", "file_text", "file_bytes", "tree_paths", "branch_sha", "commit", "repo_labels", "open_milestones",
-    "rate_allowance", "path_changed_since", "workflow_paths",
+    "rate_allowance", "path_changed_since", "workflow_paths", "closing_pulls",
+    # 2026-12-14: reads that went to the workflow's own token by being left out of this list: the
+    # state issues' list every ledger write finds its issue by (runtime.state_issues; "issues" 6 to
+    # 11 of a publish step's ~22 calls), and a run read again past the kept copy.
+    "state_list", "refresh_workflow_run",
 ))
 READ_METHODS = ("GET", "HEAD")
 
@@ -77,12 +85,16 @@ class Fallback:
     (`reader`), then, once that is refused for its rate limit, with the App's
     (`app`). `said(text)` is told once, when it falls back."""
 
-    def __init__(self, writer, reader, app, said=print):
+    def __init__(self, writer, reader, app, said=print, app_first: bool = False):
         object.__setattr__(self, "_writer", writer)
         object.__setattr__(self, "_reader", reader)
         object.__setattr__(self, "_app", app)
         object.__setattr__(self, "_said", said)
         object.__setattr__(self, "fell_back", False)
+        # APP_FIRST: reads go to the App's token from the start, and to the workflow's own
+        # only if the App's is refused for its limit (`app_spent`).
+        object.__setattr__(self, "app_first", app_first)
+        object.__setattr__(self, "app_spent", False)
 
     def _is_read(self, name: str, args, kwargs) -> bool:
         if name == "request":
@@ -98,6 +110,16 @@ class Fallback:
         def call(*args, **kwargs):
             if not self._is_read(name, args, kwargs):
                 return attr(*args, **kwargs)
+            if self.app_first and not self.app_spent:
+                try:
+                    return getattr(self._app, name)(*args, **kwargs)
+                except GitHubError as error:
+                    if not rate_limited(error):
+                        raise
+                    object.__setattr__(self, "app_spent", True)
+                    self._said(f"The App's read-only token is out of its allowance ({error.status}); this step's reads of this repository go on "
+                               "with the workflow's own token.")
+                    return getattr(self._reader, name)(*args, **kwargs)
             if self.fell_back:
                 return getattr(self._app, name)(*args, **kwargs)
             try:
@@ -119,12 +141,12 @@ def wrap(writer, make=GitHub, variable: str = "CONTROL_TOKEN"):
     token, own = runtime.env(READ_TOKEN), runtime.env(variable)
     if not token or not own:
         return writer
-    api = runtime.env("GITHUB_API_URL", "https://api.github.com")
+    api = github_api()
     reader = make(own, api=api)
     # The same token, never waiting for its reset: a read refused for the
     # limit goes to the App's token at once.
     reader.limit_wait = 0.0
-    return Fallback(writer, reader, make(token, api=api))
+    return Fallback(writer, reader, make(token, api=api), app_first=runtime.env(FIRST) == "app")
 
 
 def from_env(variable: str = "CONTROL_TOKEN"):

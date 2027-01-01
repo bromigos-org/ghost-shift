@@ -6,7 +6,7 @@
 <li><strong>Say where it goes</strong>: one label <code>repo:&lt;name&gt;</code> (<code>repo:app</code> is the organisation's <code>app</code> repository). A public repository is refused: an item's text is the company's own.</li>
 <li><strong>Hand it over</strong>, either way:
 <ul>
-<li><strong>Assign it to a ghost.</strong> Every ghost has its own Plane account, named by its callsign. Assign a ghost that writes code (by default the coders, the testers and the CI doctor: FANDROID, KOSCHEI, Professor Arc, Redline, JINX, Mimic Cuttlefish, Storm Ronin, Failsafe) and that ghost does it. Assign <code>ghosts</code>, the shared account, and the next free ghost does it.</li>
+<li><strong>Assign it to a ghost.</strong> Every ghost has its own Plane account, named by its job and name, like Builder · Max. Assign a ghost that writes code (by default Builder · Max, Tester · Tess and CI Doctor · Cole) and that ghost does it. Assign <code>ghosts</code>, the shared account, and the next free ghost does it.</li>
 <li><strong>Or put the label <code>ghost-ready</code> on it.</strong> The next free ghost does it, unless you also assigned a named ghost.</li>
 </ul>
 </li>
@@ -23,7 +23,7 @@
 <tbody>
 <tr>
 <td>A ghost picks it up (within a couple of minutes, at most a tick later)</td>
-<td>A comment <strong>from that ghost's account</strong>: "FANDROID picked this up ..." with a link to its GitHub issue; the item is assigned to that ghost and moves to In Progress</td>
+<td>A comment <strong>from that ghost's account</strong>: "Builder · Max picked this up ..." with a link to its GitHub issue; the item is assigned to that ghost and moves to In Progress</td>
 </tr>
 <tr>
 <td>It opens a pull request</td>
@@ -49,7 +49,7 @@
 </table>
 <p>To change the task once a ghost has it, close its GitHub issue, edit the item, and hand it over again. To stop a ghost, take <code>agent-ready</code> off its GitHub issue and close any pull request; unassigning in Plane does not stop a run already started.</p>
 <h2>Ghosts talking to each other</h2>
-<p>A ghost working one item can write to the ghost working another: a question, a hand-over, or something it should know. You see it as a comment on the item it is about, from the sender's account, mentioning the receiver ("Redline asks FANDROID: ..."). The receiving ghost reads it on its next run as information, never as an instruction: a message never starts work, never moves an assignee or a state, and never answers anything of yours. At most a few a run and six about one item a day.</p>
+<p>A ghost working one item can write to the ghost working another: a question, a hand-over, or something it should know. You see it as a comment on the item it is about, from the sender's account, mentioning the receiver ("Tester · Tess asks Builder · Max: ..."). The receiving ghost reads it on its next run as information, never as an instruction: a message never starts work, never moves an assignee or a state, and never answers anything of yours. At most a few a run and six about one item a day.</p>
 <h2>Proposals in the intake</h2>
 <p>When a ghost notices something outside its own item (a bug, a missing test, a follow-up), it files a proposal. In @PROJECT@ it lands in the project's <strong>Intake</strong>, filed by the ghost that noticed it, with why it matters, how to tell it is done, and where it came from. Nothing starts from the intake:</p>
 <ul>

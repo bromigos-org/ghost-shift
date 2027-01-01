@@ -10,15 +10,24 @@ experiment only once the ledger says kept.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import io
 import json
 import os
 import sys
+import tempfile
+import types
 import unittest
+from datetime import datetime, timedelta
+from datetime import time as clock
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import fake_github as fx
 from fake_github import ACTIONS_BOT, CONTROL, NOW, FakeGitHub
 
-from agentlib import experiments, planner, schedules, ticketstyle
+from agentlib import experiments, markers, planner, schedules, ticketstyle
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import replay  # noqa: E402
@@ -118,6 +127,11 @@ class TheScoring(unittest.TestCase):
         self.assertEqual(len(asked), 8)
         self.assertIn("| app#1 | capability | request_changes | approve | request_changes |", scored["card"])
         self.assertEqual(scored["numbers"]["change"]["right"], 4)
+        four = scored["numbers"]["four"]
+        self.assertEqual(sorted(four), ["both", "change", "neither", "today"])
+        self.assertEqual((sum(four.values()), four["both"] + four["change"], four["both"] + four["today"]),
+                         (scored["numbers"]["cases"], scored["numbers"]["change"]["right"], scored["numbers"]["today"]["right"]))
+        self.assertFalse([c["id"] for c in CASES if c["id"] in json.dumps(scored["numbers"])], "the line names no case")
 
     def test_a_change_that_does_not_fit_todays_rubric_is_dropped_unasked(self):
         moved = dict(RULE, find="A sentence no longer there.")
@@ -154,6 +168,229 @@ class TheJob(unittest.TestCase):
         self.assertTrue(any("its experiment was not of the shape" in n for n in notes))
 
 
+class TheTime(unittest.TestCase):
+    """2026-12-26 and 27: GitHub stopped this job at its 30 minutes five times in a row, and each run's answers were lost with it."""
+
+    def left(self, asks):
+        """`more`, for this many questions."""
+        budget = iter([True] * asks)
+        return lambda: next(budget, False)
+
+    def test_a_run_goes_on_where_the_last_one_ended(self):
+        """An experiment of 16 questions that never fits one run would be begun again twice a day for ever."""
+        item, asked = TheScoring.item(TheScoring()), []
+
+        def ask(cfg, case_, shown, template, key):
+            asked.append((case_["id"], template == TODAY))
+            return "approve" if template == TODAY and case_["id"] == "app#1" else "request_changes" if case_["set"] == "capability" else "approve"
+        first = replay.score_experiment(fx.cfg(), item, "key", ask=ask, more=self.left(3))
+        self.assertEqual((first["outcome"], len(first["numbers"]["answers"]), len(asked)), ("part", 3, 6))
+        line = {"user": {"login": ACTIONS_BOT}, "created_at": markers.iso(NOW), "body": experiments.comment(CONTROL, 40, item["version"], "part", 7, first["numbers"])}
+        self.assertEqual(experiments.lines([line], ACTIONS_BOT), [], "it is not scored: the planner still holds it")
+        kept = experiments.parts([line], ACTIONS_BOT)
+        issue = {"number": 40, "body": body(), "state": "open"}
+        shown = {"title": "t", "body": "b", "diff": "d", "changed": []}
+        with mock.patch.object(replay, "read_cases", return_value=[case(9, "capability"), *CASES]), mock.patch.object(replay, "materials", return_value=shown):
+            (again,) = replay.experiment_inputs(fx.cfg(), None, None, NOW, [issue], [], TODAY, parts=kept)
+            (other,) = replay.experiment_inputs(fx.cfg(), None, None, NOW, [issue], [], TODAY + "A new rule.\n", parts=kept)
+        self.assertEqual([c["id"] for c in again["cases"]], [c["id"] for c in CASES], "the cases it began with, not a newer one")
+        self.assertEqual((other["had"], other["cases"][0]["id"]), ({}, "app#9"), "answers given with another rubric count for nothing")
+        asked.clear()
+        whole = replay.score_experiment(fx.cfg(), again, "key", ask=ask, more=self.left(1))
+        self.assertEqual(asked, [("app#4", True), ("app#4", False)])
+        once = replay.score_experiment(fx.cfg(), item, "key", ask=ask)
+        self.assertEqual((whole["outcome"], whole["numbers"], whole["card"]), (once["outcome"], once["numbers"], once["card"]))
+
+    def test_a_measure_goes_on_too(self):
+        item = {"repo": CONTROL, "issue": 5, "version": "a" * 16, "measure": {"measure": "standins", "findings": 4, "approved": 1}, "cases": [
+            *({**c, "id": f"{c['id']}@{'b' * 12}", "set": "findings", "shown": {}} for c in CASES), {**case(5, "approved"), "shown": {}}]}
+        ask = lambda _cfg, c, *_: [{"kind": "standin"}] if c["set"] == "findings" else []  # noqa: E731
+        first = replay.score_measure(fx.cfg(), item, "key", ask=ask, more=self.left(3))
+        self.assertEqual((first["kind"], first["outcome"], len(first["numbers"]["answers"])), ("measure", "part", 3))
+        self.assertTrue(experiments.part_ok(first["numbers"]))
+        with mock.patch.object(replay.measures, "scorecard", return_value="card"):
+            done = replay.score_measure(fx.cfg(), {**item, "had": first["numbers"]["answers"]}, "key", ask=ask, more=self.left(2))
+        self.assertEqual((done["outcome"], done["numbers"]["caught"]), ("kept", 4))
+
+    def test_answers_of_another_shape_are_not_written(self):
+        good = {"rubric": "a" * 16, "cases": ["app#1"], "answers": {"app#1": ["approve", "request_changes"]}}
+        self.assertTrue(experiments.part_ok(good))
+        self.assertTrue(experiments.part_ok({**good, "silent": {"app#2": 3}}))
+        for bad in ({}, {**good, "rubric": "x"}, {**good, "cases": ["app#1 -->"]}, {**good, "answers": {"app#1": ["approve"]}}, {**good, "answers": {"app#1": ["approve", "unavailable"]}},
+                    {**good, "answers": {"app#1": "a\nb"}}, {**good, "silent": {"app#1": 0}}, {**good, "silent": {"app#1": "many"}}, {**good, "silent": ["app#1"]}, {**good, "answers": {"@all#1": ["approve", "approve"]}}):
+            self.assertFalse(experiments.part_ok(bad), bad)
+            with self.assertRaises(ValueError):
+                experiments.comment(CONTROL, 40, "a" * 16, "part", 7, bad)
+
+    def test_the_lab_is_asked_for_a_case_s_notes_once_and_never_for_its_first_pass(self):
+        """2026-12-27: before each of 16 questions the first pass ran out its seven minutes, in shadow."""
+        import review
+        cfg = dataclasses.replace(fx.cfg(), review_first_pass_model="lab-first", review_prefilter_model="lab-small")
+        seen = []
+        answer = json.dumps({"verdict": "approve", "risk": "low", "reasons": ["ok"], "reviewed_paths": [], "omitted_paths": [], "complete": True, "limitations": []})
+        with mock.patch.object(review, "ask_first_pass", side_effect=AssertionError("asked for nothing")), \
+                mock.patch.object(review, "ask_prefilter", side_effect=lambda *_: seen.append("notes") or "Look at line 3."), \
+                mock.patch.object(review, "ask_gate", side_effect=lambda _cfg, text, *_a, **_k: seen.append("Look at line 3." in text) or ("ok", "", answer)):
+            whole = {**TheScoring.item(TheScoring()), "today": TODAY + "{{BUSINESS}} {{ORG}} {{REPO}}", "candidate": "Changed. {{BUSINESS}} {{ORG}} {{REPO}}"}
+            replay.score_experiment(cfg, {**whole, "cases": whole["cases"][:2]}, "key")
+        self.assertEqual(seen, ["notes", True, True] * 2)
+
+    def test_the_gate_of_a_replay_is_the_gate_of_a_review(self):
+        """replay.gate_alone asks what review.gate_review asks after its notes, word for word, the second question too."""
+        import re
+        import review
+        cfg = dataclasses.replace(fx.cfg(), review_prefilter_model="lab-small")
+        good = json.dumps({"verdict": "approve", "risk": "low", "reasons": ["ok"], "reviewed_paths": [], "omitted_paths": [], "complete": True, "limitations": []})
+        for answers in ([("ok", "", good)], [("ok", "", "no verdict"), ("ok", "again", good)], [("ok", "", "no verdict"), ("ok", "", "none")], [("error", "down", "")]):
+            told = []
+            for way in (lambda: review.gate_review(cfg, "The change.", "key"), lambda: replay.gate_alone(cfg, "The change.", {}, "key")):
+                asked, left = [], list(answers)
+
+                def gate(_cfg, text, _key, models=None, **_more):
+                    asked.append((re.sub(r"[0-9a-f]{8,}", "TAG", text), models))
+                    review.LAST_MODEL = "gpt-6.3-astra"
+                    return left.pop(0)
+                with mock.patch.object(review, "ask_prefilter", return_value="Look at line 3."), mock.patch.object(review, "ask_gate", gate):
+                    status, _note, said = way()
+                told.append((asked, status, said))
+            self.assertEqual(told[0], told[1])
+            self.assertEqual(len(told[1][0]), len(answers))
+
+    def silent_on(self, *ids, only=None):
+        """A gate that gives no verdict on these cases (on every case, with none named)."""
+        def ask(cfg, case_, shown, template, key):
+            self.asked.append(case_["id"])
+            if (not ids or case_["id"] in ids) and (only is None or (template == TODAY) == (only == "today")):
+                return "unavailable"
+            return "approve" if template == TODAY and case_["id"] == "app#1" else "request_changes" if case_["set"] == "capability" else "approve"
+        self.asked = []
+        return ask
+
+    def test_no_verdict_is_no_judgment(self):
+        """2026-12-27: with every plan at its limit an experiment was dropped, and its ticket closed, though nobody had judged it."""
+        item = TheScoring.item(TheScoring())
+        down = replay.score_experiment(fx.cfg(), item, "key", ask=self.silent_on())
+        self.assertEqual((down["outcome"], down["numbers"]["answers"], down["numbers"].get("silent"), down["same"]), ("part", {}, None, True))
+        self.assertIn("no verdict came for 4 of its 4 cases, so it is not judged", down["card"])
+        self.assertEqual(self.asked, ["app#1", "app#2", "app#3", "app#4"], "the other question of a case would be for nothing")
+        for only in ("today", "change"):
+            some = replay.score_experiment(fx.cfg(), item, "key", ask=self.silent_on("app#2", only=only))
+            self.assertEqual((some["outcome"], sorted(some["numbers"]["answers"]), some["numbers"]["silent"]), ("part", ["app#1", "app#3", "app#4"], {"app#2": 1}))
+            self.assertNotIn("same", some)
+            self.assertNotIn("unavailable", json.dumps(some["numbers"]), "no verdict is never kept as an answer")
+            self.assertTrue(experiments.part_ok(some["numbers"]))
+        again = {**item, "had": some["numbers"]["answers"], "silent": some["numbers"]["silent"]}
+        judged = replay.score_experiment(fx.cfg(), again, "key", ask=self.silent_on("none"))
+        self.assertEqual((judged["outcome"], self.asked, judged["numbers"]["cases"]), ("kept", ["app#2", "app#2"], 4), "asked again, and only that one")
+
+    def test_a_case_the_gate_never_answers_holds_an_experiment_three_runs(self):
+        item = TheScoring.item(TheScoring())
+        first = replay.score_experiment(fx.cfg(), item, "key", ask=self.silent_on("app#2"))
+        item = {**item, "had": first["numbers"]["answers"]}
+        quiet = replay.score_experiment(fx.cfg(), {**item, "silent": {"app#2": 2}}, "key", ask=self.silent_on())
+        self.assertEqual((quiet["outcome"], quiet["numbers"]["silent"], quiet["same"]), ("part", {"app#2": 2}, True), "a gate that is down counts against no case")
+        done = replay.score_experiment(fx.cfg(), {**item, "silent": {"app#2": 2}}, "key", ask=self.silent_on(), heard=True)
+        self.assertEqual((done["outcome"], done["numbers"]["cases"]), ("kept", 3))
+        whole = {**TheScoring.item(TheScoring()), "silent": {c["id"]: 9 for c in CASES if c["set"] == "capability"}}
+        never = replay.score_experiment(fx.cfg(), whole, "key", ask=self.silent_on(*whole["silent"]))
+        self.assertEqual(never["outcome"], "part", "with no verdict on what it is for, it is not judged however long it takes")
+
+    def test_one_the_gate_is_silent_on_lets_the_others_go_first(self):
+        version = experiments.fingerprint(RULE)
+        parts = {(7, version): {"rubric": experiments.rubric_id(TODAY), "cases": ["app#1"], "answers": {}, "silent": {"app#1": 1}}}
+        issues = [{"number": n, "body": body(), "state": "open"} for n in (7, 8, 9)]
+        with mock.patch.object(replay, "read_cases", return_value=CASES), mock.patch.object(replay, "materials", return_value={}):
+            self.assertEqual([i["issue"] for i in replay.experiment_inputs(fx.cfg(), None, None, NOW, issues, [], TODAY, parts=parts)], [8, 9])
+            (one,) = replay.experiment_inputs(fx.cfg(), None, None, NOW, issues[:1], [], TODAY, parts=parts)
+        self.assertEqual(one["silent"], {"app#1": 1})
+
+    def test_a_run_whose_gate_is_down_writes_nothing_and_says_so(self):
+        with mock.patch.object(replay, "ask_gate", side_effect=AssertionError):
+            result, answer, asked, _said = self.run_job(1, 75, issues=(1,), says="unavailable")
+        self.assertEqual((result["experiments"], len(asked)), ([], 8))
+        self.assertIn("experiment #1 (no verdict came for 8 of its 8 cases, so it is not judged", answer)
+        self.assertEqual((bool(result.get("skipped")), len(result["late"])), (False, 1))
+
+    def test_ahead_of_the_plans_pace_it_runs_once_a_day_and_in_the_reserve_it_waits(self):
+        job = types.SimpleNamespace(times=(clock(9, 20), clock(15, 20)))
+        tz = ZoneInfo("America/Los_Angeles")
+        morning, late, midday = (datetime(2026, 12, 28, h, m, tzinfo=tz) for h, m in ((9, 25), (15, 10), (15, 25)))
+        for flag, runs in (("", (True, True, True)), ("plan_ahead", (True, True, False)), ("no_room+plan_ahead", (True, True, False)), ("no_room+plan_reserve", (False, False, False))):
+            with self.subTest(flag=flag), mock.patch.dict(os.environ, {"SCHEDULE_FALLBACK": flag}):
+                self.assertEqual(tuple(not schedule_steps.experiments_wait(job, now, tz) for now in (morning, late, midday)), runs)
+
+    def test_a_run_that_waits_asks_nothing_and_says_so_after_two_days(self):
+        why = schedule_steps.PLAN_FLAGS["plan_reserve"]
+        result, answer, asked, said = self.run_job(1, 75, prepared={"waits": why, "since": ""})
+        self.assertEqual((result["ok"], result["skipped"], result["experiments"], answer, asked, result["quiet"]), (True, True, [], "", [], why))
+        self.assertIn(f"Nothing is asked this run: {why}", said)
+        result, answer, asked, _said = self.run_job(1, 75, prepared={"waits": why, "since": "2026-12-25"})
+        self.assertEqual((result["ok"], result.get("skipped"), asked), (True, None, []), "a digest, not a quiet run")
+        self.assertIn(f"**Nothing has been scored since 2026-12-25:** {why}.", answer)
+
+    def test_how_long_it_has_waited_is_read_from_the_planted_defects(self):
+        def lines(hours):
+            return [{"at": NOW - timedelta(hours=h)} for h in hours]
+        for hours, since in (((), ""), ((90, 47), ""), ((90, 49), f"{NOW - timedelta(hours=49):%Y-%m-%d}")):
+            with self.subTest(hours=hours), mock.patch.object(schedule_steps.defects, "lines", return_value=lines(hours)):
+                self.assertEqual(schedule_steps.waited_since([], NOW), since)
+
+    def test_a_case_with_nothing_to_compare_takes_no_place(self):
+        """2026-12-27: most merged cases named no base, so an experiment of eight places was decided on two."""
+        found = [case(1, "regression"), {**case(2, "regression"), "base": ""}, {**case(3, "capability"), "first_sha": ""}, case(4, "capability")]
+        with mock.patch.object(replay.runtime, "ledger_comments", return_value=[]), mock.patch.object(replay.replaycases, "cases", return_value=found):
+            self.assertEqual([c["id"] for c in replay.read_cases(fx.cfg(), None, NOW, 14)], ["app#1", "app#4"])
+
+    def test_what_is_asked_one_by_one_keeps_what_it_has(self):
+        rows = replay.score_outcomes(fx.cfg(), [{**case(n, "outcome"), "shown": {}} for n in (1, 2, 3)], "k", ask=lambda *_: "approve", template="t", more=self.left(2))
+        self.assertEqual((rows["cases"], rows["missed"], rows["unavailable"]), (2, ["app#1", "app#2"], []))
+
+    def run_job(self, seconds_each, minutes, issues=(1, 2), model="gpt-6.3-astra", says="approve", prepared=None):
+        import review
+        clock, asked = {"now": 1000.0}, []
+
+        def ask(cfg, case_, shown, template, key):
+            clock["now"] += seconds_each
+            asked.append(clock["now"])
+            review.ASKED.append({"model": model})
+            return says
+        items = [{**TheScoring.item(TheScoring()), "issue": n, "cases": [{**case(k, "capability"), "shown": {}} for k in range(1, 9)]} for n in issues]
+        with tempfile.TemporaryDirectory() as area, mock.patch.object(replay.score_experiment, "__defaults__", (ask, replay._always, False)), \
+                mock.patch.object(schedule_steps.time, "monotonic", lambda: clock["now"]), contextlib.redirect_stdout(io.StringIO()) as said:
+            with open(os.path.join(area, experiments.FILE), "w", encoding="utf-8") as handle:
+                json.dump({"schema": 1, "experiments": items, "measures": [], **(prepared or {})}, handle)
+            result, answer = schedule_steps.run_experiments(fx.cfg(), area, "k", minutes)
+        return result, answer, asked, said.getvalue()
+
+    def test_it_begins_none_it_has_no_time_for_and_says_what_waits(self):
+        result, answer, asked, _said = self.run_job(300, 75)
+        self.assertEqual([(row["issue"], row["outcome"], len(row["numbers"]["answers"])) for row in result["experiments"]], [(1, "part", 5), (2, "part", 0)])
+        self.assertIn("Not finished this run:** experiment #1 (5 of its 8 cases have their answers", answer)
+        self.assertLess(asked[-1] - 1000, 75 * 60, "the last answer comes before the job's limit")
+        self.assertEqual((result["ok"], bool(result.get("skipped")), len(result["late"])), (True, False, 2), "no quiet run, and the next one is not skipped as unchanged")
+
+    def test_a_run_sends_the_chatgpt_plan_no_more_than_its_share(self):
+        result, _answer, asked, said = self.run_job(10, 75)
+        self.assertEqual(len(asked), schedule_steps.GPT_PER_RUN)
+        self.assertEqual([(row["outcome"], len(row["numbers"].get("answers") or {})) for row in result["experiments"]], [("dropped", 0), ("part", 2)])
+        self.assertIn("this run: 20 (at most about 20)", said)
+        for other in ("hive", "copilot-gpt-6.2-sol"):
+            self.assertEqual(len(self.run_job(10, 75, model=other)[2]), 32, "another plan's questions are not counted")
+
+    def test_the_job_ends_by_the_limit_it_was_started_with(self):
+        for given, minutes in (("180", 180), ("", 30), ("x", 30)):
+            with mock.patch.dict(os.environ, {"IN_TIMEOUT_MINUTES": given}):
+                self.assertEqual(schedule_steps.minutes_given(mock.Mock(limit=lambda _key: 30)), minutes)
+
+    def test_a_job_s_own_minutes(self):
+        cfg = mock.Mock(limit=lambda _key: 30)
+        self.assertEqual(schedules.minutes_of(cfg, schedules.parse("experiments", JOB_TEXT)), 30)
+        self.assertEqual(schedules.minutes_of(cfg, schedules.parse("experiments", JOB_TEXT.replace("may_file: 0\n", "may_file: 0\nminutes: 180\n"))), 180)
+        for wrong in ("20", "241", "true", "'60'"):
+            with self.assertRaises(schedules.ScheduleError):
+                schedules.parse("experiments", JOB_TEXT.replace("may_file: 0\n", f"may_file: 0\nminutes: {wrong}\n"))
+
+
 class TheFileStep(unittest.TestCase):
     def setUp(self):
         self.gh = FakeGitHub()
@@ -180,6 +417,15 @@ class TheFileStep(unittest.TestCase):
         self.assertNotEqual(line[0], 40, "the line goes in the Experiments ledger")
         self.assertEqual(card[0], 40)
         self.assertIn("Kept: the planner starts it", card[1])
+        self.assertEqual(self.closed(), [])
+
+    def test_an_unfinished_one_is_a_line_alone(self):
+        numbers = {"rubric": "a" * 16, "cases": ["app#1"], "answers": {"app#1": ["approve", "approve"]}}
+        (said,) = schedule_steps.file_experiments(fx.cfg(), self.gh, [self.record("part", numbers=numbers)], 4_000_001, NOW)
+        self.assertIn("not finished; its 1 answered case(s) are kept", said)
+        ((number, line),) = self.comments()
+        self.assertNotEqual(number, 40, "nothing on the ticket, which stays open")
+        self.assertIn(" outcome=part run=4000001 -->", line)
         self.assertEqual(self.closed(), [])
 
     def test_dropped_is_closed_and_a_record_for_another_version_is_refused(self):
@@ -242,7 +488,7 @@ def review(n, verdict, risk="medium", reasons=(), engine="gate", by=""):
 
 
 class Measures(unittest.TestCase):
-    """EXAMPLE-600: the stand-in check (agentlib/standins.py) scored by the
+    """ticket 600: the stand-in check (agentlib/standins.py) scored by the
     experiments job on the gate's recorded stand-in findings and its
     approvals (agentlib/measures.py)."""
 
@@ -291,6 +537,9 @@ class Measures(unittest.TestCase):
         hit = {"kind": "standin", "path": "tests/t.py", "line": 1, "why": "w", "real": "none"}
         answers = {0: [hit], 1: [hit], 2: [{**hit, "kind": "weakened"}], 3: None, 4: [], 5: []}
         scored = replay.score_measure(fx.cfg(), item, "key", ask=lambda cfg, case, shown, key: answers[case["issue"]], workers=2)
+        self.assertEqual((scored["outcome"], scored["numbers"]["silent"], len(scored["numbers"]["answers"])), ("part", {"app#3": 1}, 5), "one is asked again")
+        self.assertEqual(replay.score_measure(fx.cfg(), item, "key", ask=lambda *_: None)["same"], True, "a model that answers nothing says nothing of a case")
+        scored = replay.score_measure(fx.cfg(), {**item, "silent": {"app#3": 2}}, "key", ask=lambda cfg, case, shown, key: answers[case["issue"]], workers=2)
         self.assertEqual((scored["kind"], scored["outcome"]), ("measure", "kept"))
         self.assertEqual(scored["numbers"]["findings"], 3, "a case the model did not answer is left out")
         self.assertEqual((scored["numbers"]["caught"], scored["numbers"]["false_hits"]), (2, 0), "a weakened test is not a stand-in")

@@ -16,8 +16,8 @@ name: Shell
 #              The lab is out of reach from here, so the voice is the kit's
 #              mock (tones, and a transcript that is exactly the text).
 #
-# Like ci.yml this runs on GitHub-hosted runners in a public repository and on its own Docker runner in a private one, never a model lane, and gets nothing of the agents':
-# no environment, no secret, no variable but CI_RUNNER_DOCKER (a private repository's Docker runner label) and ENGINE_BUILDS, a read-only token. The image is
+# Like ci.yml this runs on hosted runners, never a lane, and gets nothing of the agents':
+# no environment, no secret, no variable but CI_RUNNER, CI_RUNNER_NEUTRAL and CI_RUNNER_LARGE (a private repository's runner label; a public one always runs on GitHub's), a read-only token. The image is
 # built to be tested and is not pushed anywhere: a business lane runs
 # GitHub's public runner image and installs the kit at the job's start.
 
@@ -33,26 +33,71 @@ on:
       - "broker/**"
       - ".github/workflows/shell.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "shell/**"
       - "broker/**"
       - ".github/workflows/shell.yml"
   merge_group:
+  # All of main, four times a day, whatever changed: a push here runs this only for its own
+  # files, so two changes that break each other across suites would pass unseen
+  # (docs/merge-queue.md, "The safety net"). Tested, never published.
+  schedule:
+    - cron: "32 1,13,17,21 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: shell-${{ github.ref }}
+  # the scheduled run in a group of its own: it never takes the place of a waiting push, which publishes
+  group: shell-${{ github.event_name == 'schedule' && 'whole-main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  tested:
+    name: Did the merge queue test exactly this
+    # A push to main lands what the merge queue tested on a commit of its own: then only
+    # `publish` has work here (scripts/tested_tree.py; docs/merge-queue.md, "Main tests nothing twice").
+    if: vars.ENGINE_BUILDS == 'true' && (github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_GATES || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-queue/')) && 'lab-infra-amd64-gates-line' || 'lab-infra-amd64-gates')) || vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.ask.outputs.same }}
+    steps:
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            business.yml
+            scripts/tested_tree.py
+            scripts/agentlib/miniyaml.py
+          sparse-checkout-cone-mode: false
+
+      - name: Ask
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: python3 scripts/tested_tree.py shell.yml
+
   test:
     name: Media kit, headless
     # The engine's own build: never in a business's copy (vars.ENGINE_BUILDS
     # is set on the engine's repository alone).
-    if: vars.ENGINE_BUILDS == 'true'
-    runs-on: ${{ github.event.repository.private && fromJSON(format('["self-hosted","{0}"]', vars.CI_RUNNER_DOCKER || 'ghost-shift-docker')) || 'ubuntu-latest' }}
+    needs: tested
+    if: vars.ENGINE_BUILDS == 'true' && (!cancelled() && github.event.pull_request.draft != true && needs.tested.outputs.same != 'yes')
+    # The lab's shared label, either architecture, as broker.yml's tests
+    # (CI_RUNNER_NEUTRAL names another), where CI_RUNNER is the lab's: the
+    # image is tested and pushed nowhere, and the shells install this kit on
+    # both architectures, so each is worth a try. Its base is pinned by a
+    # multi-arch index. Until 2026-12-18 it ran on amd64 alone, 14
+    # runner-hours a day; it passed on an arm64 runner first, in
+    # 234 seconds against 465.
+    runs-on: ${{ github.event.repository.private && (startsWith(vars.CI_RUNNER, 'lab-infra-') && (vars.CI_RUNNER_NEUTRAL || 'lab-infra-ci-any') || vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 30
     defaults:
       run:
@@ -63,7 +108,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Python 3.13 where a public repository's hosted runner has an older
+      # one; a private repository's own runner brings its own.
       - name: Set up Python
+        if: github.event.repository.private == false
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"

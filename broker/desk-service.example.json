@@ -1,0 +1,6 @@
+{
+  "api_server": "https://kubernetes.default.svc",
+  "businesses": {
+    "example": {"namespace": "business-example", "service_account": "desk", "audience": "agent-broker-example", "account": 1, "call_hours": 5}
+  }
+}

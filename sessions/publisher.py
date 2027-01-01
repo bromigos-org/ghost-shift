@@ -296,7 +296,15 @@ def report_opened(call, watch: list, analytics: dict, clock=None, graphql=None) 
 
 def run_once(call, media, public, analytics=None, clock=None, graphql=None) -> dict:
     done = {"published": 0, "removed": 0, "failed": 0, "pages": 0, "pages_removed": 0, "opened": 0, "swept": 0}
-    status, queue = call("GET", "/v1/publish/queue")
+    try:
+        status, queue = call("GET", "/v1/publish/queue")
+    except (urllib.error.URLError, OSError) as error:
+        # The store is away (restarted, or the lab lost power: 2026-12-17). Nothing was read, so nothing is half done; the
+        # next run, five minutes on, does it all. The store's own alarms say it is down; a failed Job here only repeated
+        # that, and kept KubeJobFailed and the app's Degraded open for two days.
+        log(result="store_away", reason=type(error).__name__)
+        done["store_away"] = 1
+        return done
     if status != 200:
         log(result="queue_unavailable", status=status)
         done["failed"] += 1

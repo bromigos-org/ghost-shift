@@ -1,0 +1,423 @@
+{
+  "about": [
+    "Recorded cases of which Claude account a start takes, run by both implementations of the rule:",
+    "example-org/control scripts/agentlib/planner.py (pick_account, account_room, account_rank, pace_line; tests/test_account_choice_fixture.py)",
+    "and bromigos-org/brodec engine/crates/brodec-machine/src/accounts.rs (choose; tests/account_choice.rs).",
+    "The canonical file is brodec's engine/crates/brodec-machine/tests/fixtures/account-choice.json; agents' tests/fixtures/account-choice.json",
+    "is a byte-identical copy. Both suites pin the same sha256 of it, so a change lands in both repositories or fails one.",
+    "Times are hours from now. An account's sign_in defaults to claude_plan; on_limit to next-account (the capability file's words); own, last and tried to none.",
+    "expect gives each side's answer (null: no account). Where they differ, known_difference says why: a drift recorded, not settled.",
+    "Python reads: week, five_hour, in_flight_started_hours_ago, limited_for_hours, tried (as this item's own benches), last.",
+    "Rust reads: sign_in, limited_for_hours, tried, own, on_limit."
+  ],
+  "config": {
+    "account_five_hour_pct": 80,
+    "account_week_pct": 85,
+    "account_pace_margin_pct": 5,
+    "run_cost_tenths": 20
+  },
+  "now": "2026-12-16T20:00:00Z",
+  "cases": [
+    {
+      "name": "fresh: no readings, nothing limited",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "expect": {
+        "python": "1",
+        "rust": "1"
+      }
+    },
+    {
+      "name": "the first is limited: the next takes it",
+      "accounts": [
+        {
+          "name": "1",
+          "limited_for_hours": 3
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "2"
+      }
+    },
+    {
+      "name": "every account limited: none",
+      "accounts": [
+        {
+          "name": "1",
+          "limited_for_hours": 3
+        },
+        {
+          "name": "2",
+          "limited_for_hours": 3
+        },
+        {
+          "name": "3",
+          "limited_for_hours": 3
+        }
+      ],
+      "expect": {
+        "python": null,
+        "rust": null
+      }
+    },
+    {
+      "name": "a limit that ran out no longer counts",
+      "accounts": [
+        {
+          "name": "1",
+          "limited_for_hours": -1
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "expect": {
+        "python": "1",
+        "rust": "1"
+      }
+    },
+    {
+      "name": "an account this work already hit a limit on is skipped",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "tried": [
+        "1"
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "2"
+      }
+    },
+    {
+      "name": "tried one, the next limited: the third",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2",
+          "limited_for_hours": 3
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "tried": [
+        "1"
+      ],
+      "expect": {
+        "python": "3",
+        "rust": "3"
+      }
+    },
+    {
+      "name": "tried every account: none",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "tried": [
+        "1",
+        "2",
+        "3"
+      ],
+      "expect": {
+        "python": null,
+        "rust": null
+      }
+    },
+    {
+      "name": "equal readings under their lines: the first",
+      "accounts": [
+        {
+          "name": "1",
+          "week": {
+            "used": 0.1,
+            "resets_in_hours": 100
+          }
+        },
+        {
+          "name": "2",
+          "week": {
+            "used": 0.1,
+            "resets_in_hours": 100
+          }
+        },
+        {
+          "name": "3",
+          "week": {
+            "used": 0.1,
+            "resets_in_hours": 100
+          }
+        }
+      ],
+      "expect": {
+        "python": "1",
+        "rust": "1"
+      }
+    },
+    {
+      "name": "the most headroom under its pace line",
+      "accounts": [
+        {
+          "name": "1",
+          "week": {
+            "used": 0.3,
+            "resets_in_hours": 100
+          }
+        },
+        {
+          "name": "2",
+          "week": {
+            "used": 0.1,
+            "resets_in_hours": 100
+          }
+        },
+        {
+          "name": "3",
+          "week": {
+            "used": 0.2,
+            "resets_in_hours": 100
+          }
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python ranks accounts with room by the share of their pace line used (account_rank) and takes the least used; Rust takes the first account in the file's order that is not limited, with no balancing and no usage readings."
+    },
+    {
+      "name": "over the week cap",
+      "accounts": [
+        {
+          "name": "1",
+          "week": {
+            "used": 0.9,
+            "resets_in_hours": 2
+          }
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python keeps new attempts off an account at or past writers.account_week_pct of its week (85 here); Rust reads no usage, only limits a run reached, so the first account still runs."
+    },
+    {
+      "name": "five-hour window nearly full",
+      "accounts": [
+        {
+          "name": "1",
+          "five_hour": {
+            "used": 0.85,
+            "resets_in_hours": 2
+          }
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python keeps new attempts off an account at or past writers.account_five_hour_pct of its five-hour window (80 here); Rust reads no usage."
+    },
+    {
+      "name": "over its pace line",
+      "accounts": [
+        {
+          "name": "1",
+          "week": {
+            "used": 0.5,
+            "resets_in_hours": 100
+          }
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python's pace line: with 100 of 168 hours left the line is 45% (40% gone plus the 5-point margin), and 50% is over it; Rust has no pace line."
+    },
+    {
+      "name": "runs in flight the reading does not count yet",
+      "accounts": [
+        {
+          "name": "1",
+          "week": {
+            "used": 0.42,
+            "resets_in_hours": 100,
+            "written_hours_ago": 2
+          },
+          "in_flight_started_hours_ago": [
+            1,
+            0.5
+          ]
+        },
+        {
+          "name": "2",
+          "week": {
+            "used": 0.3,
+            "resets_in_hours": 100
+          }
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python adds two points a run for each run in flight that started after the reading (unreported): 42% + 4% is over the 45% line. Rust neither reads usage nor counts runs in flight."
+    },
+    {
+      "name": "an unread account is read now, one being read waits",
+      "accounts": [
+        {
+          "name": "1",
+          "in_flight_started_hours_ago": [
+            0.5
+          ]
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python sends a start to an account with no reading and nothing of ours on it (tier 0) before one a run is still measuring (tier 2); Rust takes the first account."
+    },
+    {
+      "name": "turns from the last account used",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "last": "1",
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Python's ties go round from the last account a start took (last); Rust always starts from the file's first account."
+    },
+    {
+      "name": "a job stays on its own account",
+      "accounts": [
+        {
+          "name": "1"
+        },
+        {
+          "name": "2"
+        },
+        {
+          "name": "3"
+        }
+      ],
+      "own": "2",
+      "expect": {
+        "python": "1",
+        "rust": "2"
+      },
+      "known_difference": "Rust keeps a job on the account its session lives in (own) while it can run; Python has no own account: each start is picked afresh."
+    },
+    {
+      "name": "signed in with an API key",
+      "accounts": [
+        {
+          "name": "1",
+          "sign_in": "api_key"
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "expect": {
+        "python": "1",
+        "rust": "2"
+      },
+      "known_difference": "Rust never runs a job on an account not signed in with a plan (sign_in other than claude_plan), so a job never makes an API bill; the planner has no sign-in state and takes account 1."
+    },
+    {
+      "name": "on_limit stop never moves",
+      "accounts": [
+        {
+          "name": "1",
+          "limited_for_hours": 3
+        },
+        {
+          "name": "2"
+        }
+      ],
+      "on_limit": "stop",
+      "expect": {
+        "python": "2",
+        "rust": "1"
+      },
+      "known_difference": "Rust with on_limit = \"stop\" runs only the first account and lets the engine say whether its limit still stands; the planner always moves to an account that is not benched."
+    },
+    {
+      "name": "one account, marked limited",
+      "accounts": [
+        {
+          "name": "1",
+          "limited_for_hours": 3
+        }
+      ],
+      "expect": {
+        "python": null,
+        "rust": "1"
+      },
+      "known_difference": "Rust with one account never lets a mark hold the job back (the engine says whether the limit stands); the planner benches it until the mark runs out."
+    }
+  ]
+}

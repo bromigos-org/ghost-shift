@@ -1,5 +1,4 @@
-"""A merged change's step on its Plane item (docs/plane.md, "Shipping";
-EXAMPLE-1233): an update's `shipping` replaces the item's one
+"""A merged change's step on its Plane item (docs/plane.md, "Shipping"): an update's `shipping` replaces the item's one
 `shipping:<step>` label, or takes it off at `none`; the item's other labels
 stay; nothing else is taken. On test_triage_move's stand-in Plane."""
 

@@ -1,0 +1,49 @@
+{
+  "recorded": "GET api.github.com, without a token, on 2026-12-23 at 20:53 UTC (X-GitHub-Api-Version-Selected: 2022-11-28), from the public repository bromigos-org/bromigOS. Each answer is cut to the fields this job reads; `body` and each file's `patch` are left out (their text is the repository's, not the shape's); `file_keys` lists every key the files answer carried.",
+  "docs": [
+    "https://docs.github.com/rest/pulls/pulls#get-a-pull-request",
+    "https://docs.github.com/rest/pulls/pulls#list-pull-requests-files"
+  ],
+  "pull_merged": {
+    "number": 794,
+    "state": "closed",
+    "merged": true,
+    "merged_at": "2026-12-23T17:00:37Z",
+    "title": "Lab network reference: say which installer choices join by themselves",
+    "head": {
+      "sha": "a67f505d977af4b6ce86eeb697ecc7bc3ba81926"
+    }
+  },
+  "pull_closed_unmerged": {
+    "number": 776,
+    "state": "closed",
+    "merged": false,
+    "merged_at": null,
+    "title": "Theme switcher render: finish on a bare machine, never wait forever on a size",
+    "head": {
+      "sha": "93badf0690b3207d5bbe299d991fdec63b6cd2c2"
+    }
+  },
+  "pull_files_merged": [
+    {
+      "filename": "docs/lab-network.md",
+      "status": "modified"
+    }
+  ],
+  "not_found": {
+    "status": 404,
+    "message": "Not Found"
+  },
+  "file_keys": [
+    "additions",
+    "blob_url",
+    "changes",
+    "contents_url",
+    "deletions",
+    "filename",
+    "patch",
+    "raw_url",
+    "sha",
+    "status"
+  ]
+}

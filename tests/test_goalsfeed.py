@@ -2,12 +2,12 @@
 the objectives of goals.md as one `goals.synced`, keyed by what they say and
 the day; north stars, non-goals and priorities are not objectives."""
 import os
-import tempfile
 import unittest
 from datetime import datetime, timezone
 
 import fake_github  # noqa: F401  (puts scripts/ on the path)
 from agentlib import goalsfeed
+from scratch import mkdtemp, tearDownModule  # noqa: E402,F401  (temp folders the module removes when it ends)
 
 GOALS = """---
 status: draft
@@ -34,7 +34,7 @@ NOW = datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc)
 
 
 def goals_file(text=GOALS) -> str:
-    path = os.path.join(tempfile.mkdtemp(), "goals.md")
+    path = os.path.join(mkdtemp(), "goals.md")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
     return path
@@ -74,7 +74,7 @@ class GoalsFeed(unittest.TestCase):
 
     def test_no_file_or_a_broken_one_sends_nothing(self):
         warnings = []
-        self.assertEqual(goalsfeed.load_events("example-co", NOW, warnings, os.path.join(tempfile.mkdtemp(), "goals.md")), [])
+        self.assertEqual(goalsfeed.load_events("example-co", NOW, warnings, os.path.join(mkdtemp(), "goals.md")), [])
         self.assertEqual(goalsfeed.load_events("example-co", NOW, warnings, goals_file("not goals")), [])
         self.assertEqual(len(warnings), 1, "a file that does not load is said")
 

@@ -12,12 +12,12 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from .config import Config, NAME_RE
-from . import github as github_mod
-from .github import ACTIONS_BOT, GitHub
+from . import brokerclient, github as github_mod
+from .github import ACTIONS_BOT, GitHub, api as github_api
 
 __all__ = [
     "Stop", "env", "fail", "notice", "one_line", "set_output", "summary", "require_enabled", "require_control_repo",
-    "require_actor", "need_repo", "need_int", "need_sha", "need_choice", "github_from_env", "state_issue", "titled_issue",
+    "require_actor", "events_app_dispatch", "need_repo", "need_int", "need_sha", "need_choice", "github_from_env", "state_issue", "titled_issue",
 ]
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -83,16 +83,39 @@ def require_control_repo(cfg: Config) -> None:
         fail(f"business.yml describes {expected} but this is {here or 'an unknown repository'}. Fix `org` and `control_repo`.")
 
 
+FORGE_ENGINE = "forge-engine"        # the engine's account on the lab's forge (home_files.py lets a file's jobs start for it alone)
+
+
 def require_actor(cfg: Config) -> None:
     """Who may start a run by hand. Scheduled runs have no human actor; runs
-    the tick dispatches are started by github-actions[bot]."""
+    the tick dispatches are started by github-actions[bot].
+
+    On the lab's forge (AGENT_RUN_PLACE) its own account starts them, and
+    nobody else: a login there says nothing of who has it on GitHub. It
+    gives a job no GITHUB_TRIGGERING_ACTOR, which is checked when it is
+    there. A step of a chain has more than this name: the broker started
+    its run and gives its words once."""
     if env("GITHUB_EVENT_NAME") == "schedule":
         return
-    allowed = set(cfg.allowed_actors) | {ACTIONS_BOT}
+    forge = env("AGENT_RUN_PLACE") == "forge"
+    allowed = {FORGE_ENGINE, ACTIONS_BOT} if forge else set(cfg.allowed_actors) | {ACTIONS_BOT}
     for variable in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
         who = env(variable)
+        if forge and not who and variable == "GITHUB_TRIGGERING_ACTOR":
+            continue
         if who not in allowed:
             fail(f"{who or 'an unknown account'} may not start this workflow (allowed_actors in business.yml).")
+
+
+def events_app_dispatch(cfg: Config) -> bool:
+    """A run the account broker dispatched with the business's events App
+    (business.yml `events.app`): the tick keeper's restart of the heartbeat
+    chain (docs/events.md, "The tick keeper"), and VECTOR's desk started from
+    the app or by the calendar (docs/desk.md). True only when both the actor
+    and the triggering actor are exactly that login; never another App, never
+    a person. Which workflows take such a run is the caller's to decide."""
+    app = getattr(cfg, "events_app", "")
+    return bool(app) and env("GITHUB_ACTOR") == app and env("GITHUB_TRIGGERING_ACTOR") == app
 
 
 def need_repo(value: str, what: str = "repo") -> str:
@@ -119,14 +142,41 @@ def need_choice(value: str, what: str, choices) -> str:
     return value
 
 
-def github_from_env(variable: str, limit_wait: float | None = None) -> GitHub:
+GITHUB_TOKEN_RE = re.compile(r"(?:gh[a-z]|github_pat)_[A-Za-z0-9]")
+
+
+class OnTheForge(github_mod.NoGitHub):
+    """The client of a job on the lab forge that has no token of GitHub's. The store's kept run (docs/sessions.md, "Runs kept once") is the word
+    on it, settled or not, as agentlib/homes.py `_run_there` has it for the tick: a run re-run since reads as its last kept attempt, which can
+    only keep a line from counting. One the store hasn't is an error, never "no such run": the step stops and is begun again, and the record
+    may be there by then."""
+
+    def workflow_run(self, owner: str, repo: str, run_id: int) -> dict | None:
+        kept = github_mod.KEPT_RUNS.get((str(repo).lower(), int(run_id)))
+        return dict(kept) if kept is not None else super().workflow_run(owner, repo, run_id)
+
+    def refresh_workflow_run(self, owner: str, repo: str, run_id: int) -> dict | None:
+        kept = github_mod.KEPT_RUNS.get((str(repo).lower(), int(run_id)))
+        return dict(kept) if kept is not None else super().refresh_workflow_run(owner, repo, run_id)
+
+
+def github_from_env(variable: str, limit_wait: float | None = None, leftovers: bool = False) -> GitHub:
     """A client for the token in `variable`. `limit_wait`: the most it waits
     for GitHub's rate limit, in seconds (agentlib/github.py; without it, the
-    process's `GitHub.default_limit_wait`)."""
+    process's `GitHub.default_limit_wait`). `leftovers`: it may read what a
+    repository that moved left at GitHub, which every other client refuses
+    unsent (agentlib/moved.py).
+
+    On the lab forge a job may have no token of GitHub's, and needs none for
+    a repository that lives there: it gets a client that refuses every call,
+    unsent. There `github.token` is the forge's own, which must never be sent
+    to GitHub, so only a token in GitHub's form counts."""
     token = os.environ.get(variable, "")
+    if brokerclient.on_forge() and not GITHUB_TOKEN_RE.match(token):
+        return OnTheForge(f"this run is on the lab forge and has no GitHub token in {variable}")
     if not token:
         fail(f"{variable} is empty: the step did not get its token")
-    return GitHub(token, api=env("GITHUB_API_URL", "https://api.github.com"), limit_wait=limit_wait)
+    return GitHub(token, api=github_api(), limit_wait=limit_wait, leftovers=leftovers)
 
 
 def now() -> datetime:
@@ -211,7 +261,12 @@ def state_issues(gh: GitHub, cfg: Config, titles=None, *, strict: bool = False) 
     issue just made by half an hour (2026-12-02, the sandbox made its Runs,
     Plan cost and Waits issues again every tick). Strict readers repeat required
     discovery and propagate failure instead of authorizing from a partial list."""
-    listed = {int(i["number"]): i for i in gh.issues(cfg.org, cfg.control_repo, labels=cfg.label("state"), state="all")}
+    # One list a Plan (`state_list` is a once-read there; 2026-12-13: 66 of a
+    # Plan's 600 calls were this list read again by each ledger and check).
+    # A client without it (a test's fake) lists as before.
+    lister = getattr(gh, "state_list", None)
+    every = lister(cfg.org, cfg.control_repo, cfg.label("state")) if callable(lister) else gh.issues(cfg.org, cfg.control_repo, labels=cfg.label("state"), state="all")
+    listed = {int(i["number"]): i for i in every}
     found = {n: i for n, i in listed.items() if (i.get("user") or {}).get("login") == ACTIONS_BOT}
     known = getattr(gh, "_state_issues", None)
     if known is None:
@@ -246,10 +301,25 @@ def state_issues(gh: GitHub, cfg: Config, titles=None, *, strict: bool = False) 
         # issue it does not list yet is taken from what this run remembers.
         if number not in listed:
             found[number] = issue
+    _note_titles(gh, cfg.control_repo, found.values())
     return [found[n] for n in sorted(found)]
 
 
-def _remember(gh: GitHub, issue: dict) -> None:
+def _note_titles(gh: GitHub, repo: str, issues) -> None:
+    """The state issues' titles on the client, by (repository, number), so
+    that a comment on a ledger's issue is noted for the session store
+    (agentlib/ledgerdirect.py, `GitHub.comment`)."""
+    try:
+        titles = getattr(gh, "_ledger_titles", None)
+        if titles is None:
+            titles = gh._ledger_titles = {}
+        for issue in issues:
+            titles[(repo, int(issue["number"]))] = str(issue.get("title") or "")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+
+
+def _remember(gh: GitHub, issue: dict, repo: str | None = None) -> None:
     try:
         known = getattr(gh, "_state_issues", None)
         if known is None:
@@ -257,6 +327,21 @@ def _remember(gh: GitHub, issue: dict) -> None:
         known[int(issue["number"])] = issue
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
+    if repo:
+        _note_titles(gh, repo, [issue])
+
+
+def not_lost(gh, cfg: Config, title: str) -> None:
+    """Before a state issue is made because none was found, on the lab forge: is there one of the engine's own that lost its label?
+    Then nothing is made over it in silence. The caller fails and says which. Nothing at GitHub."""
+    from . import homes
+    if not brokerclient.on_forge() or not homes.on_forge(gh, cfg.control_repo):
+        return
+    number = gh.lost_record(cfg.org, cfg.control_repo, title)
+    if number is not None:
+        raise github_mod.GitHubError(0, "GET", f"repos/{cfg.org}/{cfg.control_repo}/issues/{number}",
+                                     f"#{number} \"{title}\" is the engine's own, but its label {cfg.label('state')} is gone or was given by someone else. "
+                                     "Nothing is written until the engine's account gives it that label again, or the issue is renamed so that a new one is made")
 
 
 def titled_issue(gh: GitHub, cfg: Config, title: str, body: str, create: bool = True) -> dict | None:
@@ -285,8 +370,10 @@ def titled_issue(gh: GitHub, cfg: Config, title: str, body: str, create: bool = 
         return keep
     if not create:
         return None
+    not_lost(gh, cfg, title)
     made = gh.create_issue(cfg.org, cfg.control_repo, title, body, [cfg.label("state")])
-    _remember(gh, dict(made, title=made.get("title") or title, state=made.get("state") or "open", user=made.get("user") or {"login": ACTIONS_BOT}))
+    _remember(gh, dict(made, title=made.get("title") or title, state=made.get("state") or "open", user=made.get("user") or {"login": ACTIONS_BOT}),
+              cfg.control_repo)
     return made
 
 
@@ -296,7 +383,7 @@ def state_issue(gh: GitHub, cfg: Config, base: str, body: str, create: bool = Tr
     return ledgerwrite.issue(gh, cfg, ledger_title(base, when or now()), body, create)
 
 
-# The ledgers' lines from the session store for this process (the related change,
+# The ledgers' lines from the session store for this process (ticket 732,
 # slice 4): a script that reads ledgers in a job holding a GitHub token (the
 # start check, the doctor, the retro) takes them from the file its run's own
 # `ledgers` job fetched (agentlib/ledgerread.py `use_file`), store-first with
@@ -310,12 +397,23 @@ def ledger_comments(gh: GitHub, cfg: Config, base: str, when: datetime | None = 
     """Every comment of this month's and last month's ledger issue (or of
     the last `months` months'); with `since`, only those written or edited
     since then. Store-first when this process has the store's lines
-    (STORE_LEDGERS), unless `direct` or `strict`. Strict reads require successful
+    (STORE_LEDGERS), or the client has them (Plan's, `store_parts`: agentlib/scopeplan.py),
+    unless `direct` or `strict`. Strict reads require successful
     discovery whenever the REST listing needs its GraphQL fallback."""
-    if STORE_LEDGERS is not None and not direct and not strict:
+    held = STORE_LEDGERS if STORE_LEDGERS is not None else getattr(gh, "__dict__", {}).get("store_parts")
+    if held is not None and not direct and not strict:
         from . import ledgerread  # here: ledgerread imports this module
-        return ledgerread.comments(gh, cfg, base, when or now(), STORE_LEDGERS, months=months, since=since)[0]
+        return ledgerread.comments(gh, cfg, base, when or now(), held, months=months, since=since)[0]
     when = when or now()
+    if not direct:
+        # (A direct read is asked for by one that knows: ledgerread.comments' own fallback, session_tick's.)
+        from . import ledgerread, ledgerstore
+        ledgerread.only_github(cfg, ledgerstore.BY_TITLE.get(base), None, when, months, since)
+    if STORE_LEDGERS is not None and since is None:
+        # A process with the store's ledgers that still reads one whole from GitHub says so, once a read
+        # (2026-12-21: the scope anchor's strict Reviews read was 184 of a publish's 213 calls, and nothing said
+        # which). Reached only by a direct or strict read here; ledgerread.comments says its own fallbacks.
+        print(f"::notice::the {base} ledger is read whole from GitHub here ({'strict' if strict else 'direct'})")
     titles = {ledger_title(base, month) for month in ledger_months(when, months)}
     out: list[dict] = []
     for issue in state_issues(gh, cfg, titles=(ledger_title(base, when),), strict=strict):
@@ -346,13 +444,15 @@ def github_calls_lines(clients=None) -> list[str]:
             continue
         core = (getattr(client, "rate", None) or {}).get("core") or {}
         key = core.get("limit") or 0
-        group = groups.setdefault(key, {"sent": 0, "free": 0, "left": None, "reset": None, "endpoints": {}})
+        group = groups.setdefault(key, {"sent": 0, "free": 0, "left": None, "reset": None, "endpoints": {}, "repos": {}})
         group["sent"] += sent
         group["free"] += getattr(client, "not_modified", 0) or 0
         if core.get("remaining") is not None and (group["left"] is None or core["remaining"] < group["left"]):
             group["left"], group["reset"] = core["remaining"], core.get("reset")
         for name, count in (getattr(client, "endpoint_calls", None) or {}).items():
             group["endpoints"][name] = group["endpoints"].get(name, 0) + count
+        for name, count in (getattr(client, "repo_calls", None) or {}).items():
+            group["repos"][name] = group["repos"].get(name, 0) + count
     where = "/".join(part for part in (env("GITHUB_WORKFLOW"), env("GITHUB_JOB")) if part) or "this process"
     lines = []
     for limit, group in sorted(groups.items(), key=lambda kv: -kv[1]["sent"]):
@@ -361,17 +461,28 @@ def github_calls_lines(clients=None) -> list[str]:
         left = (f"; {group['left']} left, reset {datetime.fromtimestamp(group['reset'], timezone.utc).strftime('%H:%M')} UTC"
                 if group["left"] is not None and group["reset"] else "")
         lines.append(f"GitHub calls ({where}, {budget}): {group['sent'] - group['free']} counted, {group['free']} answered 304 (free){left}. Most: {top}.")
+        # What each repository costs: which one moving home takes how many calls off GitHub (2026-12-22).
+        repos = ", ".join(f"{name} {count}" for name, count in sorted(group["repos"].items(), key=lambda kv: (-kv[1], kv[0])) if count > 0)
+        if repos:
+            lines.append(f"  Counted by repository: {repos}.")
     return lines
 
 
 def report_github_calls() -> None:
-    """At the end of a step inside GitHub Actions: print `github_calls_lines`.
-    Never fails the step."""
+    """At the end of a step inside GitHub Actions: print `github_calls_lines`,
+    and add what this process spent to its job's file, which the job's last
+    step hands on (agentlib/ghspend.py; docs/shift-doctor.md, "GitHub spend
+    by consumer"). Never fails the step."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     try:
         for line in github_calls_lines():
             print(line, flush=True)
+    except Exception:  # noqa: BLE001 - a measurement never fails the job
+        pass
+    try:
+        from . import ghspend
+        ghspend.note(ghspend.budgets_of(list(github_mod.CLIENTS) + list(github_mod.SPENT)))
     except Exception:  # noqa: BLE001 - a measurement never fails the job
         pass
 

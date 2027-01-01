@@ -26,7 +26,15 @@ from test_sessions import DSN, KEYS, MEMBER, OWNER, VIEWER  # noqa: E402
 from test_stats import StatsCase, catalog  # noqa: E402
 
 PT = "America/Los_Angeles"
-SECRET_LINE = "Spend yesterday: $812.50, margin 41%."
+# The owners' figure, as the digest writes it and as it is looked for. Seven digits, so that no part of a second in an
+# answer's times can be mistaken for it: until 2026-12-17 it was "812", which the time `04:50:28.839812Z` has in it.
+SECRET_LINE = "Spend yesterday: $8,127,364.50, margin 41%."
+FIGURE = "8127364"
+
+
+def shows_the_figure(text: str) -> bool:
+    """Whether the owners' figure is anywhere in it, with or without its commas."""
+    return FIGURE in text.replace(",", "")
 
 
 @unittest.skipUnless(DSN, "SESSIONS_TEST_DSN is not set")
@@ -72,6 +80,7 @@ class OwnersOnlyTest(StatsCase):
         self.assertEqual(status, 200, answer)
         self.assertEqual(answer["job"]["audience"], "owners")
         self.assertEqual(answer["job"]["digests"][0]["body"], SECRET_LINE)
+        self.assertTrue(shows_the_figure(json.dumps(answer)), "the search the members' answers are held to does find it")
         board = self.get("/v1/schedules/board")[1]
         self.assertIn("cost-guard", {j["id"] for j in board["jobs"]})
         self.assertIn(self.session, {s["session_id"] for s in self.get("/v1/t/example-co/sessions")[1]["sessions"]})
@@ -93,8 +102,9 @@ class OwnersOnlyTest(StatsCase):
                 self.assertEqual(status, 200, (who, path, answer))
                 seen.append(json.dumps(answer))
             text = "\n".join(seen)
-            for needle in ("cost-guard", "Cost Guard", self.session, "812"):
+            for needle in ("cost-guard", "Cost Guard", self.session, "Spend yesterday"):
                 self.assertNotIn(needle, text, (who, needle))
+            self.assertFalse(shows_the_figure(text), who)
             # The members' job is there as before.
             self.assertIn("morning", text, who)
             # Nothing written to it either.
@@ -105,7 +115,7 @@ class OwnersOnlyTest(StatsCase):
         for path in ("/v1/svc/schedules/board", f"/v1/t/example-co/schedules/cost-guard", f"/v1/t/example-co/sessions/{self.session}"):
             status, answer = self.svc(path)
             self.assertNotIn("cost-guard", json.dumps(answer) if status == 200 else "", path)
-            self.assertNotIn("812", json.dumps(answer), path)
+            self.assertFalse(shows_the_figure(json.dumps(answer)), path)
 
     def test_back_to_members_shows_it_again_and_its_digests_stay_with_owners(self):
         tenant = self.config.tenants["night-block"]

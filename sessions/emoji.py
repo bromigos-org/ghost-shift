@@ -18,7 +18,13 @@ so one pack serves the company's channels and the messenger.
   and an owner removes anyone's. A removed emoji keeps its row: old
   reactions and words show its name.
 - **How many.** At most `MAX_DEFAULT` live emoji a company, unless its
-  settings say otherwise (`tenants.<slug>.emoji_max`).
+  settings say otherwise (`tenants.<slug>.emoji_max`). The bundled packs'
+  emoji never count.
+- **Bundled packs.** Shipped in `emoji_packs/<name>/`: `pack.json` (the
+  pack in MSC2545's shape, the upstream commit it was taken from, and each
+  image's file and sha256), the upstream's own `LICENSE` beside it, and the
+  images unmodified. `install_bundled` gives each company those it lacks,
+  once, when the store starts.
 
 Standard library only (psycopg is the caller's); part of the store's image.
 """
@@ -28,6 +34,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
+import os
 import re
 import struct
 from datetime import datetime
@@ -43,6 +51,9 @@ COMPANY_PACK = "company"
 ANCHOR = "emoji:company"
 TYPES = ("emoji.changed",)
 MIMES = ("image/png", "image/gif", "image/webp")
+PACKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji_packs")
+BUNDLED_MIMES = ("image/png", "image/webp")
+BUNDLED_BY = {"kind": "system", "id": "bundled"}
 
 
 class Refused(Exception):
@@ -190,13 +201,16 @@ def _ensure_company_pack(conn, tenant, by: dict, now: datetime) -> int:
 
 
 def _live_count(conn, tenant_id: str) -> int:
-    return conn.execute("SELECT count(*) FROM emoji WHERE tenant_id = %s AND removed_at IS NULL", (tenant_id,)).fetchone()[0]
+    """The company's live emoji that count toward its limit: all but the bundled packs'."""
+    return conn.execute("SELECT count(*) FROM emoji e JOIN emoji_pack p ON p.tenant_id = e.tenant_id AND p.id = e.pack_id "
+                        "WHERE e.tenant_id = %s AND e.removed_at IS NULL AND p.source <> 'bundled'", (tenant_id,)).fetchone()[0]
 
 
-def _insert(conn, tenant, pack_id: int, name: str, data: bytes, info: dict, by: dict, now: datetime, limit: int) -> None:
+def _insert(conn, tenant, pack_id: int, name: str, data: bytes, info: dict, by: dict, now: datetime, limit: int | None) -> None:
+    """One emoji row; `limit` None for a bundled pack's, which never count."""
     if conn.execute("SELECT 1 FROM emoji WHERE tenant_id = %s AND name = %s AND removed_at IS NULL", (tenant.id, name)).fetchone():
         raise Refused(409, "name_taken", f":{name}: is taken in this company")
-    if _live_count(conn, tenant.id) >= limit:
+    if limit is not None and _live_count(conn, tenant.id) >= limit:
         raise Refused(409, "too_many", f"this company keeps at most {limit} emoji: remove one first")
     from psycopg.types.json import Jsonb
 
@@ -287,6 +301,120 @@ def install(store, tenant, by: dict, body: dict, now: datetime, limit: int) -> d
     return {"status": "installed", "pack": name, "added": added, "skipped": skipped}
 
 
+# ------------------------------------------------------------ bundled packs
+
+class PackError(ValueError):
+    """A bundled pack that may not ship, and why."""
+
+
+def load_pack(folder: str) -> dict:
+    """One bundled pack from its folder: pack.json ({schema: 1, pack:
+    {name, display_name, licence, attribution, source: bundled}, upstream:
+    {repository, commit, ...}, images: {shortcode: {body, file, upstream,
+    sha256}}}), a LICENSE beside it, and each image the very bytes pinned, a
+    square PNG or WebP of at most MAX_BYTES. Every file in images/ is one of
+    the pack's. Raises PackError naming what is wrong."""
+    name = os.path.basename(os.path.normpath(folder))
+
+    def need(ok, why: str) -> None:
+        if not ok:
+            raise PackError(f"{name}: {why}")
+
+    try:
+        with open(os.path.join(folder, "pack.json"), encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise PackError(f"{name}: pack.json: {error}") from None
+    need(isinstance(manifest, dict) and set(manifest) == {"schema", "pack", "upstream", "images"} and manifest["schema"] == 1,
+         "pack.json is {schema: 1, pack, upstream, images}")
+    pack, upstream, images = manifest["pack"], manifest["upstream"], manifest["images"]
+    need(isinstance(pack, dict) and set(pack) == {"name", "display_name", "licence", "attribution", "source"},
+         "pack: name, display_name, licence, attribution, source")
+    need(pack["name"] == name and PACK_RE.fullmatch(name) and name != COMPANY_PACK, "pack.name is its folder's name")
+    need(pack["source"] == "bundled", "pack.source is bundled")
+    lines = {}
+    for key, most in (("display_name", 80), ("licence", 200), ("attribution", 1000)):
+        try:
+            lines[key] = _line(pack[key], most, f"pack.{key}", needed=True)
+        except Refused as refused:
+            raise PackError(f"{name}: {refused.message}") from None
+        need(lines[key], f"pack.{key} is needed")
+    need(isinstance(upstream, dict) and str(upstream.get("repository", "")).startswith("https://")
+         and re.fullmatch(r"[0-9a-f]{40}", str(upstream.get("commit"))), "upstream: its repository and the commit taken")
+    try:
+        with open(os.path.join(folder, "LICENSE"), encoding="utf-8") as handle:
+            licence_text = handle.read()
+    except OSError:
+        licence_text = ""
+    need(licence_text.strip(), "its LICENSE file is missing or empty")
+    need(isinstance(images, dict) and images, "images: at least one")
+    out = {}
+    for shortcode, entry in images.items():
+        need(NAME_RE.fullmatch(shortcode), f"{shortcode!r} is not a shortcode")
+        need(isinstance(entry, dict) and set(entry) == {"body", "file", "upstream", "sha256"}, f"images.{shortcode}: body, file, upstream, sha256")
+        need(isinstance(entry["file"], str) and re.fullmatch(r"images/[A-Za-z0-9_-][A-Za-z0-9_.-]*", entry["file"]),
+             f"images.{shortcode}: its file is in images/")
+        try:
+            with open(os.path.join(folder, entry["file"]), "rb") as handle:
+                data = handle.read(MAX_BYTES + 1)
+        except OSError:
+            raise PackError(f"{name}: images.{shortcode}: {entry['file']} is missing") from None
+        try:
+            info = inspect(data)
+        except Refused as refused:
+            raise PackError(f"{name}: images.{shortcode}: {refused.message}") from None
+        need(info["mime"] in BUNDLED_MIMES, f"images.{shortcode}: a bundled image is a PNG or a WebP")
+        need(hashlib.sha256(data).hexdigest() == entry["sha256"], f"images.{shortcode}: its bytes are not the ones pinned")
+        out[shortcode] = (data, info)
+    files = {f"images/{f}" for f in os.listdir(os.path.join(folder, "images"))}
+    need(files == {entry["file"] for entry in images.values()}, "images/ holds only the pack's images")
+    return {"name": name, **lines, "images": out}
+
+
+def bundled(root: str = PACKS_DIR) -> list:
+    """Every bundled pack, checked (load_pack), in name order. A shortcode
+    is in one pack only: a name is the company's once."""
+    packs = [load_pack(os.path.join(root, entry)) for entry in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, entry))]
+    seen = {}
+    for pack in packs:
+        for shortcode in pack["images"]:
+            if shortcode in seen:
+                raise PackError(f"{pack['name']}: :{shortcode}: is in {seen[shortcode]} too")
+            seen[shortcode] = pack["name"]
+    return packs
+
+
+def install_bundled(store, tenant, now: datetime, packs: list | None = None) -> list:
+    """The bundled packs a company lacks, each installed once: a pack it has
+    already (by name, even one it took out) is left alone, so an emoji
+    someone removed stays removed, and a name the company holds already
+    stays its own. They never count toward its `emoji_max`. Returns the
+    names of the packs installed."""
+    packs = bundled() if packs is None else packs
+    from psycopg.types.json import Jsonb
+
+    installed = []
+    with store.pool.connection() as conn, conn.transaction():
+        _as_tenant(conn, tenant.id)
+        conn.execute("SELECT 1 FROM tenant WHERE id = %s FOR UPDATE", (tenant.id,))
+        have = {row[0] for row in conn.execute("SELECT name FROM emoji_pack WHERE tenant_id = %s", (tenant.id,)).fetchall()}
+        for pack in packs:
+            if pack["name"] in have:
+                continue
+            pack_id = conn.execute("INSERT INTO emoji_pack (tenant_id, name, display_name, attribution, licence, source, added_by, added_at) "
+                                   "VALUES (%s, %s, %s, %s, %s, 'bundled', %s, %s) RETURNING id",
+                                   (tenant.id, pack["name"], pack["display_name"], pack["attribution"], pack["licence"], Jsonb(BUNDLED_BY), now)).fetchone()[0]
+            added = 0
+            for shortcode, (data, info) in pack["images"].items():
+                if live(conn, tenant.id, shortcode):
+                    continue
+                _insert(conn, tenant, pack_id, shortcode, data, info, BUNDLED_BY, now, None)
+                added += 1
+            store_event(store, conn, tenant, now, {"name": None, "action": "installed", "pack": pack["name"], "count": added}, BUNDLED_BY)
+            installed.append(pack["name"])
+    return installed
+
+
 def store_event(store, conn, tenant, now: datetime, payload: dict, by: dict) -> None:
     """`emoji.changed` (never an image) in the company's emoji session, so
     pickers reread."""
@@ -307,8 +435,10 @@ def picker(store, tenant, author_name) -> dict:
                             "ORDER BY name", (tenant.id,)).fetchall()
     by_pack = {}
     for pack_id, name, animated, side, mime, added_by, added_at in rows:
+        shipped = (added_by or {}).get("kind") == "system"
         by_pack.setdefault(pack_id, []).append({"name": name, "animated": animated, "side": side, "mime": mime,
-                                                "image": f"/v1/t/{tenant.slug}/emoji/{name}/image", "added_by": author_name(added_by or {}),
+                                                "image": f"/v1/t/{tenant.slug}/emoji/{name}/image",
+                                                "added_by": {"kind": "system", "name": "Shipped with the product"} if shipped else author_name(added_by or {}),
                                                 "at": added_at.isoformat().replace("+00:00", "Z")})
     out = [{"name": p[1], "display_name": p[2], "attribution": p[3], "licence": p[4], "source": p[5], "emoji": by_pack.get(p[0], [])}
            for p in packs if by_pack.get(p[0]) or p[1] == COMPANY_PACK]

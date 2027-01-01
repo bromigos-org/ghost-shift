@@ -19,7 +19,7 @@ tickets a ghost proposes (agentlib/ghosttickets.py):
      out (work.yml for exactly that repository and issue): who sent it (the
      ghost on that run's session, from the tick's own ledgers, never from
      the run), whether the ticket it is about has a session whose ghost is
-     the one named (by callsign or role), and the caps. Then its line in
+     on it (whoever `to` names: the ticket decides), and the caps. Then its line in
      the `Messages` ledger (`comment`), and then, by the routes the system
      already has: a comment on the tracker item (from the sender's own
      account, mentioning the receiver's) and a note into the receiver's
@@ -66,7 +66,7 @@ MONTHS = 2
 RESEND_HOURS = 48
 
 _NAME = r"[A-Za-z0-9._-]{1,100}"
-_TO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._'-]{0,39}$")
+_TO = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9 ._'·-]{0,39}$")
 _ABOUT = re.compile(rf"^(?:[A-Z0-9]{{1,12}}-[1-9][0-9]{{0,8}}|{_NAME}#[1-9][0-9]{{0,8}})$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _REQUEST = re.compile(rf"\A<!-- agent-ghost-messages repo=({_NAME}) issue=([0-9]{{1,9}}) run=([0-9]{{1,15}}) -->\n")

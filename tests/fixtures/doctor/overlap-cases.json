@@ -1,0 +1,413 @@
+{
+ "about": "Labelled cases for the shift doctor's overlap warning (ticket 2413, control#3150). Each case is one run's pending corrections in the shape the doctor's checks make them (agentlib/doctor.py: check_flakes and _stopped_finding `rerun`, check_stranded_runs `cancel`, check_no_checks's retrigger, _media_reshoot `dispatch` and `open_pr`, check_silent_schedules `rearm`); `known_overlaps` are the groups a person labels as acting on the same automated check. Hand-made from the checks' code, not read from past runs: replaying the doctor's past proposals is a separate ticket. Replay: python3 scripts/doctor_overlaps.py replay tests/fixtures/doctor/overlap-cases.json",
+ "cases": [
+  {
+   "id": "flake-and-stopped-runner-on-one-run",
+   "note": "A run whose failed job hit a known flake while another job of it was re-run for a stopped lab runner: both act on run 100.",
+   "findings": [
+    {
+     "key": "flakes:app:100",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "app: CI hit a known flake; rerun once",
+     "evidence": [
+      "app: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 100
+     }
+    },
+    {
+     "key": "preempted:app:100",
+     "check": "preempted",
+     "severity": "slow",
+     "title": "app: CI: a lab runner was stopped for ghost work; re-run once",
+     "summary": "app: CI: a lab runner was stopped for ghost work; re-run once",
+     "evidence": [
+      "app: CI: a lab runner was stopped for ghost work; re-run once"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 100,
+      "job_id": 5001,
+      "preempted": true
+     }
+    },
+    {
+     "key": "flakes:app:101",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "app: CI hit a known flake; rerun once",
+     "evidence": [
+      "app: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 101
+     }
+    },
+    {
+     "key": "pins:app:web",
+     "check": "pins",
+     "severity": "slow",
+     "title": "app: web runs an image three builds old",
+     "summary": "app: web runs an image three builds old",
+     "evidence": [
+      "app: web runs an image three builds old"
+     ],
+     "action": "ticket",
+     "repo": "app"
+    }
+   ],
+   "known_overlaps": [
+    [
+     "flakes:app:100",
+     "preempted:app:100"
+    ]
+   ]
+  },
+  {
+   "id": "cancel-and-rerun-on-one-run",
+   "note": "A stranded run cancelled while the same run is re-run for a flake; a rerun of another run in the same repository is a different check.",
+   "findings": [
+    {
+     "key": "stranded_runs:site:200",
+     "check": "stranded_runs",
+     "severity": "slow",
+     "title": "site: a CI run is stranded in the queue; its commit is superseded, so it is cancelled",
+     "summary": "site: a CI run is stranded in the queue; its commit is superseded, so it is cancelled",
+     "evidence": [
+      "site: a CI run is stranded in the queue; its commit is superseded, so it is cancelled"
+     ],
+     "action": "cancel",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 200,
+      "cancel": true
+     }
+    },
+    {
+     "key": "flakes:site:200",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "site: CI hit a known flake; rerun once",
+     "summary": "site: CI hit a known flake; rerun once",
+     "evidence": [
+      "site: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 200
+     }
+    },
+    {
+     "key": "flakes:site:201",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "site: CI hit a known flake; rerun once",
+     "summary": "site: CI hit a known flake; rerun once",
+     "evidence": [
+      "site: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 201
+     }
+    }
+   ],
+   "known_overlaps": [
+    [
+     "stranded_runs:site:200",
+     "flakes:site:200"
+    ]
+   ]
+  },
+  {
+   "id": "two-pulls-one-commit",
+   "note": "Two pull requests share one head commit with no checks: both retriggers start the same commit's checks. A rerun of a run in that repository is a different check.",
+   "findings": [
+    {
+     "key": "no_checks:app:20",
+     "check": "no_checks",
+     "severity": "slow",
+     "title": "app#20: no checks ran on its last push; started again",
+     "summary": "app#20: no checks ran; started again",
+     "evidence": [
+      "app#20: no checks ran; started again"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "pull": 20,
+      "sha": "abababababababababababababababababababab",
+      "retrigger": true
+     }
+    },
+    {
+     "key": "no_checks:app:21",
+     "check": "no_checks",
+     "severity": "slow",
+     "title": "app#21: no checks ran on its last push; started again",
+     "summary": "app#21: no checks ran; started again",
+     "evidence": [
+      "app#21: no checks ran; started again"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "pull": 21,
+      "sha": "abababababababababababababababababababab",
+      "retrigger": true
+     }
+    },
+    {
+     "key": "no_checks:app:22",
+     "check": "no_checks",
+     "severity": "slow",
+     "title": "app#22: no checks ran on its last push; started again",
+     "summary": "app#22: no checks ran; started again",
+     "evidence": [
+      "app#22: no checks ran; started again"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "pull": 22,
+      "sha": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "retrigger": true
+     }
+    },
+    {
+     "key": "flakes:app:300",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "app: CI hit a known flake; rerun once",
+     "evidence": [
+      "app: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 300
+     }
+    }
+   ],
+   "known_overlaps": [
+    [
+     "no_checks:app:20",
+     "no_checks:app:21"
+    ]
+   ]
+  },
+  {
+   "id": "a-dispatch-and-its-pull-request",
+   "note": "A re-shoot dispatch of a workflow, the re-shoot pull request to open in the same repository, and a rerun of a run there: no two act on the same check.",
+   "findings": [
+    {
+     "key": "media:site:reshoot",
+     "check": "media",
+     "severity": "slow",
+     "title": "site: re-shoot 2 picture(s) in CI",
+     "summary": "site: re-shoot 2 picture(s) in CI",
+     "evidence": [
+      "site: re-shoot 2 picture(s) in CI"
+     ],
+     "action": "dispatch",
+     "repo": "site",
+     "dispatch": {
+      "repo": "site",
+      "workflow": "media-reshoot.yml",
+      "ref": "main",
+      "inputs": {
+       "only": "home,pricing"
+      }
+     }
+    },
+    {
+     "key": "media:site:reshoot-pr",
+     "check": "media",
+     "severity": "slow",
+     "title": "site: open the re-shoot pull request (2 picture(s))",
+     "summary": "site: open the re-shoot pull request (2 picture(s))",
+     "evidence": [
+      "site: open the re-shoot pull request (2 picture(s))"
+     ],
+     "action": "open_pr",
+     "repo": "site",
+     "pull": {
+      "repo": "site",
+      "head": "media/reshoot",
+      "base": "main",
+      "sha": "abababababababababababababababababababab",
+      "title": "Re-shoot",
+      "body": "Re-shoot"
+     }
+    },
+    {
+     "key": "flakes:site:600",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "site: CI hit a known flake; rerun once",
+     "summary": "site: CI hit a known flake; rerun once",
+     "evidence": [
+      "site: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "site",
+     "rerun": {
+      "repo": "site",
+      "run_id": 600
+     }
+    }
+   ],
+   "known_overlaps": []
+  },
+  {
+   "id": "nothing-shared",
+   "note": "Corrections on different runs, a workflow switched back on, and tickets in one repository: nothing targets the same check.",
+   "findings": [
+    {
+     "key": "flakes:app:400",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "app: CI hit a known flake; rerun once",
+     "summary": "app: CI hit a known flake; rerun once",
+     "evidence": [
+      "app: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "app",
+     "rerun": {
+      "repo": "app",
+      "run_id": 400
+     }
+    },
+    {
+     "key": "flakes:web:400",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "web: CI hit a known flake; rerun once",
+     "summary": "web: CI hit a known flake; rerun once",
+     "evidence": [
+      "web: CI hit a known flake; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "web",
+     "rerun": {
+      "repo": "web",
+      "run_id": 400
+     }
+    },
+    {
+     "key": "silent_schedules:workflow:.github/workflows/digest.yml",
+     "check": "silent_schedules",
+     "severity": "slow",
+     "title": "agents: digest.yml was switched off for inactivity",
+     "summary": "agents: digest.yml was switched off for inactivity",
+     "evidence": [
+      "agents: digest.yml was switched off for inactivity"
+     ],
+     "action": "rearm",
+     "repo": "agents",
+     "rearm": {
+      "workflow_id": 77,
+      "path": ".github/workflows/digest.yml"
+     }
+    },
+    {
+     "key": "stalled:app#12",
+     "check": "stalled_pulls",
+     "severity": "slow",
+     "title": "app#12 is conflicting with main",
+     "summary": "app#12 is conflicting with main",
+     "evidence": [
+      "app#12 is conflicting with main"
+     ],
+     "action": "none",
+     "repo": "app"
+    },
+    {
+     "key": "ci_gap:app",
+     "check": "ci_gap",
+     "severity": "slow",
+     "title": "app: the build runs only after a merge",
+     "summary": "app: the build runs only after a merge",
+     "evidence": [
+      "app: the build runs only after a merge"
+     ],
+     "action": "ticket",
+     "repo": "app"
+    }
+   ],
+   "known_overlaps": []
+  },
+  {
+   "id": "heading-mentioned-before-the-section",
+   "note": "A finding's title and a problem line mention the section's heading before the section itself: the replay reads the section from its own heading line.",
+   "problems": [
+    "Corrections that target the same check (report only): the earlier list could not be read"
+   ],
+   "findings": [
+    {
+     "key": "flakes:api:500",
+     "check": "flakes",
+     "severity": "slow",
+     "title": "api: ### Corrections that target the same check (report only) is quoted in a job's log; rerun once",
+     "summary": "api: ### Corrections that target the same check (report only) is quoted in a job's log; rerun once",
+     "evidence": [
+      "api: ### Corrections that target the same check (report only) is quoted in a job's log; rerun once"
+     ],
+     "action": "rerun",
+     "repo": "api",
+     "rerun": {
+      "repo": "api",
+      "run_id": 500
+     }
+    },
+    {
+     "key": "preempted:api:500",
+     "check": "preempted",
+     "severity": "slow",
+     "title": "api: CI: a lab runner was stopped for ghost work; re-run once",
+     "summary": "api: CI: a lab runner was stopped for ghost work; re-run once",
+     "evidence": [
+      "api: CI: a lab runner was stopped for ghost work; re-run once"
+     ],
+     "action": "rerun",
+     "repo": "api",
+     "rerun": {
+      "repo": "api",
+      "run_id": 500,
+      "job_id": 9001,
+      "preempted": true
+     }
+    }
+   ],
+   "known_overlaps": [
+    [
+     "flakes:api:500",
+     "preempted:api:500"
+    ]
+   ]
+  }
+ ]
+}

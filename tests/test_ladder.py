@@ -11,7 +11,8 @@ from unittest import mock
 import fake_github as fx
 from fake_github import ACTIONS_BOT, NOW, FakeGitHub
 
-from agentlib import ladder, planner, unstick
+from agentlib import ladder, markers, planner, unstick
+from agentlib.github import GitHubError
 
 import test_unstick as tu
 
@@ -62,6 +63,13 @@ class Replay(unittest.TestCase):
         self.assertEqual(ladder.rung_lines([early, late, lead], "agents", 556), [late], "VECTOR's ruling is not a rung; only its narrow or drop is")
         self.assertEqual(ladder.rung_of([late, dict(late, move="narrow")]), 3)
 
+    def test_the_start_a_look_made(self):
+        at = ladder.LADDER_FROM
+        look = {"repo": "agents", "issue": 556, "move": "look", "request": "", "at": at}
+        for lines, since, its in (([look], at + timedelta(minutes=2), at), ([look], at - timedelta(minutes=2), None), ([look], at + timedelta(hours=1), None), ([look], None, None),
+                                  ([dict(look, issue=7)], at, None), ([dict(look, move="again")], at, None)):
+            self.assertEqual(ladder.look_start(lines, "agents", 556, since), its)
+
 
 class Planned(unittest.TestCase):
     """The planner climbs the rungs on a stuck ticket, by its own moves."""
@@ -79,7 +87,7 @@ class Planned(unittest.TestCase):
 
     def stopped(self, number=12, stop=None):
         labels = (self.cfg.label("ready"), self.cfg.label("stuck"))
-        self.gh.items.setdefault("app", []).append(dict(fx.issue(number, labels, user=fx.OWNER, title=tu.TITLE), body="The parser drops a line."))
+        self.gh.items.setdefault("app", []).append(dict(fx.issue(number, labels, user=self.cfg.bot_login, title=tu.TITLE), body="The parser drops a line."))
         self.gh.comment_map[("app", number)] = [fx.comment(stop or self.stop + "\n\nNeeds a person: do it by hand.", user=fx.BOT, at=fx.ago(hours=5))]
         self.gh.run_ledger(*[fx.started("app", number, mode="new" if n == 0 else "fix", at=fx.ago(hours=9 - n)) for n in range(4)])
 
@@ -126,9 +134,9 @@ class Planned(unittest.TestCase):
         (move,) = self.moves(p)
         self.assertEqual(move["move"], "builder")
         (builder,) = [a for a in p["actions"] if a["type"] == "for_builder"]
-        self.assertIn("Rung 4 of 4: a builder takes it", builder["comment"])
+        self.assertIn("Rung 4 of 4: the lead decides what is left of it", builder["comment"])
         (item,) = [a for a in p["actions"] if a["type"] == "file_tracker_item"]
-        self.assertEqual(item["item"]["labels"], ["for:coordinator", "repo:app"])
+        self.assertEqual(item["item"]["labels"], ["for:lead", "repo:app"])
         text = item["item"]["text"]
         for needed in ("Why: ", "If accepted: ", "If declined: ", "Size: ", "Machine text (the trail):", "Rungs:", "What VECTOR tried:",
                        "Review findings per round:", "The last stop, verbatim:"):
@@ -178,6 +186,87 @@ class Planned(unittest.TestCase):
         self.gh.state_issue("Unstick", 88, [line("app#7", "again", fx.ago(minutes=10), where="pr", pr=12)])
         p = self.plan()
         self.assertEqual((self.moves(p), [a["type"] for a in p["actions"] if a["type"] in ("work", "stuck")]), ([], ["work"]))
+
+    def test_a_look_on_a_pull_request_loses_no_rung(self):
+        """The rung before it put the issue's start label on, a minute after its own line; the look puts none on."""
+        self.gh.add_pull("app", 12, 7)
+        self.gh.checks[("app", fx.SHA)] = [fx.check("lint", conclusion="failure")]
+        self.gh.events[("app", 7)] = [fx.labeled("agent-ready", actor=fx.OWNER, at=fx.ago(minutes=400)), dict(fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=181)), event="unlabeled"),
+                                      fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=179))]
+        epoch = markers.epoch_of(markers.parse_time(fx.ago(minutes=179)))
+        self.gh.run_ledger(*[fx.started("app", 7, mode="new" if n == 0 else "fix", at=fx.ago(minutes=50 - n), epoch=epoch) for n in range(4)])
+        look = tu.ledger_line("app#7", klass="starts", move="look", reset=False, at=fx.ago(minutes=56), id=9, where="pr", pr=12,
+                              fields={"why": "Find out why it does not answer.", "done_when": "", "title": "", "look_namespace": "git-mirror", "look_pod": ""})
+        rungs = [line("app#7", "again", fx.ago(hours=4)), line("app#7", "writer", fx.ago(minutes=180), writer="gpt")]
+        self.gh.state_issue("Unstick", 88, [*rungs, look])
+        self.assertEqual([(a["type"], a.get("move")) for a in self.plan()["actions"]], [("stuck", None)], "two rungs were climbed: VECTOR's is next")
+
+    def test_a_stop_after_a_look_climbs_from_where_the_ticket_stood(self):
+        """docs/lab-reads.md: the look's run reads the lab's log. Its start label is the bot's own, not a fresh count; a person's is one."""
+        self.gh.items["app"] = [dict(fx.issue(12, (self.cfg.label("ready"),), user=fx.OWNER, title=tu.TITLE), body="The parser drops a line.")]
+        def ago(minutes):
+            return markers.epoch_of(markers.parse_time(fx.ago(minutes=minutes)))
+        look = {"why": "The log gives no plain cause; find out why it does not answer.", "done_when": "", "title": "", "look_namespace": "git-mirror", "look_pod": ""}
+        looked = [tu.ledger_line(klass="starts", move="look", reset=False, fields=look, at=fx.ago(minutes=56), id=9)]
+        self.gh.state_issue("Unstick", 88, [line("app#12", "again", fx.ago(hours=3)), tu.ledger_line(klass="starts", move="look", reset=False, fields=look, at=fx.ago(minutes=56), id=9)])
+        after = [fx.started("app", 12, mode="new", at=fx.ago(minutes=50 - n), epoch=ago(55)) for n in range(4)]
+        for who, before, rung in ((self.cfg.bot_login, 5 * 60, "writer"), (self.cfg.bot_login, 2 * 60, "again"), (fx.OWNER, 5 * 60, "again")):
+            with self.subTest(who=who, before=before):        # the start before the look: older than the first rung, or a person's fresh one after it
+                self.gh.run_ledger(fx.started("app", 12, mode="new", at=fx.ago(minutes=before), epoch=ago(before)), *after)
+                self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=who, at=fx.ago(minutes=55))]
+                self.assertEqual([m["move"] for m in self.moves(self.plan())], [rung])
+        with self.subTest("a person's fresh start that no run began in"):
+            self.gh.run_ledger(fx.started("app", 12, mode="new", at=fx.ago(hours=5), epoch=ago(300)), *after)
+            self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=fx.OWNER, at=fx.ago(minutes=300)), dict(fx.labeled("agent-stuck", actor=fx.OWNER, at=fx.ago(minutes=100)), event="unlabeled"),
+                                           dict(fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=80)), event="unlabeled"), fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=55))]
+            self.assertEqual([m["move"] for m in self.moves(self.plan())], ["again"])
+        with self.subTest("what the reviewer said before the look still counts"):
+            self.gh.run_ledger(fx.started("app", 12, mode="new", at=fx.ago(hours=5), epoch=ago(300)), after[0])
+            for who, since in ((self.cfg.bot_login, 300), (fx.OWNER, 55)):
+                self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=fx.OWNER, at=fx.ago(minutes=300)), dict(fx.labeled("agent-ready", actor=who, at=fx.ago(minutes=100)), event="unlabeled"),
+                                               fx.labeled("agent-ready", actor=who, at=fx.ago(minutes=55))]
+                planned = planner._Planner(self.cfg, self.gh, NOW, 2, (), ghost_policy={"policy": tu.pol(), "autostart": True}, lead={"policy": tu.pol()})
+                with mock.patch.object(planned, "unstick_ok", return_value=unstick.lines(looked, ACTIONS_BOT)):
+                    planned.run_lines = []
+                    self.assertEqual(planned.judged_since("app", 12, markers.parse_time(fx.ago(minutes=55))), markers.parse_time(fx.ago(minutes=since)))
+        with self.subTest("an owner's try again, which the bot labels too"):
+            planned.choice_lines = [{"kind": "retry", "repo": "app", "issue": 12, "at": markers.parse_time(fx.ago(minutes=55.5))}]
+            self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=fx.OWNER, at=fx.ago(minutes=300)), dict(fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=100)), event="unlabeled"),
+                                           fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=55))]
+            for ok, since in ((True, 55), (False, 300)):
+                with mock.patch.multiple(planned, unstick_ok=mock.Mock(return_value=unstick.lines(looked, ACTIONS_BOT)), lead_line_ok=mock.Mock(return_value=ok), label_counts=mock.Mock(return_value=lambda _who: True)):
+                    self.assertEqual(planned.judged_since("app", 12, markers.parse_time(fx.ago(minutes=55))), markers.parse_time(fx.ago(minutes=since)))
+        with self.subTest("a rung right after the look, whose label it is"):
+            read, at = unstick.lines([looked[0], line("app#12", "writer", fx.ago(minutes=55.5), writer="gpt")], ACTIONS_BOT), markers.parse_time(fx.ago(minutes=55))
+            self.assertEqual((planner.ladder.look_start(read, "app", 12, at), planner.ladder.count_start(read, "app", 12, at, [at, markers.parse_time(fx.ago(minutes=300))], {at})), (None, at))
+        with self.subTest("a rung before the look began its own count"):
+            lines = [line("app#12", "again", fx.ago(minutes=181)), looked[0]]
+            read = unstick.lines(lines, ACTIONS_BOT)
+            at = {m: markers.parse_time(fx.ago(minutes=m)) for m in (55, 180, 300)}
+            for rungs, began in ((False, 180), (True, 300)):
+                self.assertEqual(planner.ladder.count_start(read, "app", 12, at[55], list(at.values()), {at[55], at[180]}, rungs), at[began])
+        with self.subTest("its history cannot be read"):
+            self.gh.run_ledger(fx.started("app", 12, mode="new", at=fx.ago(hours=5), epoch=ago(300)), *after)
+            self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=55))]
+            self.assertEqual([m["move"] for m in self.moves(self.plan())], ["writer"])
+            real, asked = planner._Planner.judged_since, []
+
+            def judged(plan, *args, rungs=False, **more):
+                if rungs:                   # the ladder's own read, whether GitHub or the tick's batch would have answered it
+                    asked.append(args)
+                    raise GitHubError(502, "GET", "/events", "bad gateway")
+                return real(plan, *args, **more)
+            with mock.patch.object(planner._Planner, "judged_since", judged):
+                self.assertEqual((self.moves(self.plan()), len(asked)), ([], 1), "no rung is taken again: it waits for the next tick")
+        def off(minutes):
+            return dict(fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=minutes)), event="unlabeled")
+        for who, rung in ((self.cfg.bot_login, "writer"), (fx.OWNER, "again")):       # the rung put its own label on, a minute after its line
+            with self.subTest("a rung that labelled it", who=who):
+                self.gh.run_ledger(fx.started("app", 12, mode="new", at=fx.ago(hours=5), epoch=ago(300)), fx.started("app", 12, mode="new", at=fx.ago(minutes=178), epoch=ago(179)), *after)
+                self.gh.events[("app", 12)] = [fx.labeled("agent-ready", actor=fx.OWNER, at=fx.ago(minutes=300)), off(200),
+                                               fx.labeled("agent-ready", actor=who, at=fx.ago(minutes=179)), off(100),
+                                               fx.labeled("agent-ready", actor=self.cfg.bot_login, at=fx.ago(minutes=55))]
+                self.assertEqual([m["move"] for m in self.moves(self.plan())], [rung])
 
     def test_the_days_stuck_tickets_climb_even_behind_never_offered_ones(self):
         """Tick 46978212332 (2 Dec 2026, 21:47 UTC, the first after #860): 25 stuck tickets and no rung

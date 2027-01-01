@@ -286,7 +286,7 @@ class Extractor:
             return []
         user = self.prompt(sent, first_new)
         body = {"model": self.model, "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}], "temperature": 0,
-                "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "no-log": True}
+                "max_tokens": MAX_ANSWER_TOKENS, "stream": False, "user": "desk-call"}
         try:
             answer = self.post(f"{self.gateway_url}/v1/chat/completions", self.key, body, PASS_TIMEOUT)
             text = answer["choices"][0]["message"].get("content") or ""

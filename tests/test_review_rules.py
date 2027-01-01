@@ -1,4 +1,4 @@
-"""Review rules that earn their place (EXAMPLE-718, scripts/agentlib/reviewrules.py):
+"""Review rules that earn their place (ticket 718, scripts/agentlib/reviewrules.py):
 the rules the gate learned live in review-rules.yml with a state, the
 reviewer is shown the active and candidate ones, and the retro keeps each
 rule's record and proposes promotions, retirements and new candidates."""
@@ -97,13 +97,15 @@ class TheRecord(unittest.TestCase):
         rules = reviewrules.parse(RULE)
         rows = [{"heading": "Report does not match what ran", "given": 5, "catches": 3, "holds": 1},
                 {"heading": "A proven rule", "given": 4, "catches": 0, "holds": 3},
+                {"heading": "Unchecked return value", "given": 4, "catches": 1, "holds": 0},
+                # The rubric's own check since control#1126 (GS-369): never proposed as a new rule.
                 {"heading": "Swallowed error", "given": 4, "catches": 1, "holds": 0},
                 {"heading": "Stand-in more generous than the real thing", "given": 60, "catches": 5, "holds": 0},
                 {"heading": "Design judge, blocking", "given": 9, "catches": 3, "holds": 0},
                 {"heading": "Rare finding", "given": 2, "catches": 1, "holds": 0}]
         found = reviewrules.report(rules, rows)
         self.assertEqual([(r["id"], r["proposal"]) for r in found["rules"]], [("report-matches-what-ran", "promote"), ("old-rule", None), ("proven", "disable")])
-        self.assertEqual([r["heading"] for r in found["new"]], ["Swallowed error"], "not the rubric's, not the design judge's, not a rare one")
+        self.assertEqual([r["heading"] for r in found["new"]], ["Unchecked return value"], "not the rubric's, not the design judge's, not a rare one")
         held = reviewrules.report(rules, [dict(rows[0], holds=2)])
         self.assertIsNone(held["rules"][0]["proposal"], "too many false holds for its catches")
 

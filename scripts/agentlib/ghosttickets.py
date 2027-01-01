@@ -45,12 +45,15 @@ from __future__ import annotations
 import json
 import re
 
-from . import markers, policy as policies, prompts, protected, runtime, starts, task as tasks, ticketshape, ticketstyle
+from . import controlpaths, ghosts, ledgerread, markers, policy as policies, prompts, protected, runtime, starts, task as tasks, ticketshape, ticketstyle
+
+# The role a ticket's source seat stands for, when no ghost is named (ghosts/cast.json).
+_SEAT_ROLES = {"gate": "review.gate", "second": "review.second", "writer": "coder"}
 
 __all__ = ["FILE", "MAX_FILE_BYTES", "MAX_AUTHOR", "MAX_REVIEWER", "SOURCES", "TITLE", "BODY", "MONTHS", "parse_file", "parse_findings", "findings_for",
            "reviewer_block", "request_comment", "request_entries", "key", "comment", "lines", "titles_agree", "ticket_title", "ticket_body",
            "public_ticket_body", "tracker_text", "from_label", "KEY_LINE", "has_key", "trusted_start", "bot_started", "request_id", "intake_id", "as_request",
-           "WORKFLOW_DIR", "workflow_change", "receipt_title"]
+           "workflow_change", "receipt_title"]
 
 FILE = "tickets.json"
 MAX_FILE_BYTES = 16 * 1024
@@ -102,7 +105,13 @@ _LINE = re.compile(
 _BLOCK_KEYS = frozenset({"kind", "max_changed_lines", "paths", "size", "title", "source", "ghost", "role", "session", "where"})
 # Who decides a proposal (agentlib/triage.py `LANES`), on its line since
 # triage; a line from before has none.
-_BLOCK_OPTIONAL = frozenset({"lane"})
+# And what its run had read that no public page may hold (`READ`), when it
+# had: its ticket then gets no public copy by itself, however late.
+_BLOCK_OPTIONAL = frozenset({"lane", "read"})
+READ = {"lab": "the run that filed it had read the lab (logs, state or numbers)",
+        "company": "the run that filed it had read the company's records, documents, mail or another private repository",
+        "unknown": "what the run that filed it had read isn't known"}
+READ_RULE = "public.private-reading"
 _LANES = ("queued", "lead", "coordinator", "owner")
 _WHERE = ("github", "plane", "linear", "")
 _GHOST = re.compile(r"^[a-z][a-z0-9_]{0,40}$|^$")
@@ -217,19 +226,18 @@ def playbook(root: str | None = None) -> str:
     return ("\n\n" + "\n\n".join(parts) + "\n") if parts else ""
 
 
-WORKFLOW_DIR = ".github/workflows/"
 WORKFLOW_NOTE = " (a CI workflow change: agents may not edit workflows, so it is for a person)"
 
 
 def workflow_change(entry: dict) -> bool:
     """Is this proposed ticket a CI workflow change: does it declare paths,
-    every one of them under `.github/workflows/`? Agents may never make
+    every one of them a workflow? Agents may never make
     such a change (the checks refuse any commit that touches a workflow),
     so it is the one kind of ticket the finish job writes down even when
     the reviewer turned the change down, and the tick never starts it
     (any `.github/` path is always proposed: agentlib/policy.py)."""
     paths = entry.get("paths") or []
-    return bool(paths) and all(str(path).lower().startswith(WORKFLOW_DIR) for path in paths)
+    return bool(paths) and all(controlpaths.workflow_file(path) for path in paths)
 
 
 def receipt_title(entry: dict) -> str:
@@ -280,7 +288,8 @@ def most_of(source: str) -> int:
 def request_entries(comments: list[dict], author: str) -> list[dict]:
     """Every request line written by `author`, oldest first: [{repo, issue,
     pr, run, source, at, items}]. Each item is held to its shape again;
-    whether the run that wrote the line checks out is the caller's to ask."""
+    whether the run that wrote the line checks out is the caller's to ask.
+    Missing acceptance is kept as blank for the planner's start decision."""
     out = []
     for entry in comments:
         if (entry.get("user") or {}).get("login") != author or not entry.get("created_at"):
@@ -301,7 +310,7 @@ def request_entries(comments: list[dict], author: str) -> list[dict]:
         most = most_of(source)
         items = []
         for row in rows[:most]:
-            made, _why = _item(row) if isinstance(row, dict) else (None, "")
+            made, _why, _notes = ticketshape.check(row, allow_empty_acceptance=True)
             items.append(made)
         out.append({"repo": match.group(1), "issue": int(match.group(2)), "pr": int(match.group(3)), "run": int(match.group(4)), "source": source,
                     "at": at, "items": items})
@@ -344,7 +353,7 @@ def comment(made_key: str, repo: str, issue: int, outcome: str, rule: str, origi
     worded but the title, which is JSON-escaped), and words for people."""
     if (not _KEY.fullmatch(made_key or "") or not re.fullmatch(_NAME, repo or "") or outcome not in policies.OUTCOMES or not _RULE.match(rule or "")
             or not re.fullmatch(_NAME, origin[0] or "") or not 0 <= int(depth) <= 99 or not _BLOCK_KEYS <= set(block) <= _BLOCK_KEYS | _BLOCK_OPTIONAL
-            or block.get("lane", "queued") not in _LANES):
+            or block.get("lane", "queued") not in _LANES or block.get("read", "lab") not in READ):
         raise ValueError("bad Ghost tickets ledger line")
     note = prompts.one_line(note, 300)
     return (f"<!-- agent-ghost-ticket key={made_key} repo={repo} issue={int(issue)} outcome={outcome} rule={rule} origin={origin[0]}#{int(origin[1])} "
@@ -356,7 +365,8 @@ def _block(text: str) -> dict | None:
         data = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(data, dict) or not _BLOCK_KEYS <= set(data) <= _BLOCK_KEYS | _BLOCK_OPTIONAL or data.get("lane", "queued") not in _LANES:
+    if not isinstance(data, dict) or not _BLOCK_KEYS <= set(data) <= _BLOCK_KEYS | _BLOCK_OPTIONAL or data.get("lane", "queued") not in _LANES \
+            or data.get("read", "lab") not in READ:
         return None
     paths, limit, size = data["paths"], data["max_changed_lines"], data["size"]
     if not isinstance(paths, list) or not all(policies.path_ok(path) for path in paths) or not isinstance(data["kind"], str) or not _KIND.match(data["kind"]):
@@ -385,8 +395,12 @@ def _edited(entry: dict) -> bool:
 # decision's line (a start: `switch-on.<rule>` or `queued.<rule>`; or
 # `never, rule=stale`). A proposal for any other reason stays one.
 HELD_RULES = ("autostart-off", "ghost.starts_per_day", "schedule.starts_per_day", "split.starts_per_day", "limit.starts_per_day", "limit.open_at_once",
-              "limit.per_repo_at_once")
+              "limit.per_repo_at_once", "event.open_at_once")
 HELD_PREFIXES = ("switch-on.", "queued.")
+# Refused for a count alone, so nothing was filed (until 2026-12-21: 234 tickets in the seven days before). Each is
+# decided once more, for the lead (planner `handle_ghost_tickets`), its rule then RECOVERED and that count, or the rule that keeps it from starting anyway.
+DROPPED_RULES = tuple(f"{kin}.{cap}" for kin in ("ghost", "schedule", "split", "event") for cap in ("per_day", "per_origin"))
+RECOVERED = "recovered."
 
 
 def lines(comments: list[dict], author: str) -> list[dict]:
@@ -425,8 +439,20 @@ def lines(comments: list[dict], author: str) -> list[dict]:
         first = kept[where[line["key"]]]
         if first["outcome"] == "propose" and first["rule"] in HELD_RULES and "replaced" not in first and (
                 (line["outcome"] == "start" and line["rule"].startswith(HELD_PREFIXES)) or (line["outcome"] == "never" and line["rule"] == "stale")):
+            # `proposed`: what the proposal was from. The start is of the same one only when it is from there too.
+            kept[where[line["key"]]] = dict(line, replaced=first["at"], proposed=first["origin"])
+        # The other: one refused for a count alone is replaced, once, by what
+        # the tick came to when it decided it again, whatever that was (GitHub
+        # may refuse to file it, `cannot-file`): only recovery writes such a
+        # line, and it never starts one.
+        elif dropped(first) and line["outcome"] != "start":
             kept[where[line["key"]]] = dict(line, replaced=first["at"])
     return kept
+
+
+def dropped(line: dict) -> bool:
+    """Was this ticket refused for a count alone, and not yet decided again?"""
+    return line["outcome"] == "never" and line["rule"] in DROPPED_RULES and "replaced" not in line
 
 
 def trusted_start(gh, cfg, repo: str, issue: int, now=None, comments: list[dict] | None = None) -> dict | None:
@@ -439,13 +465,13 @@ def trusted_start(gh, cfg, repo: str, issue: int, now=None, comments: list[dict]
     a run cannot be read: the caller refuses then."""
     from .github import ACTIONS_BOT
     if comments is None:
-        comments = runtime.ledger_comments(gh, cfg, TITLE, now, MONTHS)
+        comments = ledgerread.of_repo(gh, cfg, TITLE, repo, now, MONTHS)
     branch = None
     for line in lines(comments, ACTIONS_BOT):
         if line["outcome"] != "start" or line["repo"] != repo or line["issue"] != int(issue):
             continue
         if branch is None:
-            branch = gh.repo(cfg.org, cfg.control_repo).get("default_branch") or "main"
+            branch = starts.own_branch(gh, cfg.org, cfg.control_repo)
         if starts.checked_run(gh, cfg.org, cfg.control_repo, line["run"],
                               gh.workflow_run(cfg.org, cfg.control_repo, line["run"]), (starts.TICK,), branch, at=line["at"]):
             return line
@@ -475,11 +501,36 @@ def _words(title: str) -> set:
     return set(re.findall(r"[a-z0-9]+", (title or "").casefold()))
 
 
+# broker/relay.py `lab_alert_title` (2026-12-22): "Fix <AlertName>: <workload> in <namespace>",
+# "Fix <AlertName> in <namespace>". An alert's name is CamelCase (two capitals at least).
+_LAB_ALARM_TITLE = re.compile(r"\s*Fix ([A-Z][A-Za-z0-9_:]*[A-Z][A-Za-z0-9_:]*)(: \S.*?)?( in [a-z0-9][a-z0-9.-]{0,62})?\s*")
+
+
+def alert_of(title: str) -> str:
+    """The alarm a ticket is about, from the title the broker gives it
+    (broker/relay.py: "Fix KubeJobFailed: db-backup in gateway", or before
+    2026-12-22 "Fix what the alert <name> points at", and ": <job>" after it
+    for an alarm about one job: another job's, another workload's or another
+    namespace's is another alarm), or ""."""
+    found = re.fullmatch(r"\s*fix what the alert (.+?) points at(: \S+)?\s*", (title or "").casefold())
+    if found:
+        return found.group(1).strip() + (found.group(2) or "")
+    found = _LAB_ALARM_TITLE.fullmatch(title or "")
+    return "".join(part or "" for part in found.groups()).casefold() if found else ""
+
+
 def titles_agree(one: str, other: str) -> bool:
     """Do two titles say the same thing? The lead's rule (#75): at least
     TITLE_AGREEMENT of all the words either has are in both, or one's words
     are all in the other's. A ghost's ticket whose title agrees with an
-    open item's is a duplicate and is not filed."""
+    open item's is a duplicate and is not filed. Two alarms' tickets say the
+    same only when they name the same alarm: their titles differ in that one
+    word, so by the rule of words every alarm was a duplicate of the first
+    (61 of 63 were never filed from 2026-12-12 to 12-17, among them
+    the one that said the lab's logs were being lost)."""
+    alarms = alert_of(one), alert_of(other)
+    if all(alarms):
+        return alarms[0] == alarms[1]
     a, b = _words(one), _words(other)
     if not a or not b:
         return False
@@ -519,7 +570,7 @@ def ticket_title(entry: dict) -> str:
 
 
 def filed_by(who: dict) -> str:
-    """`FANDROID (builder), session <ref>` from the tick's own data: the
+    """`Builder · Max (coder), session <ref>` from the tick's own data: the
     callsign and role of the ghost on the session (or the reviewer's seat),
     never anything the run said about itself."""
     if who.get("source") == "schedule":
@@ -527,7 +578,7 @@ def filed_by(who: dict) -> str:
     if who.get("source") == "split":
         return "the size check"
     seat = {"gate": "the gate reviewer", "second": "the second reviewer"}.get(who.get("source"), "")
-    name = _one(who.get("callsign") or "", 40) or "a ghost"
+    name = _one(who.get("callsign") or "", 40) or ghosts.unnamed(_SEAT_ROLES.get(who.get("source"), who.get("role")), "filed_by")
     role = _one(who.get("role") or "", 40)
     text = name + (f" ({role}{', ' + seat if seat else ''})" if role else (f" ({seat})" if seat else ""))
     if who.get("session"):
@@ -589,7 +640,8 @@ def public_ticket_body(entry: dict, made_key: str, who: dict, outcome: str, rule
     company's tracker's): who raised it by name or job only. Only a start
     is ever filed there."""
     by = (f"The scheduled job \"{_one(who.get('schedule') or 'a job', 80)}\"" if who.get("source") == "schedule"
-          else "The size check" if who.get("source") == "split" else (_one(who.get("callsign") or "", 40) or "A ghost"))
+          else "The size check" if who.get("source") == "split"
+          else (_one(who.get("callsign") or "", 40) or ghosts.unnamed(_SEAT_ROLES.get(who.get("source"), who.get("role")), "public ticket")))
     public = {**entry, **{k: v for k, v in ticketshape.normal().items() if k != "paths"}}
     doc = ticketstyle.document(public, f"{by}, one of this project's own automated jobs.", made_key)
     doc["details"].append({"label": "Decided", "text": _decision(outcome, rule)})

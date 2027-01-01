@@ -4,6 +4,8 @@ from dataclasses import replace
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -11,7 +13,7 @@ import unittest
 from unittest import mock
 
 import qa_environment as publisher
-from agentlib import qa_prepare
+from agentlib import homes, projects, qa_prepare
 from agentlib.github import GitHub, GitHubError
 
 class Publication(unittest.TestCase):
@@ -63,6 +65,20 @@ class Publication(unittest.TestCase):
         with mock.patch.object(qa_prepare, 'build', side_effect=build):
             activation = publisher.build(self.origin, self.bundle, digest)
         self.assertEqual(json.loads(activation.read_text())['bundle_sha256'], digest)
+
+    def test_one_on_the_labs_forge_is_read_there_with_a_pass_or_not_at_all(self):
+        """Never its copy on GitHub (agentlib/homes.py)."""
+        forge = mock.Mock(commit=lambda _owner, _repo, sha: {'sha': sha},
+                          file_bytes=lambda _owner, _repo, path, _ref, _most: self.manifests[path.split('/')[-1]])
+        where = projects.parse('projects:\n  private-app:\n    status: paused\n    about: "A private app."\n    visibility: private\n    home: forge\n')
+        github = homes.ByHome(self.github, forge, where, 'acme')
+        with mock.patch.object(publisher.brokerclient, 'run_pass', return_value=''), self.assertRaisesRegex(qa_prepare.Unavailable, "no pass to read it there"):
+            publisher.prepare(self.origin, github, self.bundle)
+        self.assertFalse(self.bundle.exists())
+        with mock.patch.object(publisher.brokerclient, 'run_pass', return_value='p' * 43):
+            publisher.prepare(self.origin, github, self.bundle)
+        self.assertEqual(set(json.loads(self.bundle.read_text())['files']), set(self.manifests))
+        self.assertEqual(self.requests, [])
 
     def test_nonexistent_source_never_reads_manifests(self):
         with self.assertRaises(GitHubError):
@@ -160,3 +176,78 @@ class Publication(unittest.TestCase):
                     mock.patch.object(publisher.projects, 'load', return_value=registry):
                 with self.assertRaisesRegex(qa_prepare.Unavailable, 'exactly one trusted project'):
                     publisher.source()
+
+
+class RegistryDiagnostics(unittest.TestCase):
+    def cli(self, phase: str, stderr: bytes, mode: str = 'exit') -> tuple[subprocess.CompletedProcess, bool]:
+        with tempfile.TemporaryDirectory() as folder:
+            area = Path(folder)
+            (area / 'projects.yml').write_text('projects:\n  app:\n    status: active\n    about: Example application\n    healthy: [ci-green]\n    visibility: private\n    qa_profile: board\n')
+            origin = publisher.Source('acme', 'app', 'board', 'a' * 40, 'b' * 40, '77')
+            activation = area / 'qa-image/activation.json'
+            activation.parent.mkdir()
+            activation.write_text(json.dumps({'source': publisher.asdict(origin), 'recipe': qa_prepare.recipe_hash('board'),
+                                              'key': 'c' * 64, 'image_id': 'sha256:' + 'd' * 64, 'bundle_sha256': 'e' * 64}))
+            info = {'RepoDigests': ['ghcr.io/acme/agent-qa-board@sha256:' + 'e' * 64], 'Os': 'linux', 'Architecture': 'amd64',
+                    'Config': {'Labels': {'org.agents.qa.profile': 'board', 'org.agents.qa.key': 'c' * 64,
+                                         'org.agents.qa.recipe': qa_prepare.recipe_hash('board')}}}
+            executable = area / 'docker'
+            executable.write_text(f'#!{sys.executable}\nimport os, signal, sys\n'
+                f'if sys.argv[1:3] == ["image", "inspect"]: print({json.dumps([info])!r})\n'
+                f'if sys.argv[1] == "tag" and {mode!r} == "launch": os.unlink(__file__)\n'
+                f'if sys.argv[1] == {phase!r}:\n'
+                f' os.write(2, {stderr!r})\n'
+                f' if {mode!r} == "timeout": signal.pause()\n'
+                ' sys.exit(17)\n')
+            executable.chmod(0o700)
+            script = ('import runpy, sys, subprocess\nfrom agentlib import projects\n'
+                      f'projects.repo_root = lambda: {folder!r}\n'
+                      f'sys.argv = [{publisher.__file__!r}, "publish"]\n')
+            if mode == 'timeout':
+                script += ('original = subprocess.run\n'
+                           'def bounded(*args, **kwargs):\n'
+                           ' if args[0][:2] == ["docker", "login"]: kwargs["timeout"] = 0.1\n'
+                           ' return original(*args, **kwargs)\n'
+                           'subprocess.run = bounded\n')
+            script += f'runpy.run_path({publisher.__file__!r}, run_name="__main__")\n'
+            env = {'PATH': folder, 'PYTHONPATH': str(Path(publisher.__file__).parent), 'RUNNER_TEMP': folder,
+                   'QA_PROFILE': 'board', 'SOURCE_SHA': origin.sha, 'GITHUB_SHA': origin.engine, 'GITHUB_RUN_ID': origin.run,
+                   'GITHUB_REPOSITORY_OWNER': origin.owner, 'REGISTRY_TOKEN': 'synthetic-secret', 'REGISTRY_USER': 'owner',
+                   'PYTHONDONTWRITEBYTECODE': '1'}
+            result = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True, timeout=15)
+            return result, (area / 'qa-publication.json').exists()
+
+    def test_real_cli_failure_identifies_phase_and_allowlisted_category_without_stderr(self):
+        cases = [('login', b'unauthorized: ', 'authentication'), ('push', b'denied: ', 'authorization'),
+                 ('push', b'toomanyrequests: ', 'rate_limit'), ('push', b'dial tcp: i/o timeout ', 'network'),
+                 ('push', b'arbitrary failure ', 'unknown'), ('login', b'\xffinvalid output ', 'unknown')]
+        for phase, prefix, category in cases:
+            with self.subTest(phase=phase, category=category):
+                result, receipt = self.cli(phase, prefix + b'synthetic-secret https://example.invalid/?token=synthetic-secret\n::error::forged')
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(receipt)
+                self.assertIn(f'phase={phase} class=exit exit=17 category={category}', result.stdout + result.stderr)
+                self.assertNotIn('synthetic-secret', result.stdout + result.stderr)
+                self.assertNotIn('example.invalid', result.stdout + result.stderr)
+                self.assertNotIn('forged', result.stdout + result.stderr)
+
+    def test_real_cli_timeout_and_launch_are_distinct_without_exception_text(self):
+        for mode in ('timeout', 'launch'):
+            with self.subTest(mode=mode):
+                result, receipt = self.cli('login', b'synthetic-secret', mode)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(receipt)
+                self.assertIn(f'phase=login class={mode}', result.stdout + result.stderr)
+                self.assertNotIn('synthetic-secret', result.stdout + result.stderr)
+                self.assertNotIn('Traceback', result.stdout + result.stderr)
+
+    def test_real_cli_success_writes_the_verified_activation_receipt(self):
+        result, receipt = self.cli('no-failure', b'')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(receipt)
+
+    def test_real_cli_anonymous_pull_failure_withholds_receipt(self):
+        result, receipt = self.cli('pull', b'private package synthetic-secret')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(receipt)
+        self.assertNotIn('synthetic-secret', result.stdout + result.stderr)

@@ -1,0 +1,24 @@
+{
+ "schema": 1,
+ "title": "Call agenda and brief",
+ "about": "The agenda VECTOR opens the founders' call with: decisions needed, wins, direction, done since the last calls, what it acted on by itself",
+ "topics": ["call", "agenda", "brief"],
+ "pinned": true,
+ "order": 2,
+ "time_zone": "America/Los_Angeles",
+ "layout": "grid",
+ "widgets": [
+  {"id": "note", "kind": "note", "title": "Agenda and brief", "size": "large",
+   "hint": "Written before the call from the tracker, GitHub and the last calls' wrap-ups; every line cited in the run's digest"},
+  {"id": "needs-you", "kind": "list", "title": "Decisions waiting on you", "size": "wide",
+   "hint": "What only a person can decide, as the Command Center's Needs you says it",
+   "source": {"name": "store.work", "params": {"days": 1}}, "map": {"select": "needs_you", "title": "title", "detail": "plain", "state": "kind", "link": "open"}},
+  {"id": "live", "kind": "list", "title": "Live since the last call", "size": "wide",
+   "hint": "Tracker items closed since the last call whose state says they are live and verified",
+   "source": {"name": "store.shipped", "params": {"since": "last_call"}},
+   "map": {"select": "live", "title": "title", "detail": "feature", "state": "state", "link": "link"}},
+  {"id": "stopped", "kind": "list", "title": "Stopped, and why", "size": "wide",
+   "hint": "Work that stopped, with what stopped it",
+   "source": {"name": "store.work", "params": {"days": 1}}, "map": {"select": "stopped", "title": "title", "detail": "plain", "state": "kind", "link": "open"}}
+ ]
+}

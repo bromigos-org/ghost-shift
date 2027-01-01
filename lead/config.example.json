@@ -3,7 +3,7 @@
   "broker_url": "http://agent-broker.agent-broker.svc.cluster.local:8083",
   "gateway_url": "http://model-gateway.example:4000",
   "local_model": "hive",
-  "frontier_models": ["gpt-6.2-sol", "gpt-5.6-sol"],
+  "frontier_models": ["gpt-6.2-sol", "gpt-6.1-sol"],
   "kinds": {
     "start": ["fix", "test", "docs", "chore", "ci-fix", "research"],
     "ask": ["feature-large", "deps-major", "release", "migration", "delete", "ops", "goal-change", "message-out", "new-repo"],

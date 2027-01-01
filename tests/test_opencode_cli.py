@@ -147,6 +147,12 @@ class Config(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.write(api="messages")
 
+    def test_the_todo_tool_is_on_for_the_layers_keep_going(self):
+        """The layer's todoContinuation reads the model's todowrite list;
+        OpenCode offers that tool only with experimental.todo."""
+        config = self.write()
+        self.assertEqual(config["experimental"], {"todo": True})
+
     def test_every_other_provider_is_denied_and_nothing_else_is_reached(self):
         config = self.write()
         self.assertEqual(config["policies"], [{"action": "provider.use", "resource": "*", "effect": "deny"},
@@ -180,6 +186,16 @@ class Config(unittest.TestCase):
             with self.subTest(package=package):
                 with self.assertRaises(ValueError):
                     self.write(plugins=[package])
+                with self.assertRaises(ValueError):
+                    self.write(plugins=[{"path": package, "options": {}}])
+
+    def test_a_plugin_with_options_is_opencodes_package_entry(self):
+        # Our layer with its loop guard's mode (GS-886): OpenCode hands `options` to the plugin as ctx.options.
+        config = self.write(plugins=[{"path": "/opt/harness/opencode-layer", "options": {"loopGuard": {"mode": "stop_first"}}}])
+        self.assertEqual(config["plugins"], [{"package": "/opt/harness/opencode-layer", "options": {"loopGuard": {"mode": "stop_first"}}}])
+        for bad in ({"path": "/opt/p", "options": "x"}, {"path": "/opt/p", "extra": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.write(plugins=[bad])
 
 
 class Run(Base):

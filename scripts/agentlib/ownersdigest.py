@@ -21,8 +21,14 @@ STUB = ("**For owners only.** This job's digest is kept in the app, where only t
         "Schedules screen. Nothing of what it read or wrote is in this issue.")
 # What the store keeps of one digest (sessions/migrations/041_schedule_audience.sql).
 MAX_CHARS = 65536
+# The most of a citation line `pack` keeps past its cut.
+CITE_CHARS = 2000
 _CUT = "\n\n(Cut here: the digest was longer than the store keeps.)"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# The run link at the end of a run line, kept alone when the line will not do.
+_RUN_LINK = re.compile(r"\[Run\]\(https://[^()\s<>`]{1,500}\)$")
+# What could open a raw HTML block or a code block on the citation's own line.
+_UNSAFE = re.compile(r"[<>\x00-\x1f\x7f]|```|~~~")
 
 
 KEPT_STUB = ("**Kept {days} days.** This job's digest is in the app for {days} days, then removed: open the job on the Schedules screen. "
@@ -34,22 +40,41 @@ def stub(schedule_id: str, footer: list, owners: bool = True, keep_days: int = 0
     both), the line naming the job and its run, and the system's own marks
     (found, wrote, inputs), which hold no words of the digest. `requests`
     (a security job, docs/security-ghost.md): its tracker request block
-    stays too, so the tick can file the items it asks for; the block holds
+    stays too, and its updates', so the tick can file the items it asks for
+    and close those it found to be no problem; a block holds
     only those items' own text, which the private tracker shows its members
     anyway, never the digest."""
     keep = [line for line in footer if line.startswith("<!-- agent-schedule-") or line.startswith(f"Schedule `{schedule_id}`")
-            or (requests and line.startswith(f"<!-- agent-tracker-request schedule={schedule_id} "))]
+            or (requests and line.startswith((f"<!-- agent-tracker-request schedule={schedule_id} ", f"<!-- agent-tracker-update schedule={schedule_id} ")))]
     head = [STUB] if owners else []
     if keep_days:
         head.append(KEPT_STUB.format(days=int(keep_days)))
     return "\n\n".join(head) + "\n\n" + "\n".join(keep)
 
 
-def pack(title: str, text: str, url) -> str:
+def _citation(cite: str) -> str:
+    """The citation `pack` puts first: the run line itself when it is one
+    plain line of at most CITE_CHARS, else the line's own trailing run
+    link (`[Run](https://...)`) alone, else nothing."""
+    cite = (cite or "").strip()
+    if cite and len(cite) <= CITE_CHARS and not _UNSAFE.search(cite):
+        return cite
+    found = _RUN_LINK.search(cite)
+    return found.group(0) if found else ""
+
+
+def pack(title: str, text: str, url, cite: str = "") -> str:
     """The file job's output: the title (one line), the text (cut at
-    MAX_CHARS, and said so) and the stub issue's address, compressed."""
+    MAX_CHARS, and said so) and the stub issue's address, compressed.
+    `cite` is the digest's own line naming the run (or page) it came from
+   . A cut drops the text's end, where that line sits, so a cut
+    text starts with the citation instead, as its own paragraph: the start
+    of a text is never inside a code block, an HTML comment or raw HTML,
+    wherever the cut lands, so the link always renders as a link."""
     if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS - len(_CUT)] + _CUT
+        cited = _citation(cite)
+        head = cited + "\n\n" if cited else ""
+        text = head + text[:MAX_CHARS - len(_CUT) - len(head)] + _CUT
     title = " ".join(_CONTROL.sub(" ", title or "").split())[:200] or "Digest"
     data = {"title": title, "body": text, "digest_url": url if isinstance(url, str) and url.startswith("https://") else None}
     return base64.b64encode(zlib.compress(json.dumps(data, ensure_ascii=True).encode("ascii"), 9)).decode("ascii")

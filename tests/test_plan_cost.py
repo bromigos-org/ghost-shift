@@ -7,9 +7,11 @@ for a tick that starts work, starts a fix round and merges.
 """
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -20,8 +22,11 @@ import fake_github as fx
 from fake_github import NOW, SHA, FakeGitHub
 
 import plan as plan_script
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import plan_cost
-from agentlib import feed, markers, plancost, planner
+import ticklimits
+from agentlib import feed, ledgerread, markers, plancost, planner
 from agentlib.github import ACTIONS_BOT, GitHub, GitHubError
 
 
@@ -71,6 +76,155 @@ class NoBehaviourChange(unittest.TestCase):
         without, _ = build(facts=feed.collect)
         with_clock, _ = build(lambda gh: plancost.Clock(gh, now=Ticking()), facts=feed.collect)
         self.assertEqual(with_clock, without)
+
+
+class OutOfTime(unittest.TestCase):
+    """2026-12-12: Plans of 830 s ran into the tick job's 15 minutes and were
+    cancelled, so nothing was planned at all. Past PLAN_SOFT_SECONDS the
+    phases after the starts are left for the next tick, said by name; the
+    starts, the fix rounds, the merges and the scheduled jobs still go."""
+
+    def test_past_the_deadline_the_starts_still_go_and_the_rest_waits(self):
+        class Slow(Ticking):
+            def __call__(self):
+                self.t += 60.0      # a minute each read: past 420 s within the reads
+                return self.t
+        clocks = []
+
+        def make(gh):
+            clocks.append(plancost.Clock(gh, now=Slow()))
+            return clocks[-1]
+        made, _ = build(make)
+        plan = json.loads(made)
+        decided = sorted((a["type"], a.get("mode", ""), a["repo"]) for a in plan["actions"])
+        self.assertEqual(decided, [("merge", "", "web"), ("work", "fix", "lib"), ("work", "new", "app")])
+        self.assertIn("person_merges", plan["skipped_phases"])
+        self.assertIn("handle_keep", plan["skipped_phases"])
+        for kept in ("handle_schedules", "handle_lead", "start_new_work", "report"):
+            self.assertIn(kept, clocks[0].phases, kept)
+            self.assertNotIn(kept, plan["skipped_phases"])
+        self.assertNotIn("person_merges", clocks[0].phases)
+        self.assertTrue(any(w.startswith(f"Plan ran past {planner.PLAN_SOFT_SECONDS} s") and "person_merges" in w for w in plan["warnings"]))
+
+    def test_between_the_soft_line_and_the_decisions_line_the_decisions_still_go(self):
+        """2026-12-19, 04:00 to 10:00 PT: every Plan passed 420 s before VECTOR's moves, choices and acts, so none ran and
+        186 cards waited on the lead. They are cheap and nothing else carries them out: they go up to 480 s."""
+        clocks = []
+
+        class Late(Ticking):
+            def __call__(self):
+                # Once the starts are done, the clock stands 10 s past the soft line: well before the decisions' line.
+                if clocks and "start_new_work" in clocks[0].phases:
+                    return planner.PLAN_SOFT_SECONDS + 10 + 1.0
+                self.t += 1.0
+                return min(self.t, 100.0)
+
+        def make(gh):
+            clocks.append(plancost.Clock(gh, now=Late()))
+            return clocks[-1]
+        plan = json.loads(build(make)[0])
+        for phase in planner.DECISION_PHASES:
+            self.assertIn(phase, clocks[0].phases, phase)
+            self.assertNotIn(phase, plan["skipped_phases"])
+        self.assertIn("handle_keep", plan["skipped_phases"], "the rest waits as before")
+        self.assertIn("person_merges", plan["skipped_phases"])
+        self.assertLessEqual(planner.PLAN_DECISIONS_SECONDS + 128 + 20, plan_script.PLAN_HARD_SECONDS,
+                             "the report's longest time (128 s, 2026-12-19) and room to spare are left before the hard stop")
+        self.assertLess(planner.PLAN_SOFT_SECONDS, planner.PLAN_DECISIONS_SECONDS)
+
+    def test_what_the_lead_decided_is_told_when_the_rest_of_the_ghosts_tickets_waits(self):
+        """2026-12-23: that phase was left out of every whole Plan for two hours. No decision of the lead's reached its
+        ticket, and its list of what waits for it was empty."""
+        for past, goes in ((planner.PLAN_LEAD_SECONDS - 10, True), (planner.PLAN_LEAD_SECONDS + 10, False)):
+            clocks = []
+
+            class Late(Ticking):
+                def __call__(self):
+                    if clocks and "start_new_work" in clocks[0].phases:
+                        return past + 1.0
+                    self.t += 1.0
+                    return min(self.t, 100.0)
+
+            def make(gh):
+                clocks.append(plancost.Clock(gh, now=Late()))
+                return clocks[-1]
+            with mock.patch.object(planner._Planner, "announce_triage") as told, mock.patch.object(planner._Planner, "triage_queue") as listed:
+                plan = json.loads(build(make)[0])
+            self.assertIn("ghost_tickets", plan["skipped_phases"])
+            self.assertEqual((told.call_count, listed.call_count), (int(goes), int(goes)))
+            self.assertEqual("lead_decisions" in plan["skipped_phases"], not goes)
+        self.assertLessEqual(planner.PLAN_LEAD_SECONDS + 10 + 31 + 60, plan_script.PLAN_HARD_SECONDS, "the report has its time and spare before the hard stop")
+
+    def test_plan_with_its_alarm_fits_the_job_and_the_settle_window(self):
+        from agentlib import incremental
+        longest = plan_script.PLAN_HARD_SECONDS + plan_script.PLAN_ALARM_MARGIN
+        self.assertLessEqual(longest, incremental.SETTLE, "the incremental Plan's settle window holds a whole Plan")
+        with open(os.path.join(ROOT, ".github", "workflows", "tick.yml"), encoding="utf-8") as handle:
+            text = handle.read()
+        minutes = ticklimits.of_file()[0]       # a tick's own: a run that moves tickets has no Plan
+        step = text.split("      - name: Plan\n", 1)[1].split("\n      - name: ", 1)[0]
+        plan_minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", step).group(1))
+        # Enforced: the Plan step's own timeout holds Plan with its alarm, and leaves the job time for Act.
+        self.assertGreaterEqual(plan_minutes * 60, longest, "the step's timeout never cuts a Plan its alarm would end")
+        self.assertLessEqual(plan_minutes * 60, longest + 120, "and is not much over it")
+        # About 2 minutes before Plan and, on 2026-12-19's ticks, under 2 after it: 5 spare minutes at least.
+        self.assertLessEqual(120 + plan_minutes * 60 + 120 + 300, minutes * 60, "Plan, the steps around it and spare time fit the job")
+        # A Plan its deadline cut after its last decision is acted on (tests/test_plan_stands.py): the most that went before and
+        # after Plan on 2026-12-27, together, and the 25 s Plan still computes past its deadline. The alarm's plan is acted on by nobody.
+        self.assertLessEqual(plan_script.JOB_BEFORE_SECONDS + plan_script.PLAN_HARD_SECONDS + 25 + plan_script.JOB_AFTER_SECONDS, minutes * 60,
+                             "the longest day's steps fit around a Plan that used all its time")
+        self.assertLessEqual(plan_script.JOB_BEFORE_SECONDS + longest + plan_script.JOB_AFTER_SECONDS, minutes * 60, "and around one that its alarm ends")
+        self.assertGreaterEqual(plan_script.PLAN_ALARM_MARGIN, 2 * 25, "twice what a Plan still computes past its deadline")
+
+    def test_in_time_nothing_is_skipped(self):
+        plan = json.loads(build(lambda gh: plancost.Clock(gh, now=Ticking()))[0])
+        self.assertEqual(plan["skipped_phases"], [])
+        self.assertFalse(any(w.startswith("Plan ran past") for w in plan["warnings"]))
+
+
+class CallSites(unittest.TestCase):
+    """2026-12-12: to cut a Plan's ~680 calls, the cost line names which code
+    asked for them (agentlib/github.py `call_site`), past the client and the
+    modules that only pass its reads on."""
+
+    def test_the_calls_are_counted_by_who_asked(self):
+        gh = GitHub("no-token", api="https://api.github.com")
+
+        class Answer:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return Answer()
+
+        def handle_issue():
+            gh.get("repos/acme/app/issues/7")
+            gh.get("repos/acme/app/issues/8")
+
+        with mock.patch("urllib.request.build_opener", lambda *a: Opener()):
+            handle_issue()
+        self.assertEqual(gh.site_calls, {"issues/N <- test_plan_cost.handle_issue": 2})
+        cost = plancost.with_allowance(plancost.snapshot("ok", 1.0, 2, 0, 0.0, {}), gh)
+        self.assertEqual(cost["sites"], {"issues/N <- test_plan_cost.handle_issue": 2})
+        self.assertIn("Plan calls by who asked: issues/N <- test_plan_cost.handle_issue 2", plancost.summary_lines(cost))
+        # Past Plan's memory too, which passes reads on (it stood as the asker of half the calls until 2026-12-23).
+        memory = {"__name__": "agentlib.incremental"}
+        exec("def read(ask):\n    return ask('repos/acme/app/issues/9')", memory)
+
+        def handle_pull():
+            memory["read"](gh.get)
+        with mock.patch("urllib.request.build_opener", lambda *a: Opener()):
+            handle_pull()
+        self.assertEqual(gh.site_calls["issues/N <- test_plan_cost.handle_pull"], 1)
 
 
 class Phases(unittest.TestCase):
@@ -304,10 +458,47 @@ class Line(unittest.TestCase):
         self.assertNotIn("kind06", entry["endpoints"])
         with self.assertRaises(ValueError):
             plancost.ledger_line({**SAMPLE, "endpoints": {"a b -->": 1}})
-        _, _, by = plancost.summary_lines({**SAMPLE, "endpoints": {"issues/N/events": 120, "pulls": 30}})
+        # ticket 1581: the GraphQL queries named by their method (agents #1356)
+        # made every line fail from 2026-12-03, and the pace never saw the allowance.
+        named = plancost.ledger_line({**SAMPLE, "endpoints": {"graphql:issue_edits": 29, "graphql:issue_trust": 25, "pulls": 31}})
+        self.assertIn(" endpoints=pulls:31,graphql:issue_edits:29,graphql:issue_trust:25", named)
+        (entry,) = plancost.entries([{"user": {"login": ACTIONS_BOT}, "body": named}], ACTIONS_BOT)
+        self.assertEqual(entry["endpoints"], {"pulls": 31, "graphql:issue_edits": 29, "graphql:issue_trust": 25})
+        self.assertEqual(entry["rate"], {}, "and the line is read back whole")
+        for bad in ("graphql:a b", "graphql:x:y", "graphql:Issue-Edits"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                plancost.ledger_line({**SAMPLE, "endpoints": {bad: 1}})
+        _, _, by, purposes = plancost.summary_lines({**SAMPLE, "endpoints": {"issues/N/events": 120, "pulls": 30}})
         self.assertEqual(by, "Plan calls by request: issues/N/events 120, pulls 30")
+        self.assertEqual(purposes, "Plan calls by what they are for: ticket state in issues 120, pull requests and checks 30")
         text = "\n".join(plan_cost.summary_text(plancost.entries([{"user": {"login": ACTIONS_BOT}, "body": line}], ACTIONS_BOT)))
         self.assertIn("    issues/N/events                             120.0    120.0", text)
+
+    def test_the_calls_are_counted_by_what_they_are_for(self):
+        # The tick of 2026-12-12 14:38Z (run 48985419017), its 678 calls by request.
+        tick = {"pulls": 118, "issues": 95, "graphql:issue_trust": 94, "issues/N/comments": 60, "issues/N": 52, "issues/N/events": 42,
+                "graphql:issue_edits": 38, "pulls/N": 20, "graphql:issue_reads": 16, "search/issues": 15, "issues/comments": 13,
+                "repositories/N/issues/comments": 11, "repositories/N/commits/S/check-runs": 9, "commits": 8, "git/trees/X": 8, "pulls/N/files": 8,
+                "graphql:labelled_issue_numbers_graphql": 7, "repositories/N/issues": 6, "actions/runs/N": 5, "commits/main/check-runs": 5,
+                "commits/main/status": 5, "actions/runs": 4, "actions/workflows/X/runs": 3, "commits/S/check-runs": 3, "commits/S/status": 3,
+                "compare/X": 3, "contents/X": 3, "graphql:comments_many": 3, "releases": 3, "branches/X": 2, "commits/main": 2,
+                "graphql:closed_issues_many": 2, "graphql:labelled_issues_graphql": 2, "repo": 2, "repositories/N/issues/N/comments": 2,
+                "rules/branches/X": 2, "commits/master/check-runs": 1, "commits/master/status": 1, "installation/repositories": 1, "issues/comments/N": 1}
+        self.assertEqual(sum(tick.values()), 678)
+        self.assertEqual(plancost.by_purpose(tick), {"tickets": 459, "prs": 169, "code": 35, "actions": 12, "other": 3})
+        for name, purpose in (("pulls/N/files", "code"), ("pulls/N/reviews", "prs"), ("commits/S", "code"), ("commits/S/status", "prs"),
+                              ("issues/N/labels/agent-ready", "tickets"), ("actions/workflows/X/dispatches", "actions"), ("repo", "other"),
+                              ("graphql:issue_trust", "tickets"), ("graphql", "other"), ("", "other")):
+            with self.subTest(name=name):
+                self.assertEqual(plancost.purpose_of(name), purpose)
+        self.assertEqual(plancost.by_purpose({"pulls": 0, "issues": True, "x": "3"}), {}, "only counts")
+        # On the line from every request, not only the ones named; read back.
+        endpoints = {f"kind{n:02d}": 1 for n in range(1, 26)} | {"issues": 40, "pulls": 30}
+        line = plancost.ledger_line({**SAMPLE, "endpoints": endpoints})
+        self.assertIn(" purposes=tickets:40,prs:30,other:25", line)
+        (entry,) = plancost.entries([{"user": {"login": ACTIONS_BOT}, "body": line}], ACTIONS_BOT)
+        self.assertEqual(entry["purposes"], {"tickets": 40, "prs": 30, "other": 25})
+        self.assertEqual(plancost.entries([{"user": {"login": ACTIONS_BOT}, "body": plancost.ledger_line(SAMPLE)}], ACTIONS_BOT)[0]["purposes"], {})
 
     def test_the_leads_basis_reads_are_on_the_line_apart_from_plans(self):
         # docs/lead.md, "Answering a ghost": the egress App's calls, counted here too.
@@ -357,7 +548,13 @@ class PlanStep(unittest.TestCase):
     """scripts/plan.py as the tick runs it: the lines in the log and the file
     beside the plan, after a plan and after a failed one."""
 
-    def run_plan(self, build_plan=None, rate=None, due=True):
+    def setUp(self):
+        # What a Plan missed is kept for its process; here a test of another module may have left something in it.
+        clean = mock.patch.dict(ledgerread.AWAY, clear=True)
+        clean.start()
+        self.addCleanup(clean.stop)
+
+    def run_plan(self, build_plan=None, rate=None, due=True, settings=None):
         out = io.StringIO()
         gh = busy_org()
         gh.rate = dict(rate or {})
@@ -365,7 +562,7 @@ class PlanStep(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GH_TOKEN": "t", "GITHUB_RUN_ID": "77", "GITHUB_STEP_SUMMARY": os.path.join(folder, "summary"),
                                              "GITHUB_OUTPUT": os.path.join(folder, "output")}), \
                 mock.patch.object(plan_script, "GitHub", lambda token, api=None: gh), \
-                mock.patch.object(plan_script.config, "load", lambda path=None: fx.cfg()), \
+                mock.patch.object(plan_script.config, "load", lambda path=None: settings or fx.cfg()), \
                 mock.patch.object(plan_script.schedules, "load_all", lambda path: []), \
                 mock.patch.object(plan_script.ghosts_mod, "load", lambda root: None), \
                 mock.patch.object(plan_script.projects, "trial_refusals", lambda *a: []), \
@@ -384,6 +581,11 @@ class PlanStep(unittest.TestCase):
         self.assertEqual((cost["outcome"], cost["run"]), ("ok", 77))
         self.assertIn("shipped", cost["phases"])
         self.assertTrue(plancost.ledger_line(cost).startswith("<!-- agent-plan-cost run=77 "))
+
+    def test_a_plan_that_wasnt_told_the_places_of_the_labs_room_says_so_once(self):
+        for runs, times in (({"app": ("work", "review")}, 1), ({}, 0)):
+            code, said, cost = self.run_plan(settings=dataclasses.replace(fx.cfg(), forge_runs=runs))
+            self.assertEqual((code, said.count("The lab didn't say how many places its room for models has: 1 is assumed"), cost.get("forge_room")), (0, times, "unsaid" if times else None))
 
     def test_a_failed_plan_prints_its_cost_too(self):
         def fails(*args, clock=None, **kwargs):
