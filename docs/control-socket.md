@@ -25,8 +25,14 @@ The directory must be private to you, or `serve` and `ping` refuse it and make n
 - no permission bits for group or others (mode `0700` or tighter). `$XDG_RUNTIME_DIR`
   (`/run/user/<uid>` on systemd machines) already is.
 
-The socket's name must be a plain file name (letters, digits, `-`, `_`, `.`; no `/`, no leading
-`.`, at most 64 characters), and the whole path at most 103 bytes, the longest a Unix socket
+The directory is opened one folder at a time without following links, and these checks are made
+on the opened directory; from then on the server works only through that open directory, never
+by its name again, so a directory swapped in at the same name after the check is never used.
+`ControlSocket` makes the same checks itself, so code that uses it directly gets the same
+refusals as the command line. It needs Linux (`/proc/self/fd`).
+
+The socket's name must be a plain file name (letters, digits, `-`, `_`, `.`; no `/`, no `..`
+anywhere, no leading `.`, at most 64 characters), and the whole path at most 103 bytes, the longest a Unix socket
 address takes on Linux, macOS and the BSDs.
 
 ## An existing path is never touched
@@ -34,12 +40,16 @@ address takes on Linux, macOS and the BSDs.
 If anything is already at the socket's path (a file, a symbolic link, a live socket or one a
 run left behind), `serve` refuses to start and leaves it exactly as it was: nothing is removed,
 renamed, opened or followed. To start again after a crash, look at what is there and remove it
-yourself. `bind()` itself never replaces a path either, so a file that appears between the
-check and the bind is refused the same way.
+yourself. The socket is bound under a random name in the directory and then hard-linked to its
+real name; a link never replaces a path, so a file that appears between the check and the link
+is refused the same way, and the random name is removed.
 
-The socket is made with mode `0600`. On a clean stop `serve` removes the socket only if the
-path still names the socket it made (same device and inode); anything put there meanwhile
-stays.
+The socket is made with mode `0600`. On a clean stop `serve` first renames the socket's name to
+a fresh random name in the same directory, then removes it only if it is the socket it made
+(same device and inode); anything else is put back under its name.
+
+A client that hangs up or stalls is ignored; any other error on a connection is logged as a
+warning and counted (`ControlSocket.errors`), and the server goes on answering.
 
 ## The protocol
 

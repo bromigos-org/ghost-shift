@@ -4,6 +4,7 @@ start refused when the socket's path exists, leaving that path untouched."""
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import socket
@@ -212,3 +213,129 @@ class ExistingPath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectCallers(unittest.TestCase):
+    """ControlSocket checks its own path: a caller that skips runtime_dir
+    gets the same refusals as the command line."""
+
+    def test_unsafe_direct_start_in_an_open_directory(self):
+        directory = private_dir(self)
+        os.chmod(directory, 0o755)
+        with self.assertRaises(UnsafePath):
+            ControlSocket(os.path.join(directory, controlsocket.DEFAULT_NAME)).start()
+        self.assertEqual(os.listdir(directory), [])
+
+    def test_unsafe_direct_start_through_a_symlink(self):
+        real = private_dir(self)
+        link = os.path.join(private_dir(self), "link")
+        os.symlink(real, link)
+        with self.assertRaises(UnsafePath):
+            ControlSocket(os.path.join(link, controlsocket.DEFAULT_NAME)).start()
+        self.assertEqual(os.listdir(real), [])
+
+    def test_unsafe_direct_start_with_a_bad_name_or_a_relative_path(self):
+        directory = private_dir(self)
+        for path in (os.path.join(directory, ".hidden"), os.path.join(directory, "a..b"), "relative.sock"):
+            with self.assertRaises(UnsafePath, msg=path):
+                ControlSocket(path).start()
+        self.assertEqual(os.listdir(directory), [])
+
+
+class Races(unittest.TestCase):
+    """What changes under the server between its checks and its acts."""
+
+    def test_a_directory_swapped_after_the_check_is_not_used(self):
+        outer = private_dir(self)
+        checked = os.path.join(outer, "run")
+        os.mkdir(checked, 0o700)
+        moved = os.path.join(outer, "moved")
+        real_open = controlsocket._open_private_dir
+
+        def swap_after_check(path):
+            opened = real_open(path)
+            os.rename(checked, moved)
+            os.mkdir(checked, 0o700)  # another directory at the checked name
+            return opened
+
+        controlsocket._open_private_dir = swap_after_check
+        self.addCleanup(setattr, controlsocket, "_open_private_dir", real_open)
+        server = ControlSocket(os.path.join(checked, controlsocket.DEFAULT_NAME)).start_thread()
+        self.addCleanup(server.close)
+        self.assertEqual(os.listdir(checked), [])
+        self.assertEqual(os.listdir(moved), [controlsocket.DEFAULT_NAME])
+        self.assertEqual(controlsocket.ping(os.path.join(moved, controlsocket.DEFAULT_NAME)), "PONG")
+        server.close()
+        self.assertEqual(os.listdir(moved), [])
+
+    def test_exists_a_file_appearing_after_the_check_is_refused_and_untouched(self):
+        path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
+        real_lexists = controlsocket._lexists_at
+
+        def appear_after_check(fd, name):
+            answer = real_lexists(fd, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("arrived late")
+            return answer
+
+        controlsocket._lexists_at = appear_after_check
+        self.addCleanup(setattr, controlsocket, "_lexists_at", real_lexists)
+        with self.assertRaises(SocketExists):
+            ControlSocket(path).start()
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "arrived late")
+        self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])  # no temporary name left
+
+    def test_close_leaves_another_socket_put_in_its_place(self):
+        path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
+        server = ControlSocket(path).start_thread()
+        os.unlink(path)
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(other.close)
+        other.bind(path)
+        before = snapshot(path)
+        server.close()
+        self.assertEqual(snapshot(path)[:3], before[:3])
+        self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])
+
+
+class Names(unittest.TestCase):
+    def test_unsafe_embedded_dots_and_trailing_newline(self):
+        directory = private_dir(self)
+        for name in ("a..b", "x.sock\n", "ghost-shift.sock\n"):
+            with self.assertRaises(UnsafePath, msg=repr(name)):
+                controlsocket.socket_path(directory, name)
+
+
+class ConnectionErrors(unittest.TestCase):
+    def test_a_client_hanging_up_is_not_an_error(self):
+        path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
+        with ControlSocket(path) as server:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.connect(path)
+            self.assertEqual(controlsocket.ping(path), "PONG")
+            self.assertEqual(server.errors, 0)
+
+    def test_an_unexpected_error_is_logged_and_counted_and_serving_goes_on(self):
+        path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
+        real_answer = controlsocket._answer
+        calls = []
+
+        def fail_once(conn):
+            if not calls:
+                calls.append(1)
+                raise OSError(errno.EIO, "input/output error")
+            return real_answer(conn)
+
+        controlsocket._answer = fail_once
+        self.addCleanup(setattr, controlsocket, "_answer", real_answer)
+        with ControlSocket(path) as server:
+            with self.assertLogs("agentlib.controlsocket", level="WARNING") as logs:
+                try:
+                    first = controlsocket.ping(path)
+                except ConnectionResetError:
+                    first = ""  # the server closed the failed connection unread
+                self.assertEqual(first, "")
+                self.assertEqual(controlsocket.ping(path), "PONG")
+            self.assertEqual(server.errors, 1)
+            self.assertIn("input/output error", "\n".join(logs.output))
