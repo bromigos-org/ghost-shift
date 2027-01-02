@@ -8,28 +8,27 @@ made there:
   `$XDG_RUNTIME_DIR`). Refused unless it is an absolute path to a real
   directory (not a symbolic link, at that path or at any folder above it),
   owned by the user running this, with no permission bits for group or
-  others (0700 or tighter). It is opened one folder at a time with
-  O_NOFOLLOW, and the checks are made on the opened directory itself.
+  others (0700 or tighter), and with no `..` in it. It is opened one folder
+  at a time with O_NOFOLLOW, and the checks are made on the opened
+  directory itself.
 - `socket_path`: the socket's own name in it: a plain file name (no `/`,
   no `..` anywhere, no leading `.`, nothing but letters, digits, `-`, `_`
   and `.`, matched against the whole name), and the whole path short enough
   for a Unix socket address.
 - `ControlSocket.start`: checks its own path the same way (a direct caller
   gets no less than the command line), then works only through the opened
-  directory, never by its name again: the socket is bound under a random
-  name in that directory (through /proc/self/fd, so a directory swapped in
-  at the same name meanwhile is never used), its identity is read from
-  there, and it is hard-linked to its real name, which fails when anything
-  is already there. So it refuses to start when anything is at the socket's
-  path (a file, a link, a socket a run left behind), and leaves that path as
-  it was: nothing is removed, renamed, opened or followed. Recovering a
-  stale socket is not done here on purpose. The socket is made with mode
-  0600 (under a umask of 0177 while it binds) and checked to be so. Linux
-  only (it needs /proc/self/fd and O_PATH).
-- `ControlSocket.close`: moves the path aside to a fresh random name in the
-  same directory (an atomic rename), and removes it only when it is the
-  socket this process made (same device and inode); anything else is put
-  back under its name.
+  directory, never by its name again: the socket is bound at its name
+  through /proc/self/fd, so a directory swapped in at the same name
+  meanwhile is never used. bind() itself refuses, in one step, when
+  anything is already at the path (a file, a link, a socket a run left
+  behind) and leaves it as it was. The socket is made with mode 0600 (under
+  a umask of 0177 while it binds) and checked to be so. Linux only (it needs /proc/self/fd and
+  O_PATH).
+- Nothing here ever removes or renames a name, at start or at close: Linux
+  can only remove a name by name, so whatever holds the name when it is
+  removed may no longer be this socket. After a stop the socket's file
+  stays; the next start refuses it until a person removes it. Recovering a
+  stale socket is left out on purpose.
 
 The protocol is one line each way: `PING\\n` answers `PONG\\n`; any other
 line answers `ERR unknown command\\n`. A client that hangs up or stalls is
@@ -43,7 +42,6 @@ import errno
 import logging
 import os
 import re
-import secrets
 import socket
 import stat
 import threading
@@ -79,6 +77,10 @@ def _open_private_dir(path: str) -> tuple[str, int]:
     UnsafePath, and makes nothing."""
     if not path or "\x00" in path or not os.path.isabs(path):
         raise UnsafePath(f"runtime directory must be an absolute path: {path!r}")
+    # A ".." would be resolved by normpath before any folder is looked at,
+    # so a symbolic link before it would pick the directory unchecked.
+    if any(part == ".." for part in path.split(os.sep)):
+        raise UnsafePath(f"runtime directory must not contain '..': {path}")
     normal = os.path.normpath(path)
     flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)
@@ -145,8 +147,6 @@ class ControlSocket:
         self.errors = 0
         self._sock: socket.socket | None = None
         self._dir_fd: int | None = None
-        self._name = ""
-        self._ident: tuple[int, int] | None = None
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -160,50 +160,41 @@ class ControlSocket:
         try:
             if socket_path(normal, name) != os.path.normpath(self.path):
                 raise UnsafePath(f"socket path is not in its checked directory: {self.path}")
-            self._bind(fd, name)
+            self._sock = self._bind(fd, name)
         except BaseException:
             os.close(fd)
             raise
-        self._dir_fd, self._name = fd, name
+        self._dir_fd = fd
         return self
 
-    def _bind(self, fd: int, name: str) -> None:
-        # A first look gives a clear refusal; the hard link below is what
-        # holds, since link() never replaces an existing path.
-        if _lexists_at(fd, name):
+    def _bind(self, fd: int, name: str) -> socket.socket:
+        """Bind at `name` in the opened directory. bind() makes the socket's
+        file itself and fails with EADDRINUSE when anything (a file, a
+        link, dangling or not, a socket) is already there, without touching
+        it: the refusal is the kernel's, in one step. Nothing here ever
+        removes or renames a name."""
+        if _lexists_at(fd, name):  # a clearer refusal; bind() below is what holds
             raise SocketExists(f"refusing to start: something is already at {self.path} (left as it was)")
-        temp = f".{name}.{secrets.token_hex(8)}"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old = os.umask(0o177)
         try:
-            sock.bind(f"/proc/self/fd/{fd}/{temp}")
-        except BaseException:
+            sock.bind(f"/proc/self/fd/{fd}/{name}")
+        except OSError as error:
             sock.close()
+            if error.errno == errno.EADDRINUSE:
+                raise SocketExists(f"refusing to start: something is already at {self.path} (left as it was)") from None
             raise
         finally:
             os.umask(old)
         try:
-            info = os.stat(temp, dir_fd=fd, follow_symlinks=False)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISSOCK(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o177:
-                raise UnsafePath(f"socket was made with mode {stat.S_IMODE(info.st_mode):04o}, not 0600: {self.path}")
-            try:
-                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
-                raise SocketExists(f"refusing to start: something is already at {self.path} (left as it was)") from None
-            self._ident = (info.st_dev, info.st_ino)
+                raise UnsafePath(f"socket was made with mode {stat.S_IMODE(info.st_mode):04o}, not 0600 (left in place): {self.path}")
             sock.listen(8)
         except BaseException:
             sock.close()
-            self._dir_fd, self._name = fd, name
-            self._remove_own()
-            self._dir_fd, self._name = None, ""
             raise
-        finally:
-            try:
-                os.unlink(temp, dir_fd=fd)
-            except FileNotFoundError:
-                pass
-        self._sock = sock
+        return sock
 
     def serve_forever(self) -> None:
         sock = self._sock
@@ -241,6 +232,9 @@ class ControlSocket:
         self._closed.set()
 
     def close(self) -> None:
+        """Stop answering. The socket's file stays where it is: a name can
+        only be removed by name, and whatever holds the name by then may no
+        longer be this socket, so nothing is removed (see the module note)."""
         self._closed.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -248,40 +242,9 @@ class ControlSocket:
         if self._sock is not None:
             self._sock.close()
             self._sock = None
-        self._remove_own()
         if self._dir_fd is not None:
             os.close(self._dir_fd)
             self._dir_fd = None
-
-    def _remove_own(self) -> None:
-        """Remove the socket's name only while it names the socket made here.
-        The name is first renamed to a fresh random name in the same directory
-        (atomic, and nothing else can be there), so what is checked is what
-        is removed; anything else is put back."""
-        fd, name, ident = self._dir_fd, self._name, self._ident
-        self._ident = None
-        if fd is None or ident is None:
-            return
-        aside = f".{name}.gone.{secrets.token_hex(8)}"
-        try:
-            os.rename(name, aside, src_dir_fd=fd, dst_dir_fd=fd)
-        except FileNotFoundError:
-            return
-        info = os.stat(aside, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == ident:
-            os.unlink(aside, dir_fd=fd)
-            return
-        # Not ours: put it back without replacing anything that appeared since.
-        try:
-            if stat.S_ISDIR(info.st_mode):
-                if _lexists_at(fd, name):
-                    raise FileExistsError(name)
-                os.rename(aside, name, src_dir_fd=fd, dst_dir_fd=fd)
-            else:
-                os.link(aside, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                os.unlink(aside, dir_fd=fd)
-        except FileExistsError:
-            log.warning("control socket: %s was replaced twice while closing; the replacement is kept as %s", self.path, aside)
 
     def __enter__(self) -> "ControlSocket":
         return self.start_thread()

@@ -51,7 +51,12 @@ class Ping(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
             self.assertEqual(controlsocket.ping(path), "PONG")
             self.assertEqual(controlsocket.ping(path), "PONG")
-        self.assertFalse(os.path.lexists(path))
+            made = snapshot(path)
+        # Nothing is removed by name at close: the socket's file stays, the
+        # same one, and no longer answers.
+        self.assertEqual(snapshot(path)[:2], made[:2])
+        with self.assertRaises(ConnectionRefusedError):
+            controlsocket.ping(path)
 
     def test_the_runtime_directory_comes_from_xdg_runtime_dir(self):
         directory = private_dir(self)
@@ -88,9 +93,13 @@ class Ping(unittest.TestCase):
             time.sleep(0.05)
         done = subprocess.run([sys.executable, SCRIPT, "ping"], env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "PONG"))
+        made = snapshot(path)
         server.terminate()
         self.assertEqual(server.wait(timeout=10), 0)
-        self.assertFalse(os.path.lexists(path))
+        self.assertEqual(snapshot(path)[:2], made[:2])  # left where it was
+        again = subprocess.run([sys.executable, SCRIPT, "serve"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(again.returncode, 2)  # no stale-socket recovery
+        self.assertEqual(snapshot(path)[:2], made[:2])
 
 
 class UnsafePaths(unittest.TestCase):
@@ -266,7 +275,7 @@ class Races(unittest.TestCase):
         self.assertEqual(os.listdir(moved), [controlsocket.DEFAULT_NAME])
         self.assertEqual(controlsocket.ping(os.path.join(moved, controlsocket.DEFAULT_NAME)), "PONG")
         server.close()
-        self.assertEqual(os.listdir(moved), [])
+        self.assertEqual(os.listdir(checked), [])
 
     def test_exists_a_file_appearing_after_the_check_is_refused_and_untouched(self):
         path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
@@ -284,7 +293,7 @@ class Races(unittest.TestCase):
             ControlSocket(path).start()
         with open(path, encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "arrived late")
-        self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])  # no temporary name left
+        self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])  # nothing else made
 
     def test_close_leaves_another_socket_put_in_its_place(self):
         path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
@@ -297,6 +306,79 @@ class Races(unittest.TestCase):
         server.close()
         self.assertEqual(snapshot(path)[:3], before[:3])
         self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])
+
+
+class NothingRemoved(unittest.TestCase):
+    """No name is ever removed or renamed: Linux removes a name only by name,
+    so what holds it at that moment may not be the socket made here."""
+
+    def test_start_serve_refuse_and_close_never_remove_or_rename(self):
+        directory = private_dir(self)  # its cleanup must run with the real os
+        path = controlsocket.socket_path(controlsocket.runtime_dir(directory))
+        calls = []
+
+        def refuse(fn):
+            def call(*args, **kwargs):
+                calls.append((fn, args))
+                raise AssertionError(f"os.{fn} called")
+            return call
+
+        names = ("unlink", "remove", "rename", "replace", "rmdir")
+        real = {fn: getattr(os, fn) for fn in names}
+        for fn in names:
+            setattr(os, fn, refuse(fn))
+        try:
+            with ControlSocket(path):
+                self.assertEqual(controlsocket.ping(path), "PONG")
+                with self.assertRaises(SocketExists):
+                    ControlSocket(path).start()
+            with self.assertRaises(SocketExists):
+                ControlSocket(path).start()
+        finally:
+            for fn in names:
+                setattr(os, fn, real[fn])
+        self.assertEqual(calls, [])
+        self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
+
+    def test_a_socket_substituted_while_running_survives_close(self):
+        path = controlsocket.socket_path(controlsocket.runtime_dir(private_dir(self)))
+        server = ControlSocket(path).start_thread()
+        os.unlink(path)  # someone else swaps in their own socket
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(other.close)
+        other.bind(path)
+        other.listen(1)
+        before = snapshot(path)
+        server.close()
+        self.assertEqual(snapshot(path)[:3], before[:3])
+        other.settimeout(2)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(path)  # still theirs and still reachable
+
+
+class ParentTraversal(unittest.TestCase):
+    def test_unsafe_dotdot_after_a_symlink_is_refused_and_makes_nothing(self):
+        outer = private_dir(self)
+        elsewhere = private_dir(self)
+        os.mkdir(os.path.join(elsewhere, "deep"), 0o700)
+        os.symlink(os.path.join(elsewhere, "deep"), os.path.join(outer, "link"))
+        # The kernel would resolve link/.. to `elsewhere`; normpath to `outer`.
+        tricky = os.path.join(outer, "link", "..")
+        with self.assertRaises(UnsafePath):
+            controlsocket.runtime_dir(tricky)
+        with self.assertRaises(UnsafePath):
+            ControlSocket(os.path.join(tricky, controlsocket.DEFAULT_NAME)).start()
+        env = dict(os.environ, XDG_RUNTIME_DIR=tricky)
+        done = subprocess.run([sys.executable, SCRIPT, "serve"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(sorted(os.listdir(outer)), ["link"])
+        self.assertEqual(sorted(os.listdir(elsewhere)), ["deep"])
+
+    def test_unsafe_dotdot_anywhere_in_the_directory(self):
+        directory = private_dir(self)
+        os.mkdir(os.path.join(directory, "a"), 0o700)
+        with self.assertRaises(UnsafePath):
+            controlsocket.runtime_dir(os.path.join(directory, "a", "..", "a"))
 
 
 class Names(unittest.TestCase):

@@ -20,7 +20,8 @@ Both take `--dir DIR` (default: `$XDG_RUNTIME_DIR`) and `--name NAME` (default:
 The directory must be private to you, or `serve` and `ping` refuse it and make nothing:
 
 - an absolute path to a real directory that exists;
-- no symbolic link at that path or at any folder above it;
+- no symbolic link at that path or at any folder above it, and no `..` in it (it would be
+  resolved after a link the check never saw);
 - owned by the user running the command;
 - no permission bits for group or others (mode `0700` or tighter). `$XDG_RUNTIME_DIR`
   (`/run/user/<uid>` on systemd machines) already is.
@@ -39,14 +40,24 @@ address takes on Linux, macOS and the BSDs.
 
 If anything is already at the socket's path (a file, a symbolic link, a live socket or one a
 run left behind), `serve` refuses to start and leaves it exactly as it was: nothing is removed,
-renamed, opened or followed. To start again after a crash, look at what is there and remove it
-yourself. The socket is bound under a random name in the directory and then hard-linked to its
-real name; a link never replaces a path, so a file that appears between the check and the link
-is refused the same way, and the random name is removed.
+renamed, opened or followed. The refusal is `bind()`'s own: it makes the socket's file in one
+step and fails when anything is already there, so a file that appears between the first look and
+the bind is refused the same way.
 
-The socket is made with mode `0600`. On a clean stop `serve` first renames the socket's name to
-a fresh random name in the same directory, then removes it only if it is the socket it made
-(same device and inode); anything else is put back under its name.
+The socket is made with mode `0600`.
+
+## Nothing is ever removed, not even the socket at a stop
+
+Linux can only remove a file by its name, so whatever holds that name when it is removed may no
+longer be the socket that was made. So the control socket never removes or renames anything,
+at start or at a stop: when `serve` stops, its socket file stays in the directory and no longer
+answers, and the next `serve` refuses to start until you remove it yourself:
+
+```sh
+rm "$XDG_RUNTIME_DIR/ghost-shift.sock"   # after checking nothing is serving on it
+```
+
+Recovering a stale socket automatically is left out on purpose.
 
 A client that hangs up or stalls is ignored; any other error on a connection is logged as a
 warning and counted (`ControlSocket.errors`), and the server goes on answering.

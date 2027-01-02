@@ -7,7 +7,9 @@
 `serve` answers PING on `<dir>/<name>` until interrupted (DIR defaults to
 $XDG_RUNTIME_DIR, NAME to ghost-shift.sock). It refuses a directory that is
 not private to you, and refuses to start if anything is already at the
-socket's path, leaving it untouched. `ping` prints the answer (PONG).
+socket's path, leaving it untouched. When it stops, its socket file stays
+(nothing is ever removed by name); remove it yourself before the next
+`serve`. `ping` prints the answer (PONG).
 Exit 0 on success, 2 for an unsafe path or an existing one, 1 otherwise.
 """
 
